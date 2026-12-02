@@ -77,7 +77,8 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     crate::debug_layout_import::validate_replay_source(project, annotations)?;
     let analysis = project.analysis()?;
     crate::debug_layout_import::validate_replay_source(project, annotations)?;
-    let mut operations = Vec::new();
+    let enabled = project.parameter_evidence.load(std::sync::atomic::Ordering::SeqCst);
+    let mut operations = vec![WorkerOperation::ParameterEvidence { enabled }];
     let binary = &project.binary;
     let stubs: BTreeMap<_, _> = stub_names(binary).into_iter().chain(thunk_names(binary)).collect();
     let mut identities: BTreeMap<_, _> = analysis
@@ -883,6 +884,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::FoldReadOnly { enabled } => engine
                 .set_read_only_folding(enabled)
                 .map_err(|error| ApiError::Unavailable(format!("read-only folding: {error}")))?,
+            WorkerOperation::ParameterEvidence { enabled } => engine
+                .set_parameter_evidence(enabled)
+                .map_err(|error| ApiError::Unavailable(format!("parameter evidence: {error}")))?,
             WorkerOperation::DefaultPrototype { model } => engine
                 .set_default_prototype(&model)
                 .map_err(|error| ApiError::Unavailable(format!("default prototype: {error}")))?,

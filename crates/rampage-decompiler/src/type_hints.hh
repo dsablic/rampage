@@ -73,6 +73,8 @@ struct TypeHintContext {
     const std::map<ghidra::uintb, CalleeTypeShape> *callees;
     size_t edges = 0;
     const std::vector<SavedLocal> *locals = nullptr;
+    // Type unlocked recovered parameters from their own use (derivedParameterType); never a lock.
+    bool deriveParameters = false;
 };
 
 inline bool scalarRegisterOutput(const ghidra::FuncProto &prototype) {
@@ -359,6 +361,179 @@ inline std::vector<ResolvedTypeHint> resolveTypeHints(ghidra::Funcdata *function
     return result;
 }
 
+// What one function does with an incoming parameter value: loads and stores through it (with the constant
+// offset from the value, when every step from the input is a constant add) and calls through it.
+struct ParameterUse {
+    std::map<ghidra::int4, ghidra::int4> widths;  // offset -> access width; 0 marks two widths at one offset
+    bool dereferenced = false;
+    bool indexed = false;
+    bool called = false;
+};
+
+inline ParameterUse parameterUse(const ghidra::Varnode *input) {
+    using namespace ghidra;
+    ParameterUse use;
+    // `based`: the value is known to be the base of every add on the way, not possibly the index of one.
+    struct Reach { const Varnode *value; int8 offset; bool exact; size_t depth; bool based; };
+    std::vector<Reach> work{{input, 0, true, 0, true}};
+    std::set<std::pair<const Varnode *, int8>> seen{{input, 0}};
+    std::map<const Varnode *, int8> joins;
+    // Keys for inexact values in `seen` and `joins`: no exact offset can take these.
+    constexpr int8 inexact = INT64_MIN, inexactBased = INT64_MIN + 1;
+    auto push = [&](const Varnode *value, int8 offset, bool exact, size_t depth, bool based) {
+        if (value == nullptr || depth > 16 || seen.size() >= 256) return;
+        if (offset <= -(int8(1) << 24) || offset >= (int8(1) << 24)) exact = false;
+        if (!exact) offset = based ? inexactBased : inexact;
+        if (seen.insert({value, offset}).second) work.push_back({value, offset, exact, depth, based});
+    };
+    auto record = [&](const Reach &at, int4 width) {
+        // Through an add of two variables either may be the base (`dst + dstSize`), so such an access only says
+        // the value takes part in indexing; it is no evidence that the value itself is a pointer.
+        if (!at.exact) use.indexed = true;
+        if (!at.based) return;
+        use.dereferenced = true;
+        if (!at.exact) return;
+        if (at.offset < 0 || at.offset >= 4096) return;
+        auto [found, added] = use.widths.emplace(int4(at.offset), width);
+        if (!added && found->second != width) found->second = 0;
+    };
+    while (!work.empty()) {
+        Reach at = work.back();
+        work.pop_back();
+        for (auto iter = at.value->beginDescend(); iter != at.value->endDescend(); ++iter) {
+            const PcodeOp *op = *iter;
+            const Varnode *out = op->getOut();
+            size_t next = at.depth + 1;
+            switch (op->code()) {
+            case CPUI_COPY: case CPUI_CAST:
+                push(out, at.offset, at.exact, next, at.based);
+                break;
+            case CPUI_MULTIEQUAL: {
+                // The value reaching one join at two offsets is a pointer walked through a loop (`p += 16`): indexed.
+                auto [join, added] = joins.emplace(out, at.exact ? at.offset : inexact);
+                if (!added && join->second != (at.exact ? at.offset : inexact)) {
+                    use.indexed = true;
+                    break;
+                }
+                push(out, at.offset, at.exact, next, at.based);
+                break;
+            }
+            case CPUI_INDIRECT:
+                if (op->getIn(0) == at.value) push(out, at.offset, at.exact, next, at.based);
+                break;
+            case CPUI_INT_ADD: case CPUI_PTRSUB: case CPUI_INT_SUB: case CPUI_PTRADD: {
+                if (op->code() != CPUI_INT_ADD && op->getIn(0) != at.value) break;
+                const Varnode *other = op->getIn(op->getIn(0) == at.value ? 1 : 0);
+                if (other == at.value) break;
+                if (!other->isConstant() || (op->code() == CPUI_PTRADD && !op->getIn(2)->isConstant())) {
+                    // PTRADD and PTRSUB name their base; INT_ADD of two variables does not.
+                    push(out, 0, false, next, at.based && op->code() != CPUI_INT_ADD);
+                    break;
+                }
+                // Offsets that matter are under 4 KiB; a larger constant (or any step of an inexact value) keeps
+                // nothing exact, which also keeps the arithmetic below far from overflow.
+                int8 constant = sign_extend(other->getOffset(), other->getSize() * 8 - 1);
+                int8 scale = op->code() == CPUI_PTRADD ? int8(op->getIn(2)->getOffset()) : 1;
+                const int8 bound = int8(1) << 20;
+                if (!at.exact || constant <= -bound || constant >= bound || scale <= 0 || scale >= bound) {
+                    push(out, 0, false, next, at.based);
+                    break;
+                }
+                constant *= op->code() == CPUI_INT_SUB ? -scale : scale;
+                push(out, at.offset + constant, true, next, at.based);
+                break;
+            }
+            case CPUI_LOAD:
+                if (op->getIn(1) == at.value && out != nullptr) record(at, out->getSize());
+                break;
+            case CPUI_STORE:
+                if (op->getIn(1) == at.value) record(at, op->getIn(2)->getSize());
+                break;
+            case CPUI_CALLIND:
+                if (op->getIn(0) == at.value && at.exact && at.offset == 0) use.called = true;
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    return use;
+}
+
+// A recovered parameter that is dereferenced is a pointer; one read or written at a constant offset beyond the first
+// byte, and never indexed, points to a structure synthesized from the accesses (astruct_<entry>_<storage>).
+// Returns null without such evidence, for a value no parameter can hold, or on a width the data space can't address.
+inline ghidra::Datatype *derivedParameterType(const ghidra::Funcdata &function, const ghidra::Varnode *value) {
+    using namespace ghidra;
+    if (!value->isInput() || value->isConstant() || value->isAnnotation()
+        || function.findVarnodeInput(value->getSize(), value->getAddr()) != value
+        || !function.getFuncProto().possibleInputParam(value->getAddr(), value->getSize()))
+        return nullptr;
+    Architecture *arch = function.getArch();
+    AddrSpace *data = arch->getDefaultDataSpace();
+    if (value->getSize() != int4(data->getAddrSize())) return nullptr;
+    ParameterUse use = parameterUse(value);
+    TypeFactory *types = arch->types;
+    auto pointerTo = [&](Datatype *pointee) { return types->getTypePointer(value->getSize(), pointee, data->getWordSize()); };
+    if (use.called && !use.dereferenced) return pointerTo(types->getTypeCode());
+    if (!use.dereferenced) return nullptr;
+    // A pointer to a structure: read or written at a constant offset beyond the first byte, and never indexed by a
+    // variable (a buffer read at a few fixed offsets too, `src[0]` and `src + n`, or walked through a loop, `p += 16`,
+    // is a plain pointer). Bytes alone at several offsets are a byte array (`s[0]`, `s[1]`).
+    bool beyond = std::any_of(use.widths.begin(), use.widths.end(), [](const auto &entry) {
+        return entry.first > 0;
+    });
+    bool bytes = use.widths.size() >= 2 && std::all_of(use.widths.begin(), use.widths.end(), [](const auto &entry) {
+        return entry.second == 1;
+    });
+    bool plain = use.indexed || !beyond || bytes;
+    if (plain) {
+        int4 width = use.widths.size() == 1 && use.widths.begin()->second > 0 && !use.indexed
+            ? use.widths.begin()->second : 1;
+        return pointerTo(types->getBase(width, TYPE_UNKNOWN));
+    }
+    std::vector<TypeField> fields;
+    int4 end = 0;
+    for (const auto &[offset, width] : use.widths) {
+        if (offset < end) continue;  // overlaps the field before it: keep the first
+        int4 size = width == 0 ? 1 : width;
+        std::ostringstream name;
+        name << "field_0x" << std::hex << offset;
+        fields.emplace_back(int4(fields.size()), offset, name.str(), types->getBase(size, TYPE_UNKNOWN));
+        end = offset + size;
+    }
+    // A wide access at offset 0 that covers every other one (`[p]` as 8 bytes, `[p+4]` as 4) is no structure.
+    if (fields.size() == 1 && fields[0].offset == 0) return pointerTo(fields[0].type);
+    std::ostringstream stem;
+    stem << "astruct_" << std::hex << function.getAddress().getOffset() << '_';
+    const Address &storage = value->getAddr();
+    std::string location = arch->translate->getRegisterName(storage.getSpace(), storage.getOffset(), value->getSize());
+    if (location.empty()) stem << storage.getSpace()->getName() << std::hex << storage.getOffset();
+    else stem << location;
+    auto same = [&](const Datatype *type) {
+        if (type->getMetatype() != TYPE_STRUCT || type->getSize() != end) return false;
+        const auto *existing = static_cast<const TypeStruct *>(type);
+        if (existing->numDepend() != int4(fields.size())) return false;
+        auto field = existing->beginField();
+        for (const auto &want : fields)
+            if (field->offset != want.offset || field->type != want.type || (field++)->name != want.name)
+                return false;
+        return true;
+    };
+    for (int4 attempt = 0; attempt < 64; ++attempt) {
+        std::string name = stem.str() + (attempt == 0 ? "" : "_" + std::to_string(attempt + 1));
+        Datatype *existing = types->findByName(name);
+        if (existing != nullptr) {
+            if (same(existing)) return pointerTo(existing);
+            continue;
+        }
+        TypeStruct *created = types->getTypeStruct(name);
+        types->assignFixedFields(created, fields, end);
+        return pointerTo(created);
+    }
+    return nullptr;
+}
+
 inline ghidra::Datatype *nativeInferenceHint(const ghidra::Funcdata &function,
                                             const ghidra::Varnode *value, void *context) {
     using namespace ghidra;
@@ -425,7 +600,7 @@ inline ghidra::Datatype *nativeInferenceHint(const ghidra::Funcdata &function,
                     return shape->parameters[slot - 1].type;
         }
     }
-    return nullptr;
+    return state.deriveParameters ? derivedParameterType(function, value) : nullptr;
 }
 
 inline void verifyTypeHints(ghidra::Funcdata *function, const std::vector<ResolvedTypeHint> &hints,

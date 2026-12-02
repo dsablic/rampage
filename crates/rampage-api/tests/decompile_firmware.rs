@@ -217,7 +217,7 @@ fn headered_binaries_keep_ghidra_defaults() {
     // mingw's pseudo-relocator writes `.rdata` at run time: its words stay variables, not constants.
     let exe = fixture("hello-x64.exe");
     let code = exe.decompile(0x1_4000_1fc0).unwrap().code;
-    assert!(code.contains("*param_1 ^ uRam00000001400293c0"), "{code}");
+    assert!(code.contains("param_1->field_0x0 ^ uRam00000001400293c0"), "{code}");
 }
 
 /// An ELF build of Cortex-M firmware is M-profile by its build attributes and decompiles with the same settings as

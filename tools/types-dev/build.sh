@@ -2,14 +2,17 @@
 # Rebuilds the parameter-type dev set (docs/plans/2026-11-27-parameter-types.md): LZ4 1.10.0 and cJSON 1.7.18,
 # static against Zig's musl, `zig cc -g`, x86-64 and AArch64 at O0 and O2. SET `acceptance` builds the plan's
 # acceptance input instead, never tuned on: zstd 1.5.5 (lib/common, lib/compress, lib/decompress, ZSTD_DISABLE_ASM),
-# inih r58 and tinyexpr 1.1.1, at O2 only. For each build it writes
+# inih r58 and tinyexpr 1.1.1, at O2 only. SET `holdout` builds a second untouched input, first measured with slice 1
+# of the plan after the acceptance input had been looked at: zlib 1.3.1 and the Lua 5.4.6 core and libraries, at O2.
+# For each build it writes
 #   NAME.debug.elf   with DWARF (the truth source)
 #   NAME.elf         the stripped twin (what is decompiled)
 #   NAME.truth.json  `rampage-eval type-truth`, restricted to the functions the library's own objects define
-# Usage: tools/types-dev/build.sh SOURCES_DIR OUT_DIR [RAMPAGE_EVAL] [dev|acceptance]
+# Usage: tools/types-dev/build.sh SOURCES_DIR OUT_DIR [RAMPAGE_EVAL] [dev|acceptance|holdout]
 #   SOURCES_DIR holds the release tarballs under the names target/flywheel/sources uses:
 #   lz4-1.10.0-lz4-1.10.0.tar.gz, cjson-1.7.18-v1.7.18.tar.gz (dev); zstd-1.5.5-zstd-1.5.5.tar.gz,
-#   inih-r58-r58.tar.gz, tinyexpr-1.1.1-v1.1.1.tar.gz (acceptance). Needs zig 0.17.x, nm, python3.
+#   inih-r58-r58.tar.gz, tinyexpr-1.1.1-v1.1.1.tar.gz (acceptance); zlib-1.3.1-zlib-1.3.1.tar.gz,
+#   lua-5.4.6-lua-5.4.6.tar.gz (holdout). Needs zig 0.17.x, nm, python3.
 set -euo pipefail
 export LC_ALL=C # globs and sort order, so the zstd source list is the same everywhere
 sources=$(cd "$1" && pwd)
@@ -69,8 +72,20 @@ acceptance)
     build inih inih-r58 O2 "-I." ini.c
     build tinyexpr tinyexpr-1.1.1 O2 "-I." tinyexpr.c
     ;;
+holdout)
+    tar -xzf "$sources/zlib-1.3.1-zlib-1.3.1.tar.gz" -C "$work"
+    tar -xzf "$sources/lua-5.4.6-lua-5.4.6.tar.gz" -C "$work"
+    build zlib zlib-1.3.1 O2 "-I." adler32.c compress.c crc32.c deflate.c infback.c inffast.c inflate.c \
+        inftrees.c trees.c uncompr.c zutil.c
+    lua_sources=()
+    for src in "$work"/lua-5.4.6/src/l*.c; do
+        case $src in */lua.c | */luac.c) continue ;; esac
+        lua_sources+=("${src#"$work/lua-5.4.6/"}")
+    done
+    build lua lua-5.4.6 O2 "-Isrc" "${lua_sources[@]}"
+    ;;
 *)
-    echo "unknown set $set_name: dev or acceptance" >&2
+    echo "unknown set $set_name: dev, acceptance or holdout" >&2
     exit 2
     ;;
 esac

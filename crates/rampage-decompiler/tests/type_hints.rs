@@ -663,3 +663,37 @@ fn ordinary_decompilation_keeps_c_when_call_argument_evidence_exhausts_its_budge
         }
     }
 }
+
+/// With parameter evidence on, `fields` (reads `[rdi]` and `[rdi+4]`) takes a structure synthesized from those
+/// reads; off, the parameter keeps the decompiler's own integer type. An explicit hint still wins over the evidence.
+#[test]
+fn parameter_evidence_types_a_dereferenced_parameter_as_a_synthesized_structure() {
+    let mut engine = make_engine(FIELDS);
+    let plain = engine.decompile(0x1000, "fields", false).unwrap();
+    assert!(!plain.contains("astruct_"), "{plain}");
+    engine.set_parameter_evidence(true).unwrap();
+    let derived = engine.decompile(0x1000, "fields", false).unwrap();
+    assert!(derived.contains("fields(astruct_1000_RDI *param_1"), "{derived}");
+    assert!(derived.contains("param_1->field_0x4") && derived.contains("param_1->field_0x0"), "{derived}");
+    assert_eq!(engine.decompile(0x1000, "fields", false).unwrap(), derived, "the same layout is reused");
+    let hint = TypeHint::Parameter { index: 0, data_type: "HintState *".to_owned() };
+    engine.set_type_hints(0x1000, &[hint]).unwrap();
+    let hinted = engine.decompile(0x1000, "fields", false).unwrap();
+    assert!(hinted.contains("HintState *param_1") && hinted.contains("param_1->bias"), "{hinted}");
+    engine.set_type_hints(0x1000, &[]).unwrap();
+    engine.set_parameter_evidence(false).unwrap();
+    assert_eq!(engine.decompile(0x1000, "fields", false).unwrap(), plain);
+}
+
+/// A parameter indexed by another (`movzx eax, byte [rdi+rsi]`) is a buffer: read at a fixed offset as well
+/// (`movzx ecx, word [rdi+2]`) it is a plain pointer, never a structure. The index added to it is no pointer: in
+/// `rdi + rsi` either could be the base.
+#[test]
+fn parameter_evidence_types_an_indexed_parameter_as_a_plain_pointer() {
+    let code = [0x0f, 0xb6, 0x04, 0x37, 0x0f, 0xb7, 0x4f, 0x02, 0x01, 0xc8, 0xc3];
+    let mut engine = make_engine(&code);
+    engine.set_parameter_evidence(true).unwrap();
+    let code = engine.decompile(0x1000, "index", false).unwrap();
+    assert!(code.contains("index(xunknown1 *param_1,int8 param_2)"), "{code}");
+    assert!(!code.contains("astruct_"), "{code}");
+}

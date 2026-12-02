@@ -441,6 +441,20 @@ impl Project {
         state.configuration_revision = Arc::new(());
     }
 
+    /// Turns off (or back on) parameter types derived from each function's own use of its parameters: a parameter
+    /// read or written through is recovered as a pointer, or as a pointer to a synthesized structure
+    /// (`astruct_<entry>_<register>`) when it is accessed at a constant offset beyond its first byte and never
+    /// indexed ([`rampage_decompiler::Decompiler::set_parameter_evidence`]). On by default; off
+    /// reproduces the decompiler's own parameter types, as measurements of the derivation need.
+    pub fn set_parameter_evidence(&self, enabled: bool) {
+        let mut state = self.decompiler.lock().unwrap_or_else(|poison| poison.into_inner());
+        if self.parameter_evidence.swap(enabled, std::sync::atomic::Ordering::SeqCst) != enabled {
+            state.engine = None;
+            state.propagation_cache = None;
+            state.configuration_revision = Arc::new(());
+        }
+    }
+
     /// Validates the selected compiler and remaining annotations before publishing new options.
     /// Unlike `set_decompiler_options`, a rejected selection leaves the current options and cache intact.
     pub fn try_set_decompiler_options(&self, mut options: Option<DecompilerOptions>) -> Result<(), ApiError> {

@@ -109,7 +109,7 @@ async fn named_library_drives_native_layout_and_local_types_with_dependency_chec
         &client,
         &fixture,
         "edit_variable",
-        json!({"at":"0x4000ae","variable":"piStack_10",
+        json!({"at":"0x4000ae","variable":"paStack_10",
         "name":"state","data_type":"struct LibraryState *"}),
         true,
     )

@@ -77,8 +77,8 @@
       "metric": "classes",
       "target": "../bin/eval-types-x86_64.elf",
       "truth": "eval-truth-types-x86_64.json",
-      "min_recall": 0.6231,
-      "min_precision": 0.6515
+      "min_recall": 0.6521,
+      "min_precision": 0.6818
     },
     "types-params-aarch64": {
       "family": "types",
@@ -101,8 +101,8 @@
       "metric": "classes",
       "target": "../bin/eval-types-aarch64.elf",
       "truth": "eval-truth-types-aarch64.json",
-      "min_recall": 0.6086,
-      "min_precision": 0.6176
+      "min_recall": 0.6666,
+      "min_precision": 0.6764
     }
   }
 }

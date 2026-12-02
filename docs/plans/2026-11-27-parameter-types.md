@@ -185,6 +185,64 @@ What changes for slices 1 and 2:
   x86-64 and 37 on AArch64, everything else under 10 seconds per binary. The O0 AArch64 build is as slow as x86-64, not
   the "mostly x86-64" the reproduce note said. The acceptance set takes 35 seconds per path.
 
+## Slice 1 result (2026-12-02)
+
+What was built. The native decompiler types an unlocked recovered parameter from its own function's use of it
+(`parameterUse` and `derivedParameterType`, `crates/rampage-decompiler/src/type_hints.hh`), through the existing
+inference-hint hook in `ActionInferTypes::buildLocaltypes`, so it costs no second decompile and is never a lock:
+analyst types, hints and prototypes win. The value is followed through copies, casts, joins, `INDIRECT` and adds of a
+constant to loads and stores:
+
+- read or written at offset 0 only, indexed as well, walked through a loop (one join reached at two offsets) or only
+  bytewise at several offsets: a plain pointer (`xunknownN *`);
+- accessed at a constant offset beyond its first byte and never indexed: a pointer to a structure synthesized from
+  the accesses, `astruct_<entry>_<register>` with fields `field_0x<offset>` (a type store entry, new public
+  `TypeFactory::assignFixedFields` in the vendored `type.hh`); a single wide field at offset 0 stays a plain pointer;
+- only called: `code *`.
+
+An add of two variables is no evidence (in `dst + dstSize` either may be the base); `PTRADD`/`PTRSUB` name their
+base. Callees analysed as another decompilation's context derive nothing, so a structure's name never depends on
+decompile order. A function whose recoverable decompilation fails with the evidence (Ghidra's "Unable to find unique
+hash for varnode", seen once, LZ4 `XXH32` on AArch64) is decompiled again without it. Switch:
+`Project::set_parameter_evidence` (on by default; `WorkerOperation::ParameterEvidence`, in the decompile cache key when
+off); the eval's `raw` path turns it off, so `raw` still reproduces every earlier number. `DECOMPILE_CACHE_VERSION` 4.
+
+The library-callee route of the slice (identified `strlen`, `memcpy`, `free` given prototypes so a pointer argument
+types the caller's parameter) is not built: it needs identification at decompile time and with/without-identification
+reporting, and is the next step.
+
+| Set | raw (evidence off) | api (slice 1) | fixed | broken | target |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Dev, LZ4 + cJSON, 2,915 positions | 1,360 (46.7%) | 1,750 (60.0%) | 396 | 6 | 1,960, < 50 broken: **missed** |
+| Acceptance, zstd + inih + tinyexpr, 3,474 | 1,968 (56.6%) | 2,406 (69.3%) | 563 | 125 | 2,445, < 60 broken: **missed** |
+| Holdout, zlib 1.3.1 + Lua 5.4.6, 2,673 | 758 (28.4%) | 1,673 (62.6%) | 928 | 13 | (added this slice) |
+| Probe fixtures, 138 | 85 | 91 | 8 | 2 | |
+
+Positions are keyed by binary, function address and index; `dead`, `register_class` and spurious counts are unchanged
+on every set (6 holdout functions do not decompile on either path).
+
+Honest reading. The slice moves every set a long way, and on input it never saw (the holdout) more than doubles the
+correct share with 13 positions broken, but it misses both stated targets. On dev the 600-position target assumed the
+callee route as well; what is left is mostly parameters with no dereference in their own body. Dev misses after the
+slice (1,165): `pointer` recovered as an integer 621 and `struct_pointer` as an integer 232 (forwarded to a callee or
+only compared: slice 2's callee evidence, or the library route), `struct_pointer` as a plain pointer 139 (buffers and
+loop-walked bases), missing positions 126, `pointer` as `astruct *` 8, `struct` (by value) as `astruct *` 7.
+
+The acceptance input is no longer clean for this slice. Its first run (2,380, 249 broken) was read: 125 of the breaks
+were `size_t` lengths typed `xunknown1 *` through `dst + dstSize`, a bug fixed by inspection (an add of two variables is
+no evidence), after which it was run twice more (2,405, then 2,406 after review fixes). The remaining 125 breaks are
+`int *`/`uint4 *` arrays read at constant indices (`p[0]`, `p[1]`), recovered as structures: the accesses cannot tell
+an array from a structure of equal-width fields. A rule taking one sub-pointer width at multiples of itself as an array
+was tried on dev only and rejected (fast dev subset 962 -> 912, probes 91 -> 89: `struct { int x, y; }` reads the same).
+The holdout set was built after that to measure on untouched input once; it was run twice, before and after the review
+fixes, with the same result.
+
+Time. Unchanged within noise (LZ4 O0 x86-64 21 minutes on a loaded machine).
+
+Next. The library route (identified names to prototypes, reported with and without identification), then slice 2
+(callee and caller evidence), which targets the 853 pointer-as-integer misses directly. Telling arrays from structures
+needs evidence across functions (a caller passing `&local_struct`, or a stride used with a variable index elsewhere).
+
 ## Acceptance input (not built from)
 
 Nothing in this plan was derived from zstd, inih or tinyexpr. Use **zstd 1.5.5** (`lib/common`, `lib/compress`,

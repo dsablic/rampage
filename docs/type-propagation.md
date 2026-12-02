@@ -43,3 +43,28 @@ remain authoritative; unsupported target/convention combinations are not guessed
 
 Limits: bounded proven direct-call scalar/pointer evidence, not whole-program type proof, arbitrary alias
 analysis, automatic source-layout reconstruction or forced analyst-type replacement.
+
+## Parameter types from a function's own use
+
+Every decompilation also types a recovered parameter from what the function itself does with it, when nothing
+stronger exists (no prototype from a symbol, import or library, no analyst type and no hint):
+
+- read or written through at offset 0 only, or indexed as well (`src[0]` and `src + n`, a pointer walked through a
+  loop), or only bytes at several offsets: a plain pointer, `xunknownN *` for the one access width or
+  `xunknown1 *`;
+- read or written at a constant offset beyond the first byte and never indexed: a pointer to a structure built from
+  those accesses, named `astruct_<entry>_<register>` (the function's address and the parameter's storage), with
+  fields `field_0x<offset>` of the access widths (`xunknownN`);
+- called and never dereferenced: `code *`.
+
+The types are inference evidence, never locks: analyst signatures, variable types, stored hints and library
+prototypes win, and the types never become propagation sources or annotations. A synthesized structure covers only
+the offsets this function touches, so a local that Ghidra unifies with the parameter (a comparison, a copy) shows
+accesses past its end as `var[1].field_0x8`. An array read at constant indices (`p[0]`, `p[1]` of an `int *`) is
+typed as a structure too: the same accesses cannot tell the two apart. In `a + b` of two variables either may be the
+base, so such an add is never evidence that a parameter is a pointer. If Ghidra fails on a function with these types
+(a variable-merge conflict), the function is decompiled again without them.
+
+Measured on the parameter-type eval ([plan](plans/2026-11-27-parameter-types.md), slice 1): stripped static builds
+of zlib 1.3.1 and Lua 5.4.6 went from 758 to 1,673 of 2,673 declared parameter positions in the right class (28% to
+63%), with 13 positions that were right becoming wrong.

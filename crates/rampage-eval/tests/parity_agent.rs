@@ -689,7 +689,7 @@ async fn native_decompilation(client: &RunningService<RoleClient, TestClient>, p
 async fn default_policy_hides_and_blocks_both_variable_annotation_writes() {
     for (name, edits) in [
         ("set_types", json!({"text": "struct PhaseState { int4 gain; int4 bias; };"})),
-        ("edit_variable", json!({"variable": "piStack_10", "name": "state"})),
+        ("edit_variable", json!({"variable": "paStack_10", "name": "state"})),
     ] {
         let owned = LocalFixture::new();
         let client = connect().await;
@@ -966,7 +966,7 @@ async fn library_opt_in_declares_queries_and_deletes_without_enabling_variable_e
 async fn library_opt_in_blocks_other_writes_secondary_paths_and_unbounded_inline_inputs() {
     for (name, input) in [
         ("set_types", json!({"at": "0x4000ae", "text": "struct X { int4 n; };"})),
-        ("edit_variable", json!({"at": "0x4000ae", "variable": "piStack_10", "name": "state"})),
+        ("edit_variable", json!({"at": "0x4000ae", "variable": "paStack_10", "name": "state"})),
         ("set_signature", json!({"at": "0x4000ae", "text": "int changed(void)"})),
         ("patch", json!({"at": "0x4000ae", "bytes": "90"})),
         ("query_debugger", json!({"socket": "/outside/socket"})),

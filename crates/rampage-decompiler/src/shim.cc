@@ -321,6 +321,7 @@ struct Handle {
     std::set<uintb> tailCalls;
     // Callee prototypes: committed from each callee's own decompilation, bottom-up, before its callers'.
     bool deriveCalleePrototypes = false;
+    bool parameterEvidence = false;
     std::set<uintb> underivablePrototypes;
     // Each derived function's prototype as it was before the lock, to put back between top-level decompilations.
     std::map<uintb, std::unique_ptr<FuncProto>> derivedRestore;
@@ -2486,6 +2487,12 @@ const char *rampage_decomp_callee_inference(void *h, uint8_t effects, uint8_t pr
     });
 }
 
+// Types unlocked recovered parameters from their own dereferences (rampage::derivedParameterType).
+const char *rampage_decomp_parameter_evidence(void *h, uint8_t enabled) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &) { handle->parameterEvidence = enabled != 0; });
+}
+
 // Parses C declarations (typedefs, prototypes) into the program's type database, so matching functions get
 const char *rampage_decomp_global(void *h, uint64_t addr, const char *text) noexcept {
     Handle *handle = static_cast<Handle *>(h);
@@ -2751,7 +2758,9 @@ const char *rampage_decomp_set_modes(void *h, size_t count, const uint64_t *addr
 // Decompiles the function at `addr` to C. When `thumb` is set and the target has an alternate instruction set
 // (ARM's TMode, MIPS's ISA_MODE), the function is decoded in it: Thumb or MIPS16e. Returns a malloc'd string the
 // caller frees, or null on failure.
-char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
+char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept;
+
+static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     if (handle->arch == nullptr || handle->poisoned) return nullptr;
     Architecture *arch = handle->arch;
@@ -2759,6 +2768,10 @@ char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t 
     std::vector<rampage::SavedLocal> savedLocals;
     rampage::TypeHintContext hintContext{{}, nullptr};
     hintContext.locals = &savedLocals;
+    // Only top-level decompilations derive parameter types. A callee analysed as another function's context can see
+    // other accesses than its own decompilation does, and a structure it synthesized would stay in the engine's
+    // type store under the name the later decompilation wants: output would depend on what was decompiled before.
+    hintContext.deriveParameters = handle->parameterEvidence && !handle->preparingTypeHintContext;
     bool nativeMutation = false;
     handle->tokens.clear();
     handle->results.clear();
@@ -2972,6 +2985,21 @@ char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t 
         failDecompilation(handle, fd, "Unexpected native decompiler exception", false);
         return nullptr;
     }
+}
+
+// Derived parameter types change how Ghidra merges variables, and in rare shapes its own symbol mapping then fails
+// ("Unable to find unique hash for varnode"). A function whose recoverable decompilation fails with them is
+// decompiled again without them, so the evidence never costs a decompilation.
+char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    char *text = decompileFunction(h, addr, name, thumb);
+    if (text != nullptr || !handle->parameterEvidence || handle->preparingTypeHintContext || handle->arch == nullptr
+        || handle->poisoned || handle->unsafeCleanup)
+        return text;
+    handle->parameterEvidence = false;
+    text = decompileFunction(h, addr, name, thumb);
+    handle->parameterEvidence = true;
+    return text;
 }
 
 size_t rampage_decomp_token_count(void *h) noexcept { return static_cast<Handle *>(h)->tokens.size(); }

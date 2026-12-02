@@ -8,6 +8,15 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes and fixes
 
+- Decompiled parameters take pointer types from the function's own use of them: a parameter read or written
+  through is a pointer, one accessed at a constant offset beyond its first byte (and never indexed) points to a
+  structure synthesized from those accesses (`astruct_<entry>_<register>`, fields `field_0x<offset>`), and one only
+  called is `code *`. Evidence only: analyst types, hints and prototypes win. On the parameter-type eval's held-out
+  zlib and Lua builds, parameters in the right class rose from 28% to 63%. Decompiled C changes for most functions
+  with pointer parameters (`DECOMPILE_CACHE_VERSION` 4, so stored decompilations are redone). `rampage-eval` and
+  `types_headroom` `--path raw` turn the evidence off (`Project::set_parameter_evidence`) to reproduce the earlier
+  numbers. See [type propagation](docs/type-propagation.md#parameter-types-from-a-functions-own-use).
+
 - Agent benchmark: the closing instruction says an answer has no `"status"` field and shows `{"result":42}`, since
   agents copied the `{"status":"unknown",…}` fallback shape around right values. Strict scores before and after are
   not directly comparable.

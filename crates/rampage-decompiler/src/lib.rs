@@ -341,6 +341,7 @@ unsafe extern "C" {
     fn rampage_decomp_read_only_range(handle: *mut Opaque, first: u64, last: u64, read_only: u8) -> *const c_char;
     fn rampage_decomp_callee_inference(handle: *mut Opaque, effects: u8, prototypes: u8) -> *const c_char;
     fn rampage_decomp_fold_read_only(handle: *mut Opaque, enabled: u8) -> *const c_char;
+    fn rampage_decomp_parameter_evidence(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_default_prototype(handle: *mut Opaque, model: *const c_char) -> *const c_char;
     fn rampage_decomp_entry_registers(
         handle: *mut Opaque,
@@ -683,6 +684,18 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_fold_read_only(self.handle, u8::from(enabled)) })
+    }
+
+    /// Types a recovered parameter without a prototype, analyst type or hint of its own from the function's own use
+    /// of it: read or written through it is a pointer (to an `xunknownN` of the access width); read or written at a
+    /// constant offset beyond its first byte, never indexed by a variable and not only bytewise, it points to a
+    /// structure the engine synthesizes from those accesses (`astruct_<entry>_<register>`, fields
+    /// `field_0x<offset>`); only called, it is a code pointer. Callees analysed as another function's context
+    /// derive nothing, so a structure's name never depends on what was decompiled before. The type is native inference evidence, never a lock. Off by default.
+    pub fn set_parameter_evidence(&mut self, enabled: bool) -> Result<(), Error> {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_parameter_evidence(self.handle, u8::from(enabled)) })
     }
 
     /// Makes the compiler specification's prototype model `model` the default for functions without a prototype of

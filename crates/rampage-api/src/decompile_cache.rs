@@ -27,7 +27,7 @@ use crate::{AnalysisStore, Project};
 /// Bump whenever the decompilation pipeline (the engine, the symbol, type and propagation plans, or the result
 /// shape) changes for the same key inputs. `decompile_cache_golden` (tests/integration) records digests of the
 /// decompiled C per fixture function and OS under this version and fails when they change but the version did not.
-pub const DECOMPILE_CACHE_VERSION: u32 = 3;
+pub const DECOMPILE_CACHE_VERSION: u32 = 4;
 
 /// A stored decompilation as kept in the store: everything [`Decompilation`] holds except what is recomputed from
 /// it (`recovery_status` and `variables`, both functions of `structure`).
@@ -57,6 +57,8 @@ pub(crate) struct Entry<'a> {
     key: String,
     address: u64,
     counters: &'a DerivedCounters,
+    /// The project's parameter-evidence switch, and its value when the key was made.
+    evidence: (&'a std::sync::atomic::AtomicBool, bool),
 }
 
 impl<'a> Entry<'a> {
@@ -86,6 +88,10 @@ impl<'a> Entry<'a> {
         hash.update([0]);
         hash.update(address.to_le_bytes());
         hash.update(format!("{options:?}\0").as_bytes());
+        let evidence = project.parameter_evidence.load(std::sync::atomic::Ordering::SeqCst);
+        if !evidence {
+            hash.update(b"no-parameter-evidence\0");
+        }
         match worker {
             None => hash.update(b"in-process\0"),
             Some(config) => {
@@ -106,7 +112,13 @@ impl<'a> Entry<'a> {
         }
         hash.update(annotations.decompile_fingerprint());
         let key = format!("{}:{}", DerivedKind::Decompile.name(), rampage_arch::hex::bytes(&hash.finalize()));
-        Some(Self { store, key, address, counters: &project.decompile_counts })
+        Some(Self {
+            store,
+            key,
+            address,
+            counters: &project.decompile_counts,
+            evidence: (&project.parameter_evidence, evidence),
+        })
     }
 
     /// The stored decompilation, verified; `None` on a miss or any rejection.
@@ -129,7 +141,8 @@ impl<'a> Entry<'a> {
 
     /// Stores `decompilation` (best effort: a busy or failing store only skips the write).
     pub(crate) fn store(&self, decompilation: &Decompilation) {
-        if decompilation.address != self.address {
+        // A switch flipped while this decompiled may have reached the plan: never store under the old key.
+        if decompilation.address != self.address || self.evidence.0.load(Ordering::SeqCst) != self.evidence.1 {
             return;
         }
         if self.store.store_derived(DerivedKind::Decompile, &self.key, &encode(decompilation)).is_ok() {

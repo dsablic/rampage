@@ -480,6 +480,7 @@ pub fn signature_batch_on(
 pub fn decompiled_signature_batch(target: Binary, addresses: impl IntoIterator<Item = u64>) -> SignatureRecoveryBatch {
     let project = rampage_api::Project::new(target);
     project.set_analysis_store(None);
+    project.set_parameter_evidence(false);
     signature_batch(
         &project,
         addresses,

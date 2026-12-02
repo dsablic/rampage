@@ -29,6 +29,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - **Worker supervision is not an OS sandbox.** It bounds time, memory and output. Analyse hostile files in a VM or
   container if you need isolation.
 - **Decompiled C is not proof** that the recovered program is correct. Results report their recovery issues.
+- **Parameter types from use are guesses from one function.** A parameter read at a constant offset beyond its
+  first byte is shown as a pointer to a synthesized `astruct_<entry>_<register>`; an `int *` read at `p[0]` and
+  `p[1]` is shown the same way, and the structure holds only the fields that function touches
+  ([type propagation](type-propagation.md#parameter-types-from-a-functions-own-use)).
 - Only MSP430, AVR8 and Cortex-M decompile among the Raw processor profiles; the others disassemble only.
 
 ## Analysis

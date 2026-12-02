@@ -177,6 +177,9 @@ pub struct Project {
     analysis_store_pending: std::sync::Mutex<Option<PendingStore>>,
     /// How this project's lookups of stored decompilations went (see `crate::decompile_cache`).
     pub(crate) decompile_counts: crate::analysis_cache::DerivedCounters,
+    /// Unlocked recovered parameters take pointer types from their own dereferences (on unless
+    /// [`Project::set_parameter_evidence`] turned it off).
+    pub(crate) parameter_evidence: std::sync::atomic::AtomicBool,
     /// Loads and stores at constant addresses, scanned once on the first peripheral query.
     pub(crate) mmio_accesses: OnceLock<Result<Arc<crate::peripherals::AccessIndex>, String>>,
     /// Cortex-M firmware only: flash words code reads or writes through a formed address, and the literal pools of
@@ -450,6 +453,7 @@ impl Project {
             analysis_store_status: OnceLock::new(),
             analysis_store_pending: std::sync::Mutex::new(None),
             decompile_counts: Default::default(),
+            parameter_evidence: std::sync::atomic::AtomicBool::new(true),
             mmio_accesses: OnceLock::new(),
             code_data_accesses: OnceLock::new(),
         }

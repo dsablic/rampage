@@ -923,6 +923,9 @@ public:
   Datatype *getExactPiece(Datatype *ct,int4 offset,int4 size);	///< Get the data-type associated with piece of a structured data-type
   void assignRawFields(TypeStruct *ct,vector<TypeField> &fd,vector<TypeBitField> &bit,int4 packing = 0);
   void assignRawFields(TypeUnion *ct,vector<TypeField> &fd,int4 packing = 0);
+  /// Establish fields at the offsets they carry (sorted, non-overlapping) on an incomplete structure of \b size bytes
+  void assignFixedFields(TypeStruct *ct,const vector<TypeField> &fd,int4 size) {
+    setFields(fd,vector<TypeBitField>(),ct,size,1,0); }
   const DatatypeNameSet &namedTypes(void) const { return nametree; }
   void destroyType(Datatype *ct);				///< Remove a data-type from \b this
   Datatype *concretize(Datatype *ct);				///< Convert given data-type to concrete form

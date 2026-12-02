@@ -1,11 +1,11 @@
 {
-  "version": 3,
+  "version": 4,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
       "bin/eval-types-x86_64.elf@0x10018d0": "eef566ed759e3d670dfc568e8638249b6406f01bf61c8b121f644b0212f0eb1e",
-      "bin/eval-types-x86_64.elf@0x1001970": "f0b3400f52845e7fe298ca264b3d10003e13b75081c92ddabf4c428701ae3ed1",
-      "bin/eval-types-x86_64.elf@0x1001a20": "1882eec2f4d8506c2462a96b0f07772e6d0a906140b094e0952deb81ac945921",
+      "bin/eval-types-x86_64.elf@0x1001970": "7f6140967b894a2d5e8ab9a4b1752e81361d5071382122958da7ac5101b86673",
+      "bin/eval-types-x86_64.elf@0x1001a20": "7e31a69c72ffb9f01c3a4962ed52abf30b8b342b10ae0982236ea1c3a966270f",
       "bin/eval-types-x86_64.elf@0x1001b10": "9604035672c7386ca2c07d4c8115991974e61c4b8aa6c3ada78afe4ab8955516",
       "bin/eval-types-x86_64.elf@0x1001e50": "c615bd54aebc78e9c2a203b8d8a9e10af693c39ed5454095141f5bbd830cd3a6",
       "bin/hello-arm64.elf@0x10104e0": "4cdc798fe7671309d24d13adfa666c786cd1c7c88471b251b189f59f98b74d5a",

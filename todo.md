@@ -571,8 +571,10 @@ fixture for each item. Start with 0.1 and 0.2.
    Measured 2026-11-27 ([plan](docs/plans/2026-11-27-parameter-types.md), dev set rebuilt by `tools/types-dev/build.sh`,
    truth committed): 1,360/2,915 positions correct, 1,170 of 1,555 misses are pointers as 8-byte integers. Slice 0
    done 2026-11-27 (`--path api|raw`; both identical: prototypes and propagation never fire on stripped static
-   binaries; acceptance zstd/inih/tinyexpr O2 1,968/3,474). Next: slice 1 (pointer types from callee use; recognised
-   library names need prototypes), slice 2 (caller and callee evidence).
+   binaries; acceptance zstd/inih/tinyexpr O2 1,968/3,474). Slice 1 (dereference evidence) done 2026-12-02: dev
+   1,360 -> 1,750, acceptance 1,968 -> 2,406 (125 broken: int arrays read at constant indices become structures),
+   new holdout zlib + Lua 758 -> 1,673 (13 broken); both stated targets missed, see the plan. Next: the library route
+   (identified names to prototypes, with/without identification), then slice 2 (caller and callee evidence).
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.
 
 Between tracks: the UI assessment tab, `mine-transcripts`, demoting rarely used core tools.
