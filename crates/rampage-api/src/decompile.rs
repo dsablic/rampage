@@ -142,6 +142,7 @@ pub(crate) struct DecompilerState {
     /// Raw interpretation the cached engine maps; other interpretations never reuse its image or C.
     engine_interpretation: Option<String>,
     names: std::collections::BTreeMap<u64, String>,
+    identities: std::collections::BTreeMap<u64, String>,
     signatures: std::collections::BTreeMap<u64, String>,
     types: std::collections::BTreeMap<u64, String>,
     type_library: std::collections::BTreeMap<u64, String>,
@@ -595,7 +596,8 @@ impl Project {
         if slot.engine_interpretation != interpretation || slot.names != *annotations.names() {
             slot.engine = None;
         }
-        if slot.signatures != *annotations.signatures()
+        if slot.identities != *annotations.identities()
+            || slot.signatures != *annotations.signatures()
             || slot.types != *annotations.types()
             || slot.type_library != *annotations.type_library()
             || slot.debug_types != *annotations.debug_types()
@@ -620,6 +622,7 @@ impl Project {
             slot.hint_address = Some(start);
             slot.engine_interpretation = interpretation;
             slot.names = annotations.names().clone();
+            slot.identities = annotations.identities().clone();
             slot.signatures = annotations.signatures().clone();
             slot.types = annotations.types().clone();
             slot.type_library = annotations.type_library().clone();

@@ -183,6 +183,7 @@ fn field_name(field: Field) -> &'static str {
     match field {
         Field::Name => "name",
         Field::Comment => "comment",
+        Field::Identity => "identity",
         Field::Signature => "signature",
         Field::Types => "types",
         Field::Global => "global",
@@ -502,6 +503,7 @@ impl Project {
             (Field::TypeLibrary, annotations.type_library()),
             (Field::DebugTypes, annotations.debug_types()),
             (Field::Patch, annotations.patches()),
+            (Field::Identity, annotations.identities()),
         ];
         for (field, values) in unsupported {
             for (&address, value) in values {

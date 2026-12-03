@@ -1,7 +1,8 @@
 # Parameter types: measured headroom and slice plan (queue item 6)
 
-Status: measured on `main` at 5a28782 (1.20.0 changes included), 2026-11-27. Slice 0 done 2026-11-27 (see "Slice 0
-result"); no analysis code has changed.
+Status: measured on `main` at 5a28782 (1.20.0 changes included), 2026-11-27. Slice 0 done 2026-11-27, slice 1
+2026-12-02, the library route and slice 2 2026-12-03 (see the result sections; stated targets of slices 1 and 2
+missed).
 
 ## Confirmed numbers
 
@@ -242,6 +243,73 @@ Time. Unchanged within noise (LZ4 O0 x86-64 21 minutes on a loaded machine).
 Next. The library route (identified names to prototypes, reported with and without identification), then slice 2
 (callee and caller evidence), which targets the 853 pointer-as-integer misses directly. Telling arrays from structures
 needs evidence across functions (a caller passing `&local_struct`, or a stride used with a variable index elsewhere).
+
+## Library route and slice 2 result (2026-12-03)
+
+What was built.
+
+- Library route. `identify_functions` with `apply` records the matched library function beside each name it applies
+  (annotation field `identity`, one undoable batch; a function an earlier apply named gains it on the next apply).
+  `symbols::plan` gives a function with no loader name a `RuntimePrototype` of its identity while its name still is
+  that identity (or `identity@N`). An analyst's name gives none (the 2026-10-11 rule stands). The eval's new
+  `--path identified` applies the bundled identification to a copy of the binary first.
+- Slice 2. With parameter evidence on, every target gets `CalleeInference { prototypes: true }` (until now Cortex-M
+  only): each direct callee's parameters are locked, leaves first, as its own decompilation recovers them, now with
+  the types slice 1 derives. A callee entered by a tail call (`foreign`) and one with analyst local edits are
+  derivable (the edits stay in its own decompilation, and it synthesizes no structure during derivation). A lock is
+  refused for: a type-hinted callee (hints reach callers only through an unlocked prototype); an empty function (only
+  a return, no parameters); a variadic-looking one (two or more parameters only saved to its stack frame); a float,
+  vector or wider-than-pointer parameter (callee returns are never locked, so a float return reads as a parameter);
+  and storage that would move when the types are laid out again (an AArch64 `x8` result pointer). The evidence-off
+  retry resets every derived verdict on both sides. A pointer read only by a 16-byte vector copy is typed as pointing
+  at an unknown byte (lock sanitising, and vendored `typeop.cc` `propagateToPointer`), not at `xunknown1 [16]`.
+  `DECOMPILE_CACHE_VERSION` 5.
+
+What failed first, and was fixed by inspection of dev and acceptance output: the `xunknown1 [16]` pointers (29 dev
+breaks), the AArch64 `x8` relayout (`ZSTD_decompressBound` 2 -> 3 parameters), float returns read as float
+parameters (Lua `luaV_objlen`, holdout spurious 312 -> 321), and `sprintf` locked with 8 parameters once `vsnprintf`
+had a library prototype (dev identified spurious 1 -> 25). The holdout was read for the float case, so it is no
+longer untouched for this slice.
+
+| Set | raw | slice 1 | slice 2 | slice 2, identified | slice 1 -> 2 fixed / broken |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Dev, 2,915 positions | 1,364 | 1,750 | 1,908 (65.5%) | 1,917 (65.8%) | 158 / 0 |
+| Acceptance, 3,474 | 1,967 | 2,406 | 2,510 (72.3%) | 2,510 | 127 / 23 |
+| Holdout, 2,673 | 758 | 1,673 | 2,035 (76.1%) | 2,060 | 362 / 0 |
+
+The raw column is this revision's (evidence off): the vendored `typeop.cc` change is not behind the switch, so raw
+moved by 4 on dev (1,360 -> 1,364, all in the fast subset: 639 -> 643) and by -1 on acceptance (1,968 -> 1,967: three `struct_pointer`
+positions recovered as `xunknown1 [16] *` were counted right by the classifier and are now `uint8 *`).
+Identification adds 9 on dev (none broken), 25 on holdout and nothing on acceptance (one fixed, one broken); without it nothing
+changes, since a stripped binary has no identities.
+
+Targets (slice 2): of the missing and dead positions, recover at least 60 on dev (107 on acceptance) with spurious
+unchanged, and cut `struct_pointer` -> `pointer` by a third (dev 214 -> 143, acceptance 273 -> 182).
+
+| | dev | acceptance | holdout |
+| --- | --- | --- | --- |
+| Missing / dead positions recovered | 10 (116 -> 106 missing, 27 dead): **missed** | 42 (163 -> 135, 70 -> 59): **missed** | 2 |
+| Spurious positions | 1 -> 1: met | 80 -> 79: met | 312 -> 312 |
+| `struct_pointer` -> `pointer` | 214 -> 166 (slice 1: 139): **missed** | 273 -> 200: **missed** | 349 -> 51 |
+
+Honest reading. Slice 2 adds more correct positions than its target assumed would come from the missing ones, and
+breaks none on dev or holdout, but both stated targets are missed. Missing positions barely move: a forwarding
+wrapper keeps its arguments only when its whole callee chain is derivable. Traced once on LZ4 x86-64 O2 (before tail
+calls were allowed), refusals were 63 tail calls (now derivable) and 26 callees reaching an indirect call or jump
+(switch tables included) or a system call; the reasons after this slice were not re-traced. Dead positions (a parameter nobody reads) need caller evidence, which was
+not built. `struct_pointer` -> `pointer` rose from slice 1 on dev because positions that were integers became
+pointers without a structure (a callee's plain-pointer lock wins over nothing), not because structures were lost.
+
+Remaining misses (dev, api): `pointer` as an integer 485, `struct_pointer` as an integer 197, `struct_pointer` as a
+plain pointer 166, missing 106, dead 27.
+
+Time and memory. The types eval decompiles every function of a binary in one in-process engine; on the LZ4 O0 builds
+one process grows to 15-31 GB (raw too, so not this slice), and six at once on a 32 GB machine thrashed swap for over
+an hour. Two at a time take about 30 minutes each. The quick sets (fast dev, acceptance, holdout) take under a minute.
+
+Next. Derivable callees through switch tables (the jump table is recovered in the callee's own decompilation, so the
+`BRANCHIND` refusal is stricter than it needs to be) and through calls to library-identified leaves such as `free`;
+caller evidence for dead positions; the eval's memory growth on large O0 inputs.
 
 ## Acceptance input (not built from)
 

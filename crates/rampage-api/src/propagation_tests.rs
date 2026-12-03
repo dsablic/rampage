@@ -439,6 +439,10 @@ fn optional_context_rejection_is_typed_and_never_masks_original_or_transport_err
 #[test]
 fn ordinary_wrapper_survives_unsupported_ephemeral_context_and_keeps_hard_types() {
     let project = new_project(Annotations::in_memory());
+    // Under test: the omitted automatic context leaves the wrapper as it was. With parameter evidence the wrapper
+    // keeps arguments forwarded to an unhinted callee chain, which the automatic hints then take out of derivation
+    // (a type-hinted callee stays unlocked), so the two decompilations would differ for that reason alone.
+    project.set_parameter_evidence(false);
     project.set_types(SINK, Some(TYPES)).unwrap();
     let before = project.decompile(WRAPPER).unwrap();
     let sink = project.decompile(SINK).unwrap();
@@ -1070,6 +1074,9 @@ fn void_pointer_input_and_state_pointer_return_preserve_ordinary_c_at_soft_refin
 #[test]
 fn explicit_callee_local_type_bootstraps_missing_caller_arguments_and_forward_wrapper() {
     let project = new_project(Annotations::in_memory());
+    // With parameter evidence, callee prototypes give the caller its forwarded arguments before any propagation;
+    // without it they are missing until the explicit propagation supplies them, the path under test.
+    project.set_parameter_evidence(false);
     project.set_types(SINK, Some(TYPES)).unwrap();
     let sink = project.decompile(SINK).unwrap();
     let caller = project.decompile(CALLER).unwrap();

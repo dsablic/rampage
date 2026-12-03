@@ -33,6 +33,14 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   first byte is shown as a pointer to a synthesized `astruct_<entry>_<register>`; an `int *` read at `p[0]` and
   `p[1]` is shown the same way, and the structure holds only the fields that function touches
   ([type propagation](type-propagation.md#parameter-types-from-a-functions-own-use)).
+- **Callee prototypes are derived only for plain integer callees.** A callee that reaches an indirect call or jump
+  (a switch table too), a system call, more than 64 functions, a float or vector parameter, varargs or type hints is left as
+  Ghidra recovers it, so a wrapper around one can still miss arguments it only forwards. A parameter its function
+  never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
+  ([type propagation](type-propagation.md#parameter-types-from-callees)).
+- **Library prototypes need identification applied.** A stripped binary's `strlen` gets its prototype only after
+  `identify_functions` with `apply` names it; decompiling never identifies on its own
+  ([type propagation](type-propagation.md#library-prototypes-from-identification)).
 - Only MSP430, AVR8 and Cortex-M decompile among the Raw processor profiles; the others disassemble only.
 
 ## Analysis

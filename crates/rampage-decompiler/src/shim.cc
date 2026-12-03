@@ -290,7 +290,9 @@ struct FlowFacts {
     bool foreign = false;
     std::vector<VarnodeData> own;
     std::vector<uintb> calls;
-    // `calls` without repeats or calls to itself.
+    // Functions it enters by a jump (tail calls), which its flow follows.
+    std::vector<uintb> tails;
+    // `calls` and `tails` without repeats or calls to itself.
     std::vector<uintb> callees;
 };
 
@@ -978,8 +980,10 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
                 // A tail call, conditional ones too: `cmp r0, #0; bne.w other; ...`.
                 const Varnode *target = op->getIn(0);
                 if (target->getSpace() == code && target->getAddr() != start
-                    && global->queryFunction(target->getAddr()) != nullptr)
+                    && global->queryFunction(target->getAddr()) != nullptr) {
                     facts.foreign = true;
+                    facts.tails.push_back(target->getOffset());
+                }
                 break;
             }
             default:
@@ -993,7 +997,9 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
     } catch (const LowlevelError &) {
         facts.unknown = true;
     }
-    for (uintb target : facts.calls)
+    std::vector<uintb> reached(facts.calls);
+    reached.insert(reached.end(), facts.tails.begin(), facts.tails.end());
+    for (uintb target : reached)
         if (target != entry && std::find(facts.callees.begin(), facts.callees.end(), target) == facts.callees.end())
             facts.callees.push_back(target);
     return handle->flowFacts.emplace(entry, std::move(facts)).first->second;
@@ -1212,10 +1218,108 @@ PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
     if (handle->inferCalleeEffects) inferCalleeEffects(handle, function);
     freshAnalysis(handle, function);
     OwnEffectsLifted ownEffects(handle, function);
-    arch->allacts.getCurrent()->reset(*function);
-    arch->allacts.getCurrent()->perform(*function);
+    // The lock carries the parameter types the callee's own use derives (derivedParameterType), so a caller passing
+    // its own parameter through takes them. The derivation depends only on the callee, as the lock does.
+    // A function with local edits decompiles differently on its own (applyLocals): types synthesized here could
+    // differ from its own, and the structure name would then depend on which analysis ran first.
+    rampage::TypeHintContext evidence{{}, nullptr};
+    evidence.deriveParameters = handle->parameterEvidence
+        && handle->localOverrides.count(function->getAddress().getOffset()) == 0;
+    function->setInferenceHint(rampage::nativeInferenceHint, &evidence);
+    try {
+        arch->allacts.getCurrent()->reset(*function);
+        arch->allacts.getCurrent()->perform(*function);
+    } catch (...) {
+        function->setInferenceHint(nullptr, nullptr);
+        throw;
+    }
+    function->setInferenceHint(nullptr, nullptr);
     PrototypePieces pieces;
     function->getFuncProto().getPieces(pieces);
+    // Pieces keep types, not storage: a lock lays them out again by the calling convention. Where that is not where
+    // the decompilation found them (an AArch64 `x8` result pointer read as a parameter, a skipped register), the lock
+    // would move a parameter, and every caller would pass a register it never set.
+    // A function that does nothing (a lone `ret`: a stub, a no-op hook) says nothing about its parameters; locked to
+    // none, every caller would lose the arguments it passes.
+    bool empty = function->getFuncProto().numParams() == 0;
+    for (auto iter = function->beginOpAlive(); empty && iter != function->endOpAlive(); ++iter)
+        empty = (*iter)->code() == CPUI_RETURN;
+    if (empty) {
+        arch->clearAnalysis(function);
+        throw LowlevelError("Derived prototype of an empty function");
+    }
+    std::vector<std::pair<Address, int4>> recovered;
+    int4 savedOnly = 0;
+    int4 pointerSize = arch->getDefaultDataSpace()->getAddrSize();
+    for (int4 i = 0; i < function->getFuncProto().numParams(); ++i) {
+        const ProtoParameter *param = function->getFuncProto().getParam(i);
+        recovered.emplace_back(param->getAddress(), param->getSize());
+        // A callee's return is never locked, so a call returning in a float register (`bl fmod`, the result in d0)
+        // leaves d0 read as if unchanged since entry: a float parameter the function does not have. Only integer
+        // parameters, at most a pointer wide, are locked.
+        if (param->getType()->getMetatype() == TYPE_FLOAT || param->getSize() > pointerSize) {
+            arch->clearAnalysis(function);
+            throw LowlevelError("Derived prototype with a float or vector parameter");
+        }
+        // A variadic function's prologue saves every argument register to its save area (`va_start` reads it
+        // through a pointer), so its decompilation takes them all as parameters, each only stored: a lock would make
+        // every caller pass registers it never set. An O0 spill differs: its slot is read back.
+        const Varnode *input = function->findVarnodeInput(param->getSize(), param->getAddress());
+        if (input == nullptr || input->hasNoDescend()) continue;
+        // The value is only saved: stored into the stack frame, or copied to a stack slot (directly, or as the value an
+        // INDIRECT carries into it across a call that may read the area through `va_list`) that is never read back.
+        std::function<bool(const Varnode *, int4)> unread = [&](const Varnode *value, int4 depth) {
+            return depth < 16 && std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
+                return op->code() == CPUI_INDIRECT && op->getIn(0) == value && op->getOut() != nullptr
+                    && unread(op->getOut(), depth + 1);
+            });
+        };
+        auto stackAddress = [](const Varnode *pointer) {
+            for (int4 depth = 0; depth < 8; ++depth) {
+                if (pointer->isSpacebase()) return true;
+                if (!pointer->isWritten()) return false;
+                const PcodeOp *def = pointer->getDef();
+                OpCode code = def->code();
+                if (code != CPUI_COPY && code != CPUI_INT_ADD && code != CPUI_INT_SUB && code != CPUI_PTRSUB
+                    && code != CPUI_PTRADD)
+                    return false;
+                if (code != CPUI_COPY && !def->getIn(1)->isConstant()) return false;
+                pointer = def->getIn(0);
+            }
+            return false;
+        };
+        std::function<bool(const Varnode *, int4)> saved = [&](const Varnode *value, int4 depth) {
+            return depth < 4 && std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
+                const Varnode *out = op->getOut();
+                if (op->code() == CPUI_STORE) return op->getIn(2) == value && stackAddress(op->getIn(1));
+                if (op->code() == CPUI_INDIRECT)
+                    return op->getIn(0) == value && out != nullptr && out->getSpace()->getType() == IPTR_SPACEBASE
+                        && unread(out, 0);
+                if (op->code() != CPUI_COPY || out == nullptr) return false;
+                if (out->getSpace()->getType() == IPTR_SPACEBASE) return unread(out, 0);
+                return out->getSpace()->getType() == IPTR_INTERNAL && saved(out, depth + 1);
+            });
+        };
+        bool stored = saved(input, 0);
+        if (stored) ++savedOnly;
+    }
+    if (savedOnly >= 2) {
+        arch->clearAnalysis(function);
+        throw LowlevelError("Derived prototype of a variadic function");
+    }
+    // A parameter read only by a vector copy (`movups xmm0, [rdi]`) is typed as pointing at an array of unknown
+    // bytes, `xunknown1 (*)[16]`: what the copy moves, not what the parameter points at. Locked, the array would
+    // outrank every caller's own evidence, so the lock points at an unknown byte instead.
+    TypeFactory *types = arch->types;
+    for (Datatype *&type : pieces.intypes) {
+        if (type == nullptr || type->getMetatype() != TYPE_PTR) continue;
+        auto *pointer = static_cast<TypePointer *>(type);
+        Datatype *target = pointer->getPtrTo();
+        if (target->getMetatype() != TYPE_ARRAY) continue;
+        Datatype *element = static_cast<TypeArray *>(target)->getBase();
+        if (element->getMetatype() != TYPE_UNKNOWN) continue;
+        type = types->getTypePointer(pointer->getSize(), element, pointer->getWordSize());
+    }
     arch->clearAnalysis(function);
     auto before = std::make_unique<FuncProto>();
     before->copy(function->getFuncProto());
@@ -1224,6 +1328,13 @@ PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
         // Inputs only. A locked return changes how Ghidra recovers its callers' own returns: a caller that returns
         // its input on one path and a constant on another lost its return value entirely.
         function->getFuncProto().setOutputLock(false);
+        const FuncProto &locked = function->getFuncProto();
+        bool same = locked.numParams() == int4(recovered.size());
+        for (int4 i = 0; same && i < locked.numParams(); ++i) {
+            const ProtoParameter *param = locked.getParam(i);
+            same = param->getAddress() == recovered[i].first && param->getSize() == recovered[i].second;
+        }
+        if (!same) throw LowlevelError("Derived prototype storage differs from the recovered parameters");
     } catch (...) {
         function->getScopeLocal()->clearCategory(Symbol::function_parameter);
         function->getFuncProto().copy(*before);
@@ -1315,12 +1426,19 @@ Derivation derivationShape(Handle *handle, uintb entry, std::vector<uintb> &reac
         uintb node = queue[index];
         Funcdata *function = global->queryFunction(Address(code, node));
         if (function != nullptr && analystLocked(handle, function)) continue;
-        if (function == nullptr || handle->localOverrides.count(node) != 0 || handle->typeHints.count(node) != 0)
+        // A type-hinted callee stays unlocked: its hints reach its callers' arguments only through an unlocked
+        // prototype (nativeCallInferenceHint). An analyst's local edits apply only in the function's own
+        // decompilation: without parameter evidence such a prototype is not derived at all; with it, the lock is
+        // what its decompilation recovers without them, so an edit never takes its callers' arguments away.
+        if (function == nullptr || handle->typeHints.count(node) != 0
+            || (handle->localOverrides.count(node) != 0 && !handle->parameterEvidence))
             return Derivation::Underivable;
         // Its own decompilation must see everything it does (a supervisor call passes registers the p-code never
-        // shows: `mov r1, r0; svc #0`), and a thunk or tail call takes the target's parameters, not its own.
+        // shows: `mov r1, r0; svc #0`). Without parameter evidence, a thunk or tail call is refused as well: it takes
+        // the target's parameters, not its own. With it, the flow into the target is the function's own (its
+        // decompilation follows it), and the target is one of its callees, locked first (`facts.tails`).
         const FlowFacts &facts = flowFacts(handle, node);
-        if (facts.unknown || facts.foreign) return Derivation::Underivable;
+        if (facts.unknown || (facts.foreign && !handle->parameterEvidence)) return Derivation::Underivable;
         reached.push_back(node);
         if (reached.size() > calleePrototypeBudget) return Derivation::Limited;
         edges[node] = &facts.callees;
@@ -2996,9 +3114,28 @@ char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t 
     if (text != nullptr || !handle->parameterEvidence || handle->preparingTypeHintContext || handle->arch == nullptr
         || handle->poisoned || handle->unsafeCleanup)
         return text;
+    // Derived callee locks carry evidence types and were made under its tail-call rule: the retry derives its own,
+    // and later decompilations derive theirs again, so no verdict crosses between the two modes.
+    auto reset = [&]() {
+        try {
+            resetCalleeInference(handle);
+            return true;
+        } catch (...) {
+            setError(handle, "Native callee inference could not be reset", true);
+            return false;
+        }
+    };
     handle->parameterEvidence = false;
-    text = decompileFunction(h, addr, name, thumb);
+    if (reset()) text = decompileFunction(h, addr, name, thumb);
     handle->parameterEvidence = true;
+    if (handle->poisoned) {
+        free(text);
+        return nullptr;
+    }
+    if (!reset() && text != nullptr) {
+        free(text);
+        text = nullptr;
+    }
     return text;
 }
 

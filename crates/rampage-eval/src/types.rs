@@ -433,6 +433,11 @@ pub enum SignaturePath {
     /// made, never of stored ones.
     #[default]
     Api,
+    /// [`SignaturePath::Api`] after identifying functions against the bundled signatures and applying the names
+    /// (`identify_functions` with `apply`), on a copy of the binary so no sidecar is written beside it. Identified
+    /// library functions take their prototypes, which type their callers' arguments. The bundled corpus holds some
+    /// evaluated libraries themselves, so report this path beside [`SignaturePath::Api`], never alone.
+    Identified,
 }
 
 impl SignaturePath {
@@ -440,6 +445,7 @@ impl SignaturePath {
         match self {
             SignaturePath::Raw => "raw",
             SignaturePath::Api => "api",
+            SignaturePath::Identified => "identified",
         }
     }
 }
@@ -452,13 +458,44 @@ pub fn api_signature_batch(
     let session = rampage_api::Session::default().with_analysis_store(None);
     let project = session.open(path, None).map_err(|error| format!("{}: {error}", path.display()))?;
     project.set_decompiler_worker(None);
-    Ok(signature_batch(
-        &project,
+    Ok(api_batch(&project, addresses))
+}
+
+/// [`SignaturePath::Identified`]: [`api_signature_batch`] after applying the bundled identification, on a copy of
+/// the binary in a fresh temporary directory (removed afterwards) so the names land in that copy's sidecar. Only the
+/// binary is copied: an annotation sidecar beside the original is not read on this path.
+pub fn identified_signature_batch(
+    path: &std::path::Path,
+    addresses: impl IntoIterator<Item = u64>,
+) -> Result<SignatureRecoveryBatch, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos());
+    let directory =
+        std::env::temp_dir().join(format!("rampage-eval-identified-{}-{nanos}-{unique}", std::process::id()));
+    std::fs::create_dir(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    let result = (|| {
+        let name = path.file_name().ok_or_else(|| format!("{}: no file name", path.display()))?;
+        let copy = directory.join(name);
+        std::fs::copy(path, &copy).map_err(|error| format!("{}: {error}", path.display()))?;
+        let session = rampage_api::Session::default().with_analysis_store(None);
+        let project = session.open(&copy, None).map_err(|error| format!("{}: {error}", path.display()))?;
+        project.set_decompiler_worker(None);
+        project.identify_functions(None, true, true).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(api_batch(&project, addresses))
+    })();
+    let _ = std::fs::remove_dir_all(&directory);
+    result
+}
+
+fn api_batch(project: &rampage_api::Project, addresses: impl IntoIterator<Item = u64>) -> SignatureRecoveryBatch {
+    signature_batch(
+        project,
         addresses,
         "Around each Project::decompile call of a Session-opened project (the MCP decompile tool's call), in \
          process; opening excluded. First call may include discovery/native initialization; subsequent calls share \
          target caches. In-process calls are not forcibly interruptible.",
-    ))
+    )
 }
 
 /// The recovered signatures of `addresses` in the binary at `path`, read on `signature_path`.
@@ -473,6 +510,7 @@ pub fn signature_batch_on(
             Ok(decompiled_signature_batch(binary, addresses))
         }
         SignaturePath::Api => api_signature_batch(path, addresses),
+        SignaturePath::Identified => identified_signature_batch(path, addresses),
     }
 }
 

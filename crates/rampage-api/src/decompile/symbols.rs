@@ -11,6 +11,17 @@ fn canonical(name: &str) -> &str {
     name.strip_suffix("@plt").or_else(|| name.strip_suffix("@got")).unwrap_or(name)
 }
 
+/// A non-default function name without the `@<n>` that identification adds to a repeated name: what
+/// [`crate::annotations::Field::Identity`] holds for it.
+fn given_name(name: &str, address: u64) -> Option<&str> {
+    if crate::workflows::is_default_name(name, address) {
+        return None;
+    }
+    let counted =
+        name.rsplit_once('@').filter(|(_, count)| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()));
+    Some(counted.map_or(name, |(base, _)| base))
+}
+
 pub(super) fn requires_import_context(operations: &[WorkerOperation]) -> bool {
     operations.iter().any(|operation| {
         matches!(operation,
@@ -79,6 +90,13 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     crate::debug_layout_import::validate_replay_source(project, annotations)?;
     let enabled = project.parameter_evidence.load(std::sync::atomic::Ordering::SeqCst);
     let mut operations = vec![WorkerOperation::ParameterEvidence { enabled }];
+    // Parameter evidence across calls: each direct callee's parameters are locked as its own decompilation recovers
+    // them, with the types its own use derives, so a parameter passed through to a callee takes the callee's type and
+    // a forwarding wrapper keeps the arguments it never reads. Firmware adds register effects below.
+    if enabled {
+        let inference = rampage_decompiler::CalleeInference { register_effects: false, prototypes: true };
+        operations.push(WorkerOperation::CalleeInference { inference });
+    }
     let binary = &project.binary;
     let stubs: BTreeMap<_, _> = stub_names(binary).into_iter().chain(thunk_names(binary)).collect();
     let mut identities: BTreeMap<_, _> = analysis
@@ -116,14 +134,20 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     }
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
+        // A function with no loader name takes the prototype of the library function identification matched it to,
+        // while it still has that name (`strlen`, or `strlen@2` for a second match), so its callers' arguments are
+        // typed from it. A name the analyst gave takes none: renaming is not a claim about the calling convention.
+        let prototype = if identity.is_empty() {
+            annotations
+                .identity(address)
+                .filter(|&identified| display == identified || given_name(&display, address) == Some(identified))
+        } else {
+            Some(canonical(identity))
+        };
+        let prototype = prototype.map(str::to_owned);
         operations.push(WorkerOperation::Symbol { address, name: display });
-        if !identity.is_empty() {
-            operations.push(WorkerOperation::RuntimePrototype {
-                address,
-                indirect: false,
-                name: canonical(identity).to_owned(),
-                optional: true,
-            });
+        if let Some(name) = prototype {
+            operations.push(WorkerOperation::RuntimePrototype { address, indirect: false, name, optional: true });
         }
     }
     for slot in &binary.import_slots {
@@ -1140,5 +1164,67 @@ mod tests {
         };
         assert_eq!(*address, 0x2000);
         assert!(declaration.contains("memcpy"));
+    }
+}
+
+#[cfg(test)]
+mod given_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_given_name_drops_the_repeat_counter_and_defaults_give_none() {
+        assert_eq!(given_name("strlen", 0x1020), Some("strlen"));
+        assert_eq!(given_name("strlen@2", 0x1020), Some("strlen"));
+        assert_eq!(given_name("a@b", 0x1020), Some("a@b"));
+        assert_eq!(given_name("strlen@", 0x1020), Some("strlen@"));
+        assert_eq!(given_name("sub_1020", 0x1020), None);
+    }
+
+    /// A stripped callee identified as `strlen` (`identify_functions` with `apply`) types the argument its caller
+    /// passes: here the caller's own first parameter, which it never reads itself. An analyst's rename does not, and
+    /// a rename after identification takes the prototype away again.
+    #[test]
+    fn an_identified_library_callee_types_its_callers_argument() {
+        // 0x1000: call 0x1020; ret.  0x1020: xor eax, eax; ret.
+        let mut code = vec![0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3];
+        code.resize(0x20, 0xcc);
+        code.extend([0x31, 0xc0, 0xc3]);
+        let input = serde_json::json!({
+            "format": "rampage-snapshot-v1",
+            "arch": "x86_64",
+            "provenance": "library prototype synthetic input",
+            "regions": [{"name": ".text", "address": "0x1000", "permissions": "r-x",
+                         "bytes": rampage_arch::hex::bytes(&code)}],
+        });
+        let path = std::env::temp_dir().join(format!("rampage-given-name-{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let mut binary = rampage_loaders::Binary::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let symbol = |name: &str, address, size| rampage_loaders::Symbol {
+            name: name.to_owned(),
+            address,
+            size,
+            kind: SymbolKind::Function,
+        };
+        binary.symbols.push(symbol("caller", 0x1000, 6));
+        let project = Project::new(binary);
+        project.set_analysis_store(None);
+        let before = project.decompile(0x1000).unwrap().code;
+        assert!(!before.contains("char *"), "{before}");
+        project.rename(0x1020, Some("strlen")).unwrap();
+        assert_eq!(
+            project.decompile(0x1000).unwrap().code.replace("sub_1020", "strlen"),
+            before.replace("sub_1020", "strlen")
+        );
+        project.rename(0x1020, None).unwrap();
+        assert!(project.rename_identified(0x1020, "strlen", "strlen").unwrap());
+        let after = project.decompile(0x1000).unwrap().code;
+        assert!(after.contains("caller(char *param_1)") && after.contains("strlen(param_1)"), "{after}");
+        project.undo().unwrap();
+        assert_eq!(project.decompile(0x1000).unwrap().code, before);
+        project.redo().unwrap();
+        assert_eq!(project.decompile(0x1000).unwrap().code, after);
+        project.rename(0x1020, Some("my_length")).unwrap();
+        assert!(!project.decompile(0x1000).unwrap().code.contains("char *"));
     }
 }

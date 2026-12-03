@@ -196,6 +196,11 @@ Datatype *TypeOp::propagateToPointer(TypeFactory *t,Datatype *dt,int4 sz,int4 wo
   else if (meta == TYPE_PARTIALSTRUCT) {
     dt = ((TypePartialStruct *)dt)->getComponentForPtr();
   }
+  else if (meta == TYPE_ARRAY && ((TypeArray *)dt)->getBase()->getMetatype() == TYPE_UNKNOWN) {
+    // rampage: a vector-width copy (`movups xmm0,[rdi]`) loads bytes of no known type; the pointer is to its first
+    // byte, not to an array the width of the register, which would outrank what the pointer's other uses say.
+    dt = ((TypeArray *)dt)->getBase();
+  }
   return t->getTypePointer(sz,dt,wordsz);
 }
 

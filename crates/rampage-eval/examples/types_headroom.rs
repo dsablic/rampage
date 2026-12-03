@@ -126,7 +126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match args.next().as_deref() {
             Some("raw") => SignaturePath::Raw,
             Some("api") => SignaturePath::Api,
-            other => return Err(format!("--path takes raw or api, not {other:?}").into()),
+            Some("identified") => SignaturePath::Identified,
+            other => return Err(format!("--path takes raw, api or identified, not {other:?}").into()),
         }
     } else {
         SignaturePath::Api
@@ -135,6 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rows = Vec::new();
     let mut positions: BTreeMap<String, Vec<Position>> = BTreeMap::new();
     let mut spurious: BTreeMap<String, u64> = BTreeMap::new();
+    let mut extras = Vec::new();
     let mut per_binary = serde_json::Map::new();
     for spec in args {
         let parts: Vec<&str> = spec.splitn(4, ':').collect();
@@ -173,6 +175,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let extra = (proposed.params.len() - declared.params.len()) as u64;
                 *spurious.entry(role.to_owned()).or_default() += extra;
                 *counts.entry("spurious").or_default() += extra;
+                extras.push(json!({
+                    "binary": stripped, "function": declared.name, "address": format!("{address:#x}"),
+                    "declared": declared.params.len(), "proposed": proposed.params.len(),
+                }));
             }
         }
         eprintln!("{stripped}: {} functions, {:.0}s, {counts:?}", truth.0.len(), started.elapsed().as_secs_f64());
@@ -247,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let report = json!({"path": path.tag(), "binaries": per_binary, "summary": summary, "miners": miners,
-                        "positions": rows});
+                        "positions": rows, "spurious": extras});
     std::fs::write(&out, serde_json::to_vec_pretty(&report)?)?;
     Ok(())
 }

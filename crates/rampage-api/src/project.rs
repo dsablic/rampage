@@ -661,7 +661,10 @@ impl Project {
         Ok(EditResult { address, field: Field::Name, value, changed })
     }
 
-    pub(crate) fn rename_if_default(&self, address: u64, name: &str) -> Result<bool, ApiError> {
+    /// Names a function that still has its default name, with a signature match's name (skipped when another
+    /// function has that name), and records `identity`, the library function matched, in the same undoable batch
+    /// ([`Field::Identity`]), so the function takes that function's prototype.
+    pub(crate) fn rename_identified(&self, address: u64, name: &str, identity: &str) -> Result<bool, ApiError> {
         check_name(name).map_err(ApiError::Invalid)?;
         let state = self.decompiler.lock().unwrap_or_else(|poison| poison.into_inner());
         let options = state.options.clone().unwrap_or_else(|| crate::decompile::default_options(&self.binary));
@@ -672,8 +675,29 @@ impl Project {
             {
                 return Ok(false);
             }
+            let changes =
+                [(Field::Name, address, Some(name.to_owned())), (Field::Identity, address, Some(identity.to_owned()))];
             current
-                .set_validated(Field::Name, address, Some(name.to_owned()), |candidate| {
+                .set_batch_validated(&changes, |candidate| {
+                    self.validate_annotation_snapshot(&state, &options, candidate)
+                })
+                .map(|changed| changed.first().copied().unwrap_or(false))
+                .map_err(ApiError::Invalid)
+        })
+    }
+
+    /// Records `identity` for a function an earlier identification already named `identity` (before identities were
+    /// recorded), so it takes the library's prototype too. Nothing changes for any other name.
+    pub(crate) fn record_identity(&self, address: u64, identity: &str) -> Result<bool, ApiError> {
+        let state = self.decompiler.lock().unwrap_or_else(|poison| poison.into_inner());
+        let options = state.options.clone().unwrap_or_else(|| crate::decompile::default_options(&self.binary));
+        self.annotations.write().expect("annotations lock").locked_staged_checked(|current| {
+            self.validate_patch_context(current)?;
+            if current.name(address) != Some(identity) || current.identity(address) == Some(identity) {
+                return Ok(false);
+            }
+            current
+                .set_validated(Field::Identity, address, Some(identity.to_owned()), |candidate| {
                     self.validate_annotation_snapshot(&state, &options, candidate)
                 })
                 .map_err(ApiError::Invalid)

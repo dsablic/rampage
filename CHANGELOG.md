@@ -16,6 +16,17 @@ see the [stability policy](docs/stability.md) for what the version promises.
   with pointer parameters (`DECOMPILE_CACHE_VERSION` 4, so stored decompilations are redone). `rampage-eval` and
   `types_headroom` `--path raw` turn the evidence off (`Project::set_parameter_evidence`) to reproduce the earlier
   numbers. See [type propagation](docs/type-propagation.md#parameter-types-from-a-functions-own-use).
+- Decompiled parameters also take types from callees: each direct callee's parameters are locked as its own
+  decompilation recovers them, with those types, so a parameter passed through takes the callee's type and a
+  forwarding wrapper (tail calls too) keeps arguments it never reads. Stubs, variadic callees and callees with float
+  parameters are left unlocked. On the held-out zlib and Lua builds, parameters in the right class rose to 76%,
+  spurious parameters unchanged. A pointer read only by a 16-byte vector copy is `xunknown1 *`, no longer
+  `xunknown1 (*) [16]`. `DECOMPILE_CACHE_VERSION` 5. See
+  [type propagation](docs/type-propagation.md#parameter-types-from-callees).
+- `identify_functions` with `apply` records the library function each applied name matched (annotation field
+  `identity`), and the decompiler gives such a function the library's prototype while it keeps the name, so a
+  stripped binary's `strlen` types its callers' arguments. Hand-given names still take no prototype. `rampage-eval`
+  and `types_headroom` take `--path identified` to score after applying identification.
 
 - Agent benchmark: the closing instruction says an answer has no `"status"` field and shows `{"result":42}`, since
   agents copied the `{"status":"unknown",…}` fallback shape around right values. Strict scores before and after are

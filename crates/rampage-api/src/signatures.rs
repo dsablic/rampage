@@ -166,9 +166,14 @@ impl Project {
                     count => format!("{}@{count}", candidate.name),
                 };
                 // Skip a name already in use elsewhere, so renaming cannot collide.
-                if self.rename_if_default(candidate.address, &name).unwrap_or(false) {
+                if self.rename_identified(candidate.address, &name, &candidate.name).unwrap_or(false) {
                     application.applied += 1;
                 }
+            }
+            // A function an earlier apply named before identities were recorded keeps its name and gains the
+            // identity, so it takes the library's prototype as a newly named one does.
+            for candidate in application.matches.iter().filter(|candidate| !candidate.unnamed) {
+                let _ = self.record_identity(candidate.address, &candidate.name);
             }
         }
         Ok(application)

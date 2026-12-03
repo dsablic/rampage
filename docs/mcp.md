@@ -280,7 +280,9 @@ are metadata assertions, not verified boundaries; `CantUnwind` and coalesced int
 
 `identify_functions` takes JSON database inputs and is read-only by default. Its default detail window is 100
 rows (`limit` 1–256); `offset` continues matches first, then warnings. `matched`/`applied` are whole-result totals:
-pages never select writes. Complete JSON stays within 60000 bytes; an oversized row refuses before any rename.
+pages never select writes. Each applied name also records the matched library function (annotation field
+`identity`, in the same undoable edit; a function an earlier apply named gains it on the next apply), so a
+function named `strlen` this way takes `strlen`'s prototype while it keeps the name ([library prototypes](type-propagation.md#library-prototypes-from-identification)). Complete JSON stays within 60000 bytes; an oversized row refuses before any rename.
 Builtin signatures are cached per architecture; `list_packs` reads count indexes without decoding every bundle.
 Firmware (a Cortex-M Raw project, or a static Thumb ELF executable) also gets the
 [embedded firmware set](signature-corpus.md#embedded-firmware-set) (newlib, libgcc, compiler-rt, FreeRTOS, STM32F4

@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
@@ -31,10 +31,10 @@
       "firmware/cortex-m3.elf@0x5c": "a764589697b424b0269b0ffad2c4b3199892acb9f957691c70a655293709584a",
       "firmware/raw-cortex-m.bin@0x8000060": "f24904a277eab5276256ca7689275d56ad1c57a3a4edbc79afddd7ece2de7025",
       "firmware/raw-cortex-m.bin@0x80000b0": "1093b113a251b6ed3cad6cc15cae11ea1711a31ffbdd9858249a54a3ed68f37d",
-      "firmware/raw-cortex-m.bin@0x80001a0": "4dbdcc754ffb0107341753e7558b34032ddbfac12abf01b1a58debed11f14811",
-      "firmware/raw-cortex-m.bin@0x80001e4": "cd1dcc8bbed8518ae8be4849b84e1f4da79fa7e280789f6e24604da419f25906",
-      "firmware/raw-cortex-m.bin@0x800020c": "a6fa30d0767e19f2900fb37fa349e9489e1581d2c117642bd675fe8c47d813fb",
-      "firmware/raw-cortex-m.bin@0x8000240": "a35eb0663cd2f07d7226c51e458bda4cb6e5b0dca758eec12582973277938c0a"
+      "firmware/raw-cortex-m.bin@0x80001a0": "9d46cfdbe8332a259e12427c01e0b5d31e4472210f90d11109bd414aacb76cad",
+      "firmware/raw-cortex-m.bin@0x80001e4": "2b0c71f99f6ee13eb7254218c7603c8f4f1c0762597b50f663748be9fcf0b880",
+      "firmware/raw-cortex-m.bin@0x800020c": "b03e90bcea76e5b7f323528ce102e26526ec84a0ea72883a6d1549f7601c6cbd",
+      "firmware/raw-cortex-m.bin@0x8000240": "640d9e315b521ec9edfa3c12cd4773bee8c66663b8850e8936de749b23c1648b"
     }
   }
 }

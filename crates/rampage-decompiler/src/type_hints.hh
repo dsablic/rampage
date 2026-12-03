@@ -488,8 +488,10 @@ inline ghidra::Datatype *derivedParameterType(const ghidra::Funcdata &function, 
     });
     bool plain = use.indexed || !beyond || bytes;
     if (plain) {
-        int4 width = use.widths.size() == 1 && use.widths.begin()->second > 0 && !use.indexed
-            ? use.widths.begin()->second : 1;
+        // Only a scalar width: a 16-byte vector copy (`movups`) says nothing about what the bytes are, and as a
+        // pointee it reads as an array (`xunknown1 (*)[16]`).
+        int4 single = use.widths.size() == 1 && !use.indexed ? use.widths.begin()->second : 0;
+        int4 width = single == 2 || single == 4 || single == 8 ? single : 1;
         return pointerTo(types->getBase(width, TYPE_UNKNOWN));
     }
     std::vector<TypeField> fields;

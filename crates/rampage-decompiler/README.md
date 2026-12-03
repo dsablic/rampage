@@ -17,7 +17,8 @@ context variables; `funcdata.hh` synchronizes display names and adds `clearTypeR
 analysis on Cortex-M handles, whose output must not depend on an earlier analysis of the same function), and
 `funcdata.cc` resets per-analysis recovery flags;
 `grammar.cc` and `type.cc` bound array layouts; `type.hh` adds `assignFixedFields` (structures synthesized from parameter
-dereferences carry their own field offsets);
+dereferences carry their own field offsets); `typeop.cc` (`propagateToPointer`) types a pointer read by a
+vector-width copy as pointing at its first unknown byte, not at a register-wide `xunknown1 [16]`;
 `prettyprint.hh` and `printlanguage.hh` allow an address-aware token emitter. Default loader hooks preserve
 upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment for Darwin.
 `fspec.hh`, `fspec.cc` and `marshal.cc` add an opt-in bounded integer input-extension window; `fspec.hh` also

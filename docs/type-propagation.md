@@ -68,3 +68,43 @@ base, so such an add is never evidence that a parameter is a pointer. If Ghidra 
 Measured on the parameter-type eval ([plan](plans/2026-11-27-parameter-types.md), slice 1): stripped static builds
 of zlib 1.3.1 and Lua 5.4.6 went from 758 to 1,673 of 2,673 declared parameter positions in the right class (28% to
 63%), with 13 positions that were right becoming wrong.
+
+## Parameter types from callees
+
+Before a function is decompiled, each direct callee's parameters are locked as the callee's own decompilation
+recovers them, with the types its own use gives them (above), leaves first (Ghidra's Decompiler Parameter ID). A
+parameter the function passes straight through takes the callee's type, and a wrapper that forwards arguments it
+never reads (`f(a, b) { return g(a, b); }`, a tail call too) keeps them. Returns are never locked.
+
+A callee is left unlocked, as Ghidra would leave it, when what it reaches is over 64 functions or holds an indirect
+call or jump (a switch table included), a supervisor call or a recursive cycle, and when its own decompilation would
+give a misleading prototype:
+
+- it does nothing (a lone `ret`, no parameters recovered): a stub says nothing about what its callers pass;
+- it looks variadic (two or more parameters only saved to its stack frame and never read back): its prologue saves
+  every argument register for `va_start`, so it seems to take them all;
+- it has type hints (stored or automatic): hints reach callers' arguments only through an unlocked prototype;
+- it has a float or vector parameter: a callee's float return (`fmod`'s result in `d0`) is not modelled, so a later
+  read of that register looks like a parameter;
+- its parameters would not keep their registers when laid out again by the calling convention (an AArch64 `x8`
+  result pointer read as a parameter).
+
+An analyst's local edits in a callee (`edit_variable`) stay in its own decompilation: its lock is what it recovers
+without them (and without synthesized structures), so an edit never takes arguments away from its callers or reaches
+them (`propagate_types` does that). Turned
+off with the rest of the parameter evidence (`Project::set_parameter_evidence(false)`).
+
+## Library prototypes from identification
+
+`identify_functions` with `apply` names a matched function and records the library function it matched (the
+annotation field `identity`, in the same undoable edit). While the function keeps that name (or `name@2` for a
+second match), it takes the library's prototype, as an imported `strlen` does, so its callers' arguments are typed:
+a parameter passed to `strlen` is `char *`. Renaming it, or naming a function by hand, gives no prototype: a name the
+analyst picks is not a claim about the calling convention. A function an earlier `identify_functions` apply named
+(before identities were recorded) gains its identity when identification is applied again. `transfer_annotations`
+reports identities as not transferred. Only names the bundled prototype catalog knows (the C
+library and Windows APIs) have prototypes; an identified `cJSON_Parse` stays as recovered.
+
+Measured with slice 2 of the [plan](plans/2026-11-27-parameter-types.md) on the zlib and Lua builds: 758 to 2,035
+of 2,673 positions in the right class without identification (76%), 2,060 with it; see the plan for the
+development and acceptance sets and what broke.

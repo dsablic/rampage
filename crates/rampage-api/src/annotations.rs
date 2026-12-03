@@ -42,6 +42,10 @@ pub enum Field {
     DataType,
     OperandType,
     Patch,
+    /// The library function a signature match identified at this function's entry, written beside its name when
+    /// `identify_functions` applies the match. While the function's name is still that name, the decompiler gives
+    /// it the library's prototype; a name the analyst gives instead takes no prototype.
+    Identity,
     /// An investigation ledger entry (see `crate::findings`), keyed by its id rather than an address.
     Finding,
     /// A CMSIS-SVD peripheral (see `crate::peripherals`) at its base address: its registers and bit fields as JSON.
@@ -858,6 +862,7 @@ pub struct Annotations {
     addresses: HashMap<String, u64>,
     name_owners: BTreeMap<String, std::collections::BTreeSet<u64>>,
     comments: BTreeMap<u64, String>,
+    identities: BTreeMap<u64, String>,
     signatures: BTreeMap<u64, String>,
     types: BTreeMap<u64, String>,
     type_library: BTreeMap<u64, String>,
@@ -1381,6 +1386,7 @@ impl Annotations {
             .names
             .len()
             .saturating_add(self.comments.len())
+            .saturating_add(self.identities.len())
             .saturating_add(self.signatures.len())
             .saturating_add(self.types.len())
             .saturating_add(self.type_library.len())
@@ -1451,6 +1457,7 @@ impl Annotations {
         self.names
             .values()
             .chain(self.comments.values())
+            .chain(self.identities.values())
             .chain(self.signatures.values())
             .chain(self.types.values())
             .chain(self.type_library.values())
@@ -1585,6 +1592,7 @@ impl Annotations {
             addresses: self.addresses.clone(),
             name_owners: self.name_owners.clone(),
             comments: self.comments.clone(),
+            identities: self.identities.clone(),
             signatures: self.signatures.clone(),
             types: self.types.clone(),
             type_library: self.type_library.clone(),
@@ -1720,6 +1728,7 @@ impl Annotations {
             self.addresses.clear();
             self.name_owners.clear();
             self.comments.clear();
+            self.identities.clear();
             self.signatures.clear();
             self.types.clear();
             self.type_library.clear();
@@ -1799,6 +1808,10 @@ impl Annotations {
             Field::Comment => match &edit.value {
                 Some(value) => drop(self.comments.insert(edit.address, value.clone())),
                 None => drop(self.comments.remove(&edit.address)),
+            },
+            Field::Identity => match &edit.value {
+                Some(value) => drop(self.identities.insert(edit.address, value.clone())),
+                None => drop(self.identities.remove(&edit.address)),
             },
             Field::Finding => {
                 self.finding_high = self.finding_high.max(edit.address);
@@ -2444,6 +2457,7 @@ impl Annotations {
         match field {
             Field::Name => &self.names,
             Field::Comment => &self.comments,
+            Field::Identity => &self.identities,
             Field::Signature => &self.signatures,
             Field::Types => &self.types,
             Field::TypeLibrary => &self.type_library,
@@ -2472,6 +2486,11 @@ impl Annotations {
         self.comments.get(&address).map(String::as_str)
     }
 
+    /// The library function identification named the function at `address` as ([`Field::Identity`]).
+    pub fn identity(&self, address: u64) -> Option<&str> {
+        self.identities.get(&address).map(String::as_str)
+    }
+
     pub fn address_of(&self, name: &str) -> Option<u64> {
         self.addresses.get(name).copied()
     }
@@ -2491,6 +2510,7 @@ impl Annotations {
             addresses: _,
             name_owners: _,
             comments: _,
+            identities,
             signatures,
             types,
             type_library,
@@ -2520,6 +2540,7 @@ impl Annotations {
         let mut hash = Sha256::new();
         for (field, values) in [
             ("names", names),
+            ("identities", identities),
             ("signatures", signatures),
             ("types", types),
             ("type_library", type_library),
@@ -2550,6 +2571,11 @@ impl Annotations {
 
     pub fn comments(&self) -> &BTreeMap<u64, String> {
         &self.comments
+    }
+
+    /// Every [`Field::Identity`], by function address.
+    pub fn identities(&self) -> &BTreeMap<u64, String> {
+        &self.identities
     }
 
     pub fn signatures(&self) -> &BTreeMap<u64, String> {
@@ -2636,6 +2662,7 @@ impl Annotations {
             addresses: _,
             name_owners: _,
             comments,
+            identities,
             signatures,
             types,
             type_library,
@@ -2664,6 +2691,7 @@ impl Annotations {
         [
             (names, &other.names),
             (comments, &other.comments),
+            (identities, &other.identities),
             (signatures, &other.signatures),
             (types, &other.types),
             (type_library, &other.type_library),

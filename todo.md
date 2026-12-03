@@ -573,8 +573,13 @@ fixture for each item. Start with 0.1 and 0.2.
    done 2026-11-27 (`--path api|raw`; both identical: prototypes and propagation never fire on stripped static
    binaries; acceptance zstd/inih/tinyexpr O2 1,968/3,474). Slice 1 (dereference evidence) done 2026-12-02: dev
    1,360 -> 1,750, acceptance 1,968 -> 2,406 (125 broken: int arrays read at constant indices become structures),
-   new holdout zlib + Lua 758 -> 1,673 (13 broken); both stated targets missed, see the plan. Next: the library route
-   (identified names to prototypes, with/without identification), then slice 2 (caller and callee evidence).
+   new holdout zlib + Lua 758 -> 1,673 (13 broken); both stated targets missed, see the plan. Library route and slice 2
+   (callee prototypes with derived types, leaves first) done 2026-12-03: dev 1,750 -> 1,908 (0 broken), acceptance
+   2,406 -> 2,510, holdout 1,673 -> 2,035 (2,060 with identification); spurious unchanged; missing/dead recovery and
+   the `struct_pointer` -> `pointer` cut missed. Next (on demand): derivable callees through switch tables and
+   identified leaves, caller evidence for dead positions, slice 3 (float/width) only if worth 20+ positions.
+   - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
+     function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.
 
 Between tracks: the UI assessment tab, `mine-transcripts`, demoting rarely used core tools.

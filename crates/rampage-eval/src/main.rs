@@ -194,6 +194,9 @@ enum SignatureSource {
     /// The project and decompile call of the MCP `decompile` tool: library prototypes, type hints, propagation.
     #[default]
     Api,
+    /// The `api` path after applying the bundled function identification, so identified library functions take
+    /// their prototypes. Report it beside `api`: the bundled corpus holds some evaluated libraries.
+    Identified,
 }
 
 impl From<SignatureSource> for SignaturePath {
@@ -201,6 +204,7 @@ impl From<SignatureSource> for SignaturePath {
         match source {
             SignatureSource::Raw => SignaturePath::Raw,
             SignatureSource::Api => SignaturePath::Api,
+            SignatureSource::Identified => SignaturePath::Identified,
         }
     }
 }
