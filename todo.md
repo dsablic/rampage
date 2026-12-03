@@ -589,6 +589,10 @@ fixture for each item. Start with 0.1 and 0.2.
    2,406 -> 2,510, holdout 1,673 -> 2,035 (2,060 with identification); spurious unchanged; missing/dead recovery and
    the `struct_pointer` -> `pointer` cut missed. Next (on demand): derivable callees through switch tables and
    identified leaves, caller evidence for dead positions, slice 3 (float/width) only if worth 20+ positions.
+   C++ class layout ([plan](docs/plans/2026-12-03-cpp-class-layout.md)): slice 0 done 2026-12-03 (`tools/cpp-dev`,
+   `class_headroom`): dev tinyxml2 + jsoncpp, 3,593 class positions, 1,680 struct pointers but only 234 share their
+   class's type; each per-function type holds 23% of its class's members where one shared type would hold 76%.
+   Next: slice 1, one type per class.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.
