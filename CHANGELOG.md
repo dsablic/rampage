@@ -4,9 +4,9 @@ All notable changes to rampage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org);
 see the [stability policy](docs/stability.md) for what the version promises.
 
-## Unreleased
+## 1.21.0 (2026-12-03)
 
-### Changes and fixes
+### Decompiled parameter types
 
 - Decompiled parameters take pointer types from the function's own use of them: a parameter read or written
   through is a pointer, one accessed at a constant offset beyond its first byte (and never indexed) points to a
@@ -27,6 +27,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `identity`), and the decompiler gives such a function the library's prototype while it keeps the name, so a
   stripped binary's `strlen` types its callers' arguments. Hand-given names still take no prototype. `rampage-eval`
   and `types_headroom` take `--path identified` to score after applying identification.
+
+### Changes and fixes
 
 - Agent benchmark: the closing instruction says an answer has no `"status"` field and shows `{"result":42}`, since
   agents copied the `{"status":"unknown",…}` fallback shape around right values. Strict scores before and after are
@@ -56,6 +58,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   Itanium `_Z` (`__Z` on Mach-O), block invokes (`___Z`, and `____Z` on Mach-O), global constructors and
   destructors (`_GLOBAL__I_`, `_GLOBAL__D_`), MSVC `?`, and Rust `_R` and legacy `_ZN…E`. Bare `ZN…E` and `RN…`
   names without the leading underscore are no longer read as Rust.
+
+### Versions
+
+- `DECOMPILE_CACHE_VERSION` is 5 (parameter types from dereferences and callees), so stored decompilations are made
+  afresh once.
 
 ## 1.20.0 (2026-11-27)
 

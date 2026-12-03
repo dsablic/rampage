@@ -96,7 +96,7 @@ Compared with Ghidra and IDA, rampage does not have:
 - Swift metadata, C++ class-layout recovery beyond RTTI and vtable evidence, or exception-table recovery beyond
   MSVC `__CxxFrameHandler3` tables (experimental);
 - full version tracking: [annotation transfer](build-diffing.md) moves names, comments, signatures, types and
-  globals between builds, but not local variables, data types or patches, and has no interactive review UI;
+  globals between builds, but not local variables, data types, patches or library identities, and has no interactive review UI;
 - a full project database: the experimental [analysis store](mcp.md#persistent-analysis-store) keeps function
   discovery and each decompiled function, but strings, types, signature matches and workflow results are
   recomputed in each process, and an edit other than a comment makes every stored decompilation of the binary

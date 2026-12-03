@@ -159,7 +159,9 @@ Areas marked *experimental* may change in any release; see the [stability policy
   in-process otherwise.
 - **Typing:** rename and retype locals and parameters by storage, a project type library with C declarations and
   bundled libc/POSIX/Win32 basics, types on data and operands, stack frames, type propagation across calls, and
-  checked DWARF and PDB type import. `get_type` also reads layouts straight from a binary's DWARF, and from the
+  checked DWARF and PDB type import. Decompiled parameters of stripped code take pointer and structure types from
+  their own dereferences and from their callees' recovered prototypes, and functions named by applied library
+  identification take the library's prototype ([type propagation](docs/type-propagation.md)). `get_type` also reads layouts straight from a binary's DWARF, and from the
   Go runtime type descriptors of stripped Go binaries, by member path or byte offset.
 - **Search and patching:** byte, text, regex, immediate, instruction and reference search (on 32-bit ARM and
   Thumb, constants loaded from literal pools or built by MOVW/MOVT, and structure fields reached through a base
