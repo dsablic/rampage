@@ -2,8 +2,8 @@
 
 ## Status (2026-11-13)
 
-- Release (updated 2026-11-27; the bullets below it are as of 2026-11-13): 1.0.0 to 1.11.0 and 1.20.0 are published, 1.20.0
-  on 2026-11-27. Contract snapshots pin every stable MCP group; changes since 1.0.0 are additive.
+- Release (updated 2026-12-03; the bullets below it are as of 2026-11-13): 1.0.0 to 1.11.0, 1.20.0 and 1.21.0 are
+  published, 1.21.0 on 2026-12-03. Contract snapshots pin every stable MCP group; changes since 1.0.0 are additive.
 - Direction (2026-11-20): match or improve on IDA in everything except the interactive UI, for an agent working
   through MCP. Planning rules and the queue for after incremental analysis (both agreed that day) are in
   `docs/plans/2026-11-20-roadmap-refresh.md`; see "Planning rules" below.
@@ -53,6 +53,17 @@ After item 5: see "Queue after incremental analysis (agreed 2026-11-20)" below, 
 
 Done 2026-11-17 to 2026-11-19: Android 1.7.0, firmware leftovers, binwalk/unblob evaluation, carve signature waves
 1–2, UBI/UBIFS readers, housekeeping (fixture paths with a CI check, flaky UI test, read-only annotations).
+
+## Haiku suite v4 pass for 1.21.0 (2026-12-03)
+
+rampage only, 1 rep, label haiku-v4-1.21.0: 17/20 strict, 17/20 lenient, $0.37, 4 tool errors (8 at 1.20.0). Scripted
+validation 14/16 with the two known signature gaps, as at 1.20.0. Both string-decoding misses are the exact right text
+under `"result"` where the task asks for `"text"`: the closing instruction added in this release shows
+`{"result":42}`, and Haiku copied its key. libid-names-m0-elf gave up (`unknown`, 37 calls). emulate-mix-x64-elf and
+lock-rollback-cm4-raw, the 1.20.0 misses, are right. The first attempt stopped every run at isolation: Claude Code
+2.1.335 ships a built-in `cc-plugin-verbs`, now allowlisted in `tools/agent-bench/claude-runner.py`.
+- [ ] The closing instruction's `{"result":42}` example leads agents to answer under `"result"` whatever field the
+  task names: show the task's own field in the example (or a neutral placeholder), then recheck the strings tasks.
 
 ## Haiku suite v4 pass for 1.20.0 (2026-11-27)
 
