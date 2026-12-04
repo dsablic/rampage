@@ -46,6 +46,11 @@ pub enum Field {
     /// `identify_functions` applies the match. While the function's name is still that name, the decompiler gives
     /// it the library's prototype; a name the analyst gives instead takes no prototype.
     Identity,
+    /// Classes `recover_classes` found, as JSON, each stored once under the lowest entry of the functions it types:
+    /// its name, size and fields, and every parameter (function entry and storage) typed with it. The decompiler
+    /// types such a parameter with the class's shared structure (as evidence, never a lock), so every function a
+    /// class is passed through agrees on one type.
+    ClassParameters,
     /// An investigation ledger entry (see `crate::findings`), keyed by its id rather than an address.
     Finding,
     /// A CMSIS-SVD peripheral (see `crate::peripherals`) at its base address: its registers and bit fields as JSON.
@@ -863,6 +868,7 @@ pub struct Annotations {
     name_owners: BTreeMap<String, std::collections::BTreeSet<u64>>,
     comments: BTreeMap<u64, String>,
     identities: BTreeMap<u64, String>,
+    class_parameters: BTreeMap<u64, String>,
     signatures: BTreeMap<u64, String>,
     types: BTreeMap<u64, String>,
     type_library: BTreeMap<u64, String>,
@@ -1387,6 +1393,7 @@ impl Annotations {
             .len()
             .saturating_add(self.comments.len())
             .saturating_add(self.identities.len())
+            .saturating_add(self.class_parameters.len())
             .saturating_add(self.signatures.len())
             .saturating_add(self.types.len())
             .saturating_add(self.type_library.len())
@@ -1458,6 +1465,7 @@ impl Annotations {
             .values()
             .chain(self.comments.values())
             .chain(self.identities.values())
+            .chain(self.class_parameters.values())
             .chain(self.signatures.values())
             .chain(self.types.values())
             .chain(self.type_library.values())
@@ -1583,6 +1591,14 @@ impl Annotations {
         }
     }
 
+    /// [`Self::snapshot`] without its class parameters, in memory only: what `recover_classes` gathers evidence
+    /// from, so a run never reads the classes an earlier run wrote.
+    pub(crate) fn snapshot_without_class_parameters(&self) -> Self {
+        let mut snapshot = self.snapshot();
+        snapshot.class_parameters.clear();
+        snapshot
+    }
+
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             revision: std::sync::Arc::clone(&self.revision),
@@ -1593,6 +1609,7 @@ impl Annotations {
             name_owners: self.name_owners.clone(),
             comments: self.comments.clone(),
             identities: self.identities.clone(),
+            class_parameters: self.class_parameters.clone(),
             signatures: self.signatures.clone(),
             types: self.types.clone(),
             type_library: self.type_library.clone(),
@@ -1729,6 +1746,7 @@ impl Annotations {
             self.name_owners.clear();
             self.comments.clear();
             self.identities.clear();
+            self.class_parameters.clear();
             self.signatures.clear();
             self.types.clear();
             self.type_library.clear();
@@ -1812,6 +1830,10 @@ impl Annotations {
             Field::Identity => match &edit.value {
                 Some(value) => drop(self.identities.insert(edit.address, value.clone())),
                 None => drop(self.identities.remove(&edit.address)),
+            },
+            Field::ClassParameters => match &edit.value {
+                Some(value) => drop(self.class_parameters.insert(edit.address, value.clone())),
+                None => drop(self.class_parameters.remove(&edit.address)),
             },
             Field::Finding => {
                 self.finding_high = self.finding_high.max(edit.address);
@@ -2458,6 +2480,7 @@ impl Annotations {
             Field::Name => &self.names,
             Field::Comment => &self.comments,
             Field::Identity => &self.identities,
+            Field::ClassParameters => &self.class_parameters,
             Field::Signature => &self.signatures,
             Field::Types => &self.types,
             Field::TypeLibrary => &self.type_library,
@@ -2511,6 +2534,7 @@ impl Annotations {
             name_owners: _,
             comments: _,
             identities,
+            class_parameters,
             signatures,
             types,
             type_library,
@@ -2541,6 +2565,7 @@ impl Annotations {
         for (field, values) in [
             ("names", names),
             ("identities", identities),
+            ("class_parameters", class_parameters),
             ("signatures", signatures),
             ("types", types),
             ("type_library", type_library),
@@ -2576,6 +2601,11 @@ impl Annotations {
     /// Every [`Field::Identity`], by function address.
     pub fn identities(&self) -> &BTreeMap<u64, String> {
         &self.identities
+    }
+
+    /// Every [`Field::ClassParameters`], by function address.
+    pub fn class_parameters(&self) -> &BTreeMap<u64, String> {
+        &self.class_parameters
     }
 
     pub fn signatures(&self) -> &BTreeMap<u64, String> {
@@ -2663,6 +2693,7 @@ impl Annotations {
             name_owners: _,
             comments,
             identities,
+            class_parameters,
             signatures,
             types,
             type_library,
@@ -2692,6 +2723,7 @@ impl Annotations {
             (names, &other.names),
             (comments, &other.comments),
             (identities, &other.identities),
+            (class_parameters, &other.class_parameters),
             (signatures, &other.signatures),
             (types, &other.types),
             (type_library, &other.type_library),

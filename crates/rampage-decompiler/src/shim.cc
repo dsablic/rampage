@@ -324,6 +324,10 @@ struct Handle {
     // Callee prototypes: committed from each callee's own decompilation, bottom-up, before its callers'.
     bool deriveCalleePrototypes = false;
     bool parameterEvidence = false;
+    // Each rampage_decomp_function call may run this long (0: unbounded), its evidence-free retry included.
+    uint64_t timeLimitMs = 0;
+    // Parameters recover_classes grouped into classes (rampage::classParameterType).
+    rampage::ClassParameters classParameters;
     std::set<uintb> underivablePrototypes;
     // Each derived function's prototype as it was before the lock, to put back between top-level decompilations.
     std::map<uintb, std::unique_ptr<FuncProto>> derivedRestore;
@@ -1225,6 +1229,7 @@ PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
     rampage::TypeHintContext evidence{{}, nullptr};
     evidence.deriveParameters = handle->parameterEvidence
         && handle->localOverrides.count(function->getAddress().getOffset()) == 0;
+    evidence.classes = &handle->classParameters;
     function->setInferenceHint(rampage::nativeInferenceHint, &evidence);
     try {
         arch->allacts.getCurrent()->reset(*function);
@@ -1383,6 +1388,11 @@ Derivation deriveCalleePrototype(Handle *handle, Funcdata *function, std::set<ui
             }
         }
         if (result == Derivation::Locked) lockDerivedPrototype(handle, function);
+    } catch (const ghidra::RampageDeadline &) {
+        // Interrupted, not underivable: nothing is cached, so a later decompilation derives it afresh.
+        arch->clearAnalysis(function);
+        deriving.erase(entry);
+        throw;
     } catch (const LowlevelError &) {
         arch->clearAnalysis(function);
         result = Derivation::Underivable;
@@ -1488,6 +1498,10 @@ bool deriveLocked(Handle *handle, uintb entry) {
             before->copy(function->getFuncProto());
             handle->derivedPieces[entry] = lockDerivedPrototype(handle, function);
             handle->derivedRestore[entry] = std::move(before);
+        } catch (const ghidra::RampageDeadline &) {
+            // Interrupted, not underivable: no verdict is cached.
+            arch->clearAnalysis(function);
+            throw;
         } catch (const LowlevelError &) {
             arch->clearAnalysis(function);
             result = Derivation::Underivable;
@@ -2611,6 +2625,20 @@ const char *rampage_decomp_parameter_evidence(void *h, uint8_t enabled) noexcept
     return mutate(handle, [&](bool &) { handle->parameterEvidence = enabled != 0; });
 }
 
+// Groups the parameter at `entry`'s storage (`space`, `offset`, `size`) into the class `name` of `classSize` bytes
+// with `count` fields (`offsets`, `sizes`): it is typed with the class's shared structure (classParameterType).
+const char *rampage_decomp_class_parameter(void *h, uint64_t entry, const char *space, uint64_t offset, uint32_t size,
+                                           const char *name, uint32_t classSize, const uint32_t *offsets,
+                                           const uint32_t *sizes, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &) {
+        if (count > 4096 || classSize > (1u << 24)) throw LowlevelError("class layout is too large");
+        rampage::ClassLayout layout{name, int4(classSize), {}};
+        for (size_t i = 0; i < count; ++i) layout.fields.emplace_back(int4(offsets[i]), int4(sizes[i]));
+        handle->classParameters[{entry, space, offset, int4(size)}] = std::move(layout);
+    });
+}
+
 // Parses C declarations (typedefs, prototypes) into the program's type database, so matching functions get
 const char *rampage_decomp_global(void *h, uint64_t addr, const char *text) noexcept {
     Handle *handle = static_cast<Handle *>(h);
@@ -2877,6 +2905,8 @@ const char *rampage_decomp_set_modes(void *h, size_t count, const uint64_t *addr
 // (ARM's TMode, MIPS's ISA_MODE), the function is decoded in it: Thumb or MIPS16e. Returns a malloc'd string the
 // caller frees, or null on failure.
 char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept;
+void rampage_decomp_set_time_limit(void *h, uint64_t milliseconds) noexcept;
+uint8_t rampage_decomp_usable(void *h) noexcept;
 
 static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
     Handle *handle = static_cast<Handle *>(h);
@@ -2890,6 +2920,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
     // other accesses than its own decompilation does, and a structure it synthesized would stay in the engine's
     // type store under the name the later decompilation wants: output would depend on what was decompiled before.
     hintContext.deriveParameters = handle->parameterEvidence && !handle->preparingTypeHintContext;
+    hintContext.classes = &handle->classParameters;
     bool nativeMutation = false;
     handle->tokens.clear();
     handle->results.clear();
@@ -3108,8 +3139,34 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
 // Derived parameter types change how Ghidra merges variables, and in rare shapes its own symbol mapping then fails
 // ("Unable to find unique hash for varnode"). A function whose recoverable decompilation fails with them is
 // decompiled again without them, so the evidence never costs a decompilation.
+uint8_t rampage_decomp_usable(void *h) noexcept {
+    const Handle *handle = static_cast<const Handle *>(h);
+    return handle->arch != nullptr && !handle->poisoned && !handle->unsafeCleanup ? 1 : 0;
+}
+
+void rampage_decomp_set_time_limit(void *h, uint64_t milliseconds) noexcept {
+    static_cast<Handle *>(h)->timeLimitMs = milliseconds;
+}
+
+namespace {
+// Arms ghidra::rampage_action_deadline for one call, never later than one already armed (a context decompilation
+// nested in another keeps the outer limit), and puts back what it found however the call ends.
+struct DeadlineScope {
+    std::chrono::steady_clock::time_point previous = ghidra::rampage_action_deadline;
+    explicit DeadlineScope(uint64_t milliseconds) {
+        if (milliseconds != 0)
+            ghidra::rampage_action_deadline =
+                std::min(previous, std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds));
+    }
+    ~DeadlineScope() { ghidra::rampage_action_deadline = previous; }
+    DeadlineScope(const DeadlineScope &) = delete;
+    DeadlineScope &operator=(const DeadlineScope &) = delete;
+};
+}
+
 char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
     Handle *handle = static_cast<Handle *>(h);
+    DeadlineScope deadline(handle->timeLimitMs);
     char *text = decompileFunction(h, addr, name, thumb);
     if (text != nullptr || !handle->parameterEvidence || handle->preparingTypeHintContext || handle->arch == nullptr
         || handle->poisoned || handle->unsafeCleanup)

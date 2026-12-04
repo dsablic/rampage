@@ -71,7 +71,12 @@ Per class: recovered size against `sizeof`, and the vptr member at offset 0 for 
 0. **Measure.** `tools/cpp-dev/build.sh` (the corpus above), `rampage-eval class-truth`, and a `class_headroom`
    example that scores the four position metrics and the two class metrics on `--path raw|api`. Record dev and
    acceptance; holdout not built.
-1. **One type per class.** Positions linked by evidence share one synthesized structure: methods in one vtable (their
+1. **One type per class.** Decided 2026-12-03: an explicit apply, as `identify_functions` does (an action in an
+   existing tool group, not a new core tool). It analyses the whole binary once, writes the class groups as one
+   undoable annotation batch, and decompilation then types each grouped parameter with its class's shared
+   structure, as evidence (unlocked). Plain decompiles get no added latency, and the output does not depend on the
+   order in which functions were decompiled. The eval scores it as `--path classes`. Positions linked by evidence
+   share one synthesized structure: methods in one vtable (their
    `this`), a callee's parameter and the caller's argument (slice 2's locks), a constructor's `this` and the object
    `operator new` returned; named from RTTI where the class has one (`XMLNode`), otherwise `aclass_<vtable>` or by
    the first constructor. Fields are the union of every member's accesses.
@@ -120,6 +125,47 @@ the decompiler's storage gives register-space addresses, not names.
 
 Slice 1 targets (dev; acceptance is reported, not tuned on): unified 234 -> 1,200 or more; members each position's
 type holds 22.7% -> 50% or more; struct pointers not below 1,680; offsets outside every member stay at most 2.
+
+## Slice 1 result (2026-12-04)
+
+`recover_classes` (types group) with `apply`, scored by `class_headroom --path classes` (the classes path decompiles
+through the worker, as the MCP server does):
+
+| dev (8 builds) | api | classes | target |
+|---|---|---|---|
+| unified | 234 | 1,257 | 1,200 or more: met |
+| struct pointers | 1,680 | 2,533 | not below 1,680: met |
+| offsets the C names outside every member | 2 | 2 | at most 2: met |
+| members the position's type holds (mean) | 22.6% | 44.6% | 50% or more: missed |
+| type fields outside every member | 4 | 2,191 (327 positions) | (new) |
+
+Acceptance (Box2D 2.4.1 O2, x86-64 and AArch64; reported, not tuned on): unified 205 -> 251 of 1,369, struct
+pointers 946 -> 966, members the type holds 34.3% -> 37.4%, offsets the C names outside every member 6 -> 6, type
+fields outside 13 -> 247. Little gain: at O2 Box2D's methods are mostly inlined or take their objects by value
+(`b2Vec2`), so few objects pass unchanged through direct calls; grouping by calls alone does not carry over to such
+code, which is what slice 2's vtable links and RTTI are for.
+
+The members metric first counted the offsets each function's C names, which a shared type cannot change (22.7% ->
+26.3%); it now also counts the fields of the parameter's type (`type_mean_share_per_position`), what the target meant.
+The grouping's ceiling was the slice 0 simulation, 45.8%: the remaining members are those no direct call links,
+which vtables (slice 2) would. Of the 2,191 outside fields, 2,127 lie past the class's end: base classes grouped with
+their derived classes (`XMLNode` with `XMLElement` and `XMLDocument`) and a first member with its holder
+(`Json::PathArgument` with its `std::string`, the same pointer); 64 fall inside a class. Telling those apart needs
+what links them to be typed: a vtable or allocation size per class.
+
+Cost and what changed to get there:
+- Each function is decompiled within five seconds (a patched `Action::perform` checks a per-thread deadline);
+  libc++'s `std::__init_pat` alone ran for more than 30 seconds. 0 to 40 functions per build fail, mostly AArch64
+  timeouts; functions over 1,000 instructions (runtime library code on this corpus) are skipped.
+- One worker request per function cost more than the decompilations (each request carries the whole image), so the
+  worker takes batches; one failing as a whole is split and retried. A batch build of tinyxml2 O2 takes about 90 s.
+- Stored once per class, not per function: per-function copies of each layout passed the annotation log's 2 MiB
+  line and 8 MiB cache bounds on jsoncpp O0.
+- The fresh-context review found the deadline disarmed by nested context decompilations, a timeout cached as an
+  underivable callee, an unusable engine failing every later function, and helper callees (`free`, `operator
+  delete`) merging every class; each was fixed before these numbers.
+
+Next (on demand): name classes from RTTI where it survives, and link methods through vtables (slice 2).
 
 ## Out of scope
 

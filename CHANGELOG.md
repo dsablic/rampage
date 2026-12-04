@@ -4,6 +4,27 @@ All notable changes to rampage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org);
 see the [stability policy](docs/stability.md) for what the version promises.
 
+## Unreleased
+
+### Shared class types
+
+- New `recover_classes` tool (types group) for C++ objects, or any object a stripped binary passes around. It
+  decompiles every function of up to 1,000 instructions, groups parameters that hold the same object (one passed
+  unchanged to a direct callee is the callee's parameter too), and merges the fields each function reads or writes
+  into one layout per class, named `aclass_<entry>_<register>` after its lowest parameter. With `apply` it writes the groups as one undoable batch
+  (annotation field `class_parameters`), replacing earlier ones, and decompilation then types every grouped
+  parameter with its class's structure, as evidence below analyst types. On the class-layout eval's development builds (tinyxml2 and jsoncpp, x86-64 and
+  AArch64, O0 and O2), parameters sharing their class's type rose from 234 to 1,257 of 3,593, and the members a
+  parameter's type holds from 23% to 45% of its class's; a base class's methods take its derived classes' fields
+  too. See
+  [type propagation](docs/type-propagation.md#shared-class-types). `class_headroom --path classes` scores it.
+- Decompilation results carry each pointer-to-structure parameter's fields (`signature.parameters[].pointee_fields`)
+  and, where the call's prototype maps it, the storage each call argument is passed in
+  (`calls[].arguments[].parameter_storage`).
+- The decompiler worker takes batch requests (several functions, each with its own time limit, structured results
+  only), and Ghidra's action loop can stop a decompilation at a deadline (`rampage_decompiler::with_time_limit`).
+  Worker protocol 18; `DECOMPILE_CACHE_VERSION` 6, so stored decompilations are redone.
+
 ## 1.21.0 (2026-12-03)
 
 ### Decompiled parameter types

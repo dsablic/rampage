@@ -537,6 +537,26 @@ inline std::string collectResults(ghidra::Funcdata *function,
                 || entry->getSize() != parameter->getSize())) entry = nullptr;
         }
         emitStorage(json, parameter->getAddress(), parameter->getSize(), count, entry);
+        // A pointer to a structure: the structure's fields (offset and size), so a whole-program pass can merge
+        // what each function's parameter reveals of one class (docs/plans/2026-12-03-cpp-class-layout.md).
+        const ghidra::Datatype *pointee = parameter->getType()->getMetatype() == ghidra::TYPE_PTR
+            ? static_cast<const ghidra::TypePointer *>(parameter->getType())->getPtrTo() : nullptr;
+        if (pointee != nullptr && pointee->getMetatype() == ghidra::TYPE_STRUCT) {
+            const auto *structure = static_cast<const ghidra::TypeStruct *>(pointee);
+            json.append(",\"pointee_fields\":[");
+            bool firstField = true;
+            for (auto field = structure->beginField(); field != structure->endField(); ++field) {
+                countItem(count);
+                if (!firstField) json.append(",");
+                firstField = false;
+                json.append("{\"offset\":");
+                json.number(nonnegative(field->offset));
+                json.append(",\"size\":");
+                json.number(nonnegative(field->type->getSize()));
+                json.append("}");
+            }
+            json.append("]");
+        }
         json.append("}");
     }
     json.append("]},\"variables\":[");
@@ -621,9 +641,21 @@ inline std::string collectResults(ghidra::Funcdata *function,
                 json.append("{\"input_index\":");
                 json.number(slot);
                 json.append(",\"parameter_index\":");
-                if (mapped && call->getParam(slot - 1)->getSize() == op->getIn(slot)->getSize())
-                    json.number(slot - 1);
+                bool exact = mapped && call->getParam(slot - 1)->getSize() == op->getIn(slot)->getSize();
+                if (exact) json.number(slot - 1);
                 else json.append("null");
+                if (exact) {
+                    // Where the argument travels, to pair it with the callee's own parameter by storage: the callee
+                    // may have dropped a parameter it never reads, so positions alone can disagree.
+                    const ghidra::Address &where = call->getParam(slot - 1)->getAddress();
+                    json.append(",\"parameter_storage\":{\"space\":");
+                    json.quote(where.getSpace()->getName());
+                    json.append(",\"address\":");
+                    json.number(where.getOffset());
+                    json.append(",\"size\":");
+                    json.number(nonnegative(call->getParam(slot - 1)->getSize()));
+                    json.append("}");
+                }
                 json.append(",\"value\":");
                 emitCallValue(json, function, op->getIn(slot), count, saved);
                 json.append("}");

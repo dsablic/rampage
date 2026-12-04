@@ -17,7 +17,9 @@
 //! - field offsets: each distinct `param_N->field_0x<offset>` the C names on a position is a member `start`, `inside`
 //!   a member (a nested field), or `outside` every member;
 //! - coverage: of a class's members, those some position names (`union`, what one shared type could hold) and the
-//!   mean per position (what each per-function type holds today).
+//!   mean per position of those its C names (`mean_share_per_position`, what a function's own accesses reach) and of
+//!   those its recovered pointee type has a field at (`type_mean_share_per_position`, what the type holds: a shared
+//!   class type holds its other methods' fields too); `type_field_offsets` places those type fields as above.
 //!
 //! A function that takes a float (or a small all-float struct) by value is left out: such an argument travels in
 //! a vector register and the decompiler's parameter order need not follow the source's, so positions could not be
@@ -465,6 +467,8 @@ fn place(layout: &Layout, offset: u64) -> (Place, Option<usize>) {
 
 #[derive(Debug, Serialize)]
 struct Position {
+    /// The simulated group (pass-through links), within its binary.
+    group: String,
     binary: String,
     function: String,
     #[serde(serialize_with = "rampage_arch::hex::address")]
@@ -474,11 +478,26 @@ struct Position {
     recovered: Option<String>,
     struct_pointer: bool,
     offsets: Vec<(u64, Place)>,
+    /// Where the fields of the parameter's recovered pointee type fall in the class.
+    type_offsets: Vec<(u64, Place)>,
+}
+
+/// How a passed parameter is paired with the callee's: by the argument's storage, or by its input slot when the
+/// callee's parameter count matches the call's argument count (the second field).
+enum Pairing {
+    Storage((String, u64, u32)),
+    Slot(usize, usize),
 }
 
 struct Proposal {
     params: Vec<(String, ProposedType)>,
     code: String,
+    /// Direct calls passing one of this function's parameters unchanged: (its index, callee, argument storage).
+    links: Vec<(usize, u64, Pairing)>,
+    /// Each parameter's storage.
+    storages: Vec<(String, u64, u32)>,
+    /// Each parameter's pointee structure's field offsets (empty when it points to none).
+    fields: Vec<Vec<u64>>,
 }
 
 fn decompile(
@@ -500,8 +519,54 @@ fn decompile(
             project.set_decompiler_worker(None);
             project
         }
-        SignaturePath::Identified => return Err("--path identified is not supported here".to_owned()),
+        // `--path classes`: the api project after `recover_classes` with apply, on a copy of the binary in a
+        // temporary directory so the annotations it writes stay out of the corpus.
+        SignaturePath::Identified => {
+            let directory = std::env::temp_dir().join(format!(
+                "rampage-class-headroom-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos())
+            ));
+            std::fs::create_dir(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+            let copy = directory.join(path.file_name().ok_or("no file name")?);
+            std::fs::copy(path, &copy).map_err(|error| format!("{}: {error}", path.display()))?;
+            let session = rampage_api::Session::default().with_analysis_store(None);
+            let project = session.open(&copy, None).map_err(|error| format!("{}: {error}", copy.display()))?;
+            // In a worker, as the MCP server decompiles, so a function that runs long can be cancelled. The worker
+            // is the one built next to this example's directory unless RAMPAGE_WORKER names another.
+            let executable = std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.parent()?.join("rampage-worker")))
+                .filter(|_| std::env::var_os("RAMPAGE_WORKER").is_none());
+            project.set_decompiler_worker(Some(rampage_decompiler::worker::WorkerConfig {
+                executable,
+                ..Default::default()
+            }));
+            let report = project.recover_classes(true).map_err(|error| format!("{}: {error}", path.display()))?;
+            eprintln!(
+                "{}: recover_classes: {} functions, {} failed, {} over 1,000 instructions skipped, {} timed out, {} classes, {} \
+                 records changed",
+                path.display(),
+                report.functions,
+                report.failed,
+                report.skipped_large,
+                report.timed_out,
+                report.classes_total,
+                report.records_changed
+            );
+            for warning in &report.warnings {
+                eprintln!("  warning: {warning}");
+            }
+            let out = decompile_all(&project, addresses);
+            drop(project);
+            let _ = std::fs::remove_dir_all(&directory);
+            return Ok(out);
+        }
     };
+    Ok(decompile_all(&project, addresses))
+}
+
+fn decompile_all(project: &rampage_api::Project, addresses: &[u64]) -> BTreeMap<u64, Proposal> {
     let mut out = BTreeMap::new();
     for &address in addresses {
         let Ok(result) = project.decompile(address) else { continue };
@@ -517,9 +582,55 @@ fn decompile(
                 (param.name.clone(), ProposedType::from_decompiler(&param.data_type.name, param.data_type.size))
             })
             .collect();
-        out.insert(address, Proposal { params, code: result.code });
+        let params: Vec<(String, ProposedType)> = params;
+        let fields = result
+            .structure
+            .signature
+            .parameters
+            .iter()
+            .map(|param| param.pointee_fields.iter().map(|field| u64::from(field.offset)).collect())
+            .collect();
+        let mut links = Vec::new();
+        for call in &result.structure.calls {
+            let (Some(target), false) = (call.target, call.indirect) else { continue };
+            let arguments = call.arguments.as_deref().unwrap_or_default();
+            for argument in arguments {
+                let value = &argument.value;
+                // Paired with the callee's parameter later, once every function is decompiled: by storage when the
+                // call's prototype gives it, else by input slot when the callee kept as many parameters as the
+                // call passes (a callee that dropped an unread one would shift every position after it).
+                let Some(name) = value.display_name.as_deref() else { continue };
+                if value.status != rampage_decompiler::results::CallValueStatus::Variable {
+                    continue;
+                }
+                let pairing = match &argument.parameter_storage {
+                    Some(storage) => Pairing::Storage((storage.space.clone(), storage.address, storage.size)),
+                    None => match argument.input_index.checked_sub(1) {
+                        Some(slot) => Pairing::Slot(slot as usize, arguments.len()),
+                        None => continue,
+                    },
+                };
+                if let Some(index) = params.iter().position(|(param, _)| param == name) {
+                    links.push((index, target, pairing));
+                }
+            }
+        }
+        let storages = result
+            .structure
+            .signature
+            .parameters
+            .iter()
+            .map(|param| {
+                (
+                    param.storage.space.clone().unwrap_or_default(),
+                    param.storage.address.unwrap_or(u64::MAX),
+                    param.storage.size,
+                )
+            })
+            .collect();
+        out.insert(address, Proposal { params, code: result.code, links, storages, fields });
     }
-    Ok(out)
+    out
 }
 
 fn main() -> Result<(), String> {
@@ -529,7 +640,9 @@ fn main() -> Result<(), String> {
         signature_path = match args.get(1).map(String::as_str) {
             Some("raw") => SignaturePath::Raw,
             Some("api") => SignaturePath::Api,
-            other => return Err(format!("--path takes raw or api, not {other:?}")),
+            // Stands for the classes path here (see `decompile`).
+            Some("classes") => SignaturePath::Identified,
+            other => return Err(format!("--path takes raw, api or classes, not {other:?}")),
         };
         args.drain(..2);
     }
@@ -565,7 +678,38 @@ fn main() -> Result<(), String> {
             .map(|(&address, _)| address)
             .collect();
         let started = std::time::Instant::now();
-        let proposals = decompile(std::path::Path::new(stripped), signature_path, &wanted)?;
+        // Every own function is decompiled, so pass-through links reach functions without class positions too.
+        let every: Vec<u64> = truth.functions.keys().copied().collect();
+        let proposals = decompile(std::path::Path::new(stripped), signature_path, &every)?;
+        // Simulated grouping: positions linked by pass-through calls, as a whole-binary pass would link them.
+        let mut parent: BTreeMap<(u64, usize), (u64, usize)> = BTreeMap::new();
+        fn root(parent: &mut BTreeMap<(u64, usize), (u64, usize)>, node: (u64, usize)) -> (u64, usize) {
+            let mut at = node;
+            while let Some(&up) = parent.get(&at) {
+                if up == at {
+                    break;
+                }
+                at = up;
+            }
+            parent.insert(node, at);
+            at
+        }
+        for (&address, proposal) in &proposals {
+            for (index, callee, pairing) in &proposal.links {
+                let (index, callee) = (*index, *callee);
+                let Some(callee_proposal) = proposals.get(&callee) else { continue };
+                let slot = match pairing {
+                    Pairing::Storage(storage) => callee_proposal.storages.iter().position(|own| own == storage),
+                    Pairing::Slot(slot, count) => (callee_proposal.storages.len() == *count).then_some(*slot),
+                };
+                let Some(slot) = slot else { continue };
+                let a = root(&mut parent, (address, index));
+                let b = root(&mut parent, (callee, slot));
+                if a != b {
+                    parent.insert(a.max(b), a.min(b));
+                }
+            }
+        }
         let before = positions.len();
         for &address in &wanted {
             let function = &truth.functions[&address];
@@ -585,7 +729,20 @@ fn main() -> Result<(), String> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let proposed_index = index + usize::from(function.sret);
+                let type_offsets = match (layout, proposal) {
+                    (Some(layout), Some(proposal)) => proposal
+                        .fields
+                        .get(proposed_index)
+                        .into_iter()
+                        .flatten()
+                        .map(|&offset| (offset, place(layout, offset).0))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let group = format!("{binary}:{:x?}", root(&mut parent, (address, proposed_index)));
                 positions.push(Position {
+                    group,
                     binary: binary.clone(),
                     function: function.name.clone(),
                     address,
@@ -594,6 +751,7 @@ fn main() -> Result<(), String> {
                     struct_pointer: recovered.is_some_and(|(_, ty)| ty.class == TypeClass::StructPointer),
                     recovered: recovered.map(|(_, ty)| ty.raw.clone()),
                     offsets,
+                    type_offsets,
                 });
             }
         }
@@ -619,6 +777,7 @@ fn main() -> Result<(), String> {
     let mut members_total = 0usize;
     let mut members_union = 0usize;
     let mut members_mean_sum = 0.0;
+    let mut type_members_mean_sum = 0.0;
     let mut covered_positions = 0usize;
     let mut pointer_members_named = 0usize;
     let mut class_rows = Vec::new();
@@ -645,8 +804,17 @@ fn main() -> Result<(), String> {
                     named.insert(index);
                 }
             }
+            let mut held: BTreeSet<usize> = BTreeSet::new();
+            for &(offset, _) in &position.type_offsets {
+                if let (Place::Start, Some(index)) = place(layout, offset)
+                    && !layout.members[index].vptr
+                {
+                    held.insert(index);
+                }
+            }
             if !data_members.is_empty() {
                 members_mean_sum += named.len() as f64 / data_members.len() as f64;
+                type_members_mean_sum += held.len() as f64 / data_members.len() as f64;
                 covered_positions += 1;
             }
             union.extend(named);
@@ -661,6 +829,12 @@ fn main() -> Result<(), String> {
             "recovered_types": counts.len(), "most_common_share": if members.is_empty() { 0.0 } else { most as f64 / members.len() as f64 },
         }));
     }
+    let mut type_places: BTreeMap<Place, usize> = BTreeMap::new();
+    for position in &positions {
+        for &(_, place) in &position.type_offsets {
+            *type_places.entry(place).or_default() += 1;
+        }
+    }
     let mut places: BTreeMap<Place, usize> = BTreeMap::new();
     for position in &positions {
         for &(_, place) in &position.offsets {
@@ -673,8 +847,66 @@ fn main() -> Result<(), String> {
         .filter(|(_, layout)| layout.members.iter().any(|member| member.vptr))
         .map(|(name, _)| name)
         .collect();
+    // Simulated: a position is typed when its group holds a struct pointer; per class, the positions in its most
+    // common typed group; members each position's group names; groups mixing truth classes.
+    let mut groups: BTreeMap<&str, Vec<&Position>> = BTreeMap::new();
+    for position in &positions {
+        groups.entry(position.group.as_str()).or_default().push(position);
+    }
+    let typed: BTreeSet<&str> = groups
+        .iter()
+        .filter(|(_, members)| members.iter().any(|position| position.struct_pointer))
+        .map(|(group, _)| *group)
+        .collect();
+    let mut simulated_unified = 0usize;
+    let mut simulated_typed = 0usize;
+    let mut simulated_share_sum = 0.0;
+    let mut simulated_share_count = 0usize;
+    for ((_, class), members) in &by_class {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for position in members.iter().filter(|position| typed.contains(position.group.as_str())) {
+            *counts.entry(position.group.as_str()).or_default() += 1;
+            simulated_typed += 1;
+        }
+        simulated_unified += counts.values().copied().max().unwrap_or(0);
+        let Some(layout) = classes_seen.get(class) else { continue };
+        let data = layout.members.iter().filter(|member| !member.vptr).count();
+        if data == 0 {
+            continue;
+        }
+        for position in members {
+            let mut named: BTreeSet<usize> = BTreeSet::new();
+            for other in &groups[position.group.as_str()] {
+                for &(offset, _) in &other.offsets {
+                    if let (Place::Start, Some(index)) = place(layout, offset)
+                        && !layout.members[index].vptr
+                    {
+                        named.insert(index);
+                    }
+                }
+            }
+            simulated_share_sum += named.len() as f64 / data as f64;
+            simulated_share_count += 1;
+        }
+    }
+    let mut mixed_positions = 0usize;
+    let mut mixed_examples = Vec::new();
+    for (group, members) in &groups {
+        let classes: BTreeSet<&str> = members.iter().map(|position| position.class.as_str()).collect();
+        if classes.len() > 1 && typed.contains(group) {
+            mixed_positions += members.len();
+            if mixed_examples.len() < 20 {
+                mixed_examples.push(json!({"group": group, "positions": members.len(), "classes": classes}));
+            }
+        }
+    }
     let report = json!({
-        "path": signature_path.tag(),
+        "simulated_pass_through": {
+            "typed": simulated_typed, "unified": simulated_unified,
+            "members_share_per_position": if simulated_share_count == 0 { 0.0 } else { simulated_share_sum / simulated_share_count as f64 },
+            "positions_in_mixed_groups": mixed_positions, "mixed_examples": mixed_examples,
+        },
+        "path": if signature_path == SignaturePath::Identified { "classes" } else { signature_path.tag() },
         "binaries": summary,
         "positions": positions.len(),
         "positions_left_out_for_float_parameters": excluded_float,
@@ -683,7 +915,9 @@ fn main() -> Result<(), String> {
         "unified_in_classes_with_2_or_more_positions": {"positions": multi_positions, "unified": multi_unified},
         "field_offsets": places,
         "members": {"total": members_total, "named_by_some_position": members_union,
-                    "mean_share_per_position": if covered_positions == 0 { 0.0 } else { members_mean_sum / covered_positions as f64 }},
+                    "mean_share_per_position": if covered_positions == 0 { 0.0 } else { members_mean_sum / covered_positions as f64 },
+                    "type_mean_share_per_position": if covered_positions == 0 { 0.0 } else { type_members_mean_sum / covered_positions as f64 }},
+        "type_field_offsets": type_places,
         "pointer_members_named": pointer_members_named,
         "classes": classes_seen.len(),
         "classes_with_vptr": classes_with_vptr.len(),

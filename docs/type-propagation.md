@@ -108,3 +108,38 @@ library and Windows APIs) have prototypes; an identified `cJSON_Parse` stays as 
 Measured with slice 2 of the [plan](plans/2026-11-27-parameter-types.md) on the zlib and Lua builds: 758 to 2,035
 of 2,673 positions in the right class without identification (76%), 2,060 with it; see the plan for the
 development and acceptance sets and what broke.
+
+## Shared class types
+
+Each function's own evidence gives a parameter read at constant offsets its own structure, `astruct_<entry>_<register>`,
+holding only the fields that function touches, so the methods of one C++ class each see a different, partial type.
+`recover_classes` (types group) decompiles every function of up to 1,000 instructions and groups parameters that hold
+the same object: a parameter passed unchanged to a direct callee is the callee's parameter too. An argument pairs with
+the callee's parameter by the storage the call passes it in, or, when the call's prototype gives none, by its input
+slot, and then only when the callee kept as many parameters as the call passes (a callee that dropped an unread
+parameter would shift every later one). A callee's parameter joins only when its function reads or writes fields
+through it or passes it on, so `free`, `operator delete` or `memset` link nothing. Each group of two or more
+parameters with fields becomes one class, named `aclass_<entry>_<register>` after its lowest parameter, as that
+parameter's own structure is (`aclass_<entry>_param_<n>` when it has none), whose fields are those its members read or write; where two overlap, the one more
+members use wins, then the wider.
+
+With `apply` the classes are written as one undoable batch (annotation field `class_parameters`, each class stored
+once with the parameters it types), replacing those of an earlier apply, and decompilation then types each grouped
+parameter with its class's structure. That is evidence, as a parameter's own use is: analyst types, hints and
+prototypes still win. Applying again with nothing changed writes nothing; `undo` removes the whole batch.
+
+Each function is decompiled within five seconds (`timed_out` counts those that were not; some runtime library
+functions keep Ghidra busy for minutes) and without the classes an earlier apply wrote, so a run never feeds on its
+predecessor. Through the decompiler worker the functions go in batches of 64, and a batch the worker fails as a whole
+(its memory limit, a crash) is split and retried down to single functions.
+
+A derived class's method passing `this` to its base class's method links the two: one structure then serves the
+hierarchy, with the derived class's fields too. Classes are not yet named from RTTI, and only direct calls link
+parameters, so a class whose methods are reached only through vtables is not grouped.
+
+Measured with slice 1 of the [plan](plans/2026-12-03-cpp-class-layout.md) on tinyxml2 and jsoncpp (x86-64 and
+AArch64, O0 and O2): of 3,593 parameters that hold a class, 1,257 share their class's most common type (234 before),
+2,533 point to a structure (1,680), and the members a parameter's type holds rose from 23% to 45% of its class's on
+average. 327 parameters' types carry fields outside their class, nearly all past its end: base classes grouped with
+derived ones, and a first member grouped with the object that holds it, whose pointers are the same value. See the
+plan for the targets and what is left.

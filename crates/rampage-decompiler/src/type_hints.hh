@@ -68,6 +68,16 @@ struct CalleeTypeShape {
     bool outputHinted;
 };
 
+// A class recover_classes grouped parameters into: its shared structure's name, size and fields (offset, size).
+struct ClassLayout {
+    std::string name;
+    ghidra::int4 size = 0;
+    std::vector<std::pair<ghidra::int4, ghidra::int4>> fields;
+};
+
+// Each grouped parameter, by its function's entry and its storage (space name, offset, size).
+using ClassParameters = std::map<std::tuple<ghidra::uintb, std::string, ghidra::uintb, ghidra::int4>, ClassLayout>;
+
 struct TypeHintContext {
     std::vector<ResolvedTypeHint> own;
     const std::map<ghidra::uintb, CalleeTypeShape> *callees;
@@ -75,6 +85,8 @@ struct TypeHintContext {
     const std::vector<SavedLocal> *locals = nullptr;
     // Type unlocked recovered parameters from their own use (derivedParameterType); never a lock.
     bool deriveParameters = false;
+    // Parameters recover_classes grouped into a class: typed with its shared structure (classParameterType).
+    const ClassParameters *classes = nullptr;
 };
 
 inline bool scalarRegisterOutput(const ghidra::FuncProto &prototype) {
@@ -536,6 +548,49 @@ inline ghidra::Datatype *derivedParameterType(const ghidra::Funcdata &function, 
     return nullptr;
 }
 
+// A recovered parameter that recover_classes grouped into a class points to the class's shared structure: the same
+// name and fields in every function, so the structure is the same whichever function is decompiled first. Null for
+// any other value, or when a different type already holds the name.
+inline ghidra::Datatype *classParameterType(const ghidra::Funcdata &function, const ghidra::Varnode *value,
+                                            const ClassParameters &classes) {
+    using namespace ghidra;
+    if (classes.empty() || !value->isInput() || value->isConstant() || value->isAnnotation()
+        || function.findVarnodeInput(value->getSize(), value->getAddr()) != value)
+        return nullptr;
+    const Address &storage = value->getAddr();
+    auto found = classes.find({function.getAddress().getOffset(), storage.getSpace()->getName(), storage.getOffset(),
+                               value->getSize()});
+    if (found == classes.end()) return nullptr;
+    const ClassLayout &layout = found->second;
+    Architecture *arch = function.getArch();
+    AddrSpace *data = arch->getDefaultDataSpace();
+    if (value->getSize() != int4(data->getAddrSize()) || layout.size <= 0) return nullptr;
+    TypeFactory *types = arch->types;
+    std::vector<TypeField> fields;
+    int4 end = 0;
+    for (const auto &[offset, size] : layout.fields) {
+        if (offset < end || size <= 0 || offset + size > layout.size) continue;
+        std::ostringstream name;
+        name << "field_0x" << std::hex << offset;
+        fields.emplace_back(int4(fields.size()), offset, name.str(), types->getBase(size, TYPE_UNKNOWN));
+        end = offset + size;
+    }
+    if (fields.empty()) return nullptr;
+    Datatype *existing = types->findByName(layout.name);
+    if (existing != nullptr) {
+        if (existing->getMetatype() != TYPE_STRUCT || existing->getSize() != layout.size) return nullptr;
+        const auto *structure = static_cast<const TypeStruct *>(existing);
+        if (structure->numDepend() != int4(fields.size())) return nullptr;
+        auto field = structure->beginField();
+        for (const auto &want : fields)
+            if (field->offset != want.offset || field->type != want.type || (field++)->name != want.name) return nullptr;
+        return types->getTypePointer(value->getSize(), existing, data->getWordSize());
+    }
+    TypeStruct *created = types->getTypeStruct(layout.name);
+    types->assignFixedFields(created, fields, layout.size);
+    return types->getTypePointer(value->getSize(), created, data->getWordSize());
+}
+
 inline ghidra::Datatype *nativeInferenceHint(const ghidra::Funcdata &function,
                                             const ghidra::Varnode *value, void *context) {
     using namespace ghidra;
@@ -577,6 +632,8 @@ inline ghidra::Datatype *nativeInferenceHint(const ghidra::Funcdata &function,
                 matches = true;
         if (matches) return hint.storage.type;
     }
+    if (state.classes != nullptr)
+        if (Datatype *type = classParameterType(function, value, *state.classes)) return type;
     // Caller values receive source-known callee context through the same unlocked native inference lattice.
     if (state.callees != nullptr) {
         size_t visited = 0;

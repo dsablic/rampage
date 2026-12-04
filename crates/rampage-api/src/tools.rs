@@ -2820,6 +2820,13 @@ struct SignatureBuildArgs {
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
+struct RecoverClassesArgs {
+    /// Write the classes found as one undoable batch, replacing any earlier ones (default: report only).
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
 struct IdentifyArgs {
     /// Optional native JSON/gzip or user-supplied PAT database, consulted before packs and builtins.
     /// FID namespaces require the separate explicitly configured trusted-host API.
@@ -4052,6 +4059,18 @@ pub fn tools() -> Vec<Tool> {
                 let text = edit_value(arguments.text, arguments.clear, "text")?;
                 project.set_signature(project.resolve(&arguments.at)?, text.as_deref())
             },
+        )
+        .annotates(),
+        tool(
+            Group::Types,
+            "recover_classes",
+            "Give C++ (or any) objects one shared structure per class across a stripped binary. Groups parameters \
+             holding the same object (passed unchanged to a direct callee) and merges the fields each function \
+             reads or writes into one layout, named aclass_<entry>_<register>. Decompiles every function of up to 1,000 \
+             instructions first (each within 5 s; `timed_out` counts the rest), which takes a while on a large binary. apply=true writes \
+             the groups as one undoable batch, replacing earlier ones; decompile then types each grouped parameter \
+             with its class.",
+            |project, args: RecoverClassesArgs| project.recover_classes(args.apply),
         )
         .annotates(),
         tool(

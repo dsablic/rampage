@@ -7,6 +7,12 @@ mod entry_plan;
 mod go_abi;
 mod image;
 mod isolated;
+
+/// One function's structured result, or why it has none.
+pub(crate) type StructureOutcome = Result<rampage_decompiler::StructuredResult, String>;
+
+/// Functions one worker process decompiles for [`Project::decompile_structures`].
+const STRUCTURE_BATCH: usize = 64;
 mod symbols;
 mod types;
 
@@ -143,6 +149,7 @@ pub(crate) struct DecompilerState {
     engine_interpretation: Option<String>,
     names: std::collections::BTreeMap<u64, String>,
     identities: std::collections::BTreeMap<u64, String>,
+    class_parameters: std::collections::BTreeMap<u64, String>,
     signatures: std::collections::BTreeMap<u64, String>,
     types: std::collections::BTreeMap<u64, String>,
     type_library: std::collections::BTreeMap<u64, String>,
@@ -495,6 +502,60 @@ impl Project {
         })
     }
 
+    /// The structured results of `functions`, each decompiled within `limit` (one past it fails alone), from the
+    /// annotations without their class parameters: one engine for all of them in process, or worker batches of
+    /// [`STRUCTURE_BATCH`] functions. No tokens, cache or lazily derived context; for whole-binary evidence.
+    pub(crate) fn decompile_structures(
+        &self,
+        functions: &[u64],
+        limit: std::time::Duration,
+    ) -> Result<Vec<(u64, StructureOutcome)>, ApiError> {
+        let annotations = self.annotations().snapshot_without_class_parameters();
+        let state = self.decompiler.lock().unwrap_or_else(|poison| poison.into_inner());
+        let options = state.options.clone().unwrap_or_else(|| default_options(&self.binary));
+        let worker = state.worker.clone();
+        drop(state);
+        let named: Vec<(u64, String)> =
+            functions.iter().map(|&address| (address, self.function_name_in(&annotations, address))).collect();
+        let mut out = Vec::with_capacity(named.len());
+        if let Some(config) = worker {
+            // A batch the worker failed as a whole (out of memory, a crash) is split in halves and retried, down to
+            // single functions, so one bad function costs only itself.
+            let mut pending: Vec<&[(u64, String)]> = named.chunks(STRUCTURE_BATCH).rev().collect();
+            while let Some(chunk) = pending.pop() {
+                match isolated::decompile_batch(self, &annotations, &options, &config, chunk, limit) {
+                    Ok(results) => out.extend(results.into_iter().map(|result| {
+                        let outcome = result.structure.ok_or_else(|| result.error.unwrap_or_default());
+                        (result.address, outcome)
+                    })),
+                    Err(_) if chunk.len() > 1 => {
+                        let (first, second) = chunk.split_at(chunk.len() / 2);
+                        pending.push(second);
+                        pending.push(first);
+                    }
+                    Err(error) => out.push((chunk[0].0, Err(error.to_string()))),
+                }
+            }
+            return Ok(out);
+        }
+        let mut engine = self.build_decompiler(&options, &annotations)?;
+        let program = &self.analysis()?.program;
+        for (address, name) in named {
+            let thumb =
+                self.binary.has_code_modes() && context::mode_at(&self.binary.target(), &program.code_modes, address);
+            let outcome = rampage_decompiler::with_time_limit(limit, || {
+                engine.decompile(address, &name, thumb)?;
+                engine.structured_result()
+            });
+            if outcome.is_err() && !engine.usable() {
+                // Its failure left the native state unsafe: the rest go to a fresh engine.
+                engine = self.build_decompiler(&options, &annotations)?;
+            }
+            out.push((address, outcome.map_err(|error| error.to_string())));
+        }
+        Ok(out)
+    }
+
     /// Decompiles the function containing `address` to C using bundled processor specifications.
     /// Explicit typing inputs trigger read-only lazy derivation over at most eight context functions;
     /// unsupported native directions are reported rather than converted into hard user overrides.
@@ -597,6 +658,7 @@ impl Project {
             slot.engine = None;
         }
         if slot.identities != *annotations.identities()
+            || slot.class_parameters != *annotations.class_parameters()
             || slot.signatures != *annotations.signatures()
             || slot.types != *annotations.types()
             || slot.type_library != *annotations.type_library()
@@ -623,6 +685,7 @@ impl Project {
             slot.engine_interpretation = interpretation;
             slot.names = annotations.names().clone();
             slot.identities = annotations.identities().clone();
+            slot.class_parameters = annotations.class_parameters().clone();
             slot.signatures = annotations.signatures().clone();
             slot.types = annotations.types().clone();
             slot.type_library = annotations.type_library().clone();

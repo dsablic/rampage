@@ -115,7 +115,7 @@ A default session lists 48 tools: the 47 in `core` plus `enable_tools`. Enabling
 - `types`: `set_signature`, `set_types`, `set_global`, `import_debug_signatures`, `import_debug_layouts`,
   `import_pdb_names`, `edit_variable`, `declare_types`, `list_types`, `get_type`, `delete_type`, `apply_data_type`,
   `read_data`, `apply_enum`, `apply_offset`, `function_frame`, `propagate_types`, `import_debug_types`,
-  `import_svd`, `peripheral_access`, `peripheral_map`.
+  `recover_classes`, `import_svd`, `peripheral_access`, `peripheral_map`.
 - `runtime`: `observe_pointer`, `compare_pointer_observations`, `compare_runtime_bytes`, `observe_indirect_branch`,
   `query_debugger`.
 - `diagnostics`: `analysis_diagnostics`, `entry_diagnostics`, `inspect_jump_table`.

@@ -626,6 +626,9 @@ impl Workspace {
             Field::Identity => Err(rampage_api::ApiError::Invalid(
                 "library identities are written by identify_functions with apply".to_owned(),
             )),
+            Field::ClassParameters => Err(rampage_api::ApiError::Invalid(
+                "parameter classes are written by recover_classes with apply".to_owned(),
+            )),
             Field::Finding => Err(rampage_api::ApiError::Invalid(
                 "ledger entries are recorded with the record_finding tool".to_owned(),
             )),

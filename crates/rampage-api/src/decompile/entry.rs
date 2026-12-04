@@ -346,6 +346,7 @@ impl Project {
                 });
             }
             let mut request = WorkerRequest {
+                batch: None,
                 version: PROTOCOL_VERSION,
                 arch: self.binary.arch.to_string(),
                 big_endian: self.binary.big_endian,

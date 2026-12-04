@@ -24,6 +24,7 @@ fn config() -> WorkerConfig {
 
 fn request() -> WorkerRequest {
     WorkerRequest {
+        batch: None,
         version: PROTOCOL_VERSION,
         arch: "x86_64".to_owned(),
         big_endian: false,
@@ -64,6 +65,7 @@ fn native() -> Result<WorkerOutput, rampage_decompiler::Error> {
         .collect();
     let organization = engine.data_organization();
     Ok(WorkerOutput {
+        batch: None,
         type_declarations: None,
         type_inventory: None,
         text,

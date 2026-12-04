@@ -15,6 +15,49 @@ struct TypeInspection<'a> {
     declarations: &'a [(String, Option<u32>)],
     extra_operations: &'a [rampage_decompiler::worker::WorkerOperation],
     hint_context: Option<&'a std::collections::BTreeSet<u64>>,
+    batch: Option<rampage_decompiler::worker::WorkerBatch>,
+}
+
+/// Decompiles `functions` (entry, name) in one worker process, each limited to `limit`, for their structured
+/// results only: no tokens, cache or lazily derived context.
+pub(crate) fn decompile_batch(
+    project: &Project,
+    annotations: &Annotations,
+    options: &DecompilerOptions,
+    config: &WorkerConfig,
+    functions: &[(u64, String)],
+    limit: std::time::Duration,
+) -> Result<Vec<rampage_decompiler::worker::WorkerBatchResult>, ApiError> {
+    let binary = &project.binary;
+    let functions = functions
+        .iter()
+        .map(|(address, name)| {
+            let thumb = binary.has_code_modes()
+                && context::mode_at(&binary.target(), &project.analysis()?.program.code_modes, *address);
+            Ok(WorkerFunction { address: *address, name: name.clone(), thumb })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let count = u32::try_from(functions.len()).unwrap_or(u32::MAX);
+    let mut config = config.clone();
+    // Every function may take its whole limit; the usual timeout stays for setting the image up.
+    config.timeout = config.timeout.saturating_add(limit.saturating_mul(count));
+    let time_limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1);
+    let output = run(
+        project,
+        annotations,
+        options,
+        &config,
+        None,
+        &AtomicBool::new(false),
+        TypeInspection {
+            query: None,
+            declarations: &[],
+            extra_operations: &[],
+            hint_context: None,
+            batch: Some(rampage_decompiler::worker::WorkerBatch { functions, time_limit_ms }),
+        },
+    )?;
+    output.batch.ok_or_else(|| ApiError::Unavailable("worker omitted batch results".to_owned()))
 }
 
 pub(super) fn decompile(
@@ -59,6 +102,7 @@ pub(super) fn decompile_with_operations(
             declarations: &[],
             extra_operations: context.operations,
             hint_context: context.admitted,
+            batch: None,
         },
     )?;
     let mut result = finish_output(output, address, name, validate_only)?;
@@ -98,7 +142,7 @@ pub(crate) fn query_types_cancellable(
         config,
         None,
         cancellation,
-        TypeInspection { query: Some(query), declarations, extra_operations: &[], hint_context: None },
+        TypeInspection { query: Some(query), declarations, extra_operations: &[], hint_context: None, batch: None },
     )
 }
 
@@ -111,11 +155,13 @@ fn run(
     cancellation: &AtomicBool,
     inspection: TypeInspection<'_>,
 ) -> Result<rampage_decompiler::worker::WorkerOutput, ApiError> {
-    let TypeInspection { query: type_query, declarations, extra_operations, hint_context } = inspection;
+    let TypeInspection { query: type_query, declarations, extra_operations, hint_context, batch } = inspection;
     crate::debug_type_import::validate_replay_source(project, annotations)?;
     crate::debug_type_import::validate_options(annotations, options)?;
     crate::debug_layout_import::validate_replay_source(project, annotations)?;
-    let validate_only = function.is_none();
+    let validate_only = function.is_none() && batch.is_none();
+    // One function decompiled: hints may be planned for it alone.
+    let single = function.is_some();
     let (address, name) = function.unwrap_or_default();
     let started = std::time::Instant::now();
     let check = || {
@@ -196,7 +242,7 @@ fn run(
     operations.extend(if let Some(context) = hint_context {
         crate::propagation::hint_operations_in_context(project, options, annotations, context)?
     } else {
-        crate::propagation::hint_operations(project, options, annotations, (!validate_only).then_some(address))?
+        crate::propagation::hint_operations(project, options, annotations, single.then_some(address))?
     });
     operations.extend_from_slice(extra_operations);
     operations.extend(declarations.iter().map(|(declarations, packing)| {
@@ -225,9 +271,10 @@ fn run(
         code_modes: modes.into_iter().map(|(address, thumb)| WorkerCodeMode { address, thumb }).collect(),
         operations,
         decompile: WorkerFunction { address, name: name.clone(), thumb },
-        tokens: true,
+        tokens: batch.is_none(),
         validate_only,
         type_query,
+        batch,
     };
     check()?;
     let mut remaining = config.clone();

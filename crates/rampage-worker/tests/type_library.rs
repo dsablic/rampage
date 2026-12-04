@@ -7,6 +7,7 @@ use rampage_decompiler::worker::{
 
 fn request(query: TypeQuery, validate_only: bool) -> WorkerRequest {
     WorkerRequest {
+        batch: None,
         version: PROTOCOL_VERSION,
         arch: "x86_64".to_owned(),
         big_endian: false,

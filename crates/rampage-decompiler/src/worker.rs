@@ -33,8 +33,10 @@ pub use metrics::{
 
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+/// Functions one batch request may decompile.
+pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Parent-owned cleanup proof, independent of result category and diagnostic metrics. Confirmed covers
 /// the supported owned group and direct-root reap, not descendants outside the supervisor's group boundary.
@@ -84,6 +86,28 @@ pub struct WorkerRequest {
     pub validate_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_query: Option<TypeQuery>,
+    /// Decompiles these functions in place of `decompile`, each under its own time limit, returning each one's
+    /// structured result (no text or tokens) in [`WorkerOutput::batch`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<WorkerBatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerBatch {
+    pub functions: Vec<WorkerFunction>,
+    /// Each function's limit in milliseconds (0: unbounded); one past it fails alone.
+    pub time_limit_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerBatchResult {
+    pub address: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<crate::StructuredResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +322,7 @@ mod packed_code_mode_tests {
         let code_modes: Vec<_> =
             (0..500_000u64).map(|index| WorkerCodeMode { address: 0x10000 + 6 * index, thumb: true }).collect();
         let request = WorkerRequest {
+            batch: None,
             version: PROTOCOL_VERSION,
             arch: "arm".into(),
             big_endian: false,
@@ -436,6 +461,10 @@ pub enum WorkerOperation {
     EntryRegisters {
         registers: crate::EntryRegisters,
     },
+    /// Type grouped parameters with their class's structure (see `Decompiler::add_class`).
+    ClassParameters {
+        classes: Vec<crate::ClassRecord>,
+    },
     /// Resolve virtual calls through these vftables (see `Decompiler::add_virtual_table`), naming their targets.
     VirtualTables {
         tables: Vec<crate::VirtualTable>,
@@ -530,6 +559,8 @@ pub struct WorkerOutput {
     pub tokens: Option<Vec<WorkerToken>>,
     #[serde(default)]
     pub structure: Option<crate::StructuredResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Vec<WorkerBatchResult>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1373,6 +1404,9 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::EntryRegisters { registers } => engine.set_entry_registers(&registers),
             WorkerOperation::DefaultPrototype { model } => engine.set_default_prototype(&model),
             WorkerOperation::VirtualTables { tables, names } => engine.add_virtual_tables(&tables, &names),
+            WorkerOperation::ClassParameters { classes } => {
+                classes.iter().try_for_each(|record| engine.add_class(record))
+            }
         };
         result.map_err(|error| format!("operation {index}: {error}"))?;
         if checks_types {
@@ -1384,6 +1418,58 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
     }
     if request.decompile.address > engine.address_highest() {
         return Err("function address exceeds target width".to_owned());
+    }
+    if let Some(batch) = &request.batch {
+        if request.type_query.is_some() || request.validate_only {
+            return Err("a batch request decompiles only".to_owned());
+        }
+        if batch.functions.len() > MAX_BATCH_FUNCTIONS {
+            return Err(format!("a batch decompiles at most {MAX_BATCH_FUNCTIONS} functions"));
+        }
+        let mut results = Vec::with_capacity(batch.functions.len());
+        let limit = std::time::Duration::from_millis(batch.time_limit_ms);
+        for function in &batch.functions {
+            if function.name.contains('\0') || function.address > engine.address_highest() {
+                results.push(WorkerBatchResult {
+                    address: function.address,
+                    structure: None,
+                    error: Some("invalid function".to_owned()),
+                });
+                continue;
+            }
+            let mut decompile = || {
+                engine.decompile(function.address, &function.name, function.thumb)?;
+                engine.structured_result()
+            };
+            let outcome = if batch.time_limit_ms == 0 { decompile() } else { crate::with_time_limit(limit, decompile) };
+            // Every later function would fail too: fail the batch, which the caller splits to isolate this one.
+            if outcome.is_err() && !engine.usable() {
+                return Err(format!("the decompiler became unusable at {:#x}", function.address));
+            }
+            results.push(match outcome {
+                Ok(structure) => {
+                    WorkerBatchResult { address: function.address, structure: Some(structure), error: None }
+                }
+                Err(error) => {
+                    WorkerBatchResult { address: function.address, structure: None, error: Some(error.to_string()) }
+                }
+            });
+        }
+        let organization = engine.data_organization();
+        return Ok(WorkerOutput {
+            batch: Some(results),
+            type_declarations: (!type_declarations.is_empty()).then_some(type_declarations),
+            type_inventory: None,
+            text: String::new(),
+            language_id: engine.language_id().to_owned(),
+            data_organization: WorkerDataOrganization {
+                pointer: organization.pointer,
+                int: organization.int,
+                long: organization.long,
+            },
+            tokens: None,
+            structure: None,
+        });
     }
     let query_only = request.type_query.is_some();
     let type_inventory = match request.type_query {
@@ -1412,6 +1498,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
         Some(engine.structured_result().map_err(|error| error.to_string())?)
     };
     Ok(WorkerOutput {
+        batch: None,
         type_declarations: (!type_declarations.is_empty()).then_some(type_declarations),
         type_inventory,
         text,
@@ -3813,6 +3900,7 @@ mod tests {
 
     fn request() -> WorkerRequest {
         WorkerRequest {
+            batch: None,
             version: PROTOCOL_VERSION,
             arch: "x86_64".to_owned(),
             big_endian: false,
@@ -4128,6 +4216,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         let output = WorkerOutput {
+            batch: None,
             type_declarations: None,
             type_inventory: None,
             text: "return 0;".to_owned(),
@@ -4319,6 +4408,7 @@ mod tests {
         WorkerResponse::Ok {
             version: PROTOCOL_VERSION,
             output: Box::new(WorkerOutput {
+                batch: None,
                 type_declarations: None,
                 type_inventory: None,
                 text: "return 0;".to_owned(),
@@ -4548,6 +4638,7 @@ mod tests {
         let response = WorkerResponse::Ok {
             version: PROTOCOL_VERSION,
             output: Box::new(WorkerOutput {
+                batch: None,
                 type_declarations: None,
                 type_inventory: None,
                 text: "return 0;".to_owned(),

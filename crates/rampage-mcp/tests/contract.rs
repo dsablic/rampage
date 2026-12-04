@@ -713,6 +713,7 @@ async fn contract_mcp_types_results() {
     exercise(c, o, "function_frame", json!({"path": propagation, "at": CALLEE, "limit": 8})).await;
     let propagate = json!({"path": propagation, "at": CALLER, "apply": true, "max_functions": 4, "max_candidates": 8});
     exercise(c, o, "propagate_types", propagate).await;
+    exercise(c, o, "recover_classes", json!({"path": propagation, "apply": true})).await;
 
     // Debug-information imports, previewed.
     exercise(c, o, "import_debug_signatures", json!({"path": debug})).await;

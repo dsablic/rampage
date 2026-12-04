@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a per-thread deadline past which an action ends the decompilation.
 /// \file action.hh
 /// \brief Action, Rule, and other associates classes supporting transformations on function data-flow
 #ifndef __ACTION_HH__
@@ -20,7 +21,19 @@
 
 #include "block.hh"
 
+#include <chrono>
+
 namespace ghidra {
+
+/// Past this point (steady clock, this thread), Action::perform throws a LowlevelError once the running action
+/// finishes. Unbounded unless set.
+extern thread_local std::chrono::steady_clock::time_point rampage_action_deadline;
+
+/// What Action::perform throws past rampage_action_deadline: an interruption, not a verdict on the function, so
+/// code that caches a failure as a property of the function rethrows it.
+struct RampageDeadline : public LowlevelError {
+  RampageDeadline(void) : LowlevelError("Decompilation time limit passed") {}
+};
 
 /// \brief The list of groups defining a \e root Action
 ///

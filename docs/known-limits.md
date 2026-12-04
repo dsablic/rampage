@@ -38,6 +38,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   Ghidra recovers it, so a wrapper around one can still miss arguments it only forwards. A parameter its function
   never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
   ([type propagation](type-propagation.md#parameter-types-from-callees)).
+- **Shared class types need `recover_classes` with `apply`, and come from direct calls only.** It groups
+  parameters passed unchanged to a direct callee; a class reached only through vtables or function pointers stays
+  per function. A base and a derived class linked by a call share one structure. Classes are named `aclass_<entry>_<register>`,
+  not from RTTI, and a decompilation that ran past five seconds, or over 1,000 instructions, gives no evidence
+  ([type propagation](type-propagation.md#shared-class-types)).
 - **Library prototypes need identification applied.** A stripped binary's `strlen` gets its prototype only after
   `identify_functions` with `apply` names it; decompiling never identifies on its own
   ([type propagation](type-propagation.md#library-prototypes-from-identification)).
@@ -227,8 +232,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   32-bit Mach-O objects or core dumps); one member per project; ELF TLS, Mach-O TLV and 64-bit MIPS composite
   relocations are left unapplied and reported; library signature patterns miss functions a linker relaxed. See
   [object files](object-files.md#limits).
-- Not built yet: Swift metadata, C++ class-layout recovery beyond RTTI and
-  vftable evidence, `__CxxFrameHandler4` and Itanium exception tables, and per-function (rather than
+- Not built yet: Swift metadata, C++ class layouts beyond RTTI, vftable evidence and `recover_classes` (no
+  RTTI names or vtable-only methods yet), `__CxxFrameHandler4` and Itanium exception tables, and per-function (rather than
   per-binary) invalidation of stored decompilations after edits.
 
 ## Library identification

@@ -184,6 +184,7 @@ fn field_name(field: Field) -> &'static str {
         Field::Name => "name",
         Field::Comment => "comment",
         Field::Identity => "identity",
+        Field::ClassParameters => "class_parameters",
         Field::Signature => "signature",
         Field::Types => "types",
         Field::Global => "global",
@@ -504,6 +505,7 @@ impl Project {
             (Field::DebugTypes, annotations.debug_types()),
             (Field::Patch, annotations.patches()),
             (Field::Identity, annotations.identities()),
+            (Field::ClassParameters, annotations.class_parameters()),
         ];
         for (field, values) in unsupported {
             for (&address, value) in values {

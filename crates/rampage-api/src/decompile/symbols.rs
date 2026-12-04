@@ -97,6 +97,16 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         let inference = rampage_decompiler::CalleeInference { register_effects: false, prototypes: true };
         operations.push(WorkerOperation::CalleeInference { inference });
     }
+    // Parameters `recover_classes` grouped into classes take the class's shared structure.
+    let classes: Vec<rampage_decompiler::ClassRecord> = annotations
+        .class_parameters()
+        .values()
+        .filter_map(|text| serde_json::from_str::<Vec<rampage_decompiler::ClassRecord>>(text).ok())
+        .flatten()
+        .collect();
+    if !classes.is_empty() {
+        operations.push(WorkerOperation::ClassParameters { classes });
+    }
     let binary = &project.binary;
     let stubs: BTreeMap<_, _> = stub_names(binary).into_iter().chain(thunk_names(binary)).collect();
     let mut identities: BTreeMap<_, _> = analysis
@@ -920,6 +930,10 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::VirtualTables { tables, names } => engine
                 .add_virtual_tables(&tables, &names)
                 .map_err(|error| ApiError::Unavailable(format!("virtual tables: {error}")))?,
+            WorkerOperation::ClassParameters { classes } => classes
+                .iter()
+                .try_for_each(|record| engine.add_class(record))
+                .map_err(|error| ApiError::Unavailable(format!("class parameters: {error}")))?,
             WorkerOperation::Mode { .. } => unreachable!(),
         }
         if checks_types {

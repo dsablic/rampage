@@ -13,12 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a per-thread deadline past which an action ends the decompilation.
 #include "action.hh"
 #include "funcdata.hh"
 
 #include "coreaction.hh"
 
 namespace ghidra {
+
+thread_local std::chrono::steady_clock::time_point rampage_action_deadline =
+    std::chrono::steady_clock::time_point::max();
 
 /// Specify the name, group, and properties of the Action
 /// \param f is the collection of property flags
@@ -320,6 +324,9 @@ int4 Action::perform(Funcdata &data)
 #ifdef OPACTION_DEBUG
       data.debugModPrint(getName());
 #endif
+      if (rampage_action_deadline != std::chrono::steady_clock::time_point::max()
+	  && std::chrono::steady_clock::now() > rampage_action_deadline)
+	throw RampageDeadline();
       if (res < 0) {		// negative indicates partial completion
 	status = status_mid;
 	return res;

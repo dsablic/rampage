@@ -38,6 +38,23 @@ pub use specs::sleigh_home;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Mutex;
 
+thread_local! {
+    static TIME_LIMIT: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `work` with each [`Decompiler::decompile`] on this thread limited to `limit`: one that runs longer fails
+/// with "Decompilation time limit passed" once the decompiler's current analysis step finishes.
+pub fn with_time_limit<R>(limit: std::time::Duration, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::time::Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TIME_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(TIME_LIMIT.replace(Some(limit)));
+    work()
+}
+
 use rampage_arch::Arch;
 
 /// Ghidra's decompiler library keeps process-global state and is not built for concurrent use, so every call
@@ -342,6 +359,18 @@ unsafe extern "C" {
     fn rampage_decomp_callee_inference(handle: *mut Opaque, effects: u8, prototypes: u8) -> *const c_char;
     fn rampage_decomp_fold_read_only(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_parameter_evidence(handle: *mut Opaque, enabled: u8) -> *const c_char;
+    fn rampage_decomp_class_parameter(
+        handle: *mut Opaque,
+        entry: u64,
+        space: *const c_char,
+        offset: u64,
+        size: u32,
+        name: *const c_char,
+        class_size: u32,
+        offsets: *const u32,
+        sizes: *const u32,
+        count: usize,
+    ) -> *const c_char;
     fn rampage_decomp_default_prototype(handle: *mut Opaque, model: *const c_char) -> *const c_char;
     fn rampage_decomp_entry_registers(
         handle: *mut Opaque,
@@ -373,6 +402,8 @@ unsafe extern "C" {
         thumb: *const u8,
     ) -> *const c_char;
     fn rampage_decomp_function(handle: *mut Opaque, addr: u64, name: *const c_char, thumb: u8) -> *mut c_char;
+    fn rampage_decomp_set_time_limit(handle: *mut Opaque, milliseconds: u64);
+    fn rampage_decomp_usable(handle: *mut Opaque) -> u8;
     fn rampage_decomp_free_string(text: *mut c_char);
     fn rampage_decomp_token_count(handle: *mut Opaque) -> usize;
     fn rampage_decomp_token_span(handle: *mut Opaque, index: usize, start: *mut usize, end: *mut usize) -> u8;
@@ -494,6 +525,30 @@ pub struct EntryRegisters {
     pub address: Option<String>,
     /// A register and the constant it holds on entry (MIPS `gp` and the image's `_gp`).
     pub constant: Option<(String, u64)>,
+}
+
+/// A class `recover_classes` grouped parameters into: its shared structure.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ClassLayout {
+    pub name: String,
+    pub size: u32,
+    pub fields: Vec<results::PointeeField>,
+}
+
+/// One parameter grouped into a class: its function's entry and its storage (address space name, offset, size).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+pub struct ClassMember {
+    pub entry: u64,
+    pub space: String,
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// A class `recover_classes` found, once, with every parameter typed with it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ClassRecord {
+    pub class: ClassLayout,
+    pub members: Vec<ClassMember>,
 }
 
 /// What the decompiler infers about a function's direct callees before decompiling it. Off by default: Ghidra then
@@ -696,6 +751,45 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_parameter_evidence(self.handle, u8::from(enabled)) })
+    }
+
+    /// Whether this engine can still decompile: a failure that left the native state unsafe (a decoder error,
+    /// a failed cleanup) makes every later call fail, and the engine must be rebuilt.
+    pub fn usable(&self) -> bool {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: handle is valid.
+        unsafe { rampage_decomp_usable(self.handle) != 0 }
+    }
+
+    /// Types each of `record`'s member parameters with the class's shared structure (as `recover_classes` grouped
+    /// them), as evidence rather than a lock: every function the class is passed through then agrees on one type,
+    /// whichever is decompiled first.
+    pub fn add_class(&mut self, record: &ClassRecord) -> Result<(), Error> {
+        let text = |value: &str| CString::new(value).map_err(|_| Error::Ghidra("class name contains NUL".to_owned()));
+        let name = text(&record.class.name)?;
+        let offsets: Vec<u32> = record.class.fields.iter().map(|field| field.offset).collect();
+        let sizes: Vec<u32> = record.class.fields.iter().map(|field| field.size).collect();
+        for member in &record.members {
+            let space = text(&member.space)?;
+            let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+            // SAFETY: valid serialized handle, NUL-terminated strings, and two arrays of `offsets.len()` elements;
+            // the returned error belongs to the handle.
+            ffi_result(unsafe {
+                rampage_decomp_class_parameter(
+                    self.handle,
+                    member.entry,
+                    space.as_ptr(),
+                    member.offset,
+                    member.size,
+                    name.as_ptr(),
+                    record.class.size,
+                    offsets.as_ptr(),
+                    sizes.as_ptr(),
+                    offsets.len(),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Makes the compiler specification's prototype model `model` the default for functions without a prototype of
@@ -966,6 +1060,9 @@ impl Decompiler {
     pub fn decompile(&mut self, address: u64, name: &str, thumb: bool) -> Result<String, Error> {
         let name = CString::new(name).unwrap_or_default();
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let limit = TIME_LIMIT.get().map_or(0, |limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1));
+        // SAFETY: handle is valid.
+        unsafe { rampage_decomp_set_time_limit(self.handle, limit) };
         // SAFETY: handle is valid; the returned string is malloc'd by the shim and freed below.
         let text = unsafe { rampage_decomp_function(self.handle, address, name.as_ptr(), u8::from(thumb)) };
         if text.is_null() {

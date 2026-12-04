@@ -312,3 +312,36 @@ async fn propagation_schema_is_types_gated_and_exposes_bounded_preview_and_apply
     }
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn recovered_classes_type_both_ends_of_a_passed_object_until_undone() {
+    let fixture = Fixture::new();
+    let client = connect().await;
+    enable(&client).await;
+    // The caller passes its parameter, unchanged, to the callee: one object, one class.
+    let preview = call(&client, &fixture, "recover_classes", json!({})).await;
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["records_changed"], 0);
+    let class = &preview["classes"][0];
+    let name = class["name"].as_str().expect("a class").to_owned();
+    assert!(name.starts_with("aclass_"), "{preview}");
+    assert!(class["functions"].as_u64().unwrap() >= 2, "{preview}");
+    assert!(!class["fields"].as_array().unwrap().is_empty(), "{preview}");
+    let before = decompile(&client, &fixture, CALLEE).await;
+    assert!(!before["code"].as_str().unwrap().contains(&name), "preview writes nothing");
+
+    let applied = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["records_changed"], 1, "{applied}");
+    for at in [CALLEE, CALLER] {
+        let code = decompile(&client, &fixture, at).await;
+        assert!(code["code"].as_str().unwrap().contains(&format!("{name} *")), "{at}: {}", code["code"]);
+    }
+    // Applying again changes nothing; one undo removes the whole batch.
+    let again = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
+    assert_eq!(again["records_changed"], 0);
+    call(&client, &fixture, "undo", json!({})).await;
+    let after = decompile(&client, &fixture, CALLEE).await;
+    assert!(!after["code"].as_str().unwrap().contains(&name), "{}", after["code"]);
+    client.cancel().await.unwrap();
+}

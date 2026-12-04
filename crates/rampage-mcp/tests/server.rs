@@ -160,6 +160,7 @@ async fn lists_all_tools_with_instructions() {
         "query_debugger",
         "read_data",
         "record_finding",
+        "recover_classes",
         "redo",
         "rename",
         "revert_patch",

@@ -157,6 +157,16 @@ pub struct Parameter {
     pub name: String,
     pub data_type: TypeInfo,
     pub storage: Storage,
+    /// For a pointer to a structure, the structure's fields: what this function's view of the pointee holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointee_fields: Vec<PointeeField>,
+}
+
+/// One field of a parameter's pointee structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PointeeField {
+    pub offset: u32,
+    pub size: u32,
 }
 
 /// `address` is an offset in `space`, not necessarily a program virtual address.
@@ -272,7 +282,18 @@ pub struct CallArgument {
     pub input_index: u32,
     /// Declared destination parameter, only for an unambiguous native scalar/pointer layout.
     pub parameter_index: Option<u32>,
+    /// Where that parameter travels (with `parameter_index` only), to pair it with the callee's parameter storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_storage: Option<ArgumentStorage>,
     pub value: CallValue,
+}
+
+/// A call argument's storage: an address space, an offset in it and a size.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ArgumentStorage {
+    pub space: String,
+    pub address: u64,
+    pub size: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

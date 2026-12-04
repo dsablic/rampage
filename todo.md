@@ -592,7 +592,9 @@ fixture for each item. Start with 0.1 and 0.2.
    C++ class layout ([plan](docs/plans/2026-12-03-cpp-class-layout.md)): slice 0 done 2026-12-03 (`tools/cpp-dev`,
    `class_headroom`): dev tinyxml2 + jsoncpp, 3,593 class positions, 1,680 struct pointers but only 234 share their
    class's type; each per-function type holds 23% of its class's members where one shared type would hold 76%.
-   Next: slice 1, one type per class.
+   Slice 1 done 2026-12-04 (`recover_classes` with apply): dev unified 234 -> 1,257, struct pointers 1,680 ->
+   2,533, members the type holds 23% -> 45% (target 50% missed: the grouping's ceiling), 327 positions carry fields
+   of derived classes or holders. Next (on demand): RTTI names, vtable links (slice 2).
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.

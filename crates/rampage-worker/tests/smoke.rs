@@ -11,6 +11,7 @@ fn config() -> WorkerConfig {
 
 fn request() -> WorkerRequest {
     WorkerRequest {
+        batch: None,
         version: PROTOCOL_VERSION,
         arch: "x86_64".to_owned(),
         big_endian: false,
@@ -276,4 +277,24 @@ fn worker_resolves_runtime_prototype_widths_using_windows_compiler_selection() {
     assert!(output.language_id.ends_with(":windows"), "{}", output.language_id);
     assert!(output.text.contains("int4 converted(char *s,char **end,int4 base)"), "{}", output.text);
     assert!(output.tokens.is_none());
+}
+
+#[test]
+fn a_batch_returns_each_functions_structure_or_its_own_error_in_order() {
+    let mut request = request();
+    request.tokens = false;
+    request.batch = Some(rampage_decompiler::worker::WorkerBatch {
+        functions: vec![
+            WorkerFunction { address: 0x1000, name: "fixture".to_owned(), thumb: false },
+            WorkerFunction { address: 0x1000, name: "bad\0name".to_owned(), thumb: false },
+        ],
+        time_limit_ms: 5_000,
+    });
+    let output = run_supervised(&request, &config(), None).expect("batch");
+    assert!(output.text.is_empty() && output.structure.is_none());
+    let batch = output.batch.expect("batch results");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].address, 0x1000);
+    assert!(batch[0].structure.is_some() && batch[0].error.is_none(), "{batch:?}");
+    assert!(batch[1].structure.is_none() && batch[1].error.is_some(), "{batch:?}");
 }

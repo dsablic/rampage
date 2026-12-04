@@ -8,6 +8,7 @@ use rampage_decompiler::{LocalOverride, VariableStorage};
 
 fn request() -> WorkerRequest {
     WorkerRequest {
+        batch: None,
         version: PROTOCOL_VERSION,
         arch: "x86_64".to_owned(),
         big_endian: false,

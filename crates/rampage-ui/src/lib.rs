@@ -373,6 +373,7 @@ impl App {
             Field::Name => format!("Rename {:#x}", editing.address),
             Field::Comment => format!("Comment {:#x}", editing.address),
             Field::Identity => format!("Library identity {:#x}", editing.address),
+            Field::ClassParameters => format!("Parameter classes {:#x}", editing.address),
             Field::Signature => format!("Signature {:#x}", editing.address),
             Field::Types => format!("Types {:#x}", editing.address),
             Field::Global => format!("Global {:#x}", editing.address),
