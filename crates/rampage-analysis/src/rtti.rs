@@ -521,6 +521,91 @@ fn checked_pointer_size(format: Format, pointer_size: Option<u8>, mips64_n32: bo
     Ok(pointer_size)
 }
 
+/// Most slots read from one vtable.
+const MAX_VTABLE_SLOTS: usize = 1024;
+/// Most vtables returned.
+const MAX_VTABLES: usize = 65_536;
+
+/// An Itanium primary vtable found through its RTTI: the class's own table, whose slots hold the class's virtual
+/// methods (inherited ones included), each taking the object itself as `this`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItaniumVtable {
+    /// The class, as [`RttiClass::name`].
+    pub class: String,
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub type_info: u64,
+    /// The address point: slot 0, where an object's vptr points.
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    /// Slot targets as `code` maps them (a Thumb pointer to its entry), up to the first word it rejects.
+    #[serde(serialize_with = "rampage_arch::hex::addresses")]
+    pub slots: Vec<u64>,
+}
+
+/// Primary vtables of `classes` in `image`: a word holding a class's typeinfo address, preceded by an offset-to-top
+/// of zero and followed by at least one slot `code` accepts. Secondary tables (a non-zero offset-to-top), whose
+/// slots are thunks that adjust `this`, are left out, as are a typeinfo's own base-class references (preceded by
+/// its name pointer or flags, never zero).
+pub fn itanium_vtables_in(
+    image: &Image,
+    classes: &[RttiClass],
+    code: &dyn Fn(u64) -> Option<u64>,
+) -> Vec<ItaniumVtable> {
+    let by_type_info: BTreeMap<u64, &RttiClass> =
+        classes.iter().filter(|class| class.abi == "itanium").map(|class| (class.type_info, class)).collect();
+    if by_type_info.is_empty() {
+        return Vec::new();
+    }
+    let width = image.pointer_width();
+    let mut found = Vec::new();
+    image.for_each_aligned(width, 3 * width, |position| {
+        if found.len() >= MAX_VTABLES {
+            return;
+        }
+        let Some(class) = image.read_pointer(position).and_then(|value| by_type_info.get(&value)) else { return };
+        let Some(top) = position.checked_sub(width) else { return };
+        if image.read_pointer(top) != Some(0) {
+            return;
+        }
+        let Some(address) = va_at(position, width) else { return };
+        let mut slots = Vec::new();
+        let mut at = address;
+        while slots.len() < MAX_VTABLE_SLOTS {
+            match image.read_pointer(at) {
+                Some(word) => match code(word) {
+                    Some(target) => slots.push(target),
+                    None => break,
+                },
+                None => break,
+            }
+            let Some(next) = va_at(at, width) else { break };
+            at = next;
+        }
+        if !slots.is_empty() {
+            found.push(ItaniumVtable { class: class.name.clone(), type_info: class.type_info, address, slots });
+        }
+    });
+    found
+}
+
+/// [`itanium_vtables_in`] over `binary`'s file-backed data; empty for PE images (see `classes::msvc_vftables`) and
+/// for those [`recover`] does not inspect.
+pub fn itanium_vtables(
+    binary: &Binary,
+    classes: &[RttiClass],
+    code: &dyn Fn(u64) -> Option<u64>,
+) -> Vec<ItaniumVtable> {
+    let Ok(pointer_size) =
+        checked_pointer_size(binary.format, binary.arch.default_pointer_size(), crate::classes::is_mips64_n32(binary))
+    else {
+        return Vec::new();
+    };
+    if binary.format == Format::Pe {
+        return Vec::new();
+    }
+    itanium_vtables_in(&build_image(binary, pointer_size), classes, code)
+}
+
 /// Recovers classes from bounded, file-backed RTTI data, independent of symbols.
 ///
 /// `Err` means the source was not admitted for inspection. `Ok`, including an empty vector, is a result
@@ -536,6 +621,40 @@ pub fn recover(binary: &Binary) -> Result<Vec<RttiClass>, RttiLimitation> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn primary_vtables_are_found_by_their_typeinfo_and_end_at_the_first_non_code_slot() {
+        let words: [u64; 12] = [
+            0,               // 0x1000 offset-to-top
+            0x2000,          // 0x1008 typeinfo
+            0x5000,          // 0x1010 slot 0 (the address point)
+            0x5010,          // 0x1018 slot 1
+            0,               // 0x1020 next table's offset-to-top: ends the slots
+            0x2000,          // 0x1028 typeinfo, but its slot is no code
+            0x9999,          // 0x1030
+            (-16i64) as u64, // 0x1038 a secondary table
+            0x2000,          // 0x1040
+            0x5020,          // 0x1048
+            0x3000,          // 0x1050 a derived typeinfo's name pointer
+            0x2000,          // 0x1058 its base reference
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).chain([0u8; 8]).collect();
+        let image = Image::new(vec![MappedRange { vaddr: 0x1000, bytes: &bytes }], 8, false);
+        let class = RttiClass {
+            name: "ns::Node".to_owned(),
+            mangled: "N2ns4NodeE".to_owned(),
+            abi: "itanium",
+            type_info: 0x2000,
+            bases: Vec::new(),
+            source: "rtti_scan",
+        };
+        let code = |address: u64| (0x5000..0x6000).contains(&address).then_some(address);
+        let tables = itanium_vtables_in(&image, &[class], &code);
+        assert_eq!(tables.len(), 1, "{tables:?}");
+        assert_eq!(tables[0].address, 0x1010);
+        assert_eq!(tables[0].slots, vec![0x5000, 0x5010]);
+        assert_eq!(tables[0].class, "ns::Node");
+    }
 
     #[test]
     fn unknown_pointer_width_cannot_inherit_a_machine_address_width() {

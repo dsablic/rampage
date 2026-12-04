@@ -1,7 +1,7 @@
 # C++ class layout from stripped code
 
 Status: queue item 6 after parameter types ([plan](2026-11-27-parameter-types.md)). Slice 0 (the measurement)
-done 2026-12-03 at 1.21.0; slice 1 next.
+done 2026-12-03 at 1.21.0; slice 1 (one type per class) and slice 2 (vtable links, RTTI names) done 2026-12-04.
 
 ## What a stripped method looks like today
 
@@ -165,7 +165,37 @@ Cost and what changed to get there:
   underivable callee, an unusable engine failing every later function, and helper callees (`free`, `operator
   delete`) merging every class; each was fixed before these numbers.
 
-Next (on demand): name classes from RTTI where it survives, and link methods through vtables (slice 2).
+## Slice 2 result (2026-12-04): vtable links and RTTI names
+
+`recover_classes` finds each class's primary vtable through its RTTI (Itanium: a word holding the typeinfo address
+after a zero offset-to-top, then slots that are function entries; PE: the MSVC vftables at offset 0) and joins the
+`this` (first argument register) of every method it lists; a method several vtables list belongs to the base they
+all derive from. A group holding a class's methods takes the class's name. Same corpus and path as slice 1:
+
+| | slice 1 | slice 2 |
+|---|---:|---:|
+| dev: unified | 1,257 | 1,600 of 3,593 |
+| dev: struct pointers | 2,533 | 2,733 |
+| dev: members the position's type holds (mean) | 44.6% | 51.8% (slice 1's 50% target now met) |
+| dev: offsets the C names outside every member | 2 | 2 |
+| dev: positions whose type has fields outside the class | 327 | 495 (3,527 of 3,674 fields past the end) |
+| acceptance: unified | 251 | 399 of 1,369 |
+| acceptance: struct pointers | 966 | 995 |
+| acceptance: members the type holds | 37.4% | 43.5% |
+| acceptance: type fields outside every member | 247 | 247 |
+
+Each build has 120 to 240 primary vtables (most are libc++'s), 300 to 730 methods linked, and 10 to 29 classes named
+from RTTI; libc++'s template classes keep `aclass_` names. The new outside fields are nearly all `tinyxml2::XMLNode`
+(239 positions): its methods now join the group that calls already merged with `XMLElement` and `XMLDocument`, so
+more base positions carry derived fields. Separating a hierarchy needs each class's size (slice 3).
+
+The fresh-context review found a by-value return slot taken as `this` (it precedes `this` on every Itanium target
+but AArch64), Thumb vtable slots never matching (bit 0), and same-named anonymous-namespace classes merged; all
+fixed before the numbers above. Skipping methods that return their first parameter also drops those returning
+`*this` (1,628 -> 1,600 unified on dev): kept, as the conservative choice.
+
+Next (on demand): field types (pointer members, vptr), then the class size from `operator new` (slices 2 and 3 of
+the original list).
 
 ## Out of scope
 

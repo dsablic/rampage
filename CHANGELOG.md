@@ -18,6 +18,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   parameter's type holds from 23% to 45% of its class's; a base class's methods take its derived classes' fields
   too. See
   [type propagation](docs/type-propagation.md#shared-class-types). `class_headroom --path classes` scores it.
+- `recover_classes` links virtual methods through their class's vtable, found from the binary's RTTI (Itanium
+  typeinfo, MSVC complete object locators): every method a class's vtable lists takes the object as `this`, so they
+  share one type even when none calls another, and that type is named after the class (`tinyxml2::XMLNode`; `rtti`
+  in the report, with `vtables` and `virtual_methods` counts). On the same development builds, parameters sharing
+  their class's type rose to 1,600 (from 1,257) and the members a parameter's type holds to 52%; on Box2D O2, never
+  tuned on, from 251 to 399 of 1,369.
 - Decompilation results carry each pointer-to-structure parameter's fields (`signature.parameters[].pointee_fields`)
   and, where the call's prototype maps it, the storage each call argument is passed in
   (`calls[].arguments[].parameter_storage`).

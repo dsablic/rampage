@@ -544,14 +544,17 @@ fn decompile(
             }));
             let report = project.recover_classes(true).map_err(|error| format!("{}: {error}", path.display()))?;
             eprintln!(
-                "{}: recover_classes: {} functions, {} failed, {} over 1,000 instructions skipped, {} timed out, {} classes, {} \
-                 records changed",
+                "{}: recover_classes: {} functions, {} failed, {} over 1,000 instructions skipped, {} timed out, {} vtables, {} \
+                 virtual methods linked, {} classes ({} named from RTTI), {} records changed",
                 path.display(),
                 report.functions,
                 report.failed,
                 report.skipped_large,
                 report.timed_out,
+                report.vtables,
+                report.virtual_methods,
                 report.classes_total,
+                report.classes.iter().filter(|class| class.rtti).count(),
                 report.records_changed
             );
             for warning in &report.warnings {

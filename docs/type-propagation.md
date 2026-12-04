@@ -134,12 +134,27 @@ predecessor. Through the decompiler worker the functions go in batches of 64, an
 (its memory limit, a crash) is split and retried down to single functions.
 
 A derived class's method passing `this` to its base class's method links the two: one structure then serves the
-hierarchy, with the derived class's fields too. Classes are not yet named from RTTI, and only direct calls link
-parameters, so a class whose methods are reached only through vtables is not grouped.
+hierarchy, with the derived class's fields too.
 
-Measured with slice 1 of the [plan](plans/2026-12-03-cpp-class-layout.md) on tinyxml2 and jsoncpp (x86-64 and
-AArch64, O0 and O2): of 3,593 parameters that hold a class, 1,257 share their class's most common type (234 before),
-2,533 point to a structure (1,680), and the members a parameter's type holds rose from 23% to 45% of its class's on
-average. 327 parameters' types carry fields outside their class, nearly all past its end: base classes grouped with
-derived ones, and a first member grouped with the object that holds it, whose pointers are the same value. See the
+Virtual methods link through their class's vtable. Where the binary keeps RTTI (Itanium typeinfo, or MSVC complete
+object locators), each class's primary vtable is found through it (for Itanium, a word holding the typeinfo's
+address after an offset-to-top of zero, followed by slots that are function entries), and the methods it lists all
+take the object itself as `this`: their first argument register (`RDI` on x86-64 System V, `RCX` on Windows x64,
+`ECX` for 32-bit Windows `__thiscall`, `x0` on AArch64, `r0` on 32-bit ARM and Thumb, `a0` on MIPS and RISC-V,
+`r3` on PowerPC) joins one group even when no method calls another. A method whose first parameter is also what it
+returns is left out: one returning a class by value takes the return slot's address before `this` on every Itanium
+target but AArch64. Classes are told apart by their typeinfo (MSVC: decorated name), so two anonymous-namespace
+classes of one name stay apart. Not covered: MinGW PE images (Itanium RTTI in a PE), 64-bit PowerPC ELFv1, whose
+vtables point to function descriptors, and slots after one a dynamic linker fills (an inherited imported method). A method several vtables list, inherited rather than overridden, belongs to the base every listing
+class derives from; one listed by unrelated classes (`__cxa_pure_virtual`) links nothing. A group holding a class's
+methods is named after the class (`tinyxml2::XMLNode`, `rtti` true in the report); when it holds several classes'
+methods, after the base the others derive from. Names with template arguments or operators keep the
+`aclass_` form, and a name two groups would share goes to the larger. 32-bit x86 Itanium code, whose `this` is on
+the stack, gets neither vtable links nor names.
+
+Measured with slices 1 and 2 of the [plan](plans/2026-12-03-cpp-class-layout.md) on tinyxml2 and jsoncpp (x86-64
+and AArch64, O0 and O2): of 3,593 parameters that hold a class, 1,600 share their class's most common type (234
+before; 1,257 from calls alone), 2,733 point to a structure (1,680), and the members a parameter's type holds rose
+from 23% to 52% of its class's on average. 495 parameters' types carry fields outside their class, nearly all past
+its end: base classes grouped with derived ones, and a first member grouped with the object that holds it, whose pointers are the same value. See the
 plan for the targets and what is left.

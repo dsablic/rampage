@@ -48,6 +48,9 @@ strip bin/classes-arm64.macho
 # The same source with the linker's default chained fixups: typeinfo pointers on disk are chain encodings.
 clang++ -arch arm64 -O1 -o bin/classes-chained-arm64.macho src/classes.cpp
 strip bin/classes-chained-arm64.macho
+# Stripped virtual methods for recover_classes: each class's methods share its RTTI-named type.
+clang++ -arch arm64 -O1 -o bin/virtual-classes-arm64.macho src/virtual-classes.cpp
+strip bin/virtual-classes-arm64.macho
 # Objective-C metadata: arm64 and arm64e use chained fixups (arm64e pointers are authenticated) and relative
 # method lists, with category merging off so a category on a local class survives; x86_64 targets 10.14 for
 # classic rebase/bind info and absolute method lists. The stripped copies keep only the runtime metadata.

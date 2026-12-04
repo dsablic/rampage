@@ -594,7 +594,9 @@ fixture for each item. Start with 0.1 and 0.2.
    class's type; each per-function type holds 23% of its class's members where one shared type would hold 76%.
    Slice 1 done 2026-12-04 (`recover_classes` with apply): dev unified 234 -> 1,257, struct pointers 1,680 ->
    2,533, members the type holds 23% -> 45% (target 50% missed: the grouping's ceiling), 327 positions carry fields
-   of derived classes or holders. Next (on demand): RTTI names, vtable links (slice 2).
+   of derived classes or holders. Slice 2 done 2026-12-04 (vtable links through RTTI, RTTI names): dev unified ->
+   1,600, members the type holds -> 52% (50% met), Box2D acceptance unified 251 -> 399. Next (on demand): field
+   types, then class size and vptr.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.

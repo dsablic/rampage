@@ -73,6 +73,7 @@
     "bin/switch-pic-i386.so": "933a2afb155e982ae10680b8a9bafcf16f9fe6cf7147f97363ef56b133477eaf",
     "bin/switch-scheduled-arm64.so": "c1f3fd4c69e86afaf8565edf98008496b7a772b571c1f101edfd0d52b5081554",
     "bin/tls-x64.exe": "31a6cc4ac1df91e97bc2b152905887a2b0b6f6248b1e991573aa8d17253ca395",
+    "bin/virtual-classes-arm64.macho": "cfeea06a6a9e4b19197f36032f20123e27bda11bf6b3b97f8e7d0762f2ec6351",
     "firmware/cortex-m3.elf": "89c0fb2db1b928e1624415f079aa9ac7b11849a37e1581a7a56fdd2f269fb570",
     "firmware/elf-cortex-m-crc16.elf": "71fca66c125d3bbaa7438789d3a50d839ac7f11b10eaf279828651faee796a1c",
     "firmware/elf-cortex-m-crc32.elf": "1a98372f53a347ccc26374cf6598dd1674d06906f3b9de66633696435b3798b2",

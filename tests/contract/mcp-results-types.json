@@ -934,6 +934,7 @@
     "classes[].functions",
     "classes[].name",
     "classes[].parameters",
+    "classes[].rtti",
     "classes[].size",
     "classes_total",
     "failed",
@@ -941,6 +942,8 @@
     "records_changed",
     "skipped_large",
     "timed_out",
+    "virtual_methods",
+    "vtables",
     "warnings"
   ],
   "set_global": [

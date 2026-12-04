@@ -22,10 +22,15 @@ impl ClientHandler for Client {
     }
 }
 
-struct Fixture(PathBuf);
+struct Fixture(PathBuf, String);
 
 impl Fixture {
     fn new() -> Self {
+        Self::with("owned.snapshot.json", include_bytes!("../../../tests/data/type-propagation-x64.snapshot.json"))
+    }
+
+    /// `bytes` as `name` in a directory of its own.
+    fn with(name: &str, bytes: &[u8]) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let directory = std::env::temp_dir().join(format!(
             "rampage-type-propagation-mcp-{}-{}",
@@ -33,14 +38,12 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
-        let fixture = Self(directory);
-        std::fs::write(fixture.path(), include_bytes!("../../../tests/data/type-propagation-x64.snapshot.json"))
-            .unwrap();
-        fixture
+        std::fs::write(directory.join(name), bytes).unwrap();
+        Self(directory, name.to_owned())
     }
 
     fn path(&self) -> PathBuf {
-        self.0.join("owned.snapshot.json")
+        self.0.join(&self.1)
     }
 
     fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -343,5 +346,29 @@ async fn recovered_classes_type_both_ends_of_a_passed_object_until_undone() {
     call(&client, &fixture, "undo", json!({})).await;
     let after = decompile(&client, &fixture, CALLEE).await;
     assert!(!after["code"].as_str().unwrap().contains(&name), "{}", after["code"]);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn virtual_methods_share_their_rtti_classs_type() {
+    let fixture = Fixture::with("virtual.macho", include_bytes!("../../../tests/fixtures/bin/virtual-classes-arm64.macho"));
+    let client = connect().await;
+    enable(&client).await;
+    // Counter::hit, ::miss and ::total (stripped) touch different fields and never call one another; only the
+    // vtable links them. hit and miss are listed by Doubler's vtable too, and stay Counter's.
+    let methods = ["0x1000005c0", "0x1000005d4", "0x1000005ec"];
+    let preview = call(&client, &fixture, "recover_classes", json!({})).await;
+    assert_eq!(preview["vtables"], 2, "{preview}");
+    let class = &preview["classes"][0];
+    assert_eq!(class["name"], "Counter", "{preview}");
+    assert_eq!(class["rtti"], true);
+    assert_eq!(class["functions"], 3, "{preview}");
+    assert_eq!(class["fields"].as_array().unwrap().len(), 3, "the union of every method's fields: {preview}");
+    let applied = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
+    assert_eq!(applied["records_changed"], 1, "{applied}");
+    for at in methods {
+        let code = decompile(&client, &fixture, at).await;
+        assert!(code["code"].as_str().unwrap().contains("Counter *"), "{at}: {}", code["code"]);
+    }
     client.cancel().await.unwrap();
 }
