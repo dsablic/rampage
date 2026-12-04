@@ -1,6 +1,7 @@
 // recover_classes fixture: virtual methods that never call each other still hold one object, the `this` their
 // class's vtable passes them, so they share one structure named from the class's RTTI. `hit` and `miss` are listed
-// by both vtables (Doubler inherits them) and belong to Counter, the base.
+// by both vtables (Doubler inherits them) and belong to Counter, the base. Node's `next` is passed to `length`,
+// which also takes Node's `this`: a pointer to Node; `twice` calls through the vtable pointer at offset 0.
 struct Counter {
     virtual ~Counter() {}
     virtual long total() const { return hits + misses; }
@@ -16,11 +17,34 @@ struct Doubler : Counter {
     long total() const override { return scale * (hits + misses); }
 };
 
+struct Node;
+__attribute__((noinline)) long length(const Node *node);
+
+struct Node {
+    virtual ~Node() {}
+    virtual long weight() const { return value; }
+    virtual long twice() const { return 2 * weight(); }
+    // Not tail calls, which a decompiler may fold into the caller.
+    virtual long total() const { return 3 * length(this); }
+    virtual long rest() const { return 5 * length(next); }
+    Node *next = nullptr;
+    long value = 1;
+};
+
+long length(const Node *node) {
+    long sum = 0;
+    for (; node != nullptr; node = node->next) sum += node->value;
+    return sum;
+}
+
 int main(int argc, char **) {
+    Node *list = new Node;
+    list->next = argc > 2 ? new Node : nullptr;
+    long chained = list->total() + list->rest() + list->twice();
     Counter *counter = argc > 1 ? new Doubler : new Counter;
     counter->hit();
     counter->miss();
     long total = counter->total();
     delete counter;
-    return static_cast<int>(total);
+    return static_cast<int>(total + chained);
 }

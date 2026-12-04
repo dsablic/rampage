@@ -36,7 +36,7 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Parent-owned cleanup proof, independent of result category and diagnostic metrics. Confirmed covers
 /// the supported owned group and direct-root reap, not descendants outside the supervisor's group boundary.

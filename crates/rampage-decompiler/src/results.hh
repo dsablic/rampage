@@ -498,6 +498,142 @@ inline void emitFrameContext(Json &json, const ghidra::AddrSpace *stack) {
     json.append("}");
 }
 
+// Where a structure parameter's fields go (docs/plans/2026-12-03-cpp-class-layout.md, field types): per field
+// offset, whether the value read there is used as a pointer (dereferenced, or called), as a vtable pointer (a value
+// read through it is called), and the direct callees' parameters it is passed to unchanged.
+struct FieldPass {
+    ghidra::uintb callee;
+    std::string space;
+    ghidra::uintb offset;
+    ghidra::int4 size;
+};
+
+struct FieldUse {
+    bool pointer = false;
+    bool vtable = false;
+    std::vector<FieldPass> passed;
+};
+
+// Calls `visit(op, value, offset, exact)` for each use of `start` and the values it reaches through copies, casts,
+// joins and constant offsets; at most 256 values, 16 steps deep, and `budget` values across every walk sharing it.
+// A join reached at two offsets (a pointer stepped through a loop) is inexact.
+template <typename Visit>
+void forEachReach(const ghidra::Varnode *start, size_t &budget, Visit visit) {
+    using namespace ghidra;
+    struct Reach { const Varnode *value; int8 offset; bool exact; size_t depth; };
+    if (budget == 0) return;
+    --budget;
+    std::vector<Reach> work{{start, 0, true, 0}};
+    std::set<std::pair<const Varnode *, int8>> seen{{start, 0}};
+    std::map<const Varnode *, int8> joins;
+    auto push = [&](const Varnode *value, int8 offset, bool exact, size_t depth) {
+        if (value == nullptr || depth > 16 || seen.size() >= 256 || budget == 0) return;
+        if (offset <= -(int8(1) << 24) || offset >= (int8(1) << 24)) exact = false;
+        if (!exact) offset = INT64_MIN;
+        if (seen.insert({value, offset}).second) {
+            --budget;
+            work.push_back({value, offset, exact, depth});
+        }
+    };
+    while (!work.empty()) {
+        Reach at = work.back();
+        work.pop_back();
+        for (auto iter = at.value->beginDescend(); iter != at.value->endDescend(); ++iter) {
+            const PcodeOp *op = *iter;
+            const Varnode *out = op->getOut();
+            switch (op->code()) {
+            case CPUI_COPY: case CPUI_CAST:
+                push(out, at.offset, at.exact, at.depth + 1);
+                break;
+            case CPUI_MULTIEQUAL: {
+                auto [join, fresh] = joins.emplace(out, at.offset);
+                push(out, at.offset, at.exact && (fresh || join->second == at.offset), at.depth + 1);
+                break;
+            }
+            case CPUI_INDIRECT:
+                if (op->getIn(0) == at.value) push(out, at.offset, at.exact, at.depth + 1);
+                break;
+            case CPUI_INT_ADD: case CPUI_PTRSUB: case CPUI_PTRADD: {
+                if (op->code() != CPUI_INT_ADD && op->getIn(0) != at.value) break;
+                const Varnode *other = op->getIn(op->getIn(0) == at.value ? 1 : 0);
+                if (other == at.value) break;
+                bool constant = other->isConstant() && (op->code() != CPUI_PTRADD || op->getIn(2)->isConstant());
+                if (!constant || !at.exact) {
+                    push(out, 0, false, at.depth + 1);
+                    break;
+                }
+                int8 step = sign_extend(other->getOffset(), other->getSize() * 8 - 1);
+                int8 next = 0;
+                bool fits = op->code() != CPUI_PTRADD
+                    || !__builtin_mul_overflow(step, int8(op->getIn(2)->getOffset()), &step);
+                fits = fits && step > -(int8(1) << 20) && step < (int8(1) << 20)
+                    && !__builtin_add_overflow(at.offset, step, &next);
+                push(out, fits ? next : 0, fits, at.depth + 1);
+                break;
+            }
+            default:
+                visit(op, at.value, at.offset, at.exact);
+            }
+        }
+    }
+}
+
+// How the values read from `input`'s fields (pointer-sized reads at constant offsets under 4 KiB) are used; at most
+// 4,096 values visited in all.
+inline std::map<ghidra::int4, FieldUse> fieldUses(ghidra::Funcdata *function, const ghidra::Varnode *input) {
+    using namespace ghidra;
+    std::map<int4, FieldUse> uses;
+    int4 pointerSize = int4(function->getArch()->getDefaultDataSpace()->getAddrSize());
+    size_t reads = 0;
+    size_t budget = 4096;
+    forEachReach(input, budget, [&](const PcodeOp *op, const Varnode *value, int8 offset, bool exact) {
+        if (op->code() != CPUI_LOAD || op->getIn(1) != value || !exact || offset < 0 || offset >= 4096) return;
+        const Varnode *loaded = op->getOut();
+        if (loaded == nullptr || loaded->getSize() != pointerSize || ++reads > 256) return;
+        FieldUse &use = uses[int4(offset)];
+        forEachReach(loaded, budget, [&](const PcodeOp *inner, const Varnode *at, int8 at_offset, bool at_exact) {
+            switch (inner->code()) {
+            case CPUI_LOAD:
+                if (inner->getIn(1) != at) return;
+                use.pointer = true;
+                // A slot read through it and called: the field is a vtable pointer.
+                if (inner->getOut() != nullptr)
+                    forEachReach(inner->getOut(), budget, [&](const PcodeOp *call, const Varnode *slot, int8 slotOffset,
+                                                      bool slotExact) {
+                        if (call->code() == CPUI_CALLIND && call->getIn(0) == slot && slotExact && slotOffset == 0)
+                            use.vtable = true;
+                    });
+                return;
+            case CPUI_STORE:
+                if (inner->getIn(1) == at) use.pointer = true;
+                return;
+            case CPUI_CALLIND:
+                if (inner->getIn(0) == at && at_exact && at_offset == 0) use.pointer = true;
+                return;
+            case CPUI_CALL: {
+                if (!at_exact || at_offset != 0 || use.passed.size() >= 16) return;
+                FuncCallSpecs *call = function->getCallSpecs(inner);
+                // Inputs line up with parameters only once the call has no stack placeholder left.
+                if (call == nullptr || call->getEntryAddress().isInvalid() || call->getStackPlaceholderSlot() >= 0)
+                    return;
+                for (int4 slot = 1; slot < inner->numInput(); ++slot) {
+                    if (inner->getIn(slot) != at || slot - 1 >= call->numParams()) continue;
+                    const ProtoParameter *parameter = call->getParam(slot - 1);
+                    const Address &storage = parameter->getAddress();
+                    if (storage.isInvalid() || parameter->getSize() != pointerSize) continue;
+                    use.passed.push_back({call->getEntryAddress().getOffset(), storage.getSpace()->getName(),
+                                          storage.getOffset(), parameter->getSize()});
+                }
+                return;
+            }
+            default:
+                return;
+            }
+        });
+    });
+    return uses;
+}
+
 } // namespace results_detail
 
 inline std::string collectResults(ghidra::Funcdata *function,
@@ -537,6 +673,16 @@ inline std::string collectResults(ghidra::Funcdata *function,
                 || entry->getSize() != parameter->getSize())) entry = nullptr;
         }
         emitStorage(json, parameter->getAddress(), parameter->getSize(), count, entry);
+        // A pointer whose first word is read and a slot read through that called: a C++ object's vtable pointer,
+        // whether or not the parameter got a structure.
+        std::map<ghidra::int4, FieldUse> uses;
+        if (parameter->getType()->getMetatype() == ghidra::TYPE_PTR
+            && parameter->getSize() == ghidra::int4(function->getArch()->getDefaultDataSpace()->getAddrSize())) {
+            const ghidra::Varnode *own = function->findVarnodeInput(parameter->getSize(), parameter->getAddress());
+            if (own != nullptr) uses = fieldUses(function, own);
+            auto zero = uses.find(0);
+            if (zero != uses.end() && zero->second.vtable) json.append(",\"vtable\":true");
+        }
         // A pointer to a structure: the structure's fields (offset and size), so a whole-program pass can merge
         // what each function's parameter reveals of one class (docs/plans/2026-12-03-cpp-class-layout.md).
         const ghidra::Datatype *pointee = parameter->getType()->getMetatype() == ghidra::TYPE_PTR
@@ -553,6 +699,43 @@ inline std::string collectResults(ghidra::Funcdata *function,
                 json.number(nonnegative(field->offset));
                 json.append(",\"size\":");
                 json.number(nonnegative(field->type->getSize()));
+                // The field's declared type: a pointer, a vtable pointer (to code pointers), or a pointer to a
+                // structure, named.
+                if (field->type->getMetatype() == ghidra::TYPE_PTR) {
+                    const auto *to = static_cast<const ghidra::TypePointer *>(field->type)->getPtrTo();
+                    json.append(",\"pointer\":true");
+                    if (to->getMetatype() == ghidra::TYPE_PTR
+                        && static_cast<const ghidra::TypePointer *>(to)->getPtrTo()->getMetatype() == ghidra::TYPE_CODE)
+                        json.append(",\"vtable\":true");
+                    if (to->getMetatype() == ghidra::TYPE_STRUCT) {
+                        json.append(",\"points_to\":");
+                        json.quote(to->getName());
+                    }
+                }
+                auto use = uses.find(field->offset);
+                if (use != uses.end() && (use->second.pointer || use->second.vtable || !use->second.passed.empty())) {
+                    json.append(",\"use\":{\"pointer\":");
+                    json.boolean(use->second.pointer);
+                    json.append(",\"vtable\":");
+                    json.boolean(use->second.vtable);
+                    json.append(",\"passed\":[");
+                    bool firstPass = true;
+                    for (const auto &pass : use->second.passed) {
+                        countItem(count);
+                        if (!firstPass) json.append(",");
+                        firstPass = false;
+                        json.append("{\"callee\":");
+                        json.number(pass.callee);
+                        json.append(",\"space\":");
+                        json.quote(pass.space);
+                        json.append(",\"offset\":");
+                        json.number(pass.offset);
+                        json.append(",\"size\":");
+                        json.number(nonnegative(pass.size));
+                        json.append("}");
+                    }
+                    json.append("]}");
+                }
                 json.append("}");
             }
             json.append("]");

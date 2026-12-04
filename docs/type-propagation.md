@@ -152,9 +152,29 @@ methods, after the base the others derive from. Names with template arguments or
 `aclass_` form, and a name two groups would share goes to the larger. 32-bit x86 Itanium code, whose `this` is on
 the stack, gets neither vtable links nor names.
 
+Fields are typed from what the functions do with the value they read there (pointer-sized reads only):
+- dereferenced, or called: a pointer (`pointer` in the report);
+- passed unchanged to a direct callee's parameter that is itself grouped: a pointer to that parameter's class
+  (`points_to`), so `this->next` of a list node reads as a `Node *`, and a class may point to itself;
+- the object's first word, with a slot read through it and called: the vtable pointer (`vtable`), typed as a
+  pointer to code pointers, so a virtual call reads `(*param_1->field_0x0[2])()`. A method that only calls
+  through its object's first word gets no structure of its own, so this evidence is taken from every pointer
+  parameter, not only from structure fields. A class whose methods its RTTI vtable lists has the vtable pointer
+  too, whether or not a method calls through it. A C object whose first member is a table of function pointers
+  (`obj->ops->read()`) looks the same and gets one too.
+
+A value passed to an ungrouped callee says nothing about its type (it may be an integer), so it types no field.
+
+The decompilation result's `pointee_fields` show both sides: each field's declared type (`pointer`, `vtable`,
+`points_to`) and, under `use`, this function's own evidence (`pointer`, `vtable`, and `passed`: the callees'
+parameters the value goes to); a parameter's `vtable` flag is the evidence for its first word.
+
 Measured with slices 1 and 2 of the [plan](plans/2026-12-03-cpp-class-layout.md) on tinyxml2 and jsoncpp (x86-64
 and AArch64, O0 and O2): of 3,593 parameters that hold a class, 1,600 share their class's most common type (234
 before; 1,257 from calls alone), 2,733 point to a structure (1,680), and the members a parameter's type holds rose
 from 23% to 52% of its class's on average. 495 parameters' types carry fields outside their class, nearly all past
-its end: base classes grouped with derived ones, and a first member grouped with the object that holds it, whose pointers are the same value. See the
+its end: base classes grouped with derived ones, and a first member grouped with the object that holds it, whose
+pointers are the same value. With field types, 2,633 of the 4,820 pointer members those types hold are declared
+pointers (387 members that are not pointers are too), but only 13 of 3,298 point to their member's class; the
+vtable pointer is declared at 702 of 1,550 parameters whose class has one, and at none whose class has none. See the
 plan for the targets and what is left.

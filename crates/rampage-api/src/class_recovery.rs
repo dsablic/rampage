@@ -63,6 +63,8 @@ struct Evidence {
     /// Parameters of the return value's own pointer type: a method returning a class by value takes the return
     /// slot's address first (before `this`, except on AArch64 and Windows) and hands it back.
     returned: BTreeSet<usize>,
+    /// Parameters whose first word this function reads and calls a slot through: a vtable pointer.
+    vtables: BTreeSet<usize>,
 }
 
 /// One class `recover_classes` found.
@@ -285,7 +287,15 @@ fn gather(entry: u64, structure: &rampage_decompiler::StructuredResult) -> Evide
         .filter(|(_, parameter)| returns.ends_with('*') && parameter.data_type.name == *returns)
         .map(|(index, _)| index)
         .collect();
-    Evidence { parameters, links, labels, returned }
+    let vtables = signature
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.storage.space.is_some() && parameter.storage.address.is_some())
+        .enumerate()
+        .filter(|(_, parameter)| parameter.vtable)
+        .map(|(index, _)| index)
+        .collect();
+    Evidence { parameters, links, labels, returned, vtables }
 }
 
 /// Virtual methods from the binary's vtables.
@@ -549,7 +559,22 @@ fn layouts(
             function.parameters.iter().zip(&function.labels).map(|((position, _), label)| (position, label.as_str()))
         })
         .collect();
-    let mut out = Vec::new();
+    let vtable_users: BTreeSet<&Position> = evidence
+        .values()
+        .flat_map(|function| function.vtables.iter().filter_map(|index| function.parameters.get(*index)))
+        .map(|(position, _)| position)
+        .collect();
+    // Only groups that become classes (two or more members, some field) are targets a field can point to.
+    let root_of: BTreeMap<&Position, &Position> = groups
+        .iter()
+        .filter(|(_, members)| {
+            members.len() >= 2 && members.iter().any(|member| fields_of.get(member).is_some_and(|f| !f.is_empty()))
+        })
+        .flat_map(|(root, members)| members.iter().map(move |member| (member, root)))
+        .collect();
+    // Each group: its members, layout, the class it is named after, and the group each pointer field points to.
+    type Draft = (Vec<Position>, ClassLayout, Option<String>, Vec<(usize, Position)>);
+    let mut out: Vec<Draft> = Vec::new();
     for (root, members) in groups {
         if members.len() < 2 {
             continue;
@@ -571,10 +596,24 @@ fn layouts(
         for ((offset, size), _) in candidates {
             let end = offset.saturating_add(size);
             if kept.iter().all(|field| end <= field.offset || field.offset.saturating_add(field.size) <= offset) {
-                kept.push(PointeeField { offset, size });
+                kept.push(PointeeField::plain(offset, size));
             }
         }
         kept.sort_by_key(|field| field.offset);
+        // A member that calls through its object's first word, or a virtual method's receiver (its class has a
+        // primary vtable): the vtable pointer, at offset 0 when no other field holds it.
+        if members.iter().any(|member| vtable_users.contains(member) || class_of.contains_key(member)) {
+            let pointer_size = root.3;
+            match kept.first_mut() {
+                Some(first) if first.offset == 0 && first.size == pointer_size => {
+                    first.vtable = true;
+                    first.pointer = false;
+                }
+                Some(first) if first.offset < pointer_size => {}
+                _ => kept.insert(0, PointeeField { vtable: true, ..PointeeField::plain(0, pointer_size) }),
+            }
+        }
+        let targets = field_types(&mut kept, members, &fields_of, &root_of);
         let size = kept.iter().map(|field| field.offset.saturating_add(field.size)).max().unwrap_or(0);
         // After the group's lowest parameter, as its per-function structure is named, so a rerun that finds the
         // same group names it the same.
@@ -596,11 +635,11 @@ fn layouts(
             .or(most)
             .and_then(|class| type_name(names.get(*class).map_or(class, String::as_str)))
             .map(str::to_owned);
-        out.push((members.clone(), ClassLayout { name, size, fields: kept }, class));
+        out.push((members.clone(), ClassLayout { name, size, fields: kept }, class, targets));
     }
     // A class name goes to its largest group (then the lowest), the others keep their own.
     let mut owner: BTreeMap<&str, usize> = BTreeMap::new();
-    for (index, (members, _, class)) in out.iter().enumerate() {
+    for (index, (members, _, class, _)) in out.iter().enumerate() {
         if let Some(class) = class {
             let held = owner.entry(class).or_insert(index);
             if out[*held].0.len() < members.len() {
@@ -609,16 +648,74 @@ fn layouts(
         }
     }
     let owner: BTreeMap<String, usize> = owner.into_iter().map(|(class, index)| (class.to_owned(), index)).collect();
-    out.into_iter()
+    let named: Vec<bool> = out
+        .iter_mut()
         .enumerate()
-        .map(|(index, (members, mut layout, class))| {
-            let named = class.filter(|class| owner.get(class) == Some(&index));
-            if let Some(class) = &named {
-                layout.name = class.clone();
+        .map(|(index, (_, layout, class, _))| match class.take().filter(|class| owner.get(class) == Some(&index)) {
+            Some(class) => {
+                layout.name = class;
+                true
             }
-            (members, layout, named.is_some())
+            None => false,
+        })
+        .collect();
+    // A pointer field points to the class of the group its value is passed to, under that class's final name.
+    let class_names: BTreeMap<Position, String> = out
+        .iter()
+        .filter_map(|(members, layout, _, _)| {
+            Some((root_of.get(members.first()?)?.to_owned().clone(), layout.name.clone()))
+        })
+        .collect();
+    out.into_iter()
+        .zip(named)
+        .map(|((members, mut layout, _, targets), named)| {
+            for (index, target) in targets {
+                layout.fields[index].points_to = class_names.get(&target).cloned();
+            }
+            (members, layout, named)
         })
         .collect()
+}
+
+/// Types `kept` (a class's fields) from its members' evidence, and returns the group each pointer field's value is
+/// passed to (the most common, then the lowest), by field index: a pointer-sized field whose value some member
+/// dereferences or calls is a pointer; the one at offset 0 whose value has a slot read and called is the vtable
+/// pointer; one passed unchanged to a grouped parameter points to that parameter's class.
+fn field_types(
+    kept: &mut [PointeeField],
+    members: &[Position],
+    fields_of: &BTreeMap<&Position, &Vec<PointeeField>>,
+    root_of: &BTreeMap<&Position, &Position>,
+) -> Vec<(usize, Position)> {
+    let Some(pointer_size) = members.first().map(|member| member.3) else { return Vec::new() };
+    let mut targets = Vec::new();
+    for (index, field) in kept.iter_mut().enumerate() {
+        if field.size != pointer_size {
+            continue;
+        }
+        let mut passed: BTreeMap<&Position, usize> = BTreeMap::new();
+        for member in members {
+            let found = fields_of.get(member).into_iter().flat_map(|fields| fields.iter());
+            for usage in found.filter(|own| own.offset == field.offset && own.size == field.size) {
+                let Some(usage) = &usage.usage else { continue };
+                field.pointer |= usage.pointer;
+                field.vtable |= usage.vtable && field.offset == 0;
+                for pass in &usage.passed {
+                    let callee = (pass.callee, pass.space.clone(), pass.offset, pass.size);
+                    if let Some(root) = root_of.get(&callee) {
+                        *passed.entry(*root).or_default() += 1;
+                    }
+                }
+            }
+        }
+        if field.vtable {
+            field.pointer = false;
+        } else if let Some((root, _)) = passed.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))) {
+            field.pointer = true;
+            targets.push((index, root.clone()));
+        }
+    }
+    targets
 }
 
 #[cfg(test)]
@@ -630,7 +727,7 @@ mod tests {
     }
 
     fn field(offset: u32, size: u32) -> PointeeField {
-        PointeeField { offset, size }
+        PointeeField::plain(offset, size)
     }
 
     fn none() -> BTreeMap<String, Vec<Position>> {
@@ -662,6 +759,71 @@ mod tests {
     }
 
     #[test]
+    fn fields_become_pointers_to_the_class_their_value_is_passed_to_and_the_vtable_pointer() {
+        use rampage_decompiler::results::{FieldPass, FieldUse};
+        let pass = |callee| FieldUse {
+            pointer: false,
+            vtable: false,
+            passed: vec![FieldPass { callee, space: "register".to_owned(), offset: 0x38, size: 8 }],
+        };
+        let with = |offset, usage| PointeeField { usage: Some(usage), ..field(offset, 8) };
+        let mut evidence = BTreeMap::new();
+        // 0x100 and 0x200 are one class (0x100 passes its object on); 0x100 passes the value at 8 to 0x999, no
+        // class (so it stays plain), and the value at 0x10 to 0x300,
+        // another class (0x300 passes its object to 0x400); 0x200 dereferences the value at 0x18 and calls through
+        // its own first word.
+        evidence.insert(
+            0x100,
+            Evidence {
+                parameters: vec![(position(0x100, 0x38), vec![with(8, pass(0x999)), with(0x10, pass(0x300))])],
+                links: vec![(0, 0x200, Pairing::Storage("register".to_owned(), 0x38, 8))],
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x200,
+            Evidence {
+                parameters: vec![(
+                    position(0x200, 0x38),
+                    vec![with(0x18, FieldUse { pointer: true, vtable: false, passed: vec![] })],
+                )],
+                vtables: [0].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x300,
+            Evidence {
+                parameters: vec![(position(0x300, 0x38), vec![field(0, 4)])],
+                links: vec![(0, 0x400, Pairing::Storage("register".to_owned(), 0x38, 8))],
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x400,
+            Evidence { parameters: vec![(position(0x400, 0x38), vec![field(4, 4)])], ..Default::default() },
+        );
+        // 0x999 is decompiled but its parameter is a group of one: no class.
+        evidence.insert(
+            0x999,
+            Evidence { parameters: vec![(position(0x999, 0x38), vec![field(0, 8)])], ..Default::default() },
+        );
+        let classes = layouts(&evidence, &group(&evidence, &none()), &none(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(classes.len(), 2);
+        let (_, outer, _) = classes.iter().find(|(members, _, _)| members[0].0 == 0x100).unwrap();
+        let inner = &classes.iter().find(|(members, _, _)| members[0].0 == 0x300).unwrap().1.name;
+        assert_eq!(
+            outer.fields,
+            vec![
+                PointeeField { vtable: true, ..field(0, 8) },
+                field(8, 8),
+                PointeeField { pointer: true, points_to: Some(inner.clone()), ..field(0x10, 8) },
+                PointeeField { pointer: true, ..field(0x18, 8) },
+            ]
+        );
+    }
+
+    #[test]
     fn a_classs_methods_share_one_type_named_after_the_class() {
         // Two virtual methods of `ns::Node` that never call each other; a third function is unrelated.
         let mut evidence = BTreeMap::new();
@@ -685,7 +847,8 @@ mod tests {
         assert_eq!(members, &vec![position(0x100, 0x38), position(0x200, 0x38)]);
         assert_eq!(layout.name, "ns::Node");
         assert!(rtti);
-        assert_eq!(layout.fields, vec![field(8, 8), field(0x10, 8)]);
+        // Virtual methods' class has a primary vtable: its pointer is at offset 0.
+        assert_eq!(layout.fields, vec![PointeeField { vtable: true, ..field(0, 8) }, field(8, 8), field(0x10, 8)]);
         // A method returning a class by value takes the return slot's address first and returns it: that
         // parameter is no `this`.
         evidence.get_mut(&0x200).unwrap().returned.insert(0);

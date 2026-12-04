@@ -369,6 +369,8 @@ unsafe extern "C" {
         class_size: u32,
         offsets: *const u32,
         sizes: *const u32,
+        kinds: *const u32,
+        targets: *const *const c_char,
         count: usize,
     ) -> *const c_char;
     fn rampage_decomp_default_prototype(handle: *mut Opaque, model: *const c_char) -> *const c_char;
@@ -769,10 +771,22 @@ impl Decompiler {
         let name = text(&record.class.name)?;
         let offsets: Vec<u32> = record.class.fields.iter().map(|field| field.offset).collect();
         let sizes: Vec<u32> = record.class.fields.iter().map(|field| field.size).collect();
+        // rampage::ClassField::Kind: plain 0, pointer 1, vtable 2.
+        let kinds: Vec<u32> =
+            record.class.fields.iter().map(|field| if field.vtable { 2 } else { u32::from(field.pointer) }).collect();
+        let target_names: Vec<Option<CString>> = record
+            .class
+            .fields
+            .iter()
+            .map(|field| field.points_to.as_deref().map(text).transpose())
+            .collect::<Result<_, _>>()?;
+        let targets: Vec<*const c_char> =
+            target_names.iter().map(|name| name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr())).collect();
         for member in &record.members {
             let space = text(&member.space)?;
             let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-            // SAFETY: valid serialized handle, NUL-terminated strings, and two arrays of `offsets.len()` elements;
+            // SAFETY: valid serialized handle, NUL-terminated strings, and four arrays of `offsets.len()` elements (targets
+            // null or NUL-terminated, alive until the call returns);
             // the returned error belongs to the handle.
             ffi_result(unsafe {
                 rampage_decomp_class_parameter(
@@ -785,6 +799,8 @@ impl Decompiler {
                     record.class.size,
                     offsets.as_ptr(),
                     sizes.as_ptr(),
+                    kinds.as_ptr(),
+                    targets.as_ptr(),
                     offsets.len(),
                 )
             })?;

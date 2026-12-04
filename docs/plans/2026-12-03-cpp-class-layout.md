@@ -1,7 +1,8 @@
 # C++ class layout from stripped code
 
 Status: queue item 6 after parameter types ([plan](2026-11-27-parameter-types.md)). Slice 0 (the measurement)
-done 2026-12-03 at 1.21.0; slice 1 (one type per class) and slice 2 (vtable links, RTTI names) done 2026-12-04.
+done 2026-12-03 at 1.21.0; slice 1 (one type per class), slice 2 (vtable links, RTTI names) and field types done
+2026-12-04.
 
 ## What a stripped method looks like today
 
@@ -196,6 +197,36 @@ fixed before the numbers above. Skipping methods that return their first paramet
 
 Next (on demand): field types (pointer members, vptr), then the class size from `operator new` (slices 2 and 3 of
 the original list).
+
+## Field types result (2026-12-04)
+
+Each decompilation reports what a function does with the pointer-sized values it reads from its object's fields
+(`pointee_fields[].use`): dereferenced or called, passed to a direct callee's parameter, or the first word with a
+slot read through it and called. `recover_classes` merges that per class: a field is a pointer when some method
+dereferences or calls its value, a pointer to class B when its value is passed to a parameter in B's group, and the
+vtable pointer (`code **`) at offset 0 when a method calls through it or the group holds RTTI virtual methods. The
+decompiler builds the pointed-to class's structure too (`this->next` of a list node reads `Node *`). Same corpus and
+path; the scores count members at their start in the position's own type:
+
+| | dev | acceptance (Box2D O2) |
+|---|---:|---:|
+| unified (slice 2) | 1,600 of 3,593 (1,600) | 399 of 1,369 (399) |
+| pointer members the type holds, declared pointers | 2,633 of 4,820 | 527 of 1,185 |
+| ... declared pointers to the member's class | 13 of 3,298 | 0 of 1,119 |
+| non-pointer members declared pointers | 387 | 6 |
+| positions of classes with a vptr that declare it | 702 of 1,550 | 187 of 516 |
+| vptr declared where the class has none | 0 | 0 |
+
+Pointers to a class are rare: the rule needs a field's value passed unchanged to a grouped parameter, and most code
+reads through it in place (`this->child->size`), or calls a virtual method on it, whose target is unknown. The 387
+dev non-pointer members are not yet broken down; a member that is itself a structure starting with a pointer (a
+`std::string`'s data pointer) scores here. The review found that a value passed to any decompiled callee, a group of
+one included, typed the field (454 -> 387 once fixed), and that an incomplete structure of the class's name (a type
+library's forward declaration) would be filled; both fixed before the numbers above. The run took no longer than
+slice 2's (7,487 s against 8,262 s, 163 timeouts against 162).
+
+Next (on demand): the class size from `operator new`, which would separate base classes from derived ones (495 dev
+positions carry fields outside their class); pointer-to-class evidence from reads through the value.
 
 ## Out of scope
 

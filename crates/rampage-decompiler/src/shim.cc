@@ -2626,15 +2626,21 @@ const char *rampage_decomp_parameter_evidence(void *h, uint8_t enabled) noexcept
 }
 
 // Groups the parameter at `entry`'s storage (`space`, `offset`, `size`) into the class `name` of `classSize` bytes
-// with `count` fields (`offsets`, `sizes`): it is typed with the class's shared structure (classParameterType).
+// with `count` fields (`offsets`, `sizes`, `kinds` as rampage::ClassField::Kind, and `targets`, the class a pointer
+// field points to or null): it is typed with the class's shared structure (classParameterType).
 const char *rampage_decomp_class_parameter(void *h, uint64_t entry, const char *space, uint64_t offset, uint32_t size,
                                            const char *name, uint32_t classSize, const uint32_t *offsets,
-                                           const uint32_t *sizes, size_t count) noexcept {
+                                           const uint32_t *sizes, const uint32_t *kinds,
+                                           const char *const *targets, size_t count) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     return mutate(handle, [&](bool &) {
         if (count > 4096 || classSize > (1u << 24)) throw LowlevelError("class layout is too large");
         rampage::ClassLayout layout{name, int4(classSize), {}};
-        for (size_t i = 0; i < count; ++i) layout.fields.emplace_back(int4(offsets[i]), int4(sizes[i]));
+        for (size_t i = 0; i < count; ++i) {
+            if (kinds[i] > rampage::ClassField::vtable) throw LowlevelError("unknown class field kind");
+            layout.fields.push_back({int4(offsets[i]), int4(sizes[i]), rampage::ClassField::Kind(kinds[i]),
+                                     targets[i] == nullptr ? std::string() : std::string(targets[i])});
+        }
         handle->classParameters[{entry, space, offset, int4(size)}] = std::move(layout);
     });
 }

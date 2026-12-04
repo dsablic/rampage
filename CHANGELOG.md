@@ -24,6 +24,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
   in the report, with `vtables` and `virtual_methods` counts). On the same development builds, parameters sharing
   their class's type rose to 1,600 (from 1,257) and the members a parameter's type holds to 52%; on Box2D O2, never
   tuned on, from 251 to 399 of 1,369.
+- `recover_classes` types class fields: a pointer when some method dereferences or calls its value, a pointer to
+  another recovered class when the value is passed to that class's methods (`this->next` of a list node reads as
+  `Node *`), and the vtable pointer at offset 0 (`code **`, so a virtual call reads `(*param_1->field_0x0[2])()`)
+  when a method calls through it or the class has RTTI virtual methods (`pointer`, `points_to` and `vtable` in the
+  report). On the development builds 2,633 of 4,820 pointer members are declared pointers and the vtable pointer is
+  declared at 702 of 1,550 positions of classes that have one, never where none is; on Box2D O2, 187 of 516. Each
+  pointer-to-structure parameter's `pointee_fields` show the declared type and, under `use`, this function's own
+  evidence; a parameter's `vtable` flag marks a call through its first word.
 - Decompilation results carry each pointer-to-structure parameter's fields (`signature.parameters[].pointee_fields`)
   and, where the call's prototype maps it, the storage each call argument is passed in
   (`calls[].arguments[].parameter_storage`).

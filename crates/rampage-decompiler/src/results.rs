@@ -157,15 +157,55 @@ pub struct Parameter {
     pub name: String,
     pub data_type: TypeInfo,
     pub storage: Storage,
+    /// A pointer whose first word this function reads and calls a slot through: a C++ object's vtable pointer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vtable: bool,
     /// For a pointer to a structure, the structure's fields: what this function's view of the pointee holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pointee_fields: Vec<PointeeField>,
 }
 
-/// One field of a parameter's pointee structure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+/// One field of a parameter's pointee structure: where it is, its declared type (a pointer, a vtable pointer, a
+/// pointer to a named structure), and how the function uses the value it reads there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PointeeField {
     pub offset: u32,
+    pub size: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pointer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vtable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points_to: Option<String>,
+    /// Evidence from this function's code; absent when the value read is used for none of these.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "use")]
+    pub usage: Option<FieldUse>,
+}
+
+impl PointeeField {
+    /// A field with no type beyond its bytes.
+    pub fn plain(offset: u32, size: u32) -> Self {
+        Self { offset, size, ..Self::default() }
+    }
+}
+
+/// How a function uses the pointer-sized value it reads from a field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FieldUse {
+    /// Dereferenced or called.
+    pub pointer: bool,
+    /// A value read through it is called: a vtable pointer.
+    pub vtable: bool,
+    /// Direct callees' parameters it is passed to unchanged: the callee and the parameter's storage.
+    #[serde(default)]
+    pub passed: Vec<FieldPass>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FieldPass {
+    pub callee: u64,
+    pub space: String,
+    pub offset: u64,
     pub size: u32,
 }
 

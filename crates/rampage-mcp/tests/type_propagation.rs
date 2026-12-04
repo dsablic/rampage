@@ -351,24 +351,57 @@ async fn recovered_classes_type_both_ends_of_a_passed_object_until_undone() {
 
 #[tokio::test]
 async fn virtual_methods_share_their_rtti_classs_type() {
-    let fixture = Fixture::with("virtual.macho", include_bytes!("../../../tests/fixtures/bin/virtual-classes-arm64.macho"));
+    let fixture =
+        Fixture::with("virtual.macho", include_bytes!("../../../tests/fixtures/bin/virtual-classes-arm64.macho"));
     let client = connect().await;
     enable(&client).await;
     // Counter::hit, ::miss and ::total (stripped) touch different fields and never call one another; only the
     // vtable links them. hit and miss are listed by Doubler's vtable too, and stay Counter's.
-    let methods = ["0x1000005c0", "0x1000005d4", "0x1000005ec"];
+    let methods = ["0x1000006bc", "0x1000006d0", "0x1000006e8"];
     let preview = call(&client, &fixture, "recover_classes", json!({})).await;
-    assert_eq!(preview["vtables"], 2, "{preview}");
-    let class = &preview["classes"][0];
+    assert_eq!(preview["vtables"], 3, "{preview}");
+    let class = preview["classes"].as_array().unwrap().iter().find(|class| class["name"] == "Counter").unwrap();
     assert_eq!(class["name"], "Counter", "{preview}");
     assert_eq!(class["rtti"], true);
     assert_eq!(class["functions"], 3, "{preview}");
-    assert_eq!(class["fields"].as_array().unwrap().len(), 3, "the union of every method's fields: {preview}");
+    assert_eq!(class["fields"].as_array().unwrap().len(), 4, "the vtable pointer and every method's fields: {preview}");
+    assert_eq!(class["fields"][0]["vtable"], true, "{preview}");
     let applied = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
-    assert_eq!(applied["records_changed"], 1, "{applied}");
+    assert_eq!(applied["records_changed"], 2, "Counter and Node: {applied}");
     for at in methods {
         let code = decompile(&client, &fixture, at).await;
         assert!(code["code"].as_str().unwrap().contains("Counter *"), "{at}: {}", code["code"]);
     }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovered_class_fields_are_typed_pointers_to_classes_and_the_vtable_pointer() {
+    let fixture =
+        Fixture::with("virtual.macho", include_bytes!("../../../tests/fixtures/bin/virtual-classes-arm64.macho"));
+    let client = connect().await;
+    enable(&client).await;
+    // Node::rest passes `next` (offset 8) to length(), which Node::total passes `this`: `next` points to a Node.
+    // Node::twice calls through the first word.
+    let applied = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
+    let node = applied["classes"].as_array().unwrap().iter().find(|class| class["name"] == "Node").unwrap();
+    assert_eq!(
+        node["fields"],
+        json!([
+            {"offset": 0, "size": 8, "vtable": true},
+            {"offset": 8, "size": 8, "pointer": true, "points_to": "Node"},
+            {"offset": 16, "size": 8}
+        ]),
+        "{applied}"
+    );
+    let rest = decompile(&client, &fixture, "0x100000684").await;
+    let code = rest["code"].as_str().unwrap();
+    assert!(code.contains("Node *") && code.contains("->field_0x8"), "{code}");
+    let parameter = &rest["structure"]["signature"]["parameters"][0]["pointee_fields"];
+    assert_eq!(parameter[1]["points_to"], "Node", "{parameter}");
+    assert_eq!(parameter[0]["vtable"], true, "{parameter}");
+    // A call through the vtable pointer reads as one through a slot.
+    let twice = decompile(&client, &fixture, "0x10000064c").await;
+    assert!(twice["code"].as_str().unwrap().contains("(*param_1->field_0x0[2])()"), "{}", twice["code"]);
     client.cancel().await.unwrap();
 }

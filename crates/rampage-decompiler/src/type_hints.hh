@@ -3,6 +3,7 @@
 #include "local_variables.hh"
 #include "results.hh"
 #include <algorithm>
+#include <set>
 
 namespace rampage {
 
@@ -69,10 +70,19 @@ struct CalleeTypeShape {
 };
 
 // A class recover_classes grouped parameters into: its shared structure's name, size and fields (offset, size).
+// One field of a recovered class: plain bytes, a pointer (to `target`'s class when named), or the vtable pointer.
+struct ClassField {
+    enum Kind : ghidra::int4 { plain = 0, pointer = 1, vtable = 2 };
+    ghidra::int4 offset = 0;
+    ghidra::int4 size = 0;
+    Kind kind = plain;
+    std::string target;
+};
+
 struct ClassLayout {
     std::string name;
     ghidra::int4 size = 0;
-    std::vector<std::pair<ghidra::int4, ghidra::int4>> fields;
+    std::vector<ClassField> fields;
 };
 
 // Each grouped parameter, by its function's entry and its storage (space name, offset, size).
@@ -548,6 +558,74 @@ inline ghidra::Datatype *derivedParameterType(const ghidra::Funcdata &function, 
     return nullptr;
 }
 
+// The shared structure of class `layout`, its fields typed: a pointer field to the structure of the class it points
+// to (built here too, at most 8 classes deep, deeper ones as `undefined1 *`; one under construction further up is
+// pointed to as it stands), the vtable pointer to code pointers. A complete structure of the name must match. Null
+// when a different type holds the name, an incomplete structure (a forward declaration) included: only structures
+// this builds, within one call, are filled in.
+inline ghidra::Datatype *classStructure(ghidra::TypeFactory *types, ghidra::AddrSpace *data,
+                                        const ClassLayout &layout, const ClassParameters &classes,
+                                        std::set<std::string> &building) {
+    using namespace ghidra;
+    if (layout.size <= 0 || building.size() >= 8 || !building.insert(layout.name).second) return nullptr;
+    struct Leave {
+        std::set<std::string> &set;
+        const std::string &name;
+        ~Leave() { set.erase(name); }
+    } leave{building, layout.name};
+    Datatype *existing = types->findByName(layout.name);
+    if (existing != nullptr && (existing->getMetatype() != TYPE_STRUCT || existing->isIncomplete())) return nullptr;
+    // A structure is created only when some field fits, so none is left incomplete behind.
+    bool fits = std::any_of(layout.fields.begin(), layout.fields.end(), [&](const ClassField &field) {
+        return field.size > 0 && field.offset >= 0 && field.offset + field.size <= layout.size;
+    });
+    if (!fits) return nullptr;
+    auto *structure = existing != nullptr ? static_cast<TypeStruct *>(existing) : types->getTypeStruct(layout.name);
+    int4 pointerSize = int4(data->getAddrSize());
+    uint4 wordSize = data->getWordSize();
+    auto target = [&](const std::string &name) -> Datatype * {
+        if (name.empty()) return nullptr;
+        if (name == layout.name) return structure;
+        Datatype *found = types->findByName(name);
+        // Under construction further up (a cycle), or complete: point to it as it is.
+        if (found != nullptr && found->getMetatype() == TYPE_STRUCT
+            && (!found->isIncomplete() || building.count(name) != 0))
+            return found;
+        if (found != nullptr && (found->getMetatype() != TYPE_STRUCT || found->isIncomplete())) return nullptr;
+        for (const auto &[key, other] : classes)
+            if (other.name == name) return classStructure(types, data, other, classes, building);
+        return nullptr;
+    };
+    std::vector<TypeField> fields;
+    int4 end = 0;
+    for (const auto &field : layout.fields) {
+        if (field.offset < end || field.size <= 0 || field.offset + field.size > layout.size) continue;
+        std::ostringstream name;
+        name << "field_0x" << std::hex << field.offset;
+        Datatype *type = types->getBase(field.size, TYPE_UNKNOWN);
+        if (field.size == pointerSize && field.kind == ClassField::vtable) {
+            type = types->getTypePointer(pointerSize, types->getTypePointer(pointerSize, types->getTypeCode(), wordSize),
+                                         wordSize);
+        } else if (field.size == pointerSize && field.kind == ClassField::pointer) {
+            Datatype *to = target(field.target);
+            type = types->getTypePointer(pointerSize, to != nullptr ? to : types->getBase(1, TYPE_UNKNOWN), wordSize);
+        }
+        fields.emplace_back(int4(fields.size()), field.offset, name.str(), type);
+        end = field.offset + field.size;
+    }
+    if (fields.empty()) return nullptr;
+    if (!structure->isIncomplete()) {
+        // Built earlier (this decompilation or another): the same name, fields and types, or not this class's.
+        if (structure->getSize() != layout.size || structure->numDepend() != int4(fields.size())) return nullptr;
+        auto field = structure->beginField();
+        for (const auto &want : fields)
+            if (field->offset != want.offset || field->type != want.type || (field++)->name != want.name) return nullptr;
+        return structure;
+    }
+    types->assignFixedFields(structure, fields, layout.size);
+    return structure;
+}
+
 // A recovered parameter that recover_classes grouped into a class points to the class's shared structure: the same
 // name and fields in every function, so the structure is the same whichever function is decompiled first. Null for
 // any other value, or when a different type already holds the name.
@@ -561,34 +639,12 @@ inline ghidra::Datatype *classParameterType(const ghidra::Funcdata &function, co
     auto found = classes.find({function.getAddress().getOffset(), storage.getSpace()->getName(), storage.getOffset(),
                                value->getSize()});
     if (found == classes.end()) return nullptr;
-    const ClassLayout &layout = found->second;
     Architecture *arch = function.getArch();
     AddrSpace *data = arch->getDefaultDataSpace();
-    if (value->getSize() != int4(data->getAddrSize()) || layout.size <= 0) return nullptr;
-    TypeFactory *types = arch->types;
-    std::vector<TypeField> fields;
-    int4 end = 0;
-    for (const auto &[offset, size] : layout.fields) {
-        if (offset < end || size <= 0 || offset + size > layout.size) continue;
-        std::ostringstream name;
-        name << "field_0x" << std::hex << offset;
-        fields.emplace_back(int4(fields.size()), offset, name.str(), types->getBase(size, TYPE_UNKNOWN));
-        end = offset + size;
-    }
-    if (fields.empty()) return nullptr;
-    Datatype *existing = types->findByName(layout.name);
-    if (existing != nullptr) {
-        if (existing->getMetatype() != TYPE_STRUCT || existing->getSize() != layout.size) return nullptr;
-        const auto *structure = static_cast<const TypeStruct *>(existing);
-        if (structure->numDepend() != int4(fields.size())) return nullptr;
-        auto field = structure->beginField();
-        for (const auto &want : fields)
-            if (field->offset != want.offset || field->type != want.type || (field++)->name != want.name) return nullptr;
-        return types->getTypePointer(value->getSize(), existing, data->getWordSize());
-    }
-    TypeStruct *created = types->getTypeStruct(layout.name);
-    types->assignFixedFields(created, fields, layout.size);
-    return types->getTypePointer(value->getSize(), created, data->getWordSize());
+    if (value->getSize() != int4(data->getAddrSize())) return nullptr;
+    std::set<std::string> building;
+    Datatype *structure = classStructure(arch->types, data, found->second, classes, building);
+    return structure == nullptr ? nullptr : arch->types->getTypePointer(value->getSize(), structure, data->getWordSize());
 }
 
 inline ghidra::Datatype *nativeInferenceHint(const ghidra::Funcdata &function,

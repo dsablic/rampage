@@ -595,8 +595,10 @@ fixture for each item. Start with 0.1 and 0.2.
    Slice 1 done 2026-12-04 (`recover_classes` with apply): dev unified 234 -> 1,257, struct pointers 1,680 ->
    2,533, members the type holds 23% -> 45% (target 50% missed: the grouping's ceiling), 327 positions carry fields
    of derived classes or holders. Slice 2 done 2026-12-04 (vtable links through RTTI, RTTI names): dev unified ->
-   1,600, members the type holds -> 52% (50% met), Box2D acceptance unified 251 -> 399. Next (on demand): field
-   types, then class size and vptr.
+   1,600, members the type holds -> 52% (50% met), Box2D acceptance unified 251 -> 399. Field types done
+   2026-12-04: dev 2,633 of 4,820 pointer members declared pointers (387 non-pointers too), vptr declared at 702
+   of 1,550 positions (none wrong), Box2D 187 of 516 (was 3); pointers to the right class only 13 of 3,298.
+   Next (on demand): class size from `operator new`.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.

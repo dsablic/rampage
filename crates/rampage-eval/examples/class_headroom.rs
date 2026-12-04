@@ -26,8 +26,12 @@
 //! paired. A function returning a class through a hidden pointer has it as the decompiler's first parameter, so
 //! its positions are paired one further on.
 //!
-//! Field types, sizes and vptrs are not in a decompilation's output yet: the report counts what there is to win
-//! (`pointer_members_named`, `classes_with_vptr`, `classes`).
+//! - `field_types`: of the pointer members a position's type holds (at their start), those it declares pointers,
+//!   and of those pointing to a class, those declared pointers to that class's most common recovered type; fields
+//!   declared pointers at a member that is none; and, per position of a class with a vptr, whether the type
+//!   declares one at offset 0 (and how many positions of classes without one do).
+//!
+//! Sizes are not in a decompilation's output yet: the report counts what there is to win (`classes`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -480,6 +484,9 @@ struct Position {
     offsets: Vec<(u64, Place)>,
     /// Where the fields of the parameter's recovered pointee type fall in the class.
     type_offsets: Vec<(u64, Place)>,
+    /// The recovered pointee type's fields that have a type beyond their bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    type_fields: Vec<TypedField>,
 }
 
 /// How a passed parameter is paired with the callee's: by the argument's storage, or by its input slot when the
@@ -498,6 +505,17 @@ struct Proposal {
     storages: Vec<(String, u64, u32)>,
     /// Each parameter's pointee structure's field offsets (empty when it points to none).
     fields: Vec<Vec<u64>>,
+    /// The same fields' declared types.
+    field_types: Vec<Vec<TypedField>>,
+}
+
+/// A recovered type's field and its declared type.
+#[derive(Debug, Clone, Serialize)]
+struct TypedField {
+    offset: u64,
+    pointer: bool,
+    vtable: bool,
+    points_to: Option<String>,
 }
 
 fn decompile(
@@ -593,6 +611,24 @@ fn decompile_all(project: &rampage_api::Project, addresses: &[u64]) -> BTreeMap<
             .iter()
             .map(|param| param.pointee_fields.iter().map(|field| u64::from(field.offset)).collect())
             .collect();
+        let field_types = result
+            .structure
+            .signature
+            .parameters
+            .iter()
+            .map(|param| {
+                param
+                    .pointee_fields
+                    .iter()
+                    .map(|field| TypedField {
+                        offset: u64::from(field.offset),
+                        pointer: field.pointer,
+                        vtable: field.vtable,
+                        points_to: field.points_to.clone(),
+                    })
+                    .collect()
+            })
+            .collect();
         let mut links = Vec::new();
         for call in &result.structure.calls {
             let (Some(target), false) = (call.target, call.indirect) else { continue };
@@ -631,7 +667,7 @@ fn decompile_all(project: &rampage_api::Project, addresses: &[u64]) -> BTreeMap<
                 )
             })
             .collect();
-        out.insert(address, Proposal { params, code: result.code, links, storages, fields });
+        out.insert(address, Proposal { params, code: result.code, links, storages, fields, field_types });
     }
     out
 }
@@ -743,6 +779,10 @@ fn main() -> Result<(), String> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let type_fields = proposal
+                    .and_then(|proposal| proposal.field_types.get(proposed_index))
+                    .map(|fields| fields.iter().filter(|field| field.pointer || field.vtable).cloned().collect())
+                    .unwrap_or_default();
                 let group = format!("{binary}:{:x?}", root(&mut parent, (address, proposed_index)));
                 positions.push(Position {
                     group,
@@ -755,6 +795,7 @@ fn main() -> Result<(), String> {
                     recovered: recovered.map(|(_, ty)| ty.raw.clone()),
                     offsets,
                     type_offsets,
+                    type_fields,
                 });
             }
         }
@@ -784,12 +825,17 @@ fn main() -> Result<(), String> {
     let mut covered_positions = 0usize;
     let mut pointer_members_named = 0usize;
     let mut class_rows = Vec::new();
+    // Each class's most common recovered pointee type, by name: what a pointer to it should point to.
+    let mut recovered_of: BTreeMap<(&str, &str), String> = BTreeMap::new();
     for ((binary, class), members) in &by_class {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for position in members.iter().filter(|position| position.struct_pointer) {
             *counts.entry(position.recovered.as_deref().unwrap_or("")).or_default() += 1;
         }
         let most = counts.values().copied().max().unwrap_or(0);
+        if let Some((name, _)) = counts.iter().filter(|(_, count)| **count == most).min_by_key(|(name, _)| *name) {
+            recovered_of.insert((binary, class), name.trim_end_matches('*').trim_end().to_owned());
+        }
         unified += most;
         if members.len() >= 2 {
             multi_positions += members.len();
@@ -831,6 +877,45 @@ fn main() -> Result<(), String> {
             "members": data_members.len(), "members_named": union.len(),
             "recovered_types": counts.len(), "most_common_share": if members.is_empty() { 0.0 } else { most as f64 / members.len() as f64 },
         }));
+    }
+    // Field types: of the pointer members a position's type holds, those it declares pointers, and pointers to the
+    // class's own recovered type; fields declared pointers at a member that is none; the vptr declared.
+    let (mut pointer_held, mut pointer_declared, mut to_class_held, mut to_class_right) =
+        (0usize, 0usize, 0usize, 0usize);
+    let (mut false_pointers, mut vptr_positions, mut vptr_declared, mut false_vptr) = (0usize, 0usize, 0usize, 0usize);
+    for position in &positions {
+        let Some(layout) = classes_seen.get(&position.class) else { continue };
+        let has_vptr = layout.members.iter().any(|member| member.vptr && member.offset == 0);
+        let declares_vptr = position.type_fields.iter().any(|field| field.vtable && field.offset == 0);
+        if has_vptr {
+            vptr_positions += 1;
+            vptr_declared += usize::from(declares_vptr);
+        } else {
+            false_vptr += usize::from(declares_vptr);
+        }
+        let typed: BTreeMap<u64, &TypedField> =
+            position.type_fields.iter().map(|field| (field.offset, field)).collect();
+        for &(offset, place_of) in &position.type_offsets {
+            let (Place::Start, Some(index)) = (place_of, place(layout, offset).1) else { continue };
+            let member = &layout.members[index];
+            let field = typed.get(&offset);
+            if member.vptr {
+                continue;
+            }
+            if !member.pointer {
+                false_pointers += usize::from(field.is_some_and(|field| field.pointer));
+                continue;
+            }
+            pointer_held += 1;
+            pointer_declared += usize::from(field.is_some_and(|field| field.pointer));
+            if let Some(target) = &member.points_to {
+                to_class_held += 1;
+                let want = recovered_of.get(&(position.binary.as_str(), target.as_str()));
+                to_class_right += usize::from(
+                    field.and_then(|field| field.points_to.as_ref()).is_some_and(|name| Some(name) == want),
+                );
+            }
+        }
     }
     let mut type_places: BTreeMap<Place, usize> = BTreeMap::new();
     for position in &positions {
@@ -922,6 +1007,13 @@ fn main() -> Result<(), String> {
                     "type_mean_share_per_position": if covered_positions == 0 { 0.0 } else { type_members_mean_sum / covered_positions as f64 }},
         "type_field_offsets": type_places,
         "pointer_members_named": pointer_members_named,
+        "field_types": {
+            "pointer_members_held": pointer_held, "declared_pointer": pointer_declared,
+            "pointer_to_class_members_held": to_class_held, "declared_pointer_to_the_class": to_class_right,
+            "declared_pointer_at_a_non_pointer_member": false_pointers,
+            "positions_of_classes_with_vptr": vptr_positions, "vptr_declared": vptr_declared,
+            "vptr_declared_without_one": false_vptr,
+        },
         "classes": classes_seen.len(),
         "classes_with_vptr": classes_with_vptr.len(),
         "class_rows": class_rows,

@@ -4067,7 +4067,8 @@ pub fn tools() -> Vec<Tool> {
             "Give C++ (or any) objects one shared structure per class across a stripped binary. Groups parameters \
              holding the same object (passed unchanged to a direct callee, or `this` of methods one RTTI vtable \
              lists) and merges the fields each function reads or writes into one layout, named after the RTTI \
-             class (`rtti` true) or aclass_<entry>_<register>. Decompiles every function of up to 1,000 \
+             class (`rtti` true) or aclass_<entry>_<register>; fields used as pointers are typed so (`points_to` \
+             the class a field's value is passed to), the one called through is the vtable pointer. Decompiles every function of up to 1,000 \
              instructions first (each within 5 s; `timed_out` counts the rest), which takes a while on a large binary. apply=true writes \
              the groups as one undoable batch, replacing earlier ones; decompile then types each grouped parameter \
              with its class.",
