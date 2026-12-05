@@ -40,6 +40,9 @@ pub(crate) const MAX_TEXT_BYTES: usize = 1 << 20;
 pub(crate) const MAX_CHILD_LINKS: usize = 1 << 20;
 
 /// The arena demangling nodes live in. A symbolic-reference resolver builds the nodes it returns here.
+///
+/// A [`NodeId`] is an index into one arena and is not tagged with it: an id used with another arena reads an
+/// unrelated node (or none), never panics. Keep a tree's ids with the factory that built them.
 #[derive(Debug, Default)]
 pub struct NodeFactory {
     nodes: Vec<Node>,
@@ -49,7 +52,7 @@ pub struct NodeFactory {
 }
 
 impl NodeFactory {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self { nodes: Vec::with_capacity(64), ..Self::default() }
     }
 

@@ -254,6 +254,56 @@ fn symbolic_references() {
     assert_eq!(demangle_type(b"\x01\x10\x00", &DemangleOptions::full(), Some(&mut resolver)), None);
 }
 
+/// Resolves every reference by demangling the same name again into the factory it is handed, as a resolver for
+/// self-referencing metadata would.
+struct RecursiveResolver {
+    calls: usize,
+}
+
+impl SymbolicReferenceResolver for RecursiveResolver {
+    fn resolve(&mut self, _: SymbolicReference, nodes: &mut NodeFactory) -> Option<NodeId> {
+        self.calls += 1;
+        let mut inner = RecursiveResolver { calls: 0 };
+        let found = rampage_swift_demangle::demangle_type_into(nodes, b"\x01\x10\x00\x00\x00Sg", Some(&mut inner));
+        self.calls += inner.calls;
+        found
+    }
+}
+
+#[test]
+fn trees_demangle_into_one_factory_and_print() {
+    let mut nodes = NodeFactory::new();
+    let accessor = rampage_swift_demangle::demangle_symbol_into(&mut nodes, b"_$s4main5ThingVMa", None).unwrap();
+    let ty = nodes.first_child(nodes.first_child(accessor).unwrap()).unwrap();
+    assert_eq!(nodes.kind(ty), Kind::Type);
+    // A second name in the same arena; both trees stay readable.
+    let mut resolver = ToyResolver { seen: Vec::new() };
+    let optional =
+        rampage_swift_demangle::demangle_type_into(&mut nodes, b"\x01\x10\x00\x00\x00Sg", Some(&mut resolver)).unwrap();
+    let options = DemangleOptions::simplified();
+    assert_eq!(
+        rampage_swift_demangle::print_node(&nodes, accessor, &options).as_deref(),
+        Some("type metadata accessor for Thing")
+    );
+    assert_eq!(rampage_swift_demangle::print_node(&nodes, optional, &options).as_deref(), Some("Thing?"));
+    assert_eq!(rampage_swift_demangle::print_node(&nodes, ty, &DemangleOptions::full()).as_deref(), Some("main.Thing"));
+    assert!(rampage_swift_demangle::dump_tree(&nodes, ty).starts_with("Type\n  Structure\n    Module \"main\"\n"));
+    // A failed demangling leaves the arena usable.
+    assert_eq!(rampage_swift_demangle::demangle_symbol_into(&mut nodes, b"_$s4main3fooyyF0", None), None);
+    assert_eq!(rampage_swift_demangle::print_node(&nodes, optional, &options).as_deref(), Some("Thing?"));
+}
+
+#[test]
+fn resolvers_demangling_into_their_factory_are_bounded() {
+    let mut nodes = NodeFactory::new();
+    let mut resolver = RecursiveResolver { calls: 0 };
+    let result = rampage_swift_demangle::demangle_type_into(&mut nodes, b"\x01\x10\x00\x00\x00Sg", Some(&mut resolver));
+    assert_eq!(result, None);
+    assert!(resolver.calls <= 8, "{}", resolver.calls);
+    // The guard is released: a plain demangling into the same arena still works.
+    assert!(rampage_swift_demangle::demangle_type_into(&mut nodes, b"Si", None).is_some());
+}
+
 #[test]
 fn hostile_nesting_and_length() {
     // Deeply nested types: the parser and the printer bound their recursion.

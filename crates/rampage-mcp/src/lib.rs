@@ -124,7 +124,7 @@ fn group_summary(group: Group) -> &'static str {
         Group::Core => {
             "triage_report, list_functions, decompile, evaluate_function (run a function on arguments instead of \
              simulating it), disassemble, xrefs, search, list_strings, list_imports; classes: language_metadata \
-             (Objective-C classes, demangled names), objc_sends (objc_msgSend targets), class_evidence (C++ \
+             (Objective-C classes, Swift types, demangled names), objc_sends (objc_msgSend targets), class_evidence (C++ \
              vtables/RTTI); notes: rename, annotate_batch, record_finding, undo; patch_bytes; workflows find_main, \
              network_surface, persistence_surface, string_decoding, diff_builds."
         }
@@ -524,7 +524,7 @@ const FIRMWARE_GROUPS: &str = "no group is named firmware, so the three that hol
 
 /// Why a guessed `classes` group enables only core.
 const CLASS_GROUP: &str = "class metadata (class_evidence: C++ vtables/RTTI; language_metadata: demangled names, \
-    Objective-C classes) is in core, which is always served";
+    Objective-C classes, Swift types) is in core, which is always served";
 
 /// Parses the operator's debug endpoints: each `--debug-endpoint` value, then the comma-separated `env` list.
 /// `None` when there are none, so the server has no `debug` group.

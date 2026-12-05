@@ -129,7 +129,7 @@ impl Group {
                 "Layout, functions, disassembly, decompilation, xrefs, search, strings, imports, exports, \
                  annotations with undo/redo and batches, the findings ledger, assembly and checked byte patches, \
                  raw/Sleigh decode inspection, class metadata (language_metadata: demangled names, Objective-C \
-                 classes with superclasses, methods and properties; class_evidence: C++ vtables/RTTI), and the \
+                 classes and Swift types; class_evidence: C++ vtables/RTTI), and the \
                  guided workflows (triage_report, find_main, network_surface, \
                  persistence_surface, string_decoding, diff_builds)."
             }
@@ -3307,9 +3307,11 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "language_metadata",
-            "Demangled symbols, named Itanium vtables/RTTI, Objective-C selector strings and Objective-C classes and \
-             categories (superclasses, methods with implementations, ivars, properties, protocols), with limits.",
-            |project, _: Nothing| Ok(rampage_analysis::language::metadata(&project.binary)),
+            "Demangled symbols, Itanium vtables/RTTI, Objective-C selectors, classes, categories; Swift \
+             metadata counts plus a page of swift=types|conformances|protocols (offset/limit); long lists cut.",
+            |project, arguments: crate::language_page::LanguageMetadataArgs| {
+                crate::language_page::language_metadata(&project.binary, arguments)
+            },
         ),
         tool(
             Group::Core,

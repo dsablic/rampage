@@ -1,7 +1,7 @@
 # Swift metadata
 
 Status: queue item 6, after `__CxxFrameHandler4` ([plan](2026-12-05-msvc-fh4.md)). Slice 0 (corpus and headroom)
-done 2026-12-05. Slice 1 (demangling) done 2026-12-05.
+done 2026-12-05. Slice 1 (demangling) done 2026-12-05. Slice 2 (types and conformances) done 2026-12-05.
 
 ## Why
 
@@ -94,6 +94,67 @@ Slice 2 notes (API, not built yet): slice 2 needs the parsed tree, not only text
 entry that demangles a referenced mangled name into the existing factory, with a recursion-depth guard against
 self-referencing metadata. `NodeId` is not tagged with its arena: an id from one factory reads garbage (not a panic)
 in another, so the API should keep ids and their factory together.
+
+## Slice 2 result (2026-12-05)
+
+`crates/rampage-loaders/src/swift.rs` reads Mach-O `__swift5_types`, `__swift5_fieldmd`, `__swift5_proto` and
+`__swift5_protos` (arm64 and x86_64): relative and indirect pointers (a slot rebased to a local descriptor or bound
+to an import, named by its symbol), context descriptors and their parent chains, generic headers, field records,
+class superclass names, conformance descriptors (direct, indirect and Objective-C type references, retroactive
+context, conditional requirements, resilient witnesses, witness table patterns) and protocol requirements. A
+context becomes the demangling tree the Swift runtime builds for it (`_buildDemanglingForContext`), so mangled
+field and superclass types resolve their symbolic references through it and names print with the slice 1 printer.
+`language_metadata` reports under `swift` the counts and one byte-bounded page of one list (`swift`: `types`,
+`conformances` with witness counts, or `protocols`; `offset`/`limit`), and `rampage language inspect` prints them
+all; the loader names metadata accessors and witnesses as functions, as it names Objective-C
+methods.
+
+Names: an accessor is `type metadata accessor for T`; a witness of an imported protocol's requirement (a resilient
+witness, whose requirement is the imported method descriptor `...Tq`) is the `...TW` symbol's simplified
+demangling, rebuilt as a tree (the conformance from the descriptor, the requirement from the import); a witness of
+the image's own protocol, whose requirement names the image does not hold, is `protocol witness #n (kind) for P in
+conformance T` (`n` its requirement's position). A conditional conformance prints its generic signature as the
+compiler mangles it (ASTMangler's `gatherGenericSignatureParts`: `<A> Foo<A>` for a type of one parameter and no
+requirements, inverses such as `~Copyable` not counted, `<> Foo<A, B>` otherwise); only conditions that add
+protocol, base-class or layout requirements are covered, since the simplified form does not print them. Same-type
+(`where T == Int`, which the mangler substitutes into `Foo<Int>`), same-conformance, same-shape and `~Copyable`
+conditions leave the witnesses unnamed. Standard library types are named from a table of their declarations in the
+6.4.2 sources (parameter and requirement counts, each entry commented with its declaration). Left unnamed, not guessed: local types (two anonymous contexts above the
+type; a private type has one, and prints as its plain name in the simplified form), members of constrained
+extensions (the signature is not rebuilt), imported types other than a short list of standard library types whose
+parameter counts are known (Foundation's `Data`, `URL`, Objective-C classes), conditions on invertible protocols, and
+any function two names claim.
+
+`swift_metadata_check` (`crates/rampage-eval/examples`), on each stripped build against its unstripped twin:
+
+| Build | Accessors named / right / truth | Witnesses named / right / truth (positional) | Types right / truth | Conformances / truth |
+| --- | --- | --- | --- | --- |
+| dev `math` arm64, x86_64 | 105 / 105 / 108 | 716 / 716 / 720 (158) | 106 / 107 | 281 / 281 |
+| dev `repeat` arm64, x86_64 | 92 / 92 / 95 | 609 / 609 / 613 (115) | 93 / 94 | 231 / 231 |
+| dev `roll` arm64, x86_64 | 92 / 92 / 95 | 606 / 606 / 610 (112) | 93 / 94 | 230 / 230 |
+| acceptance `yamlcheck` arm64, x86_64 | 196 / 196 / 199 | 1,760 / 1,760 / 1,779 (98) | 196 / 196 | 531 / 531 |
+
+Both architectures give identical counts. No name is wrong; a positional name counts as right only when its
+index is confirmed in the unstripped build, by the requirement's method descriptor (`...Tq`) for a resilient
+protocol, else by the conformance's witness table symbol holding the witness at that entry with the same accessor
+kind (an injected off-by-one makes every positional name wrong). Every truth type descriptor is reported at its address,
+every one but the dev builds' `Tree<A where A == ParsableCommand.Type>.InitializationError` (a type in a
+constrained extension, reported without its `where` clause) with the same name; every conformance is listed with
+its type and protocol. Not named: 3 accessors per build whose types have no descriptor here (`NSError`, `NSNull`,
+an optional tuple) or a constrained extension, 4 dev witnesses of that extension's type, and 19 acceptance
+witnesses of Foundation types and `NSNull` (imported types). Acceptance was first measured with 31 wrong witness
+names and 1 wrong accessor: an imported C type's descriptor carries its ABI name in import info (`NSDecimal`, shown
+as `Decimal`), and a conditional conformance of a constrained type prints `<>`; both were fixed from the Swift
+sources (`ParsedTypeIdentity::parse`, the mangler above), which also cover cases the dev builds do not have.
+
+End to end (`tools/swift-corpus/headroom.py`, `rampage function list` on the stripped arm64 builds): `math` names
+821 of its 3,188 own Swift functions and `yamlcheck` 1,956 of 9,015 (slice 0: none), every one an accessor or
+witness of the table above; the rest have no metadata naming them (closures, specializations, methods).
+
+API added to `rampage-swift-demangle`: `demangle_symbol_into` and `demangle_type_into` (demangle into a caller's
+`NodeFactory`, nesting bounded at 8 so a resolver that demangles into its own factory cannot recurse without end),
+`print_node`, `dump_tree`, and a public `NodeFactory::new`; `NodeId` stays untagged, documented as valid only with
+its factory.
 
 ## Slices
 

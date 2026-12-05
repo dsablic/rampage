@@ -4888,6 +4888,7 @@ dependencies = [
  "pdb",
  "plist",
  "rampage-arch",
+ "rampage-swift-demangle",
  "rustix 1.1.5",
  "serde",
  "serde_json",

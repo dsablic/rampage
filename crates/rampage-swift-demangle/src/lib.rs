@@ -88,6 +88,98 @@ pub fn demangle_type(
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// How deeply the `*_into` entry points may nest: a resolver that demangles a referenced name into the factory it was
+/// handed (an extension's extended type, a superclass) may reach itself again through hostile metadata.
+const MAX_INTO_NESTING: u8 = 8;
+
+thread_local! {
+    static INTO_NESTING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `demangle` with a [`demangler::Demangler`] whose arena is `nodes`, so the nodes it builds stay in `nodes`.
+/// Calls nested past [`MAX_INTO_NESTING`] (a resolver demangling into its own factory, recursively) fail.
+fn demangle_into<'t, 'r>(
+    nodes: &mut NodeFactory,
+    resolver: Option<&'r mut dyn SymbolicReferenceResolver>,
+    demangle: impl FnOnce(&mut demangler::Demangler<'t, 'r>) -> Option<NodeId>,
+) -> Option<NodeId> {
+    let nesting = INTO_NESTING.with(|depth| depth.get());
+    if nesting >= MAX_INTO_NESTING {
+        return None;
+    }
+    INTO_NESTING.with(|depth| depth.set(nesting + 1));
+    let mut demangler = demangler::Demangler::new(resolver);
+    demangler.f = std::mem::take(nodes);
+    let root = demangle(&mut demangler);
+    *nodes = std::mem::take(&mut demangler.f);
+    INTO_NESTING.with(|depth| depth.set(nesting));
+    root.filter(|_| !nodes.over_budget())
+}
+
+/// Demangles a Swift symbol into `nodes` and returns its `Global` root, for callers that read or rebuild the tree
+/// (a symbolic-reference resolver, a name assembled from parts of several symbols). The tree's [`NodeId`]s belong
+/// to `nodes` only: an id read in another factory is not detected, and reads unrelated nodes.
+pub fn demangle_symbol_into(
+    nodes: &mut NodeFactory,
+    name: &[u8],
+    resolver: Option<&mut dyn SymbolicReferenceResolver>,
+) -> Option<NodeId> {
+    let name = strip_macho_underscore(name);
+    if name.len() > MAX_INPUT || !has_swift_prefix(name) {
+        return None;
+    }
+    demangle_into(nodes, resolver, |demangler| demangler.demangle_symbol(name))
+}
+
+/// Demangles a bare type mangling into `nodes` (see [`demangle_symbol_into`]) and returns its root, usually a
+/// `Type` node. A resolver may call this from [`SymbolicReferenceResolver::resolve`] with the factory it was handed;
+/// nesting is bounded, so self-referencing metadata fails rather than recursing.
+pub fn demangle_type_into(
+    nodes: &mut NodeFactory,
+    mangled: &[u8],
+    resolver: Option<&mut dyn SymbolicReferenceResolver>,
+) -> Option<NodeId> {
+    if mangled.is_empty() || mangled.len() > MAX_INPUT {
+        return None;
+    }
+    demangle_into(nodes, resolver, |demangler| demangler.demangle_type(mangled))
+}
+
+/// Prints the tree at `root` of `nodes`, as [`demangle_symbol`] prints a whole symbol. `None` for a tree the
+/// printer finds invalid, or output longer than 4096 bytes.
+pub fn print_node(nodes: &NodeFactory, root: NodeId, options: &DemangleOptions) -> Option<String> {
+    if !nodes.contains(root) {
+        return None;
+    }
+    let bytes = printer::node_to_string(nodes, root, options, 0)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The tree at `root` as indented text, one node per line (`kind`, then its text or index), like
+/// `swift-demangle --tree-only`; at most 4,096 nodes are listed.
+pub fn dump_tree(nodes: &NodeFactory, root: NodeId) -> String {
+    let mut out = String::new();
+    let mut stack = vec![(root, 0usize)];
+    let mut listed = 0;
+    while let Some((id, depth)) = stack.pop() {
+        listed += 1;
+        if listed > 4096 || depth > 256 {
+            out.push_str("...\n");
+            break;
+        }
+        out.push_str(&"  ".repeat(depth));
+        out.push_str(&format!("{:?}", nodes.kind(id)));
+        if nodes.has_text(id) {
+            out.push_str(&format!(" {:?}", String::from_utf8_lossy(nodes.text(id))));
+        } else if nodes.has_index(id) {
+            out.push_str(&format!(" {}", nodes.index(id)));
+        }
+        out.push('\n');
+        stack.extend(nodes.children(id).iter().rev().map(|&child| (child, depth + 1)));
+    }
+    out
+}
+
 pub(crate) fn demangle_symbol_bytes(
     name: &[u8],
     options: &DemangleOptions,

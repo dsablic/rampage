@@ -57,4 +57,5 @@ pub mod pe_resources;
 #[cfg(test)]
 mod pe_test_image;
 pub mod pyinstaller;
+pub mod swift;
 pub mod wasm;

@@ -622,6 +622,27 @@ pub fn metadata(out: &mut impl Write, path: &Path, options: &Options) -> Result<
     for warning in &metadata.objc.warnings {
         writeln!(out, "warning: {warning}")?;
     }
+    for ty in &metadata.swift.types {
+        let superclass = ty.superclass.as_deref().map(|name| format!(" : {name}")).unwrap_or_default();
+        writeln!(out, "{:#x} swift_{} {}{superclass}", ty.address, ty.kind, ty.name)?;
+        if let Some(accessor) = &ty.metadata_accessor {
+            writeln!(out, "{:#x} swift_function {}", accessor.address, accessor.name)?;
+        }
+    }
+    for protocol in &metadata.swift.protocols {
+        writeln!(out, "{:#x} swift_protocol {}", protocol.address, protocol.name)?;
+    }
+    for conformance in &metadata.swift.conformances {
+        let ty = conformance.type_name.as_deref().unwrap_or("?");
+        let protocol = conformance.protocol.as_deref().unwrap_or("?");
+        writeln!(out, "{:#x} swift_conformance {ty} : {protocol}", conformance.address)?;
+        for witness in &conformance.witnesses {
+            writeln!(out, "{:#x} swift_function {}", witness.address, witness.name)?;
+        }
+    }
+    for warning in &metadata.swift.warnings {
+        writeln!(out, "warning: {warning}")?;
+    }
     Ok(())
 }
 

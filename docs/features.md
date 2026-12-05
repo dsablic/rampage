@@ -204,7 +204,8 @@ runtime's typeinfo vtables, as arm64 images linked with the default chained fixu
 complete object locator before slot 0 and reported with their class, subobject offset and slot targets; every slot
 also seeds a function start, so virtual methods reached through no direct call are discovered. MCP serves this
 evidence as `class_evidence`, and demangled names (Itanium and MSVC C++, Rust, and Swift as
-`swift-demangle --simplified` prints it) with Objective-C classes, superclasses, methods and properties as
+`swift-demangle --simplified` prints it) with Objective-C classes, superclasses, methods and properties, and Swift
+types, fields, protocol conformances and protocols (see [Swift metadata](file-formats.md#swift-metadata)), as
 `language_metadata`; both are core tools, listed without enabling a group. See
 [MSVC C++ metadata](file-formats.md#msvc-c-metadata). Objective-C message sends (`objc_msgSend` and its variants,
 arm64 selector stubs, `objc_alloc_init`) are resolved to their selector and, where the receiver class is evident

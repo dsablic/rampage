@@ -948,6 +948,16 @@
     "objc.classes",
     "objc.warnings",
     "selectors",
+    "swift",
+    "swift.conformances_total",
+    "swift.items",
+    "swift.list",
+    "swift.named_functions",
+    "swift.offset",
+    "swift.protocols_total",
+    "swift.types_total",
+    "swift.warnings",
+    "swift.warnings_total",
     "symbols"
   ],
   "list_annotations": [

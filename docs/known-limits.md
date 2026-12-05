@@ -243,8 +243,16 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `undecoded_handlers` (with a warning when most decode). Code split into chained unwind fragments is not read, so
   a split function's try blocks miss it ([MSVC C++ metadata](file-formats.md#msvc-c-metadata)).
 - Swift: names are demangled (the current mangling, Swift 4.0/4.1 `_T0` and 4.2 `$S`; the old Swift 1-3 `_T` names
-  stay mangled), but Swift type metadata and protocol conformances (`__swift5_*` sections) are not read yet, so a
-  stripped Swift binary's own functions stay `sub_` ([plan](plans/2026-12-05-swift-metadata.md)).
+  stay mangled). Mach-O Swift metadata is read (types, fields, conformances, protocols) and names a stripped
+  binary's metadata accessors and protocol witnesses; the rest of its own functions (methods, closures,
+  specializations) stay `sub_`. Not read: the ELF and COFF Swift sections, class vtables (method names), and
+  associated-type records. A witness of the binary's own protocol is named by position, since the binary does not
+  keep its requirements' names. Witnesses are left unnamed for local types, types in constrained extensions
+  (reported without their `where` clause), conditional conformances with a same-type (`where T == Int`),
+  same-shape or `~Copyable` condition, and conformances of imported types other than standard library types such
+  as `Int`, `String`, `Array` and `Optional` (Foundation's `Data` or Objective-C classes stay unnamed). Identical
+  functions the linker folds into one get one of their names (a witness and an accessor sharing code are left
+  unnamed when the metadata names them differently) ([plan](plans/2026-12-05-swift-metadata.md)).
 - ELF import names with a symbol version or `@plt` suffix (`foo@GLIBC_2.2.5`, `foo@plt`) stay mangled, C++ and
   Swift alike.
 - Not built yet: C++ scalar field types (integers, floats, nested structures), ARM64 MSVC and Itanium

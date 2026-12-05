@@ -613,8 +613,14 @@ fixture for each item. Start with 0.1 and 0.2.
    truth): of 8,858 own functions (dev) rampage names 0; witness tables and type descriptors could name 2,241, and
    1,849 Swift imports show mangled. Slice 1 done 2026-12-05 (`rampage-swift-demangle`, a port of the Swift
    6.4.2 demangler): all 59,347 corpus names demangled, 100% equal to `swift-demangle --simplified` and to its full
-   form; `rampage language inspect` on `math` demangles all 5,081 Swift symbols. Next: slice 2, types and
-   conformances.
+   form; `rampage language inspect` on `math` demangles all 5,081 Swift symbols. Slice 2 done 2026-12-05
+   (`rampage-loaders` `swift.rs`, `language_metadata` `swift`, accessor and witness names): on the stripped builds
+   no name wrong; dev `math` 105/108 accessors and 716/720 witnesses named, acceptance `yamlcheck` 196/199 and
+   1,760/1,779; every own type and conformance listed; positional witness indices checked against `Tq` symbols or
+   the unstripped witness tables. Next (on demand): slice 3, class vtables and `swift_` runtime calls.
+   - [ ] Objective-C method names of Swift classes keep the mangled runtime class name (`-[_TtC1a4Bird ping]`);
+     print the demangled class (`-[a.Bird ping]`) once the ObjC reader can demangle `_TtC`/`_TtGC` names, checked
+     against symbol truth.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.

@@ -158,6 +158,42 @@ against their PDBs: every PDB procedure and thunk is discovered, all 20 vftables
 every slot resolving to a PDB function, and the four functions with C++ exception state report their three try
 blocks, seven catch handlers and seven cleanup funclets.
 
+## Swift metadata
+
+In Mach-O images (arm64 and x86_64) the loader reads the Swift runtime's reflection and conformance sections:
+`__swift5_types` (a nominal type descriptor per class, struct and enum), `__swift5_fieldmd` (stored properties and
+enum cases with their mangled types), `__swift5_proto` (protocol conformances) and `__swift5_protos` (the protocols
+the image declares). Descriptors link by 32-bit relative pointers; an indirect one reaches a pointer slot, which a
+chained fixup rebases to a local descriptor or binds to an import, named by its symbol. Mangled type names hold
+symbolic references to descriptors, which resolve to the descriptor's demangling tree, so `Point?` and `[Shape]`
+print as `swift-demangle --simplified` would. `language_metadata` reports them under `swift`: the counts, and one
+byte-bounded page of one list, chosen with its `swift` argument and paged with `offset`/`limit` (default 50, follow
+`swift.next_offset`): `types` (kind, full name, generic parameter count, superclass, up to 32 fields, metadata
+accessor), `conformances` (type, protocol, witness table, witness count) or `protocols` (requirement kinds, default
+implementations, associated types). The page keeps its room in the 60,000-character result: when the other lists
+(demangled symbols, selectors, Objective-C classes) would overrun it they are cut, with `<list>_total` and
+`truncated: true`. `rampage language inspect` prints every list in full.
+
+The loader also names functions from it, as it names Objective-C methods, only where no symbol names them: a type's
+metadata accessor (`type metadata accessor for Foo`) and each witness a conformance lists. A witness of an imported
+protocol (`Hashable`, `Codable`) has its requirement's method descriptor as an import, so its name is the stripped
+symbol's simplified demangling (`protocol witness for Hashable.hash(into:) in conformance Foo`); a witness of the
+image's own protocol is named by its requirement's position and kind (`protocol witness #2 (getter) for Drawable
+in conformance Box<A>`), since requirement names are not in the binary. A conditional conformance prints the
+generic signature the compiler mangles: `<A> Box<A>` when the type's own signature is one parameter with no
+requirements (`~Copyable` inverses do not count), `<> Box<A, B>` otherwise; conditions that only add protocol,
+base-class or layout requirements are covered, while same-type (`where T == Int`, mangled as `Box<Int>`),
+same-conformance, same-shape and `~Copyable` conditions leave the witnesses unnamed. Standard library types are named
+from their declared signatures (`Range<Bound: Comparable>`, `Dictionary<Key: Hashable, Value>`); other imported
+types' witnesses are not. A function two names claim stays unnamed.
+
+The metadata is untrusted: every read is checked against the image, counts are capped (4,096 fields, requirements
+or witnesses per structure, 65,536 records per section, about a million structures in all), parent chains are
+walked with a depth cap and a visited set, and nested demanglings are bounded; anything inconsistent is skipped with
+a warning. Validated on stripped Swift 6.4 builds of swift-argument-parser, Yams and swift-collections programs
+against their symbols: no name wrong ([plan](plans/2026-12-05-swift-metadata.md)). Not read: ELF and COFF Swift
+sections, class vtables, and associated-type records.
+
 ## MIPS ELF: the GOT and the global pointer
 
 Position-independent MIPS code (o32 and n64 Linux userland, the norm on routers and cameras) reaches imports,

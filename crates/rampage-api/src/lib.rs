@@ -58,6 +58,7 @@ mod import_types;
 mod init_services;
 pub mod integrity;
 mod jumptable;
+mod language_page;
 pub mod layout_containers;
 mod list_dir;
 mod listing;

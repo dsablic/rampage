@@ -1453,6 +1453,8 @@ impl Binary {
             binary.warnings.extend(go.warnings);
             let objc = binary.recover_objc_symbols();
             binary.warnings.extend(objc.warnings);
+            let swift = binary.recover_swift_symbols();
+            binary.warnings.extend(swift.warnings);
         }
         Ok(binary)
     }
@@ -2675,7 +2677,8 @@ mod tests {
         OPTIONAL_RECOVERY_ENTRIES.with(|count| count.set(0));
         let ordinary = Binary::open(&path).unwrap();
         assert!(ordinary.go_table.is_some());
-        OPTIONAL_RECOVERY_ENTRIES.with(|count| assert_eq!(count.get(), 2));
+        // Go, Objective-C and Swift recovery.
+        OPTIONAL_RECOVERY_ENTRIES.with(|count| assert_eq!(count.get(), 3));
     }
 
     /// Every API call on a Raw project validates its analysis binding; the whole image is hashed once per load.

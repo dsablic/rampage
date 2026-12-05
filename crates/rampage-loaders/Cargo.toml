@@ -10,6 +10,7 @@ gimli = { version = "=0.34.0", default-features = false, features = ["read", "st
 serde_json.workspace = true
 plist = "1.8.0"
 rampage-arch.workspace = true
+rampage-swift-demangle.workspace = true
 md-5.workspace = true
 sha2.workspace = true
 memmap2.workspace = true

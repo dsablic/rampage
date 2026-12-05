@@ -94,6 +94,9 @@ pub struct LanguageMetadata {
     pub selectors: Vec<Selector>,
     /// Objective-C classes and categories from the runtime metadata, with skipped structures as warnings.
     pub objc: rampage_loaders::objc::ObjcReport,
+    /// Swift types, protocol conformances (with witness counts; the witnesses are function names) and protocols from
+    /// the `__swift5_*` metadata.
+    pub swift: rampage_loaders::swift::SwiftReport,
     pub limitations: Vec<String>,
 }
 
@@ -196,6 +199,7 @@ fn metadata_with_pointer_size(binary: &Binary, pointer_size: Option<u8>) -> Lang
         symbols,
         selectors,
         objc: rampage_loaders::objc::parse(binary),
+        swift: rampage_loaders::swift::parse(binary),
         limitations: vec![
             "Vtables require sized Itanium ABI symbols and readable function pointers; \
              stripped tables are not guessed."
@@ -203,6 +207,11 @@ fn metadata_with_pointer_size(binary: &Binary, pointer_size: Option<u8>) -> Lang
             "Objective-C selectors are strings, not recovered call edges. Classes and categories come from \
              __objc_classlist and __objc_catlist; legacy arm64e __chain_starts pointers and shared-cache \
              images are not resolved, and method types are raw encodings."
+                .to_owned(),
+            "Swift types, conformances and protocols come from Mach-O __swift5_types, __swift5_fieldmd, \
+             __swift5_proto and __swift5_protos (ELF and COFF Swift sections are not read); class vtables, \
+             constrained-extension signatures and the requirement names of the image's own protocols (witnesses \
+             are named by position) are not recovered."
                 .to_owned(),
             "MSVC names are demangled, but MSVC vtable targets and relative/authenticated vtables are not \
              extracted."

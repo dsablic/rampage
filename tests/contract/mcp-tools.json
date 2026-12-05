@@ -3727,8 +3727,20 @@
           "type": "integer|null|string",
           "required": false
         },
+        "limit": {
+          "type": "integer|null",
+          "required": false
+        },
+        "offset": {
+          "type": "integer|null",
+          "required": false
+        },
         "path": {
           "type": "string",
+          "required": false
+        },
+        "swift": {
+          "type": "null|string",
           "required": false
         }
       }

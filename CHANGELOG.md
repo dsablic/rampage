@@ -72,6 +72,21 @@ see the [stability policy](docs/stability.md) for what the version promises.
   every name demangles, equal to `swift-demangle --simplified` and to `swift-demangle` for all of them. The old
   Swift 1-3 mangling (`_T` without `0`) stays mangled ([plan](docs/plans/2026-12-05-swift-metadata.md)).
 
+### Swift metadata
+
+- Mach-O Swift metadata (`__swift5_types`, `__swift5_fieldmd`, `__swift5_proto`, `__swift5_protos`, arm64 and
+  x86_64) is read: `language_metadata` reports under `swift` the image's type, conformance and protocol counts and
+  one page of one list, chosen with the new `swift` argument and paged with `offset`/`limit`: types (kind, full
+  name, generic parameters, superclass, fields with their types, metadata accessor), protocol conformances (type,
+  protocol, witness count) or protocols with their requirements; `rampage language inspect` prints them all. A stripped binary's type metadata
+  accessors and protocol witnesses are named as `swift-demangle --simplified` names them (`type metadata accessor
+  for Foo`, `protocol witness for Hashable.hash(into:) in conformance Foo`); a witness of the image's own protocol,
+  whose requirement names the binary does not keep, is named by position (`protocol witness #2 (getter) for
+  ParsableCommand in conformance Math`). On the Swift corpus's stripped builds 97-99% of accessors and 99% of
+  witnesses are named (dev `math`: 105 of 108 accessors, 716 of 720 witnesses), none wrong, and every own type and
+  conformance is listed. `rampage-swift-demangle` gains a tree API (`demangle_type_into`, `demangle_symbol_into`,
+  `print_node`) for resolvers ([plan](docs/plans/2026-12-05-swift-metadata.md)).
+
 ## 1.21.0 (2026-12-03)
 
 ### Decompiled parameter types
