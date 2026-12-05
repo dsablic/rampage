@@ -602,6 +602,10 @@ fixture for each item. Start with 0.1 and 0.2.
    `operator new`): dev unified 1,609, type fields outside the class 3,674 -> 2,697, vptr 772; Box2D unified 435,
    outside 247 -> 138; `operator new` sized a class only 8 times (pool allocators). Next (on demand): sizes from
    other evidence, pointer-to-class evidence from reads through the value.
+   `__CxxFrameHandler4` ([plan](docs/plans/2026-12-05-msvc-fh4.md)): slice 0 done 2026-12-05 (`tools/msvc-fh4`, local
+   corpus linked against the cl.exe-built static runtime, independent truth decoder): dev stl.exe 243 and tasks.exe
+   572 FH4 unwind ranges, none decoded today; 21 catches (6 typed), 95 leaf cleanup funclets found only through the
+   tables. Next: slice 1, decode x64 FH4.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.

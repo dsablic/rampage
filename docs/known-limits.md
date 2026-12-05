@@ -238,7 +238,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   32-bit Mach-O objects or core dumps); one member per project; ELF TLS, Mach-O TLV and 64-bit MIPS composite
   relocations are left unapplied and reported; library signature patterns miss functions a linker relaxed. See
   [object files](object-files.md#limits).
-- Not built yet: Swift metadata, C++ class sizes from allocation and scalar field types, `__CxxFrameHandler4` and Itanium exception tables, and per-function (rather than
+- Not built yet: Swift metadata, C++ scalar field types (integers, floats, nested structures), `__CxxFrameHandler4` and
+  Itanium exception tables, and per-function (rather than
   per-binary) invalidation of stored decompilations after edits.
 
 ## Library identification
