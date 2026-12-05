@@ -2,8 +2,8 @@
 
 ## Status (2026-11-13)
 
-- Release (updated 2026-12-03; the bullets below it are as of 2026-11-13): 1.0.0 to 1.11.0, 1.20.0 and 1.21.0 are
-  published, 1.21.0 on 2026-12-03. Contract snapshots pin every stable MCP group; changes since 1.0.0 are additive.
+- Release (updated 2026-12-05; the bullets below it are as of 2026-11-13): 1.0.0 to 1.11.0, 1.20.0 to 1.22.1 are
+  published, 1.22.0 and 1.22.1 on 2026-12-05 (1.22.1: the Linux-only decompiler `map::at` fix; CI is green again). Contract snapshots pin every stable MCP group; changes since 1.0.0 are additive.
 - Direction (2026-11-20): match or improve on IDA in everything except the interactive UI, for an agent working
   through MCP. Planning rules and the queue for after incremental analysis (both agreed that day) are in
   `docs/plans/2026-11-20-roadmap-refresh.md`; see "Planning rules" below.
