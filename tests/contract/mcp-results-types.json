@@ -160,6 +160,7 @@
     "decompilation.structure_metadata.signature.parameters[].pointee_fields",
     "decompilation.structure_metadata.signature.parameters[].pointee_fields[].offset",
     "decompilation.structure_metadata.signature.parameters[].pointee_fields[].size",
+    "decompilation.structure_metadata.signature.parameters[].pointee_size",
     "decompilation.structure_metadata.signature.parameters[].storage",
     "decompilation.structure_metadata.signature.parameters[].storage.address",
     "decompilation.structure_metadata.signature.parameters[].storage.address_size_bytes",
@@ -303,6 +304,7 @@
     "native.signature.parameters[].pointee_fields",
     "native.signature.parameters[].pointee_fields[].offset",
     "native.signature.parameters[].pointee_fields[].size",
+    "native.signature.parameters[].pointee_size",
     "native.signature.parameters[].storage",
     "native.signature.parameters[].storage.address",
     "native.signature.parameters[].storage.address_size_bytes",
@@ -926,6 +928,7 @@
     "raw.words[].raw_value"
   ],
   "recover_classes": [
+    "allocations",
     "applied",
     "classes",
     "classes[].fields",
@@ -937,6 +940,7 @@
     "classes[].rtti",
     "classes[].size",
     "classes_total",
+    "constructors",
     "failed",
     "functions",
     "records_changed",

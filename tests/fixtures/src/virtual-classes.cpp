@@ -2,6 +2,8 @@
 // class's vtable passes them, so they share one structure named from the class's RTTI. `hit` and `miss` are listed
 // by both vtables (Doubler inherits them) and belong to Counter, the base. Node's `next` is passed to `length`,
 // which also takes Node's `this`: a pointer to Node; `twice` calls through the vtable pointer at offset 0.
+// Buffer's constructor is listed by no vtable: the vtable it stores makes its `this` Buffer's; `operator new`'s
+// size (40) is the class's, past the last field any method reads.
 struct Counter {
     virtual ~Counter() {}
     virtual long total() const { return hits + misses; }
@@ -37,6 +39,15 @@ long length(const Node *node) {
     return sum;
 }
 
+struct Buffer {
+    __attribute__((noinline)) Buffer();
+    virtual ~Buffer() {}
+    virtual long first() const { return data[0]; }
+    long data[4];
+};
+
+Buffer::Buffer() { data[0] = 7; }
+
 int main(int argc, char **) {
     Node *list = new Node;
     list->next = argc > 2 ? new Node : nullptr;
@@ -46,5 +57,8 @@ int main(int argc, char **) {
     counter->miss();
     long total = counter->total();
     delete counter;
-    return static_cast<int>(total + chained);
+    Buffer *buffer = new Buffer;
+    long first = buffer->first();
+    delete buffer;
+    return static_cast<int>(total + chained + first);
 }

@@ -11,13 +11,19 @@
 //! What links parameters: an argument whose value is the caller's parameter itself, paired with the callee's
 //! parameter by the storage the call passes it in, or, when the call's prototype gives none, by its input slot
 //! when the callee kept as many parameters as the call passes (a callee that dropped an unread parameter would
-//! shift every position after it). A derived class's method passing `this` to its base class's method links the
-//! two classes: one structure then serves the hierarchy.
+//! shift every position after it).
 //!
 //! Virtual methods link too: the methods a class's vtable lists (found through its RTTI) all take the object as
 //! `this`, so their first parameters share the class, and the class is named after its RTTI name
 //! (`tinyxml2::XMLNode`). A method listed by several classes' vtables (inherited, not overridden) belongs to the
-//! base they all derive from; one listed by unrelated classes (`__cxa_pure_virtual`) links nothing.
+//! base they all derive from; one listed by unrelated classes (`__cxa_pure_virtual`) links nothing. A constructor or
+//! destructor storing a class's vtable in its object's first word takes the object as that class's `this`.
+//!
+//! Call links never join two such classes: a derived constructor passing `this` to its base's keeps them apart. A
+//! group of no class that several classes reach (a base's non-virtual method its derived classes call) goes to the
+//! closest class they all are or derive from, and stays apart when they are unrelated. Under single inheritance a
+//! derived class takes its bases' pointer fields at the same offsets. A class's size is the one `operator new`
+//! most often allocates for its objects (scalar forms, when the allocator is named), unless a field reaches further.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,6 +71,10 @@ struct Evidence {
     returned: BTreeSet<usize>,
     /// Parameters whose first word this function reads and calls a slot through: a vtable pointer.
     vtables: BTreeSet<usize>,
+    /// Constant addresses each parameter's first word is given (by index): a constructor's vtable pointer.
+    first_words: BTreeMap<usize, Vec<u64>>,
+    /// Objects `operator new` returns here: their size, where they go, what their first word is given.
+    objects: Vec<rampage_decompiler::results::NewObject>,
 }
 
 /// One class `recover_classes` found.
@@ -93,6 +103,11 @@ pub struct ClassRecoveryReport {
     /// Primary vtables found through RTTI, and the methods they list whose `this` joined its class.
     pub vtables: usize,
     pub virtual_methods: usize,
+    /// Parameters whose first word a function gives a class's vtable (constructors and destructors) that joined
+    /// the class, besides its virtual methods.
+    pub constructors: usize,
+    /// Objects `operator new` returns that became a class's parameter: each votes for its class's size.
+    pub allocations: usize,
     pub classes_total: usize,
     /// The classes with the most parameters first, at most 200.
     pub classes: Vec<RecoveredClass>,
@@ -142,9 +157,32 @@ impl Project {
         }
         warnings.extend(errors.into_iter().map(|error| format!("a decompilation failed: {error}")));
         let virtuals = virtual_methods(&self.binary, &entries);
-        let receivers = receivers(&evidence, &virtuals.owners, this_storage(&self.binary));
-        let groups = group(&evidence, &receivers);
-        let classes = layouts(&evidence, &groups, &receivers, &virtuals.ancestors, &virtuals.names);
+        let mut receivers = receivers(&evidence, &virtuals.owners, this_storage(&self.binary));
+        let virtual_methods = receivers.values().map(Vec::len).sum();
+        // A vtable slot is stronger evidence than a vtable store: a destructor that stores only its base's vtable
+        // stays its own class's.
+        let mut constructors = 0;
+        let listed: BTreeSet<Position> = receivers.values().flatten().cloned().collect();
+        for (class, positions) in constructed(&evidence, &virtuals.points, &virtuals.ancestors) {
+            for position in positions {
+                if listed.contains(&position) {
+                    continue;
+                }
+                let members = receivers.entry(class.clone()).or_default();
+                if !members.contains(&position) {
+                    members.push(position);
+                    constructors += 1;
+                }
+            }
+        }
+        let objects = allocations(&evidence, &virtuals.points, &virtuals.ancestors, &receivers);
+        let groups = group(&evidence, &receivers, &virtuals.ancestors);
+        let classes = layouts(&evidence, &groups, &receivers, &virtuals.ancestors, &virtuals.names, &objects);
+        let grouped: BTreeSet<&Position> = classes.iter().flat_map(|(members, _, _)| members).collect();
+        let allocated = objects
+            .iter()
+            .filter(|(_, positions, _)| positions.iter().any(|position| grouped.contains(position)))
+            .count();
         // Stored once per class, under its lowest member's function entry (classes sharing one are listed together).
         let mut by_root: BTreeMap<u64, Vec<ClassRecord>> = BTreeMap::new();
         let mut listed: Vec<RecoveredClass> = Vec::new();
@@ -180,7 +218,9 @@ impl Project {
             skipped_large,
             timed_out,
             vtables: virtuals.tables,
-            virtual_methods: receivers.values().map(Vec::len).sum(),
+            virtual_methods,
+            constructors,
+            allocations: allocated,
             classes_total,
             classes: listed,
             applied: apply,
@@ -295,7 +335,21 @@ fn gather(entry: u64, structure: &rampage_decompiler::StructuredResult) -> Evide
         .filter(|(_, parameter)| parameter.vtable)
         .map(|(index, _)| index)
         .collect();
-    Evidence { parameters, links, labels, returned, vtables }
+    let first_words = signature
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.storage.space.is_some() && parameter.storage.address.is_some())
+        .enumerate()
+        .filter(|(_, parameter)| !parameter.first_word.is_empty())
+        .map(|(index, parameter)| (index, parameter.first_word.clone()))
+        .collect();
+    let objects = structure
+        .calls
+        .iter()
+        .filter(|call| call.name.as_deref().is_some_and(crate::evaluate::allocates_object))
+        .filter_map(|call| call.object.clone())
+        .collect();
+    Evidence { parameters, links, labels, returned, vtables, first_words, objects }
 }
 
 /// Virtual methods from the binary's vtables.
@@ -309,6 +363,8 @@ struct VirtualMethods {
     /// Each class's name. Classes are keyed by identity, not name: two anonymous-namespace classes of different
     /// units share a name (and an Itanium mangled name) but not a typeinfo.
     names: BTreeMap<String, String>,
+    /// Each primary vtable's address point (where an object's vtable pointer points), to its class.
+    points: BTreeMap<u64, String>,
 }
 
 /// Most classes a vtable-listed function may be listed by before it is taken as a runtime stub and skipped.
@@ -347,22 +403,24 @@ fn virtual_methods(binary: &rampage_loaders::Binary, entries: &BTreeSet<u64>) ->
             (key(class), bases)
         })
         .collect();
-    let tables: Vec<(String, Vec<u64>)> = if pe {
+    let found: Vec<(String, u64, Vec<u64>)> = if pe {
         rampage_analysis::classes::msvc_vftables(binary)
             .into_iter()
             // The primary table (a later one's slots adjust `this`); of a long one, its first 64 slots.
             .filter(|table| table.offset == 0 && names.contains_key(&table.mangled))
-            .map(|table| (table.mangled, table.slots.into_iter().map_while(code).collect()))
+            .map(|table| (table.mangled, table.address, table.slots.into_iter().map_while(code).collect()))
             .collect()
     } else {
         rampage_analysis::rtti::itanium_vtables(binary, &classes, &code)
             .into_iter()
-            .map(|table| (format!("{:x}", table.type_info), table.slots))
+            .map(|table| (format!("{:x}", table.type_info), table.address, table.slots))
             .collect()
     };
+    let points = found.iter().map(|(class, address, _)| (*address, class.clone())).collect();
+    let tables: Vec<(String, Vec<u64>)> = found.into_iter().map(|(class, _, slots)| (class, slots)).collect();
     let ancestors = ancestors(&bases);
     let owners = owners(&tables, &ancestors);
-    VirtualMethods { tables: tables.len(), owners, ancestors, names }
+    VirtualMethods { tables: tables.len(), owners, ancestors, names, points }
 }
 
 /// Each class's bases, direct and indirect, from its direct ones.
@@ -463,6 +521,7 @@ fn type_name(name: &str) -> Option<&str> {
 fn group(
     evidence: &BTreeMap<u64, Evidence>,
     receivers: &BTreeMap<String, Vec<Position>>,
+    ancestors: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeMap<Position, Vec<Position>> {
     fn root(parent: &mut BTreeMap<Position, Position>, node: &Position) -> Position {
         let mut at = node.clone();
@@ -491,7 +550,8 @@ fn group(
         .flat_map(|function| function.links.iter().filter_map(|(index, _, _)| function.parameters.get(*index)))
         .map(|(position, _)| position)
         .collect();
-    let mut parent: BTreeMap<Position, Position> = BTreeMap::new();
+    // Each call link: the caller's parameter and the callee's that holds the same object.
+    let mut links: Vec<(Position, Position)> = Vec::new();
     for function in evidence.values() {
         for (index, callee, pairing) in &function.links {
             let Some((caller, _)) = function.parameters.get(*index) else { continue };
@@ -513,13 +573,51 @@ fn group(
             if target.3 != caller.3 || (fields.is_empty() && !forwarded.contains(target)) {
                 continue;
             }
-            join(&mut parent, caller, target);
+            links.push((caller.clone(), target.clone()));
         }
     }
-    // A class's methods all take the object itself.
-    for members in receivers.values() {
+    // A class's methods (and constructors) all take the object itself. A position is one class's.
+    let mut parent: BTreeMap<Position, Position> = BTreeMap::new();
+    let mut class_of: BTreeMap<&Position, &String> = BTreeMap::new();
+    for (class, members) in receivers {
+        for position in members {
+            class_of.entry(position).or_insert(class);
+        }
         for pair in members.windows(2) {
             join(&mut parent, &pair[0], &pair[1]);
+        }
+    }
+    // Call links join positions of no class into components, and never join two classes: a derived class's
+    // constructor or method passing `this` to its base's keeps the two apart.
+    let mut reaching: Vec<(&Position, &String)> = Vec::new();
+    for (caller, target) in &links {
+        match (class_of.get(caller), class_of.get(target)) {
+            (None, None) => join(&mut parent, caller, target),
+            (Some(class), None) => reaching.push((target, class)),
+            (None, Some(class)) => reaching.push((caller, class)),
+            (Some(_), Some(_)) => {}
+        }
+    }
+    // A component the methods of several classes reach (a base class's non-virtual method its derived classes
+    // call) belongs to the closest class every one of them is or derives from, when that class has methods here;
+    // one unrelated classes reach (or only a diamond's top) stays apart.
+    let mut reached: BTreeMap<Position, BTreeSet<&String>> = BTreeMap::new();
+    for (position, class) in reaching {
+        let top = root(&mut parent, position);
+        reached.entry(top).or_default().insert(class);
+    }
+    let is_or_derives =
+        |class: &String, base: &String| class == base || ancestors.get(class).is_some_and(|bases| bases.contains(base));
+    for (top, classes) in reached {
+        let candidates: BTreeSet<&String> = classes
+            .iter()
+            .flat_map(|class| std::iter::once(*class).chain(ancestors.get(*class).into_iter().flatten()))
+            .collect();
+        let common: Vec<&String> =
+            candidates.into_iter().filter(|base| classes.iter().all(|class| is_or_derives(class, base))).collect();
+        let closest = common.iter().find(|candidate| common.iter().all(|other| is_or_derives(candidate, other)));
+        if let Some(member) = closest.and_then(|class| receivers.get(*class)).and_then(|members| members.first()) {
+            join(&mut parent, &top, member);
         }
     }
     let mut groups: BTreeMap<Position, Vec<Position>> = BTreeMap::new();
@@ -532,18 +630,115 @@ fn group(
     groups
 }
 
+/// The one class of `addresses` (vtable address points stored in an object's first word) every other derives
+/// from: an inlined base constructor stores its own vtable before the derived one's.
+fn most_derived(
+    addresses: &[u64],
+    points: &BTreeMap<u64, String>,
+    ancestors: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    let classes: BTreeSet<&String> = addresses.iter().filter_map(|address| points.get(address)).collect();
+    classes
+        .iter()
+        .find(|candidate| {
+            classes.iter().all(|other| {
+                other == *candidate || ancestors.get(**candidate).is_some_and(|bases| bases.contains(*other))
+            })
+        })
+        .map(|class| (*class).clone())
+}
+
+/// Parameters whose first word a function gives a class's vtable: constructors' and destructors' `this`, by class.
+fn constructed(
+    evidence: &BTreeMap<u64, Evidence>,
+    points: &BTreeMap<u64, String>,
+    ancestors: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, Vec<Position>> {
+    let mut out: BTreeMap<String, Vec<Position>> = BTreeMap::new();
+    for function in evidence.values() {
+        // A vtable stored in the first word proves the class even for a parameter the function returns (MSVC and
+        // ARM constructors return `this`).
+        for (index, addresses) in &function.first_words {
+            let Some((position, _)) = function.parameters.get(*index) else { continue };
+            if let Some(class) = most_derived(addresses, points, ancestors) {
+                out.entry(class).or_default().push(position.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Each object `operator new` returns: its size, the parameters it is known to become, and its class when known.
+/// A first word given a class's vtable names the class (its first constructor is the parameter); a callee's
+/// parameter it is passed to counts when that parameter is the same class's (or no class's, and reads or writes
+/// the object's fields): an inlined derived constructor passing the object to its base's constructor does not size
+/// the base, and neither does `memset`.
+fn allocations(
+    evidence: &BTreeMap<u64, Evidence>,
+    points: &BTreeMap<u64, String>,
+    ancestors: &BTreeMap<String, BTreeSet<String>>,
+    receivers: &BTreeMap<String, Vec<Position>>,
+) -> Vec<(u64, Vec<Position>, Option<String>)> {
+    let class_of: BTreeMap<&Position, &str> = receivers
+        .iter()
+        .flat_map(|(class, members)| members.iter().map(move |position| (position, class.as_str())))
+        .collect();
+    let has_fields: BTreeSet<&Position> = evidence
+        .values()
+        .flat_map(|function| function.parameters.iter())
+        .filter(|(_, fields)| !fields.is_empty())
+        .map(|(position, _)| position)
+        .collect();
+    let mut out = Vec::new();
+    for function in evidence.values() {
+        for object in &function.objects {
+            let mut class = most_derived(&object.first_word, points, ancestors);
+            let mut positions: Vec<Position> = Vec::new();
+            for pass in &object.passed {
+                let position = (pass.callee, pass.space.clone(), pass.offset, pass.size);
+                let keep = match (class_of.get(&position), class.as_deref()) {
+                    (Some(own), Some(known)) => *own == known,
+                    (Some(_), None) => true,
+                    (None, _) => has_fields.contains(&position),
+                };
+                if keep {
+                    positions.push(position);
+                }
+            }
+            // Passed to one class's methods only: the object is that class's.
+            if class.is_none() {
+                let classes: BTreeSet<&str> =
+                    positions.iter().filter_map(|position| class_of.get(position).copied()).collect();
+                if let [only] = classes.into_iter().collect::<Vec<_>>().as_slice() {
+                    class = Some((*only).to_owned());
+                }
+            }
+            // Its first word names the class: the class's first member stands for it.
+            let named = if object.first_word.is_empty() { None } else { class.as_ref() };
+            if let Some(first) = named.and_then(|class| receivers.get(class)).and_then(|members| members.first()) {
+                positions.push(first.clone());
+            }
+            if !positions.is_empty() {
+                out.push((object.size, positions, class));
+            }
+        }
+    }
+    out
+}
+
 /// The classes: each group of two or more parameters where some parameter's pointee has fields, with the fields
 /// most of its parameters agree on (overlaps resolved to the more common field, then the wider) and named after
 /// the group's lowest parameter (`aclass_<entry>_<register>`, or `_param_<n>` when that parameter has no structure).
-/// A group holding a class's methods' `this` is named after the class instead (when several, the base the others
-/// derive from, else the one with the most methods); a name two groups would share goes to the larger. The flag
-/// says the name is a class's.
+/// A group holding a class's methods' `this` (`group` keeps classes apart, so at most one) is named after the class
+/// instead; a name two groups would share (anonymous-namespace classes) goes to the larger. The flag says the name is
+/// a class's. Under single inheritance a class takes its bases' pointer fields at the same offset and size.
 fn layouts(
     evidence: &BTreeMap<u64, Evidence>,
     groups: &BTreeMap<Position, Vec<Position>>,
     receivers: &BTreeMap<String, Vec<Position>>,
     ancestors: &BTreeMap<String, BTreeSet<String>>,
     names: &BTreeMap<String, String>,
+    objects: &[(u64, Vec<Position>, Option<String>)],
 ) -> Vec<(Vec<Position>, ClassLayout, bool)> {
     let class_of: BTreeMap<&Position, &str> = receivers
         .iter()
@@ -575,6 +770,8 @@ fn layouts(
     // Each group: its members, layout, the class it is named after, and the group each pointer field points to.
     type Draft = (Vec<Position>, ClassLayout, Option<String>, Vec<(usize, Position)>);
     let mut out: Vec<Draft> = Vec::new();
+    // Each draft's class key (the one it is named after).
+    let mut owns: Vec<Option<String>> = Vec::new();
     for (root, members) in groups {
         if members.len() < 2 {
             continue;
@@ -614,28 +811,66 @@ fn layouts(
             }
         }
         let targets = field_types(&mut kept, members, &fields_of, &root_of);
-        let size = kept.iter().map(|field| field.offset.saturating_add(field.size)).max().unwrap_or(0);
         // After the group's lowest parameter, as its per-function structure is named, so a rerun that finds the
         // same group names it the same.
         let label = labels.get(root).copied().unwrap_or("param");
         let name = format!("aclass_{:x}_{label}", root.0);
-        let mut methods: BTreeMap<&str, usize> = BTreeMap::new();
-        for member in members {
-            if let Some(class) = class_of.get(member) {
-                *methods.entry(class).or_default() += 1;
+        // `group` never joins two classes, so the group's members name at most one.
+        let own = members.iter().find_map(|member| class_of.get(member).copied());
+        let class = own.and_then(|class| type_name(names.get(class).map_or(class, String::as_str))).map(str::to_owned);
+        // The size `operator new` most often allocates for an object of the group (the larger on a tie), unless a
+        // field reaches past it. Objects known to be the group's class vote first, before those whose class is
+        // unknown.
+        let furthest = kept.iter().map(|field| field.offset.saturating_add(field.size)).max().unwrap_or(0);
+        let member_set: BTreeSet<&Position> = members.iter().collect();
+        let touching: Vec<&(u64, Vec<Position>, Option<String>)> = objects
+            .iter()
+            .filter(|(_, positions, _)| positions.iter().any(|position| member_set.contains(position)))
+            .collect();
+        let of_own: Vec<_> =
+            touching.iter().filter(|(_, _, class)| own.is_some() && class.as_deref() == own).copied().collect();
+        let voters = if of_own.is_empty() { touching } else { of_own };
+        let mut allocated: BTreeMap<u64, usize> = BTreeMap::new();
+        for (size, _, _) in voters {
+            *allocated.entry(*size).or_default() += 1;
+        }
+        let common = allocated.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0))).map(|(size, _)| size);
+        let size = common.and_then(|size| u32::try_from(size).ok()).map_or(furthest, |size| size.max(furthest));
+        out.push((members.clone(), ClassLayout { name, size, fields: kept }, class, targets));
+        owns.push(own.map(str::to_owned));
+    }
+    // A derived class's methods may only pass a field its base's methods dereference: under single inheritance the
+    // base is at offset 0, so the base's pointer fields are the derived class's at the same offset and size.
+    let group_of: BTreeMap<&str, usize> =
+        owns.iter().enumerate().filter_map(|(index, own)| own.as_deref().map(|own| (own, index))).collect();
+    let related = |a: &String, b: &String| {
+        ancestors.get(a).is_some_and(|bases| bases.contains(b))
+            || ancestors.get(b).is_some_and(|bases| bases.contains(a))
+    };
+    let mut inherited: Vec<(usize, usize)> = Vec::new();
+    for (index, own) in owns.iter().enumerate() {
+        let Some(bases) = own.as_ref().and_then(|own| ancestors.get(own)) else { continue };
+        if !bases.iter().all(|a| bases.iter().all(|b| a == b || related(a, b))) {
+            continue;
+        }
+        for base in bases {
+            let Some(&from) = group_of.get(base.as_str()) else { continue };
+            for (at, field) in out[index].1.fields.iter().enumerate() {
+                let plain = !field.pointer && !field.vtable;
+                if plain
+                    && out[from]
+                        .1
+                        .fields
+                        .iter()
+                        .any(|other| other.offset == field.offset && other.size == field.size && other.pointer)
+                {
+                    inherited.push((index, at));
+                }
             }
         }
-        let base = methods.keys().find(|candidate| {
-            methods.keys().all(|other| {
-                other == *candidate || ancestors.get(*other).is_some_and(|bases| bases.contains(**candidate))
-            })
-        });
-        let most = methods.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(class, _)| class);
-        let class = base
-            .or(most)
-            .and_then(|class| type_name(names.get(*class).map_or(class, String::as_str)))
-            .map(str::to_owned);
-        out.push((members.clone(), ClassLayout { name, size, fields: kept }, class, targets));
+    }
+    for (index, at) in inherited {
+        out[index].1.fields[at].pointer = true;
     }
     // A class name goes to its largest group (then the lowest), the others keep their own.
     let mut owner: BTreeMap<&str, usize> = BTreeMap::new();
@@ -808,7 +1043,14 @@ mod tests {
             0x999,
             Evidence { parameters: vec![(position(0x999, 0x38), vec![field(0, 8)])], ..Default::default() },
         );
-        let classes = layouts(&evidence, &group(&evidence, &none()), &none(), &BTreeMap::new(), &BTreeMap::new());
+        let classes = layouts(
+            &evidence,
+            &group(&evidence, &none(), &BTreeMap::new()),
+            &none(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
         assert_eq!(classes.len(), 2);
         let (_, outer, _) = classes.iter().find(|(members, _, _)| members[0].0 == 0x100).unwrap();
         let inner = &classes.iter().find(|(members, _, _)| members[0].0 == 0x300).unwrap().1.name;
@@ -841,7 +1083,14 @@ mod tests {
         let owners: BTreeMap<u64, String> =
             [(0x100, "ns::Node".to_owned()), (0x200, "ns::Node".to_owned())].into_iter().collect();
         let receivers = receivers(&evidence, &owners, Some(("register".to_owned(), 0x38, 8)));
-        let classes = layouts(&evidence, &group(&evidence, &receivers), &receivers, &BTreeMap::new(), &BTreeMap::new());
+        let classes = layouts(
+            &evidence,
+            &group(&evidence, &receivers, &BTreeMap::new()),
+            &receivers,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
         assert_eq!(classes.len(), 1);
         let (members, layout, rtti) = &classes[0];
         assert_eq!(members, &vec![position(0x100, 0x38), position(0x200, 0x38)]);
@@ -889,7 +1138,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        let classes = layouts(&evidence, &group(&evidence, &none()), &none(), &BTreeMap::new(), &BTreeMap::new());
+        let classes = layouts(
+            &evidence,
+            &group(&evidence, &none(), &BTreeMap::new()),
+            &none(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
         assert_eq!(classes.len(), 1, "a lone parameter is no class");
         let (members, layout, _) = &classes[0];
         assert_eq!(members, &vec![position(0x100, 0x38), position(0x200, 0x38)]);
@@ -924,7 +1180,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(layouts(&evidence, &group(&evidence, &none()), &none(), &BTreeMap::new(), &BTreeMap::new()).is_empty());
+        assert!(
+            layouts(
+                &evidence,
+                &group(&evidence, &none(), &BTreeMap::new()),
+                &none(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -958,7 +1224,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        let classes = layouts(&evidence, &group(&evidence, &none()), &none(), &BTreeMap::new(), &BTreeMap::new());
+        let classes = layouts(
+            &evidence,
+            &group(&evidence, &none(), &BTreeMap::new()),
+            &none(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
         assert_eq!(classes[0].1.fields, vec![field(8, 4)]);
     }
 
@@ -995,8 +1268,231 @@ mod tests {
             },
         );
         assert!(
-            layouts(&evidence, &group(&evidence, &none()), &none(), &BTreeMap::new(), &BTreeMap::new()).is_empty(),
+            layouts(
+                &evidence,
+                &group(&evidence, &none(), &BTreeMap::new()),
+                &none(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[]
+            )
+            .is_empty(),
             "the two classes stay apart"
         );
+    }
+
+    #[test]
+    fn constructors_join_the_class_whose_vtable_they_store_and_operator_new_sizes_it() {
+        use rampage_decompiler::results::{FieldPass, NewObject};
+        let points: BTreeMap<u64, String> =
+            [(0x5000, "Base".to_owned()), (0x6000, "Derived".to_owned()), (0x7000, "Other".to_owned())]
+                .into_iter()
+                .collect();
+        let ancestors: BTreeMap<String, BTreeSet<String>> = [
+            ("Base".to_owned(), BTreeSet::new()),
+            ("Derived".to_owned(), ["Base".to_owned()].into_iter().collect()),
+            ("Other".to_owned(), BTreeSet::new()),
+        ]
+        .into_iter()
+        .collect();
+        // An inlined base constructor stores the base's vtable before the derived one's.
+        assert_eq!(most_derived(&[0x5000, 0x6000], &points, &ancestors), Some("Derived".to_owned()));
+        assert_eq!(most_derived(&[0x5000, 0x7000], &points, &ancestors), None);
+        assert_eq!(most_derived(&[0x1234], &points, &ancestors), None);
+        let mut evidence = BTreeMap::new();
+        // 0x100 constructs a Derived; 0x200 is Derived's virtual method; 0x300 allocates 48 bytes and passes the
+        // object to 0x100, twice, and 32 bytes once; nothing reads past offset 0x10.
+        evidence.insert(
+            0x100,
+            Evidence {
+                parameters: vec![(position(0x100, 0x38), vec![field(8, 8)])],
+                first_words: [(0, vec![0x5000, 0x6000])].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x200,
+            Evidence { parameters: vec![(position(0x200, 0x38), vec![field(0x10, 8)])], ..Default::default() },
+        );
+        let pass = |size| NewObject {
+            size,
+            passed: vec![FieldPass { callee: 0x100, space: "register".to_owned(), offset: 0x38, size: 8 }],
+            first_word: vec![],
+        };
+        evidence.insert(0x300, Evidence { objects: vec![pass(48), pass(48), pass(32)], ..Default::default() });
+        let built = constructed(&evidence, &points, &ancestors);
+        assert_eq!(built["Derived"], vec![position(0x100, 0x38)]);
+        let mut receivers: BTreeMap<String, Vec<Position>> =
+            [("Derived".to_owned(), vec![position(0x200, 0x38)])].into_iter().collect();
+        receivers.get_mut("Derived").unwrap().extend(built["Derived"].iter().cloned());
+        let objects = allocations(&evidence, &points, &ancestors, &receivers);
+        assert_eq!(objects.len(), 3);
+        assert_eq!(objects[0].2.as_deref(), Some("Derived"), "passed to Derived's constructor only");
+        // A Derived (its first word says so) passed to Base's constructor sizes Derived, not Base.
+        let mut with_base = receivers.clone();
+        with_base.insert("Base".to_owned(), vec![position(0x400, 0x38)]);
+        let mut derived = evidence.get(&0x300).unwrap().objects[0].clone();
+        derived.passed[0].callee = 0x400;
+        derived.first_word = vec![0x6000];
+        evidence.insert(0x500, Evidence { objects: vec![derived], ..Default::default() });
+        let found = allocations(&evidence, &points, &ancestors, &with_base);
+        assert_eq!(found.len(), 4);
+        assert!(found.iter().all(|(_, positions, _)| !positions.contains(&position(0x400, 0x38))), "{found:?}");
+        evidence.remove(&0x500);
+        let classes = layouts(
+            &evidence,
+            &group(&evidence, &receivers, &ancestors),
+            &receivers,
+            &ancestors,
+            &BTreeMap::new(),
+            &objects,
+        );
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].1.size, 48, "the size most allocations give, past the last field");
+    }
+
+    #[test]
+    fn a_derived_class_takes_its_single_bases_pointer_fields() {
+        use rampage_decompiler::results::FieldUse;
+        let deref =
+            PointeeField { usage: Some(FieldUse { pointer: true, vtable: false, passed: vec![] }), ..field(0x10, 8) };
+        let mut evidence = BTreeMap::new();
+        // Base's methods 0x100 and 0x200 dereference the value at 0x10; Derived's 0x300 and 0x400 only read it.
+        for (entry, fields) in [
+            (0x100, vec![deref.clone()]),
+            (0x200, vec![deref.clone()]),
+            (0x300, vec![field(0x10, 8), field(0x20, 8)]),
+            (0x400, vec![field(0x10, 8)]),
+        ] {
+            evidence
+                .insert(entry, Evidence { parameters: vec![(position(entry, 0x38), fields)], ..Default::default() });
+        }
+        let receivers: BTreeMap<String, Vec<Position>> = [
+            ("Base".to_owned(), vec![position(0x100, 0x38), position(0x200, 0x38)]),
+            ("Derived".to_owned(), vec![position(0x300, 0x38), position(0x400, 0x38)]),
+        ]
+        .into_iter()
+        .collect();
+        let pointer_at = |ancestors: &BTreeMap<String, BTreeSet<String>>| {
+            let classes = layouts(
+                &evidence,
+                &group(&evidence, &receivers, ancestors),
+                &receivers,
+                ancestors,
+                &BTreeMap::new(),
+                &[],
+            );
+            assert_eq!(classes.len(), 2);
+            let derived = classes.iter().find(|(members, _, _)| members.contains(&position(0x300, 0x38))).unwrap();
+            derived.1.fields.iter().find(|field| field.offset == 0x10).unwrap().pointer
+        };
+        let ancestors: BTreeMap<String, BTreeSet<String>> =
+            [("Base".to_owned(), BTreeSet::new()), ("Derived".to_owned(), ["Base".to_owned()].into_iter().collect())]
+                .into_iter()
+                .collect();
+        assert!(pointer_at(&ancestors));
+        assert!(!pointer_at(&BTreeMap::new()), "unrelated classes share nothing");
+        // A second, unrelated base: Base need not be at offset 0.
+        let multiple: BTreeMap<String, BTreeSet<String>> = [
+            ("Base".to_owned(), BTreeSet::new()),
+            ("Other".to_owned(), BTreeSet::new()),
+            ("Derived".to_owned(), ["Base".to_owned(), "Other".to_owned()].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!pointer_at(&multiple));
+    }
+
+    #[test]
+    fn a_helper_goes_to_the_closest_class_with_methods_every_caller_is_or_derives_from() {
+        let link = |callee| (0, callee, Pairing::Storage("register".to_owned(), 0x38, 8));
+        let one = |entry, links| Evidence {
+            parameters: vec![(position(entry, 0x38), vec![field(8, 8)])],
+            links,
+            ..Default::default()
+        };
+        // D1 (0x100) and D2 (0x200) derive from M, M from B; both call the helper 0x600; 0x700 is only D1's.
+        let mut evidence = BTreeMap::new();
+        evidence.insert(0x100, one(0x100, vec![link(0x600), link(0x700)]));
+        evidence.insert(0x200, one(0x200, vec![link(0x600)]));
+        evidence.insert(0x300, one(0x300, vec![]));
+        evidence.insert(0x400, one(0x400, vec![]));
+        evidence.insert(0x600, one(0x600, vec![]));
+        evidence.insert(0x700, one(0x700, vec![]));
+        let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<String>>();
+        let ancestors: BTreeMap<String, BTreeSet<String>> = [
+            ("B".to_owned(), set(&[])),
+            ("M".to_owned(), set(&["B"])),
+            ("D1".to_owned(), set(&["M", "B"])),
+            ("D2".to_owned(), set(&["M", "B"])),
+        ]
+        .into_iter()
+        .collect();
+        let mut receivers: BTreeMap<String, Vec<Position>> = [
+            ("D1".to_owned(), vec![position(0x100, 0x38)]),
+            ("D2".to_owned(), vec![position(0x200, 0x38)]),
+            ("M".to_owned(), vec![position(0x300, 0x38)]),
+            ("B".to_owned(), vec![position(0x400, 0x38)]),
+        ]
+        .into_iter()
+        .collect();
+        let top = |groups: &BTreeMap<Position, Vec<Position>>, at: u64| {
+            groups.iter().find(|(_, members)| members.contains(&position(at, 0x38))).map(|(top, _)| top.clone())
+        };
+        let groups = group(&evidence, &receivers, &ancestors);
+        assert_eq!(top(&groups, 0x600), top(&groups, 0x300), "M, not B: {groups:?}");
+        assert_eq!(top(&groups, 0x700), top(&groups, 0x100), "reached by D1 alone");
+        // M has no methods here: the helper is not pushed up to B, whose layout would take M's fields.
+        receivers.remove("M");
+        let groups = group(&evidence, &receivers, &ancestors);
+        assert_ne!(top(&groups, 0x600), top(&groups, 0x400), "{groups:?}");
+        assert_ne!(top(&groups, 0x600), top(&groups, 0x100), "{groups:?}");
+    }
+
+    #[test]
+    fn a_derived_constructor_calling_its_bases_keeps_the_two_classes_apart() {
+        let link = |callee| (0, callee, Pairing::Storage("register".to_owned(), 0x38, 8));
+        let mut evidence = BTreeMap::new();
+        // 0x100 is Derived's constructor and calls Base's (0x400) and a helper (0x600); 0x400 calls the helper too.
+        evidence.insert(
+            0x100,
+            Evidence {
+                parameters: vec![(position(0x100, 0x38), vec![field(0x10, 8)])],
+                links: vec![link(0x400), link(0x600)],
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x400,
+            Evidence {
+                parameters: vec![(position(0x400, 0x38), vec![field(8, 8)])],
+                links: vec![link(0x600)],
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x600,
+            Evidence { parameters: vec![(position(0x600, 0x38), vec![field(8, 4)])], ..Default::default() },
+        );
+        let receivers: BTreeMap<String, Vec<Position>> =
+            [("Base".to_owned(), vec![position(0x400, 0x38)]), ("Derived".to_owned(), vec![position(0x100, 0x38)])]
+                .into_iter()
+                .collect();
+        let ancestors: BTreeMap<String, BTreeSet<String>> =
+            [("Base".to_owned(), BTreeSet::new()), ("Derived".to_owned(), ["Base".to_owned()].into_iter().collect())]
+                .into_iter()
+                .collect();
+        let groups = group(&evidence, &receivers, &ancestors);
+        let of = |at: u64| groups.iter().find(|(_, members)| members.contains(&position(at, 0x38))).map(|(top, _)| top);
+        assert_ne!(of(0x100), of(0x400), "{groups:?}");
+        assert_eq!(of(0x600), of(0x400), "a helper both reach is the base's");
+        // Reached by unrelated classes, it stays apart.
+        let groups = group(&evidence, &receivers, &BTreeMap::new());
+        let of = |at: u64| groups.iter().find(|(_, members)| members.contains(&position(at, 0x38))).map(|(top, _)| top);
+        assert_ne!(of(0x600), of(0x100), "{groups:?}");
+        assert_ne!(of(0x600), of(0x400), "{groups:?}");
+        // Without classes the call links join all three, as before.
+        let groups = group(&evidence, &none(), &BTreeMap::new());
+        assert_eq!(groups.len(), 1, "{groups:?}");
     }
 }

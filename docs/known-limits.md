@@ -40,11 +40,13 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   ([type propagation](type-propagation.md#parameter-types-from-callees)).
 - **Shared class types need `recover_classes` with `apply`, and come from direct calls and RTTI vtables.** It
   groups parameters passed unchanged to a direct callee and the `this` of methods one class's vtable lists; without
-  RTTI, a class reached only through vtables or function pointers stays per function. A base and a derived class
-  linked by a call share one structure. Classes without RTTI, those whose names hold template arguments, operators
+  RTTI, a class reached only through vtables or function pointers stays per function. Without RTTI a base and a
+  derived class linked by a call share one structure; with it they stay apart, and a derived class takes its
+  base's pointer fields only under single inheritance (a virtual base, not at offset 0, is not told apart). Classes without RTTI, those whose names hold template arguments, operators
   or anonymous namespaces, and the smaller of two groups one name would fit are named `aclass_<entry>_<register>`; fields are typed as pointers, pointers to a class (only when their value is passed to a
   grouped parameter, so rarely: 13 of 3,298 on the eval) and the vtable pointer, but not as integers, floats or nested structures, and the class size
-  comes from the furthest field, not `operator new`; a decompilation
+  comes from scalar `operator new` only where the allocator is named and called for the class's objects (rare in
+  code with its own allocators), otherwise from the furthest field; a decompilation
   that ran past five seconds, or over 1,000 instructions, gives no evidence
   ([type propagation](type-propagation.md#shared-class-types)).
 - **Library prototypes need identification applied.** A stripped binary's `strlen` gets its prototype only after

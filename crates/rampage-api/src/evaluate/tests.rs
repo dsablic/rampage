@@ -1367,3 +1367,23 @@ fn trace_writes_keep_outermost_ranges() {
     );
     assert_eq!(super::outermost(&[(4, 1), (0, 16)]), [(0, 16)]);
 }
+
+#[test]
+fn operator_new_is_recognised_mangled_and_demangled() {
+    for (name, allocates) in [
+        ("_Znwm", true),
+        ("??2@YAPEAX_K@Z", true),
+        ("operator new(unsigned long)", true),
+        ("operator new[](unsigned int)", false),
+        ("_Znam", false),
+        ("??_U@YAPEAX_K@Z", false),
+        ("operator new(unsigned __int64)", true),
+        ("operator new(unsigned long, std::nothrow_t const&)", true),
+        ("operator new(unsigned long, void*)", false),
+        ("operator new(unsigned long, std::align_val_t)", false),
+        ("operator delete(void*)", false),
+        ("malloc", false),
+    ] {
+        assert_eq!(super::allocates_object(name), allocates, "{name}");
+    }
+}

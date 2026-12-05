@@ -31,7 +31,9 @@
 //!   declared pointers at a member that is none; and, per position of a class with a vptr, whether the type
 //!   declares one at offset 0 (and how many positions of classes without one do).
 //!
-//! Sizes are not in a decompilation's output yet: the report counts what there is to win (`classes`).
+//! - `sizes`: of the positions whose recovered type is a structure, those whose structure's size is the class's
+//!   `sizeof` (`exact`), `smaller` or `larger`; and the same for the end of the structure's furthest field, the size
+//!   a type has from its fields alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -487,6 +489,9 @@ struct Position {
     /// The recovered pointee type's fields that have a type beyond their bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     type_fields: Vec<TypedField>,
+    /// The recovered pointee type's size and its furthest field's end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_size: Option<(u64, u64)>,
 }
 
 /// How a passed parameter is paired with the callee's: by the argument's storage, or by its input slot when the
@@ -507,6 +512,8 @@ struct Proposal {
     fields: Vec<Vec<u64>>,
     /// The same fields' declared types.
     field_types: Vec<Vec<TypedField>>,
+    /// Each parameter's pointee structure's size and the end of its furthest field (0 for none).
+    sizes: Vec<(Option<u64>, u64)>,
 }
 
 /// A recovered type's field and its declared type.
@@ -518,10 +525,27 @@ struct TypedField {
     points_to: Option<String>,
 }
 
+/// Scalar `operator new` in DEBUG's symbol table (`_Znwm`, `_Znwj`, and their nothrow forms), by address: a static
+/// stripped build leaves the allocator unnamed, where a dynamic one imports it by name.
+fn allocators(data: &[u8]) -> Result<Vec<(u64, String)>, String> {
+    use object::ObjectSymbol;
+    let object = object::File::parse(data).map_err(|error| error.to_string())?;
+    Ok(object
+        .symbols()
+        .filter_map(|symbol| {
+            let name = symbol.name().ok()?;
+            ["_Znwm", "_Znwj", "_ZnwmRKSt9nothrow_t", "_ZnwjRKSt9nothrow_t"]
+                .contains(&name)
+                .then(|| (symbol.address(), name.to_owned()))
+        })
+        .collect())
+}
+
 fn decompile(
     path: &std::path::Path,
     signature_path: SignaturePath,
     addresses: &[u64],
+    allocators: &[(u64, String)],
 ) -> Result<BTreeMap<u64, Proposal>, String> {
     let project = match signature_path {
         SignaturePath::Raw => {
@@ -560,10 +584,15 @@ fn decompile(
                 executable,
                 ..Default::default()
             }));
+            // Named as an import or a signature database would name it, so allocations size their classes.
+            for (address, name) in allocators {
+                project.rename(*address, Some(name)).map_err(|error| format!("{}: {error}", path.display()))?;
+            }
             let report = project.recover_classes(true).map_err(|error| format!("{}: {error}", path.display()))?;
             eprintln!(
                 "{}: recover_classes: {} functions, {} failed, {} over 1,000 instructions skipped, {} timed out, {} vtables, {} \
-                 virtual methods linked, {} classes ({} named from RTTI), {} records changed",
+                 virtual methods linked, {} constructors, {} allocations, {} classes ({} named from RTTI), {} records \
+                 changed",
                 path.display(),
                 report.functions,
                 report.failed,
@@ -571,6 +600,8 @@ fn decompile(
                 report.timed_out,
                 report.vtables,
                 report.virtual_methods,
+                report.constructors,
+                report.allocations,
                 report.classes_total,
                 report.classes.iter().filter(|class| class.rtti).count(),
                 report.records_changed
@@ -629,6 +660,21 @@ fn decompile_all(project: &rampage_api::Project, addresses: &[u64]) -> BTreeMap<
                     .collect()
             })
             .collect();
+        let sizes = result
+            .structure
+            .signature
+            .parameters
+            .iter()
+            .map(|param| {
+                let furthest = param
+                    .pointee_fields
+                    .iter()
+                    .map(|field| u64::from(field.offset) + u64::from(field.size))
+                    .max()
+                    .unwrap_or(0);
+                (param.pointee_size.map(u64::from), furthest)
+            })
+            .collect();
         let mut links = Vec::new();
         for call in &result.structure.calls {
             let (Some(target), false) = (call.target, call.indirect) else { continue };
@@ -667,7 +713,7 @@ fn decompile_all(project: &rampage_api::Project, addresses: &[u64]) -> BTreeMap<
                 )
             })
             .collect();
-        out.insert(address, Proposal { params, code: result.code, links, storages, fields, field_types });
+        out.insert(address, Proposal { params, code: result.code, links, storages, fields, field_types, sizes });
     }
     out
 }
@@ -719,7 +765,8 @@ fn main() -> Result<(), String> {
         let started = std::time::Instant::now();
         // Every own function is decompiled, so pass-through links reach functions without class positions too.
         let every: Vec<u64> = truth.functions.keys().copied().collect();
-        let proposals = decompile(std::path::Path::new(stripped), signature_path, &every)?;
+        let allocators = allocators(&data)?;
+        let proposals = decompile(std::path::Path::new(stripped), signature_path, &every, &allocators)?;
         // Simulated grouping: positions linked by pass-through calls, as a whole-binary pass would link them.
         let mut parent: BTreeMap<(u64, usize), (u64, usize)> = BTreeMap::new();
         fn root(parent: &mut BTreeMap<(u64, usize), (u64, usize)>, node: (u64, usize)) -> (u64, usize) {
@@ -783,6 +830,9 @@ fn main() -> Result<(), String> {
                     .and_then(|proposal| proposal.field_types.get(proposed_index))
                     .map(|fields| fields.iter().filter(|field| field.pointer || field.vtable).cloned().collect())
                     .unwrap_or_default();
+                let type_size = proposal
+                    .and_then(|proposal| proposal.sizes.get(proposed_index))
+                    .and_then(|(size, furthest)| size.map(|size| (size, *furthest)));
                 let group = format!("{binary}:{:x?}", root(&mut parent, (address, proposed_index)));
                 positions.push(Position {
                     group,
@@ -796,6 +846,7 @@ fn main() -> Result<(), String> {
                     offsets,
                     type_offsets,
                     type_fields,
+                    type_size,
                 });
             }
         }
@@ -917,6 +968,28 @@ fn main() -> Result<(), String> {
             }
         }
     }
+    // Sizes: of the positions whose type is a structure, those whose structure is the class's `sizeof`, smaller or
+    // larger; and the same for the furthest field's end, the size a type has without allocation evidence.
+    let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+    for position in &positions {
+        let (Some(layout), Some((size, furthest))) = (classes_seen.get(&position.class), position.type_size) else {
+            continue;
+        };
+        let verdict = |value: u64| match value.cmp(&layout.size) {
+            std::cmp::Ordering::Equal => "exact",
+            std::cmp::Ordering::Less => "smaller",
+            std::cmp::Ordering::Greater => "larger",
+        };
+        *sizes.entry("positions").or_default() += 1;
+        *sizes.entry(verdict(size)).or_default() += 1;
+        *sizes
+            .entry(match verdict(furthest) {
+                "exact" => "furthest_field_exact",
+                "smaller" => "furthest_field_smaller",
+                _ => "furthest_field_larger",
+            })
+            .or_default() += 1;
+    }
     let mut type_places: BTreeMap<Place, usize> = BTreeMap::new();
     for position in &positions {
         for &(_, place) in &position.type_offsets {
@@ -1014,6 +1087,7 @@ fn main() -> Result<(), String> {
             "positions_of_classes_with_vptr": vptr_positions, "vptr_declared": vptr_declared,
             "vptr_declared_without_one": false_vptr,
         },
+        "sizes": sizes,
         "classes": classes_seen.len(),
         "classes_with_vptr": classes_with_vptr.len(),
         "class_rows": class_rows,

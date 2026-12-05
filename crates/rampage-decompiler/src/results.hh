@@ -10,6 +10,7 @@
 #include "variable.hh"
 #include "local_variables.hh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -578,6 +579,111 @@ void forEachReach(const ghidra::Varnode *start, size_t &budget, Visit visit) {
     }
 }
 
+// The direct callee's parameters `call` passes `value` to (at most 16 in `passed`).
+inline void appendPasses(ghidra::Funcdata *function, const ghidra::PcodeOp *op, const ghidra::Varnode *value,
+                         ghidra::int4 pointerSize, std::vector<FieldPass> &passed) {
+    using namespace ghidra;
+    if (passed.size() >= 16) return;
+    FuncCallSpecs *call = function->getCallSpecs(op);
+    // Inputs line up with parameters only once the call has no stack placeholder left.
+    if (call == nullptr || call->getEntryAddress().isInvalid() || call->getStackPlaceholderSlot() >= 0) return;
+    for (int4 slot = 1; slot < op->numInput() && passed.size() < 16; ++slot) {
+        if (op->getIn(slot) != value || slot - 1 >= call->numParams()) continue;
+        const ProtoParameter *parameter = call->getParam(slot - 1);
+        const Address &storage = parameter->getAddress();
+        if (storage.isInvalid() || parameter->getSize() != pointerSize) continue;
+        passed.push_back({call->getEntryAddress().getOffset(), storage.getSpace()->getName(), storage.getOffset(),
+                          parameter->getSize()});
+    }
+}
+
+// The address a value holds when it is a constant: a constant, a sum of two, or Ghidra's PTRSUB(0, c) of a global.
+inline bool constantAddress(const ghidra::Varnode *value, ghidra::uintb &out, ghidra::int4 depth = 0) {
+    using namespace ghidra;
+    if (depth > 4) return false;
+    for (int4 step = 0; value != nullptr && step < 8; ++step) {
+        if (value->isConstant()) {
+            out = value->getOffset();
+            return true;
+        }
+        if (!value->isWritten()) return false;
+        const PcodeOp *def = value->getDef();
+        switch (def->code()) {
+        case CPUI_COPY: case CPUI_CAST:
+            value = def->getIn(0);
+            break;
+        case CPUI_PTRSUB: case CPUI_INT_ADD: {
+            // Either side may itself be a global's address: PTRSUB(PTRSUB(0, vtable), 0x10).
+            uintb left = 0, right = 0;
+            if (!constantAddress(def->getIn(0), left, depth + 1) || !constantAddress(def->getIn(1), right, depth + 1))
+                return false;
+            out = (left + right) & calc_mask(value->getSize());
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+// What a function does with an object pointer itself: the constant addresses it stores in the object's first word
+// (a constructor's vtable pointer; at most 8) and the direct callees' parameters it passes the pointer to.
+struct ObjectUse {
+    std::vector<ghidra::uintb> firstWord;
+    std::vector<FieldPass> passed;
+};
+
+inline ObjectUse objectUses(ghidra::Funcdata *function, const ghidra::Varnode *start, bool passes) {
+    using namespace ghidra;
+    ObjectUse use;
+    int4 pointerSize = int4(function->getArch()->getDefaultDataSpace()->getAddrSize());
+    size_t budget = 4096;
+    forEachReach(start, budget, [&](const PcodeOp *op, const Varnode *value, int8 offset, bool exact) {
+        if (!exact || offset != 0) return;
+        if (op->code() == CPUI_CALL) {
+            if (passes) appendPasses(function, op, value, pointerSize, use.passed);
+            return;
+        }
+        uintb stored = 0;
+        if (op->code() != CPUI_STORE || op->getIn(1) != value || op->getIn(2)->getSize() != pointerSize
+            || !constantAddress(op->getIn(2), stored) || stored == 0 || use.firstWord.size() >= 8)
+            return;
+        if (std::find(use.firstWord.begin(), use.firstWord.end(), stored) == use.firstWord.end())
+            use.firstWord.push_back(stored);
+    });
+    return use;
+}
+
+inline void emitPasses(Json &json, const std::vector<FieldPass> &passed, size_t &count) {
+    json.append("[");
+    bool first = true;
+    for (const auto &pass : passed) {
+        countItem(count);
+        if (!first) json.append(",");
+        first = false;
+        json.append("{\"callee\":");
+        json.number(pass.callee);
+        json.append(",\"space\":");
+        json.quote(pass.space);
+        json.append(",\"offset\":");
+        json.number(pass.offset);
+        json.append(",\"size\":");
+        json.number(nonnegative(pass.size));
+        json.append("}");
+    }
+    json.append("]");
+}
+
+inline void emitAddresses(Json &json, const std::vector<ghidra::uintb> &addresses) {
+    json.append("[");
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        if (i != 0) json.append(",");
+        json.number(addresses[i]);
+    }
+    json.append("]");
+}
+
 // How the values read from `input`'s fields (pointer-sized reads at constant offsets under 4 KiB) are used; at most
 // 4,096 values visited in all.
 inline std::map<ghidra::int4, FieldUse> fieldUses(ghidra::Funcdata *function, const ghidra::Varnode *input) {
@@ -610,22 +716,9 @@ inline std::map<ghidra::int4, FieldUse> fieldUses(ghidra::Funcdata *function, co
             case CPUI_CALLIND:
                 if (inner->getIn(0) == at && at_exact && at_offset == 0) use.pointer = true;
                 return;
-            case CPUI_CALL: {
-                if (!at_exact || at_offset != 0 || use.passed.size() >= 16) return;
-                FuncCallSpecs *call = function->getCallSpecs(inner);
-                // Inputs line up with parameters only once the call has no stack placeholder left.
-                if (call == nullptr || call->getEntryAddress().isInvalid() || call->getStackPlaceholderSlot() >= 0)
-                    return;
-                for (int4 slot = 1; slot < inner->numInput(); ++slot) {
-                    if (inner->getIn(slot) != at || slot - 1 >= call->numParams()) continue;
-                    const ProtoParameter *parameter = call->getParam(slot - 1);
-                    const Address &storage = parameter->getAddress();
-                    if (storage.isInvalid() || parameter->getSize() != pointerSize) continue;
-                    use.passed.push_back({call->getEntryAddress().getOffset(), storage.getSpace()->getName(),
-                                          storage.getOffset(), parameter->getSize()});
-                }
+            case CPUI_CALL:
+                if (at_exact && at_offset == 0) appendPasses(function, inner, at, pointerSize, use.passed);
                 return;
-            }
             default:
                 return;
             }
@@ -682,6 +775,14 @@ inline std::string collectResults(ghidra::Funcdata *function,
             if (own != nullptr) uses = fieldUses(function, own);
             auto zero = uses.find(0);
             if (zero != uses.end() && zero->second.vtable) json.append(",\"vtable\":true");
+            // Constant addresses stored in the object's first word: a constructor's (or destructor's) vtable.
+            if (own != nullptr) {
+                auto object = objectUses(function, own, false);
+                if (!object.firstWord.empty()) {
+                    json.append(",\"first_word\":");
+                    emitAddresses(json, object.firstWord);
+                }
+            }
         }
         // A pointer to a structure: the structure's fields (offset and size), so a whole-program pass can merge
         // what each function's parameter reveals of one class (docs/plans/2026-12-03-cpp-class-layout.md).
@@ -689,6 +790,8 @@ inline std::string collectResults(ghidra::Funcdata *function,
             ? static_cast<const ghidra::TypePointer *>(parameter->getType())->getPtrTo() : nullptr;
         if (pointee != nullptr && pointee->getMetatype() == ghidra::TYPE_STRUCT) {
             const auto *structure = static_cast<const ghidra::TypeStruct *>(pointee);
+            json.append(",\"pointee_size\":");
+            json.number(nonnegative(structure->getSize()));
             json.append(",\"pointee_fields\":[");
             bool firstField = true;
             for (auto field = structure->beginField(); field != structure->endField(); ++field) {
@@ -718,23 +821,9 @@ inline std::string collectResults(ghidra::Funcdata *function,
                     json.boolean(use->second.pointer);
                     json.append(",\"vtable\":");
                     json.boolean(use->second.vtable);
-                    json.append(",\"passed\":[");
-                    bool firstPass = true;
-                    for (const auto &pass : use->second.passed) {
-                        countItem(count);
-                        if (!firstPass) json.append(",");
-                        firstPass = false;
-                        json.append("{\"callee\":");
-                        json.number(pass.callee);
-                        json.append(",\"space\":");
-                        json.quote(pass.space);
-                        json.append(",\"offset\":");
-                        json.number(pass.offset);
-                        json.append(",\"size\":");
-                        json.number(nonnegative(pass.size));
-                        json.append("}");
-                    }
-                    json.append("]}");
+                    json.append(",\"passed\":");
+                    emitPasses(json, use->second.passed, count);
+                    json.append("}");
                 }
                 json.append("}");
             }
@@ -783,6 +872,7 @@ inline std::string collectResults(ghidra::Funcdata *function,
     json.append("],\"calls\":[");
     size_t argumentCount = 0;
     bool argumentBudgetExceeded = false;
+    size_t objects = 0;
     for (ghidra::int4 i = 0; i < function->numCalls(); ++i) {
         countItem(count);
         if (i != 0) json.append(",");
@@ -851,6 +941,23 @@ inline std::string collectResults(ghidra::Funcdata *function,
                 json.boolean(directReturn(function, op->getOut()));
                 json.append("}");
             }
+        }
+        // A direct call given a constant first argument that returns a pointer: an allocation candidate (the
+        // caller knows its allocators by name), with what this function does with the new object.
+        const ghidra::Varnode *made = op == nullptr ? nullptr : op->getOut();
+        if (op != nullptr && made != nullptr && op->code() == ghidra::CPUI_CALL && op->numInput() >= 2 && objects < 64
+            && op->getIn(1)->isConstant() && op->getIn(1)->getOffset() > 0
+            && op->getIn(1)->getOffset() <= (ghidra::uintb(1) << 20)
+            && made->getSize() == ghidra::int4(function->getArch()->getDefaultDataSpace()->getAddrSize())) {
+            ++objects;
+            auto object = objectUses(function, made, true);
+            json.append(",\"object\":{\"size\":");
+            json.number(op->getIn(1)->getOffset());
+            json.append(",\"passed\":");
+            emitPasses(json, object.passed, count);
+            json.append(",\"first_word\":");
+            emitAddresses(json, object.firstWord);
+            json.append("}");
         }
         json.append("}");
     }

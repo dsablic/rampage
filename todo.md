@@ -598,7 +598,10 @@ fixture for each item. Start with 0.1 and 0.2.
    1,600, members the type holds -> 52% (50% met), Box2D acceptance unified 251 -> 399. Field types done
    2026-12-04: dev 2,633 of 4,820 pointer members declared pointers (387 non-pointers too), vptr declared at 702
    of 1,550 positions (none wrong), Box2D 187 of 516 (was 3); pointers to the right class only 13 of 3,298.
-   Next (on demand): class size from `operator new`.
+   Class size done 2026-12-05 (constructors join by vtable store, RTTI classes kept apart, size from named scalar
+   `operator new`): dev unified 1,609, type fields outside the class 3,674 -> 2,697, vptr 772; Box2D unified 435,
+   outside 247 -> 138; `operator new` sized a class only 8 times (pool allocators). Next (on demand): sizes from
+   other evidence, pointer-to-class evidence from reads through the value.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.

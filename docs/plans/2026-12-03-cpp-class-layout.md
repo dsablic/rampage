@@ -2,7 +2,7 @@
 
 Status: queue item 6 after parameter types ([plan](2026-11-27-parameter-types.md)). Slice 0 (the measurement)
 done 2026-12-03 at 1.21.0; slice 1 (one type per class), slice 2 (vtable links, RTTI names) and field types done
-2026-12-04.
+2026-12-04; class size, constructors and classes kept apart done 2026-12-05.
 
 ## What a stripped method looks like today
 
@@ -225,8 +225,55 @@ one included, typed the field (454 -> 387 once fixed), and that an incomplete st
 library's forward declaration) would be filled; both fixed before the numbers above. The run took no longer than
 slice 2's (7,487 s against 8,262 s, 163 timeouts against 162).
 
-Next (on demand): the class size from `operator new`, which would separate base classes from derived ones (495 dev
-positions carry fields outside their class); pointer-to-class evidence from reads through the value.
+Next (on demand): the class size from `operator new`; pointer-to-class evidence from reads through the value. (Done
+2026-12-05, below: size alone does not separate base classes from derived ones; keeping RTTI classes apart does.)
+
+## Class size result (2026-12-05)
+
+Each decompilation reports, for a call that returns a pointer and takes a constant size, the object it returns
+(`calls[].object`: the size, the callees' parameters it is passed to, the vtable addresses stored in its first
+word), and for each pointer parameter the vtable addresses stored in its first word (`first_word`); a structure
+parameter's `pointee_size`. `recover_classes`:
+
+- joins a constructor or destructor to the class whose vtable it stores (the most derived one stored), unless a
+  vtable lists the function for another class (a destructor storing its base's vtable);
+- sizes a class by the scalar `operator new` (`_Znwm`, `??2@`, or demangled) that most often allocates its objects,
+  own-class objects voting first, never below the furthest field; `new[]` and callees that neither read fields nor
+  are a class's (`memset`) do not vote;
+- keeps classes apart: a call never joins two RTTI classes, a group of no class several classes reach goes to the
+  closest class they all are or derive from (none when unrelated), and under single inheritance a derived class
+  takes its bases' pointer fields at the same offsets.
+
+The eval names `operator new` from the debug build's symbols before recovering (a static, stripped build has no name
+for it and the bundled signatures do not match the C++ runtime; a dynamic build imports it by name), and scores
+each structure type's size against the class's `sizeof`:
+
+| | dev | acceptance (Box2D O2) |
+|---|---:|---:|
+| unified (field types) | 1,609 of 3,593 (1,600) | 435 of 1,369 (399) |
+| members the type holds | 52.6% (51.8%) | 44.7% (43.5%) |
+| type fields outside the class | 2,697 (3,674) | 138 (247) |
+| pointer members held, declared pointers | 2,456 of 4,676 (2,633 of 4,820) | 594 of 1,198 (527 of 1,185) |
+| non-pointer members declared pointers | 399 (387) | 6 (6) |
+| vptr declared | 772 of 1,550 (702) | 231 of 516 (187) |
+| structure size exact / smaller / larger | 1,104 / 1,304 / 324 of 2,732 | 395 / 522 / 33 of 950 |
+| ... from the furthest field alone | 1,079 / 1,329 / 324 | 395 / 522 / 33 |
+| constructors joined, allocations sizing a class | 484, 8 | 49, 0 |
+
+Size does little here: tinyxml2 allocates its nodes from its own pools and Box2D from a block allocator, so
+`operator new` sized a class 8 times, all in jsoncpp. What moved the numbers is the constructor link and keeping
+classes apart. A first try joined constructors without keeping classes apart: a derived constructor calling its base's
+merged the two classes, and Box2D's type fields outside their class rose from 247 to 2,994 (RTTI-named classes on
+x86-64 from 29 to 13). Keeping RTTI classes apart fixed that but sent a base's non-virtual helpers to whichever
+derived class reached them first (dev declared pointers 2,633 -> 1,727); the closest-common-base rule and single
+inheritance pointer fields brought them back to 2,456. Most structure types are still smaller than the class: a
+class's fields no method touches at a constant offset stay unknown. The run took 6,025 s on dev (7,487 s), 197
+timeouts (198). The review then found that a helper reached by classes whose closest common base has no methods
+of its own went to a further base (whose layout would take the helper's fields); it now stays apart. That fix came
+after the numbers above.
+
+Next (on demand): sizes from other evidence (a custom allocator's size argument, `memset`/`memcpy` of the whole
+object, an array stride), pointer-to-class evidence from reads through the value.
 
 ## Out of scope
 

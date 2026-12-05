@@ -160,6 +160,13 @@ pub struct Parameter {
     /// A pointer whose first word this function reads and calls a slot through: a C++ object's vtable pointer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vtable: bool,
+    /// Constant addresses this function stores in the pointee's first word: a constructor's or destructor's
+    /// vtable pointer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_word: Vec<u64>,
+    /// For a pointer to a structure, the structure's size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointee_size: Option<u32>,
     /// For a pointer to a structure, the structure's fields: what this function's view of the pointee holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pointee_fields: Vec<PointeeField>,
@@ -312,8 +319,22 @@ pub struct Call {
     pub arguments: Option<Vec<CallArgument>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CallResult>,
+    /// For a direct call given a constant first argument that returns a pointer: an allocation candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<NewObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_unavailable: Option<String>,
+}
+
+/// What a call given a constant first argument (`size`) returned, if it allocates: the direct callees' parameters
+/// the new object is passed to, and the constant addresses stored in its first word (a vtable pointer).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NewObject {
+    pub size: u64,
+    #[serde(default)]
+    pub passed: Vec<FieldPass>,
+    #[serde(default)]
+    pub first_word: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

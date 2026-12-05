@@ -133,9 +133,6 @@ functions keep Ghidra busy for minutes) and without the classes an earlier apply
 predecessor. Through the decompiler worker the functions go in batches of 64, and a batch the worker fails as a whole
 (its memory limit, a crash) is split and retried down to single functions.
 
-A derived class's method passing `this` to its base class's method links the two: one structure then serves the
-hierarchy, with the derived class's fields too.
-
 Virtual methods link through their class's vtable. Where the binary keeps RTTI (Itanium typeinfo, or MSVC complete
 object locators), each class's primary vtable is found through it (for Itanium, a word holding the typeinfo's
 address after an offset-to-top of zero, followed by slots that are function entries), and the methods it lists all
@@ -147,10 +144,28 @@ target but AArch64. Classes are told apart by their typeinfo (MSVC: decorated na
 classes of one name stay apart. Not covered: MinGW PE images (Itanium RTTI in a PE), 64-bit PowerPC ELFv1, whose
 vtables point to function descriptors, and slots after one a dynamic linker fills (an inherited imported method). A method several vtables list, inherited rather than overridden, belongs to the base every listing
 class derives from; one listed by unrelated classes (`__cxa_pure_virtual`) links nothing. A group holding a class's
-methods is named after the class (`tinyxml2::XMLNode`, `rtti` true in the report); when it holds several classes'
-methods, after the base the others derive from. Names with template arguments or operators keep the
+methods is named after the class (`tinyxml2::XMLNode`, `rtti` true in the report). Names with template arguments or operators keep the
 `aclass_` form, and a name two groups would share goes to the larger. 32-bit x86 Itanium code, whose `this` is on
 the stack, gets neither vtable links nor names.
+
+A constructor or destructor that stores a class's vtable in its object's first word (the most derived one, after an
+inlined base constructor's store) takes the object as that class's `this` (`constructors` in the report); a function
+its vtable lists stays the listing class's, so a destructor storing its base's vtable does not move. Classes stay
+apart: a call never joins two classes the RTTI tells apart, so a derived class's constructor or method passing
+`this` to its base's links nothing, and each class keeps its own structure. A parameter of no class that several
+classes' methods pass `this` to (a base class's non-virtual method) joins the closest class they all are or derive
+from, when that class has methods of its own here, and none when they are unrelated or share only a diamond's
+top. Under single inheritance (each class one base, taken to be at offset 0) a derived class
+takes its bases' pointer fields: a field of the derived class at the same offset and size as one its base declares
+a pointer is one too. RTTI is read for base names only, so a virtual base, which is not at offset 0, passes on its
+pointer fields as well.
+
+A class's size is the one `operator new` most often allocates for its objects, when a call to scalar `operator new`
+(not `new[]`, whose size covers an array) passes the object on to one of the class's methods, or stores the
+class's vtable in it (`allocations` in the report); objects of the class itself vote first, so a derived object
+passed to its base's constructor does not size the base. Without such a call, or where a field reaches further,
+the size is the furthest field's end. The allocator must be named: an import, a symbol, or `identify_functions`
+(a static, stripped build's `operator new` is not in the bundled signatures).
 
 Fields are typed from what the functions do with the value they read there (pointer-sized reads only):
 - dereferenced, or called: a pointer (`pointer` in the report);
@@ -165,7 +180,7 @@ Fields are typed from what the functions do with the value they read there (poin
 
 A value passed to an ungrouped callee says nothing about its type (it may be an integer), so it types no field.
 
-The decompilation result's `pointee_fields` show both sides: each field's declared type (`pointer`, `vtable`,
+The decompilation result's `pointee_fields` show both sides (and `pointee_size` the structure's size): each field's declared type (`pointer`, `vtable`,
 `points_to`) and, under `use`, this function's own evidence (`pointer`, `vtable`, and `passed`: the callees'
 parameters the value goes to); a parameter's `vtable` flag is the evidence for its first word.
 
@@ -176,5 +191,12 @@ from 23% to 52% of its class's on average. 495 parameters' types carry fields ou
 its end: base classes grouped with derived ones, and a first member grouped with the object that holds it, whose
 pointers are the same value. With field types, 2,633 of the 4,820 pointer members those types hold are declared
 pointers (387 members that are not pointers are too), but only 13 of 3,298 point to their member's class; the
-vtable pointer is declared at 702 of 1,550 parameters whose class has one, and at none whose class has none. See the
-plan for the targets and what is left.
+vtable pointer is declared at 702 of 1,550 parameters whose class has one, and at none whose class has none. With
+constructors, classes kept apart and sizes from `operator new` (naming the allocator from the debug build, as an
+import would): 1,609 share their class's type, the members a parameter's type holds are 53% of its class's, the type fields
+outside their class fall from 3,674 to 2,697, the vtable pointer is declared at 772 positions (702), 2,456 of the 4,676 pointer members held are declared
+pointers (2,633 of 4,820), and 1,104 of 2,732
+structure types have the class's exact size (1,079 from the furthest field alone; these libraries allocate most
+objects from their own pools, so `operator new` sized a class 8 times). On Box2D O2, never tuned on: 435 of 1,369
+share their class's type (399), type fields outside their class fall from 247 to 138. See the plan for the targets and
+what is left.

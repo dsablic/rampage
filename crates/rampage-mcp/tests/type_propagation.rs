@@ -357,9 +357,9 @@ async fn virtual_methods_share_their_rtti_classs_type() {
     enable(&client).await;
     // Counter::hit, ::miss and ::total (stripped) touch different fields and never call one another; only the
     // vtable links them. hit and miss are listed by Doubler's vtable too, and stay Counter's.
-    let methods = ["0x1000006bc", "0x1000006d0", "0x1000006e8"];
+    let methods = ["0x100000724", "0x100000738", "0x100000750"];
     let preview = call(&client, &fixture, "recover_classes", json!({})).await;
-    assert_eq!(preview["vtables"], 3, "{preview}");
+    assert_eq!(preview["vtables"], 4, "{preview}");
     let class = preview["classes"].as_array().unwrap().iter().find(|class| class["name"] == "Counter").unwrap();
     assert_eq!(class["name"], "Counter", "{preview}");
     assert_eq!(class["rtti"], true);
@@ -367,7 +367,7 @@ async fn virtual_methods_share_their_rtti_classs_type() {
     assert_eq!(class["fields"].as_array().unwrap().len(), 4, "the vtable pointer and every method's fields: {preview}");
     assert_eq!(class["fields"][0]["vtable"], true, "{preview}");
     let applied = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
-    assert_eq!(applied["records_changed"], 2, "Counter and Node: {applied}");
+    assert_eq!(applied["records_changed"], 3, "Counter, Node and Buffer: {applied}");
     for at in methods {
         let code = decompile(&client, &fixture, at).await;
         assert!(code["code"].as_str().unwrap().contains("Counter *"), "{at}: {}", code["code"]);
@@ -394,14 +394,37 @@ async fn recovered_class_fields_are_typed_pointers_to_classes_and_the_vtable_poi
         ]),
         "{applied}"
     );
-    let rest = decompile(&client, &fixture, "0x100000684").await;
+    let rest = decompile(&client, &fixture, "0x1000006ec").await;
     let code = rest["code"].as_str().unwrap();
     assert!(code.contains("Node *") && code.contains("->field_0x8"), "{code}");
     let parameter = &rest["structure"]["signature"]["parameters"][0]["pointee_fields"];
     assert_eq!(parameter[1]["points_to"], "Node", "{parameter}");
     assert_eq!(parameter[0]["vtable"], true, "{parameter}");
     // A call through the vtable pointer reads as one through a slot.
-    let twice = decompile(&client, &fixture, "0x10000064c").await;
+    let twice = decompile(&client, &fixture, "0x1000006b4").await;
     assert!(twice["code"].as_str().unwrap().contains("(*param_1->field_0x0[2])()"), "{}", twice["code"]);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_class_takes_its_size_from_operator_new_and_its_constructor_joins_it() {
+    let fixture =
+        Fixture::with("virtual.macho", include_bytes!("../../../tests/fixtures/bin/virtual-classes-arm64.macho"));
+    let client = connect().await;
+    enable(&client).await;
+    // Buffer's methods read nothing past offset 16, but main allocates 40 bytes for one; its out-of-line
+    // constructor (0x100000504) is in no vtable and joins the class by the vtable it stores.
+    let applied = call(&client, &fixture, "recover_classes", json!({"apply": true})).await;
+    let class = |name: &str| applied["classes"].as_array().unwrap().iter().find(|class| class["name"] == name).cloned();
+    let buffer = class("Buffer").unwrap_or_else(|| panic!("{applied}"));
+    assert_eq!(buffer["size"], 40, "{applied}");
+    assert_eq!(class("Counter").unwrap()["size"], 32, "{applied}");
+    assert!(applied["constructors"].as_u64().unwrap() >= 1, "{applied}");
+    assert!(applied["allocations"].as_u64().unwrap() >= 1, "{applied}");
+    let constructor = decompile(&client, &fixture, "0x100000504").await;
+    assert!(constructor["code"].as_str().unwrap().contains("Buffer *"), "{}", constructor["code"]);
+    let parameter = &constructor["structure"]["signature"]["parameters"][0];
+    assert_eq!(parameter["pointee_size"], 40, "{parameter}");
+    assert_eq!(parameter["first_word"].as_array().map(Vec::len), Some(1), "{parameter}");
     client.cancel().await.unwrap();
 }

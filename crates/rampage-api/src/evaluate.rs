@@ -2110,3 +2110,25 @@ fn result_value(value: u128, bits: u32, registers: Vec<String>) -> ResultValue {
         low_32: None,
     }
 }
+
+/// Whether a function named `name`, mangled (Itanium or MSVC) or demangled, is C++ scalar `operator new`, which
+/// allocates one object (nothrow included; `new[]`, whose size covers a whole array, placement and aligned forms
+/// excluded).
+pub(crate) fn allocates_object(name: &str) -> bool {
+    let bare = name.trim_start_matches('_');
+    if bare.starts_with("Zna") || name.starts_with("??_U@") {
+        return false;
+    }
+    if stubs::lookup(name) == Some(stubs::Stub::New) {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("operator new") else { return false };
+    let Some(arguments) = rest.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else { return false };
+    let mut arguments = arguments.split(',').map(str::trim);
+    let size = arguments.next().is_some_and(|size| {
+        ["unsigned long", "unsigned int", "unsigned long long", "unsigned __int64", "size_t", "std::size_t"]
+            .contains(&size)
+    });
+    let rest: Vec<&str> = arguments.collect();
+    size && (rest.is_empty() || (rest.len() == 1 && rest[0].contains("nothrow_t")))
+}

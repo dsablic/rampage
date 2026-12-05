@@ -32,12 +32,24 @@ see the [stability policy](docs/stability.md) for what the version promises.
   declared at 702 of 1,550 positions of classes that have one, never where none is; on Box2D O2, 187 of 516. Each
   pointer-to-structure parameter's `pointee_fields` show the declared type and, under `use`, this function's own
   evidence; a parameter's `vtable` flag marks a call through its first word.
+- `recover_classes` joins constructors and destructors to the class whose vtable they store in their object's first
+  word (`constructors` in the report), keeps classes the RTTI tells apart in separate structures (a derived
+  constructor calling its base's no longer merges the two; a base's non-virtual method its derived classes call goes
+  to the base; under single inheritance a derived class takes its base's pointer fields), and sizes a class by the
+  scalar `operator new` that most often allocates its objects, when the allocator is named (`allocations`). On the
+  development builds 1,609 of 3,593 parameters share their class's type, type fields outside their class fall from
+  3,674 to 2,697 and the vtable pointer is declared at 772 positions; on Box2D O2, 435 share their class's type and
+  fields outside it fall from 247 to 138. Sizes rarely come from `operator new` there: these libraries allocate
+  from their own pools.
+- Decompilation results carry each pointer parameter's first-word vtable stores (`first_word`), a structure
+  parameter's size (`pointee_size`), and for a call returning a pointer from a constant size the object it makes
+  (`calls[].object`: size, the callees' parameters it is passed to, its first-word vtable stores).
 - Decompilation results carry each pointer-to-structure parameter's fields (`signature.parameters[].pointee_fields`)
   and, where the call's prototype maps it, the storage each call argument is passed in
   (`calls[].arguments[].parameter_storage`).
 - The decompiler worker takes batch requests (several functions, each with its own time limit, structured results
   only), and Ghidra's action loop can stop a decompilation at a deadline (`rampage_decompiler::with_time_limit`).
-  Worker protocol 18; `DECOMPILE_CACHE_VERSION` 6, so stored decompilations are redone.
+  Worker protocol 20; `DECOMPILE_CACHE_VERSION` 8, so stored decompilations are redone.
 
 ## 1.21.0 (2026-12-03)
 
