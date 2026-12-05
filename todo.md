@@ -608,6 +608,10 @@ fixture for each item. Start with 0.1 and 0.2.
    tables. Slice 1 done 2026-12-05: every FH4 function equal to the truth decoder's (dev 226 and 500, acceptance
    Notepad++ 8.6.9 x64 1,744, none from another handler); Notepad++ discovery 8,907 -> 10,983 functions (leaf
    cleanup funclets and destructors). Next (on demand): ARM64.
+   Swift metadata ([plan](docs/plans/2026-12-05-swift-metadata.md)): slice 0 done 2026-12-05 (`tools/swift-corpus`,
+   swift-argument-parser examples and a Yams/swift-collections driver, arm64 and x86_64, stripped twins with symbol
+   truth): of 8,858 own functions (dev) rampage names 0; witness tables and type descriptors could name 2,241, and
+   1,849 Swift imports show mangled. Next: slice 1, Swift demangling.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.
