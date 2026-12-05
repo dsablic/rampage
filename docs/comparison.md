@@ -93,8 +93,10 @@ Compared with Ghidra and IDA, rampage does not have:
   files;
 - 32-bit Mach-O objects, core dumps, or a whole static library opened as one project (ELF, COFF and 64-bit Mach-O
   objects and `.a`/`.lib` members load with relocations applied; see [object files](object-files.md));
-- Swift metadata, C++ class-layout recovery beyond RTTI and vtable evidence, or exception-table recovery beyond
-  MSVC `__CxxFrameHandler3` tables (experimental);
+- Swift class vtables or Swift metadata outside Mach-O (Mach-O types, fields and conformances are read), C++ class
+  layouts beyond what `recover_classes` infers from parameter use, RTTI vtables and constructors (scalar field types
+  are not recovered), or exception tables beyond MSVC `__CxxFrameHandler3` and x64 `__CxxFrameHandler4`
+  (experimental);
 - full version tracking: [annotation transfer](build-diffing.md) moves names, comments, signatures, types and
   globals between builds, but not local variables, data types, patches or library identities, and has no interactive review UI;
 - a full project database: the experimental [analysis store](mcp.md#persistent-analysis-store) keeps function

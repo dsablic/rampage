@@ -1,5 +1,5 @@
 {
-  "version": 15,
+  "version": 16,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "c59e4b889e12bdf098892d09583c80800359852241feb8efb30a0ed9f945d42a",
     "bin/auditable-arm64.macho": "57a5ac1991367cc9c9c189bc26f97bfe3af9c61523098fea787c1135d9948f85",

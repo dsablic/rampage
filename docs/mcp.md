@@ -822,7 +822,7 @@ out. The feature guide linked for each tool is the full reference.
 - `build_info`: Go records come from .go.buildinfo, __go_buildinfo or a 16-byte aligned scan of writable data;
   the Rust section is zlib JSON, capped at 8 MiB. Settings and roots are capped with totals. No vulnerability
   lookup and no network access.
-- `exception_handlers`: x64 tables come through .pdata unwind info; x86 tables by a validated scan tied to the
+- `exception_handlers`: x64 tables (`__CxxFrameHandler3` and `__CxxFrameHandler4`) come through .pdata unwind info; x86 tables by a validated scan tied to the
   function that registers the handler thunk. cl.exe x86 places catch blocks inline.
 - `pyinstaller_archive`: the cookie (magic MEI\x0c\x0b\x0a\x0b\x0e) is searched backwards through the last 8 MiB,
   stepping over an appended signature, in both the 24-byte pre-2.1 and the 88-byte layout. Nothing is extracted,

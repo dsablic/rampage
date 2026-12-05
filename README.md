@@ -146,7 +146,10 @@ Areas marked *experimental* may change in any release; see the [stability policy
 
 - **Analysis:** recursive-descent function discovery, control-flow graphs, cross-references, strings, imports
   and exports; stripped Go function names from the pclntab; C++ class names and base classes from RTTI and
-  vtables; MSVC vftables and exception tables in PE images, with virtual calls annotated by slot in decompiled C;
+  vtables; MSVC vftables and exception tables in PE images (`__CxxFrameHandler3`, and x64 `__CxxFrameHandler4`
+  whose funclets and destructors also seed function starts), with virtual calls annotated by slot in decompiled C;
+  Swift names demangled everywhere, and Mach-O Swift types, fields, conformances and protocols, with a stripped
+  binary's type metadata accessors and protocol witnesses named;
   Objective-C classes, methods and properties, and message sends resolved to their selector and, where the
   receiver's class is evident, the method that runs (`objc_sends`); guided reports (`triage_report`, `find_main`,
   `network_surface`, `persistence_surface`, `string_decoding` and `diff_builds` in `core`, `find_crypto` in
@@ -161,7 +164,10 @@ Areas marked *experimental* may change in any release; see the [stability policy
   bundled libc/POSIX/Win32 basics, types on data and operands, stack frames, type propagation across calls, and
   checked DWARF and PDB type import. Decompiled parameters of stripped code take pointer and structure types from
   their own dereferences and from their callees' recovered prototypes, and functions named by applied library
-  identification take the library's prototype ([type propagation](docs/type-propagation.md)). `get_type` also reads layouts straight from a binary's DWARF, and from the
+  identification take the library's prototype ([type propagation](docs/type-propagation.md)). `recover_classes`
+  groups the parameters that hold the same C++ object into one class structure, linked through RTTI vtables and
+  constructors, with pointer, class-pointer and vtable-pointer fields
+  ([shared class types](docs/type-propagation.md#shared-class-types)). `get_type` also reads layouts straight from a binary's DWARF, and from the
   Go runtime type descriptors of stripped Go binaries, by member path or byte offset.
 - **Search and patching:** byte, text, regex, immediate, instruction and reference search (on 32-bit ARM and
   Thumb, constants loaded from literal pools or built by MOVW/MOVT, and structure fields reached through a base

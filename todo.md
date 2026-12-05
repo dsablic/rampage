@@ -54,6 +54,12 @@ After item 5: see "Queue after incremental analysis (agreed 2026-11-20)" below, 
 Done 2026-11-17 to 2026-11-19: Android 1.7.0, firmware leftovers, binwalk/unblob evaluation, carve signature waves
 1–2, UBI/UBIFS readers, housekeeping (fixture paths with a CI check, flaky UI test, read-only annotations).
 
+## Haiku suite v4 pass for 1.22.0 (2026-12-05)
+
+rampage only, 1 rep, label haiku-v4-1.22.0: 18/20 strict, 18/20 lenient, $0.54, 7 tool errors (4 at 1.21.0). Both
+misses are again the string-decoding tasks answered with the exact right text under `"result"` instead of `"text"`
+(the open closing-instruction item below). libid-names-m0-elf, `unknown` at 1.21.0, is right (48 calls, 216 s).
+
 ## Haiku suite v4 pass for 1.21.0 (2026-12-03)
 
 rampage only, 1 rep, label haiku-v4-1.21.0: 17/20 strict, 17/20 lenient, $0.37, 4 tool errors (8 at 1.20.0). Scripted

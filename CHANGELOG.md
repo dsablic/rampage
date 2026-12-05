@@ -4,7 +4,7 @@ All notable changes to rampage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org);
 see the [stability policy](docs/stability.md) for what the version promises.
 
-## Unreleased
+## 1.22.0 (2026-12-05)
 
 ### Shared class types
 
@@ -86,6 +86,18 @@ see the [stability policy](docs/stability.md) for what the version promises.
   witnesses are named (dev `math`: 105 of 108 accessors, 716 of 720 witnesses), none wrong, and every own type and
   conformance is listed. `rampage-swift-demangle` gains a tree API (`demangle_type_into`, `demangle_symbol_into`,
   `print_node`) for resolvers ([plan](docs/plans/2026-12-05-swift-metadata.md)).
+
+### Changes and fixes
+
+- `language_metadata` fits its result cap on large images: the symbol, selector and Objective-C class lists are cut
+  to fit, each with a `<list>_total` count and `truncated: true`, where a large Swift or Objective-C binary used to
+  overflow the cap mid-JSON.
+
+### Versions
+
+- `ANALYSIS_VERSION` is 16 (functions found through `__CxxFrameHandler4` tables, Swift metadata names), so stored
+  analyses are made afresh once; `DECOMPILE_CACHE_VERSION` is 8 and the decompiler worker protocol 20 (batch
+  requests, class types).
 
 ## 1.21.0 (2026-12-03)
 
