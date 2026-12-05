@@ -605,7 +605,9 @@ fixture for each item. Start with 0.1 and 0.2.
    `__CxxFrameHandler4` ([plan](docs/plans/2026-12-05-msvc-fh4.md)): slice 0 done 2026-12-05 (`tools/msvc-fh4`, local
    corpus linked against the cl.exe-built static runtime, independent truth decoder): dev stl.exe 243 and tasks.exe
    572 FH4 unwind ranges, none decoded today; 21 catches (6 typed), 95 leaf cleanup funclets found only through the
-   tables. Next: slice 1, decode x64 FH4.
+   tables. Slice 1 done 2026-12-05: every FH4 function equal to the truth decoder's (dev 226 and 500, acceptance
+   Notepad++ 8.6.9 x64 1,744, none from another handler); Notepad++ discovery 8,907 -> 10,983 functions (leaf
+   cleanup funclets and destructors). Next (on demand): ARM64.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build.
@@ -1107,8 +1109,7 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   (without it, a masked constant could collide two different functions); do it relocation-gated, not heuristic.
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
-- [ ] MSVC follow-ups, most valuable first: decode `__CxxFrameHandler4` (cl.exe x64 default; needs a real cl.exe
-  FH4 fixture, e.g. via msvc-wine: clang-cl always emits FH3); fold catch-resume points back into parents; x86 SEH
+- [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6); fold catch-resume points back into parents; x86 SEH
   (`_except_handler3/4`) and ARM64 tables; PDB types; virtual calls through virtual bases or vftables stored by a
   constructor in the caller. Done 2026-11-13: virtual call → vftable slot in decompilation, paged `rtti_classes`
   with base-only rows, `/OPT:ICF` in debug-type import.

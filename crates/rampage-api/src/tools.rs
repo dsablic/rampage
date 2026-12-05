@@ -3551,11 +3551,10 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Formats,
             "exception_handlers",
-            "Experimental. MSVC C++ exception handling of an x86/x64 PE (__CxxFrameHandler3 FuncInfo and \
-             __C_specific_handler scope tables): per function, try blocks with each catch's type and funclet, cleanup \
-             funclets and SEH scopes; list=throws pages _ThrowInfo records. Validated on clang-cl output; \
-             __CxxFrameHandler4 tables (cl.exe x64 since VS2019 16.3) are counted in undecoded_handlers, not decoded. \
-             `function` keeps one function's tables, paged by detail_offset; offset/limit page rows (default 50).",
+            "Experimental. MSVC C++ exception handling of an x86/x64 PE (__CxxFrameHandler3 FuncInfo, x64 \
+             __CxxFrameHandler4 FuncInfo4 and __C_specific_handler scope tables): per function, try blocks with each \
+             catch's type and funclet, cleanups (FH4: the destructor and its object's frame offset) and SEH scopes; \
+             list=throws pages _ThrowInfo records. `function` keeps one function's tables, paged by detail_offset; offset/limit page rows (default 50).",
             |project, arguments: ExceptionHandlerArgs| {
                 let function = arguments.function.as_deref().map(|text| project.resolve(text)).transpose()?;
                 project.exception_handlers(

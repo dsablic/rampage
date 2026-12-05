@@ -238,8 +238,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   32-bit Mach-O objects or core dumps); one member per project; ELF TLS, Mach-O TLV and 64-bit MIPS composite
   relocations are left unapplied and reported; library signature patterns miss functions a linker relaxed. See
   [object files](object-files.md#limits).
-- Not built yet: Swift metadata, C++ scalar field types (integers, floats, nested structures), `__CxxFrameHandler4` and
-  Itanium exception tables, and per-function (rather than
+- MSVC x64 `__CxxFrameHandler4` tables: a statically linked handler has no name and its tables no magic number, so
+  it is read only when every table it names decodes; one malformed table leaves all of them in
+  `undecoded_handlers` (with a warning when most decode). Code split into chained unwind fragments is not read, so
+  a split function's try blocks miss it ([MSVC C++ metadata](file-formats.md#msvc-c-metadata)).
+- Not built yet: Swift metadata, C++ scalar field types (integers, floats, nested structures), ARM64 MSVC and Itanium
+  exception tables, and per-function (rather than
   per-binary) invalidation of stored decompilations after edits.
 
 ## Library identification

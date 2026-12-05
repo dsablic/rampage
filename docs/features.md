@@ -529,9 +529,9 @@ These read embedded metadata and containers without executing, extracting or dec
   resources and manifests, and the load config's security cookie, SafeSEH, CFG and CET settings checked against
   the header's mitigations. See [PE resources and load config](file-formats.md#pe-resources-and-load-config).
 - **MSVC C++ exception handling** (`exception_handlers`, experimental; validated on clang-cl
-  `__CxxFrameHandler3` output, while cl.exe x64 `__CxxFrameHandler4` tables are counted, not decoded): per function, try blocks with typed catch handlers and
-  their funclets, destructor cleanups by state and SEH scopes, from `__CxxFrameHandler3` FuncInfo (x64 and x86)
-  and `__C_specific_handler` scope tables, plus the catchable types of each `_ThrowInfo`. Funclets seed function
+  `__CxxFrameHandler3` output and cl.exe x64 `__CxxFrameHandler4` tables): per function, try blocks with typed catch
+  handlers and their funclets, destructor cleanups by state and SEH scopes, from `__CxxFrameHandler3` FuncInfo (x64
+  and x86), `__CxxFrameHandler4` FuncInfo4 (x64) and `__C_specific_handler` scope tables, plus the catchable types of each `_ThrowInfo`. Funclets seed function
   starts. See [MSVC C++ metadata](file-formats.md#msvc-c-metadata).
 - **Managed assemblies** (`dotnet_metadata`, `dotnet_il`): ECMA-335 metadata (types, P/Invokes, custom
   attributes, resources) and ILDasm-style CIL for one method. CIL is reported as managed code, never as native

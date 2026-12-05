@@ -53,8 +53,7 @@ These may change or disappear in any minor release. Each is marked as experiment
   `--corpus`, `--flywheel-*`, `--gate`, `--require-novel-gain` and `--observations` options, the
   `report_observation` tool, and the files under `target/flywheel/`.
 - **`exception_handlers`:** the MSVC C++ exception-handling tool. Its name and arguments are pinned in the
-  contract snapshot, but its row shape may change, and `__CxxFrameHandler4` tables (cl.exe x64's default) are not
-  decoded yet.
+  contract snapshot, but its row shape may change.
 - **`lock_mechanisms`:** the lock-mechanism explainer. Its name and arguments are pinned in the contract snapshot,
   but its categories, result fields and confidence rules may change as it is measured on more firmware.
 - **`diff_firmware`:** firmware version diffing. Its name and arguments are pinned in the contract snapshot, but

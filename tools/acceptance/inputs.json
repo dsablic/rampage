@@ -250,6 +250,18 @@
         "diff_firmware"
       ],
       "truth": "as apk-new"
+    },
+    {
+      "id": "notepad-plus-plus-x64",
+      "file": "npp.8.6.9.portable.x64.zip",
+      "url": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.6.9/npp.8.6.9.portable.x64.zip",
+      "sha256": "c1478faf2a2ec8c78c9d92b22445d53027c85d142165015cf9ed0aca80b13679",
+      "size": 7710577,
+      "origin": "Notepad++ 8.6.9 portable release (GPL-3.0; built by the Notepad++ project with MSVC)",
+      "used_for": [
+        "exception_handlers"
+      ],
+      "truth": "tools/msvc-fh4/fh4_truth.py on notepad++.exe, handlers labelled by code match with the PDB-named dev corpus (docs/plans/2026-12-05-msvc-fh4.md)"
     }
   ]
 }

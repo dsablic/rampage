@@ -51,6 +51,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
   only), and Ghidra's action loop can stop a decompilation at a deadline (`rampage_decompiler::with_time_limit`).
   Worker protocol 20; `DECOMPILE_CACHE_VERSION` 8, so stored decompilations are redone.
 
+### MSVC exception tables
+
+- `exception_handlers` decodes x64 `__CxxFrameHandler4` tables (cl.exe's default since Visual Studio 2019 16.3),
+  also behind `__GSHandlerCheck_EH4`, as `cxx_frame_handler4`: try blocks with code ranges and typed catches, and
+  cleanups, where a destructor action names the destructor itself with its object's frame offset (`kind`,
+  `object`). A statically linked handler is recognised when every table it names decodes. The funclets and
+  destructors seed function starts: on Notepad++ 8.6.9 x64, 2,076 more functions (leaf cleanup funclets with no
+  unwind entry, mostly). Every function's unwind actions, try blocks, catches, start and try code ranges match an
+  independent decoder's on the static C++ runtime and on Notepad++ ([plan](docs/plans/2026-12-05-msvc-fh4.md)).
+
 ## 1.21.0 (2026-12-03)
 
 ### Decompiled parameter types

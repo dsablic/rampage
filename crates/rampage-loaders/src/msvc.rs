@@ -1,6 +1,6 @@
 //! Microsoft C++ ABI metadata in x86 and x64 PE images: vftables located through their RTTI complete object
-//! locators, and the exception-handling tables (`FuncInfo` of `__CxxFrameHandler3`, the `__C_specific_handler`
-//! scope table, and `_ThrowInfo`).
+//! locators, and the exception-handling tables (`FuncInfo` of `__CxxFrameHandler3`, the compressed `FuncInfo4` of
+//! `__CxxFrameHandler4`, the `__C_specific_handler` scope table, and `_ThrowInfo`).
 //!
 //! Everything here is structural and read from file-backed image bytes: each followed address must be mapped,
 //! every count is capped, address arithmetic is checked, and a record that does not validate is skipped. One
@@ -78,9 +78,17 @@ pub struct Vftable {
 pub struct UnwindAction {
     pub state: i32,
     pub to_state: i32,
-    /// The cleanup funclet (a destructor call), absent for a state with nothing to destroy.
+    /// The cleanup funclet (a destructor call), absent for a state with nothing to destroy. For
+    /// `__CxxFrameHandler4` a `destructor` action is the destructor itself.
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub action: Option<u64>,
+    /// `__CxxFrameHandler4` only: `destructor` (the object is at frame offset `object`), `destructor_via_pointer`
+    /// (a pointer to it is) or `funclet` (a cleanup funclet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// `__CxxFrameHandler4` destructor actions: the frame offset of the object or of the pointer to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -147,7 +155,8 @@ pub struct EhFunction {
     /// Exclusive end of the function's unwind range (x64).
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub function_end: Option<u64>,
-    /// `cxx_frame_handler3` (a `FuncInfo`) or `c_specific_handler` (a scope table).
+    /// `cxx_frame_handler3` (a `FuncInfo`), `cxx_frame_handler4` (a compressed `FuncInfo4`) or `c_specific_handler`
+    /// (a scope table).
     pub kind: &'static str,
     /// The language handler: on x64 the routine named by the unwind info, on x86 the per-function thunk that
     /// loads the `FuncInfo` address and jumps to the frame handler.
@@ -168,7 +177,8 @@ pub struct EhFunction {
 }
 
 impl EhFunction {
-    /// Catch and cleanup funclets, SEH filters and termination handlers: code run by the handler, not called.
+    /// Catch and cleanup funclets, SEH filters and termination handlers: code run by the handler, not called (and the
+    /// destructors `__CxxFrameHandler4` calls directly).
     pub fn funclets(&self) -> impl Iterator<Item = u64> + '_ {
         let unwind = self.unwind.iter().filter_map(|entry| entry.action);
         let catches = self.try_blocks.iter().flat_map(|block| block.catches.iter().map(|catch| catch.handler));
@@ -213,8 +223,9 @@ pub struct MsvcMetadata {
 pub struct EhReport {
     pub functions: Vec<EhFunction>,
     pub throws: Vec<ThrowInfo>,
-    /// x64 unwind entries naming a language handler this reader does not decode (`__CxxFrameHandler4`,
-    /// `__GSHandlerCheck`, a statically linked handler without a `FuncInfo`).
+    /// x64 unwind entries this reader does not decode: other language handlers (`__GSHandlerCheck`,
+    /// `__GSHandlerCheck_SEH`), a statically linked handler whose tables are neither `FuncInfo` nor all valid
+    /// `FuncInfo4`, and a table that does not validate.
     pub undecoded_handlers: usize,
     pub warnings: Vec<String>,
 }
@@ -552,7 +563,13 @@ fn unwind_map(reader: &Reader, map: u64, max_state: u32) -> Option<Vec<UnwindAct
         if !(-1..max_state as i32).contains(&to_state) {
             return None;
         }
-        unwind.push(UnwindAction { state: state as i32, to_state, action: reader.code_reference(at(entry, 4)?)? });
+        unwind.push(UnwindAction {
+            state: state as i32,
+            to_state,
+            action: reader.code_reference(at(entry, 4)?)?,
+            kind: None,
+            object: None,
+        });
     }
     Some(unwind)
 }
@@ -765,6 +782,8 @@ fn x64_functions(reader: &Reader, report: &mut EhReport) {
     let ranges = x64_unwind_ranges(reader, report);
     // Unwind ranges by the table they share: a function and each of its funclets name the same `FuncInfo`.
     let mut by_table: BTreeMap<u64, Vec<&UnwindRange>> = BTreeMap::new();
+    // Ranges of other handlers, by handler: `__CxxFrameHandler4` candidates.
+    let mut fh4_candidates: BTreeMap<u64, Vec<&UnwindRange>> = BTreeMap::new();
     let mut imports: HashMap<u64, Option<&str>> = HashMap::new();
     for range in &ranges {
         if reader.exhausted() {
@@ -797,6 +816,9 @@ fn x64_functions(reader: &Reader, report: &mut EhReport) {
         });
         match table {
             Some(table) => by_table.entry(table).or_default().push(range),
+            None if import.is_none_or(|name| FH4_HANDLERS.contains(&name)) => {
+                fh4_candidates.entry(range.handler).or_default().push(range);
+            }
             None => report.undecoded_handlers += 1,
         }
     }
@@ -829,6 +851,126 @@ fn x64_functions(reader: &Reader, report: &mut EhReport) {
         let spans: Vec<(u64, u64)> = ranges.iter().map(|range| (range.start, range.end)).collect();
         for block in &mut function.try_blocks {
             match state_ranges(reader, &info.ip_states, &spans, block.try_low, block.try_high) {
+                Some(ranges) => block.ranges = ranges,
+                None => break,
+            }
+        }
+        report.functions.push(function);
+    }
+    fh4_functions(reader, report, fh4_candidates);
+}
+
+/// The handlers whose data starts with a `FuncInfo4` RVA: the frame handler and its security-cookie wrapper.
+const FH4_HANDLERS: [&str; 2] = ["__CxxFrameHandler4", "__GSHandlerCheck_EH4"];
+
+/// `__CxxFrameHandler4` functions from the ranges of each candidate handler. An imported handler is taken by its
+/// name; a statically linked one, which has no name and whose tables have no magic, only when every table its
+/// ranges name decodes and validates and one of them has an unwind or try map. A function's ranges (its own and
+/// its funclets') share its unwind and try maps, so they group by those.
+fn fh4_functions(reader: &Reader, report: &mut EhReport, candidates: BTreeMap<u64, Vec<&UnwindRange>>) {
+    type Decoded<'r> = (&'r UnwindRange, u64, fh4::Table);
+    let mut decoded: Vec<Decoded> = Vec::new();
+    for (handler, ranges) in candidates {
+        let named = reader.import_thunk(handler).is_some();
+        let tables: Vec<Option<(u64, fh4::Table)>> = ranges
+            .iter()
+            .map(|range| {
+                let address = reader.data_reference(range.data)?;
+                Some((address, fh4::table(reader, address, range.start, range.end)?))
+            })
+            .collect();
+        if reader.exhausted() {
+            report.undecoded_handlers += decoded.len() + ranges.len();
+            return;
+        }
+        let valid = tables.iter().flatten().count();
+        let with_maps = tables.iter().flatten().any(|(_, table)| table.unwind_map.is_some() || table.try_map.is_some());
+        let accept = named || (valid == tables.len() && with_maps);
+        if !accept && with_maps && valid * 2 > tables.len() {
+            report.warnings.push(format!(
+                "the unnamed exception handler at {handler:#x} looks like __CxxFrameHandler4, but {} of its {} tables \
+                 do not decode, so none of them is read",
+                tables.len() - valid,
+                tables.len()
+            ));
+        }
+        for (range, table) in ranges.into_iter().zip(tables) {
+            match table.filter(|_| accept) {
+                Some((address, table)) => decoded.push((range, address, table)),
+                None => report.undecoded_handlers += 1,
+            }
+        }
+    }
+    let mut groups: BTreeMap<(Option<u64>, Option<u64>, u64), Vec<Decoded>> = BTreeMap::new();
+    for entry in decoded {
+        let (_, address, table) = &entry;
+        let key = match (table.unwind_map, table.try_map) {
+            (None, None) => (None, None, *address),
+            (unwind, tries) => (unwind, tries, 0),
+        };
+        groups.entry(key).or_default().push(entry);
+    }
+    // Unwind maps by address: functions may share one, and each is parsed once.
+    let mut unwind_maps: HashMap<u64, Option<Vec<UnwindAction>>> = HashMap::new();
+    for ((unwind_map, try_map, _), mut members) in groups {
+        if report.functions.len() >= MAX_RECORDS || reader.exhausted() {
+            report.undecoded_handlers += members.len();
+            continue;
+        }
+        // A table with neither map (a `noexcept` function's) has nothing to report.
+        if unwind_map.is_none() && try_map.is_none() {
+            continue;
+        }
+        members.sort_by_key(|(range, _, _)| range.start);
+        let unwind = match unwind_map {
+            Some(map) => unwind_maps.entry(map).or_insert_with(|| fh4::unwind_map(reader, map)).clone(),
+            None => Some(Vec::new()),
+        };
+        // Every IP map state must be one of the function's.
+        let states = unwind.as_ref().map_or(0, Vec::len) as i32;
+        let unwind = unwind
+            .filter(|_| members.iter().flat_map(|(_, _, table)| &table.ip_states).all(|&(_, state)| state < states));
+        let try_blocks = unwind.as_ref().and_then(|unwind| match try_map {
+            Some(map) => fh4::try_map(reader, map, unwind.len() as u32),
+            None => Some(Vec::new()),
+        });
+        let (Some(unwind), Some(try_blocks)) = (unwind, try_blocks) else {
+            report.undecoded_handlers += members.len();
+            continue;
+        };
+        // Every copy of a shared map is charged, as FH3's are.
+        if reader.retain(unwind.len() as u64 * UNWIND_BYTES + try_map_units(&try_blocks)).is_none() {
+            report.undecoded_handlers += members.len();
+            continue;
+        }
+        let mut function = EhFunction {
+            function: None,
+            function_end: None,
+            kind: "cxx_frame_handler4",
+            handler: Some(members[0].0.handler),
+            handler_import: reader.import_thunk(members[0].0.handler).map(str::to_owned),
+            registrations: Vec::new(),
+            table: members[0].1,
+            max_state: unwind.len() as i32,
+            unwind,
+            try_blocks,
+            scopes: Vec::new(),
+        };
+        // The function is the range that is neither a catch funclet nor one of the funclets its tables name.
+        let funclets: BTreeSet<u64> = function.funclets().collect();
+        let owner = members
+            .iter()
+            .find(|(range, _, table)| !table.catch && !funclets.contains(&range.start))
+            .unwrap_or(&members[0]);
+        function.function = Some(owner.0.start);
+        function.function_end = Some(owner.0.end);
+        function.table = owner.1;
+        let spans: Vec<(u64, u64)> = members.iter().map(|(range, _, _)| (range.start, range.end)).collect();
+        let mut ip_states: Vec<(u64, i32)> =
+            members.iter().flat_map(|(_, _, table)| table.ip_states.iter().copied()).collect();
+        ip_states.sort_unstable();
+        for block in &mut function.try_blocks {
+            match state_ranges(reader, &ip_states, &spans, block.try_low, block.try_high) {
                 Some(ranges) => block.ranges = ranges,
                 None => break,
             }
@@ -1008,8 +1150,9 @@ fn throws(reader: &Reader, report: &mut EhReport) {
 ///
 /// Decoded: vftables found through their RTTI complete object locators; `FuncInfo` of `__CxxFrameHandler3`
 /// (unwind map, try blocks with typed catch handlers and, on x64, the code ranges of each try block); the
+/// compressed `FuncInfo4` of `__CxxFrameHandler4` (x64; the same, plus each destructor's object offset); the
 /// `__C_specific_handler` scope table when that handler is an import thunk; and `_ThrowInfo` records. Not decoded:
-/// the compressed `__CxxFrameHandler4` tables and SEH on x86.
+/// SEH on x86.
 pub fn read(binary: &Binary) -> MsvcMetadata {
     read_with_budget(binary, WORK_BUDGET, RETAIN_BUDGET)
 }
@@ -1053,5 +1196,6 @@ pub(crate) fn code_targets(binary: &Binary, metadata: &MsvcMetadata) -> Vec<u64>
     targets
 }
 
+mod fh4;
 #[cfg(test)]
 mod tests;

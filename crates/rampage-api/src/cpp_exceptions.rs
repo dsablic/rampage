@@ -83,7 +83,8 @@ pub struct HandlerRow {
     /// `function` set to this function and `detail_offset` to page its try blocks, cleanups and scopes.
     pub truncated: bool,
     pub try_blocks: Vec<TryRegion>,
-    /// Destructor-calling cleanup funclets, one per state that has one.
+    /// Destructor-calling cleanup funclets (FH4: the destructor, with `kind` and the object's frame `object` offset),
+    /// one per state that has one.
     pub cleanups: Vec<msvc::UnwindAction>,
     pub scopes: Vec<msvc::SehScope>,
 }
@@ -123,12 +124,14 @@ pub struct ExceptionPage {
 }
 
 const LIMITATIONS: [&str; 5] = [
-    "Experimental: the row shape may change. Validated only on clang-cl output using __CxxFrameHandler3. MSVC \
-     cl.exe x64 builds since Visual Studio 2019 16.3 default to __CxxFrameHandler4 (/d2FH4), whose compressed \
-     tables are not decoded and are counted in undecoded_handlers; cl.exe x86 places catch blocks inline in the \
-     parent function rather than as separate funclets, which has not been validated.",
-    "Decoded: __CxxFrameHandler3 FuncInfo (x86 and x64), the x64 __C_specific_handler scope table when the \
-     handler is an import thunk, and _ThrowInfo records. x86 SEH (_except_handler3/4) is not read.",
+    "Experimental: the row shape may change. Validated on clang-cl __CxxFrameHandler3 output and on cl.exe x64 \
+     __CxxFrameHandler4 tables (the static C++ runtime and a release application); cl.exe x86 places catch blocks \
+     inline in the parent function rather than as separate funclets, which has not been validated.",
+    "Decoded: __CxxFrameHandler3 FuncInfo (x86 and x64), x64 __CxxFrameHandler4 FuncInfo4 (also behind \
+     __GSHandlerCheck_EH4; a statically linked, unnamed handler only when every table it names decodes), the x64 \
+     __C_specific_handler scope table when the handler is an import thunk, and _ThrowInfo records. FH4 cleanups give \
+     the destructor itself with its object's frame offset (kind and object). x86 SEH (_except_handler3/4) and \
+     ARM64 tables are not read.",
     "x86 tables are found by their FuncInfo version stamp and full validation, and tied to a function only \
      through a store of the handler thunk's address inside it; x86 try blocks carry no code ranges because the \
      state is a frame slot written at run time.",
@@ -437,7 +440,10 @@ mod tests {
             registrations: Vec::new(),
             table: 0x1_4000_3000,
             max_state: 65_536,
-            unwind: vec![UnwindAction { state: 0, to_state: -1, action: Some(0x1_4000_1000) }; 65_536],
+            unwind: vec![
+                UnwindAction { state: 0, to_state: -1, action: Some(0x1_4000_1000), kind: None, object: None };
+                65_536
+            ],
             try_blocks: vec![block; 4096],
             scopes: Vec::new(),
         }

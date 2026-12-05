@@ -86,10 +86,24 @@ read with a warning in both tools. The tables name code that no call reaches, so
 vftable slots (virtual methods and adjustor thunks), catch and cleanup funclets, x86 exception-handler thunks, and
 the destructors and copy constructors of thrown types.
 
-**Validation so far:** clang-cl and lld-link output using `__CxxFrameHandler3` only. MSVC `cl.exe` x64 builds
-since Visual Studio 2019 16.3 default to `__CxxFrameHandler4` (`/d2FH4`), whose compressed tables are not decoded
-and are counted in `undecoded_handlers`; `cl.exe` x86 places catch blocks inline in the parent function rather
+**Validation so far:** clang-cl and lld-link output using `__CxxFrameHandler3`, and `cl.exe` x64
+`__CxxFrameHandler4` tables (Visual Studio 2019 16.3 and later default to it, `/d2FH4`): the static C++ runtime
+linked into owned programs and a release application, each table checked against an independent decoder
+([plan](plans/2026-12-05-msvc-fh4.md)). `cl.exe` x86 places catch blocks inline in the parent function rather
 than as separate funclets, which is untested.
+
+`__CxxFrameHandler4` tables are compressed and carry no magic number. A range whose handler is imported as
+`__CxxFrameHandler4` (from `VCRUNTIME140_1.dll`) or `__GSHandlerCheck_EH4` is read as FH4; a statically linked,
+unnamed handler is taken as FH4 only when every table its ranges name decodes and validates (maps in data, IP map
+entries inside their range, unwind states that go back, try states inside the unwind map, funclets in code), so
+the cookie checks and the static `__C_specific_handler` stay in `undecoded_handlers` (one bad table leaves all of
+that handler's undecoded, with a warning when most decode). A function and its catch funclets share one unwind and
+try map and are reported once; a catch funclet with states of its own (a nested try, objects to destroy) has its own
+maps and its own row. Code split off into chained unwind fragments is not read, so a split function's try blocks
+miss the code in its fragments. A cleanup is the destructor itself (`kind`
+`destructor`, or `destructor_via_pointer`, with the frame offset `object` of the object or of the pointer to it)
+or a cleanup funclet (`funclet`); many cleanup funclets are leaf stubs with no unwind entry, which only these
+tables reveal, so they also become function starts.
 
 - **Vftables** (`class_evidence` fields `vftables_total` and `vftables`, one page of 16 by default, paged with
   `vftable_offset`/`vftable_limit` and bounded to 24,000 JSON bytes): a table is found by the word before slot 0,
@@ -134,7 +148,8 @@ than as separate funclets, which is untested.
   exact `*_total` counts and `truncated`; type names are cut at 256 bytes. With `function` set, `detail_offset`
   pages that function's try blocks, cleanups and scopes.
 
-Not decoded: `__CxxFrameHandler4` (see above), x86 SEH (`_except_handler3/4`) and ARM64 tables. Funclets become
+Not decoded: x86 SEH (`_except_handler3/4`) and ARM64 tables (ARM64 MSVC uses `__CxxFrameHandler4` behind its own
+unwind encoding). Funclets become
 their own functions, and the continuation addresses a catch funclet returns can appear as small functions inside
 their parent, so try/catch structure is reported as evidence beside the decompiled parent rather than inside it.
 

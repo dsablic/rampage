@@ -185,3 +185,299 @@ fn x86_handler_thunk_starts_at_the_registration_nearest_its_load() {
     assert_eq!(function.handler, Some(thunk));
     assert_eq!(function.registrations, [code + 0x10, code + 0x20]);
 }
+
+/// A compressed `__CxxFrameHandler4` integer, encoded independently of the reader: the low bits give the length.
+fn compressed(value: u32) -> Vec<u8> {
+    let encode = |shifted: u32, length: usize| shifted.to_le_bytes()[..length].to_vec();
+    match value {
+        0..0x80 => encode(value << 1, 1),
+        0x80..0x4000 => encode((value << 2) | 1, 2),
+        0x4000..0x20_0000 => encode((value << 3) | 3, 3),
+        0x20_0000..0x1000_0000 => encode((value << 4) | 7, 4),
+        _ => [&[0x0f][..], &value.to_le_bytes()].concat(),
+    }
+}
+
+/// An x64 image: a data section at [`DATA64`] (`.pdata` first, then whatever the test writes) and `ret`s after it.
+struct Image64 {
+    data: Vec<u8>,
+    code: Vec<u8>,
+    /// (start, end, unwind info) RVAs of the exception directory.
+    pdata: Vec<(u32, u32, u32)>,
+    /// Where the next written table goes.
+    next: u64,
+}
+
+const DATA64: u64 = crate::pe_test_image::IMAGE_BASE_64 + SECTION_RVA as u64;
+const PDATA_SLOTS: u64 = 16;
+
+impl Image64 {
+    fn new() -> Self {
+        Self { data: vec![0; 0x800], code: vec![0xc3; 0x400], pdata: Vec::new(), next: DATA64 + PDATA_SLOTS * 12 }
+    }
+
+    fn pe(&self) -> TestPe {
+        let mut pe = TestPe::new(64, self.data.clone()).directory(3, SECTION_RVA, (self.pdata.len() * 12) as u32);
+        pe.code = self.code.clone();
+        pe
+    }
+
+    fn code_va(&self) -> u64 {
+        crate::pe_test_image::IMAGE_BASE_64 + u64::from(self.pe().code_rva())
+    }
+
+    fn rva(va: u64) -> u32 {
+        (va - crate::pe_test_image::IMAGE_BASE_64) as u32
+    }
+
+    /// Writes `bytes` at the next free data address and returns that address.
+    fn write(&mut self, bytes: &[u8]) -> u64 {
+        let va = self.next;
+        let at = (va - DATA64) as usize;
+        self.data[at..at + bytes.len()].copy_from_slice(bytes);
+        self.next += bytes.len().div_ceil(4) as u64 * 4;
+        va
+    }
+
+    /// An unwind range `start..end` (code offsets) whose language handler at code offset `handler` gets `table`.
+    fn range(&mut self, start: u64, end: u64, handler: u64, table: u64) {
+        let code = self.code_va();
+        let mut info = vec![0x09, 0, 0, 0];
+        info.extend(Self::rva(code + handler).to_le_bytes());
+        info.extend(Self::rva(table).to_le_bytes());
+        let info = self.write(&info);
+        self.pdata.push((Self::rva(code + start), Self::rva(code + end), Self::rva(info)));
+        let at = (self.pdata.len() - 1) * 12;
+        let (begin, end, unwind) = *self.pdata.last().unwrap();
+        for (offset, value) in [(0, begin), (4, end), (8, unwind)] {
+            self.data[at + offset..at + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn binary(&self) -> Binary {
+        Binary::from_owned_native_bytes(self.pe().build(), Arch::X86_64).unwrap()
+    }
+}
+
+/// The unwind map of `entries` (to state, type, action code offset, object) in FH4's encoding: each entry gives the
+/// byte distance back to its target's entry, past the first entry for -1.
+fn fh4_unwind_map(image: &mut Image64, entries: &[(i32, u32, u64, Option<u32>)]) -> u64 {
+    let code = image.code_va();
+    let mut bytes = compressed(entries.len() as u32);
+    let mut starts = Vec::new();
+    for &(to_state, kind, action, object) in entries {
+        let start = bytes.len();
+        starts.push(start);
+        let back = if to_state < 0 { start - starts[0] + 1 } else { start - starts[to_state as usize] };
+        bytes.extend(compressed(((back as u32) << 2) | kind));
+        if kind != 0 {
+            bytes.extend(Image64::rva(code + action).to_le_bytes());
+        }
+        if let Some(object) = object {
+            bytes.extend(compressed(object));
+        }
+    }
+    image.write(&bytes)
+}
+
+/// A function at code 0..0x40 with a try block over state 1, whose `catch (const int &)` funclet at 0x40..0x50 has
+/// its own range and catch-flagged table; state 0 destroys an object at frame offset 0x1234 (destructor at 0x80),
+/// state 1 a pointed-to one (offset 0x123456, destructor at 0x90), state 2 runs a leaf cleanup funclet at 0x60 with no
+/// range. The handler at 0x100 is unnamed, as a statically linked `__CxxFrameHandler4` is.
+fn fh4_image(header_bits: u8) -> Image64 {
+    let mut image = Image64::new();
+    let code = image.code_va();
+    let unwind =
+        fh4_unwind_map(&mut image, &[(-1, 1, 0x80, Some(0x1234)), (0, 2, 0x90, Some(0x12_3456)), (1, 3, 0x60, None)]);
+    let mut descriptor = vec![0; 16];
+    descriptor[..8].copy_from_slice(&DATA64.to_le_bytes());
+    descriptor.extend(b".H\0");
+    let descriptor = image.write(&descriptor);
+    let mut handlers = compressed(1);
+    // Adjectives, type and one function-relative continuation.
+    handlers.push(0x13);
+    handlers.extend(compressed(0x1_0008));
+    handlers.extend(Image64::rva(descriptor).to_le_bytes());
+    handlers.extend(Image64::rva(code + 0x40).to_le_bytes());
+    handlers.extend(compressed(0x30));
+    let handlers = image.write(&handlers);
+    let mut tries = compressed(1);
+    for value in [1, 1, 2] {
+        tries.extend(compressed(value));
+    }
+    tries.extend(Image64::rva(handlers).to_le_bytes());
+    let tries = image.write(&tries);
+    // State -1 from 0, 1 from 0x10, 0 from 0x20, 2 from 0x30.
+    let mut ips = compressed(4);
+    for (delta, state) in [(0, 0), (0x10, 2), (0x10, 1), (0x10, 3)] {
+        ips.extend(compressed(delta));
+        ips.extend(compressed(state));
+    }
+    let ips = image.write(&ips);
+    let empty = image.write(&compressed(0));
+    let table = |catch: bool, ip: u64| {
+        let mut bytes = vec![0x38 | header_bits | u8::from(catch)];
+        bytes.extend(Image64::rva(unwind).to_le_bytes());
+        bytes.extend(Image64::rva(tries).to_le_bytes());
+        bytes.extend(Image64::rva(ip).to_le_bytes());
+        if catch {
+            bytes.extend(compressed(0x40));
+        }
+        bytes
+    };
+    let parent = image.write(&table(false, ips));
+    let funclet = image.write(&table(true, empty));
+    image.range(0, 0x40, 0x100, parent);
+    image.range(0x40, 0x50, 0x100, funclet);
+    image
+}
+
+#[test]
+fn fh4_tables_decode_with_destructors_funclets_and_typed_catches() {
+    let image = fh4_image(0);
+    let code = image.code_va();
+    let report = read(&image.binary()).exceptions;
+    assert_eq!(report.undecoded_handlers, 0, "{:?}", report.warnings);
+    let [function] = report.functions.as_slice() else { panic!("{:#?}", report.functions) };
+    assert_eq!(function.kind, "cxx_frame_handler4");
+    assert_eq!(
+        (function.function, function.function_end),
+        (Some(code), Some(code + 0x40)),
+        "the parent, not the funclet"
+    );
+    assert_eq!(function.max_state, 3);
+    let unwind: Vec<_> = function
+        .unwind
+        .iter()
+        .map(|entry| (entry.state, entry.to_state, entry.action, entry.kind, entry.object))
+        .collect();
+    assert_eq!(
+        unwind,
+        vec![
+            (0, -1, Some(code + 0x80), Some("destructor"), Some(0x1234)),
+            (1, 0, Some(code + 0x90), Some("destructor_via_pointer"), Some(0x12_3456)),
+            (2, 1, Some(code + 0x60), Some("funclet"), None),
+        ]
+    );
+    let [block] = function.try_blocks.as_slice() else { panic!() };
+    assert_eq!((block.try_low, block.try_high, block.catch_high), (1, 1, 2));
+    assert_eq!(block.ranges, vec![AddressRange { start: code + 0x10, end: code + 0x20 }]);
+    let [catch] = block.catches.as_slice() else { panic!() };
+    assert_eq!((catch.adjectives, catch.mangled.as_deref(), catch.handler), (0x1_0008, Some(".H"), code + 0x40));
+    let funclets: BTreeSet<u64> = function.funclets().collect();
+    assert!(funclets.contains(&(code + 0x60)) && funclets.contains(&(code + 0x40)), "leaf cleanup and catch funclet");
+}
+
+#[test]
+fn an_unnamed_handler_is_fh4_only_when_every_table_it_names_decodes() {
+    // The reserved header bit: no table decodes, so nothing is read as FH4.
+    let report = read(&fh4_image(0x80).binary()).exceptions;
+    assert!(report.functions.is_empty(), "{:#?}", report.functions);
+    assert_eq!(report.undecoded_handlers, 2);
+    // One more range of the same handler whose data is not a table (a cookie offset, as `__GSHandlerCheck` has):
+    // the handler's other tables are not trusted either.
+    let mut image = fh4_image(0);
+    let cookie = image.write(&[0x48, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+    image.range(0x200, 0x240, 0x100, cookie);
+    let report = read(&image.binary()).exceptions;
+    assert!(report.functions.is_empty(), "{:#?}", report.functions);
+    assert_eq!(report.undecoded_handlers, 3);
+}
+
+#[test]
+fn an_fh4_unwind_map_that_does_not_go_back_is_rejected() {
+    let mut image = fh4_image(0);
+    // State 0 unwinding to itself: a loop the runtime would never leave.
+    let looping = fh4_unwind_map(&mut image, &[(0, 1, 0x80, Some(8))]);
+    let mut table = vec![0x08];
+    table.extend(Image64::rva(looping).to_le_bytes());
+    let ips = image.write(&compressed(0));
+    table.extend(Image64::rva(ips).to_le_bytes());
+    let table = image.write(&table);
+    image.range(0x200, 0x240, 0x100, table);
+    let report = read(&image.binary()).exceptions;
+    assert_eq!(report.functions.len(), 1, "the good function only: {:#?}", report.functions);
+    assert_eq!(report.undecoded_handlers, 1);
+}
+
+#[test]
+fn compressed_integers_round_trip_every_length() {
+    for value in [0, 0x7f, 0x80, 0x3fff, 0x4000, 0x1f_ffff, 0x20_0000, 0x0fff_ffff, 0x1000_0000, u32::MAX] {
+        let mut image = Image64::new();
+        let at = image.write(&compressed(value));
+        let binary = image.binary();
+        let reader = Reader::new(&binary, WORK_BUDGET, RETAIN_BUDGET).unwrap();
+        assert_eq!(fh4::compressed_at(&reader, at), Some((value, at + compressed(value).len() as u64)), "{value:#x}");
+    }
+}
+
+#[test]
+fn separated_code_bbt_flags_rva_continuations_and_a_null_ip_map_decode() {
+    let mut image = Image64::new();
+    let code = image.code_va();
+    let unwind = fh4_unwind_map(&mut image, &[(-1, 1, 0x80, Some(8)), (0, 0, 0, None)]);
+    let mut handlers = compressed(1);
+    // Catch-all with a catch object and two RVA continuations.
+    handlers.push(0x2c);
+    handlers.extend(compressed(0x30));
+    handlers.extend(Image64::rva(code + 0x40).to_le_bytes());
+    handlers.extend(Image64::rva(code + 0x18).to_le_bytes());
+    handlers.extend(Image64::rva(code + 0x1c).to_le_bytes());
+    let handlers = image.write(&handlers);
+    let mut tries = compressed(1);
+    tries.extend([0, 0, 1].iter().flat_map(|&value| compressed(value)));
+    tries.extend(Image64::rva(handlers).to_le_bytes());
+    let tries = image.write(&tries);
+    // Separated: the segment map's entry for 0x00 gives state 0 from 0x08; a later entry for the same segment is
+    // ignored, as the runtime ignores it.
+    let mut ips = compressed(2);
+    ips.extend([8, 1, 8, 0].iter().flat_map(|&value| compressed(value)));
+    let ips = image.write(&ips);
+    let mut segments = compressed(2);
+    segments.extend(Image64::rva(code).to_le_bytes());
+    segments.extend(Image64::rva(ips).to_le_bytes());
+    segments.extend(Image64::rva(code).to_le_bytes());
+    segments.extend(0u32.to_le_bytes());
+    let segments = image.write(&segments);
+    let mut table = vec![0x08 | 0x10 | 0x04 | 0x02];
+    table.extend(compressed(0x1234));
+    table.extend(Image64::rva(unwind).to_le_bytes());
+    table.extend(Image64::rva(tries).to_le_bytes());
+    table.extend(Image64::rva(segments).to_le_bytes());
+    let table = image.write(&table);
+    image.range(0, 0x40, 0x100, table);
+    // The catch funclet: same maps, a null IP map.
+    let mut funclet = vec![0x08 | 0x10 | 0x01];
+    funclet.extend(Image64::rva(unwind).to_le_bytes());
+    funclet.extend(Image64::rva(tries).to_le_bytes());
+    funclet.extend(0u32.to_le_bytes());
+    funclet.extend(compressed(0x20));
+    let funclet = image.write(&funclet);
+    image.range(0x40, 0x50, 0x100, funclet);
+    let report = read(&image.binary()).exceptions;
+    assert_eq!(report.undecoded_handlers, 0, "{:?}", report.warnings);
+    let [function] = report.functions.as_slice() else { panic!("{:#?}", report.functions) };
+    assert_eq!(function.function, Some(code));
+    let [block] = function.try_blocks.as_slice() else { panic!() };
+    assert_eq!(block.ranges, vec![AddressRange { start: code + 8, end: code + 0x10 }]);
+    let [catch] = block.catches.as_slice() else { panic!() };
+    assert_eq!((catch.mangled.as_deref(), catch.handler), (None, code + 0x40));
+}
+
+#[test]
+fn an_ip_map_state_past_the_unwind_map_rejects_the_function() {
+    let mut image = Image64::new();
+    let unwind = fh4_unwind_map(&mut image, &[(-1, 1, 0x80, Some(8))]);
+    let mut ips = compressed(1);
+    ips.extend([0, 3].iter().flat_map(|&value| compressed(value)));
+    let ips = image.write(&ips);
+    let mut table = vec![0x08];
+    table.extend(Image64::rva(unwind).to_le_bytes());
+    table.extend(Image64::rva(ips).to_le_bytes());
+    let table = image.write(&table);
+    let mut binary_image = image;
+    binary_image.range(0, 0x40, 0x100, table);
+    let report = read(&binary_image.binary()).exceptions;
+    assert!(report.functions.is_empty(), "{:#?}", report.functions);
+    assert_eq!(report.undecoded_handlers, 1);
+}
