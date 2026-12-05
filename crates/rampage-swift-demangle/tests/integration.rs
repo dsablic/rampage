@@ -1,0 +1,383 @@
+//! Tests for the Swift demangler port.
+//!
+//! `tests/data/manglings.txt` and `tests/data/simplified-manglings.txt` are copied unchanged from the Swift
+//! project's test/Demangle/Inputs at swift-6.4.2-RELEASE (Copyright (c) 2014-2025 Apple Inc. and the Swift
+//! project authors, Apache License v2.0 with Runtime Library Exception, see LICENSE-swift.txt). Each line is
+//! `mangled ---> demangled`; the first is checked with the full options, the second with the simplified ones.
+
+use rampage_swift_demangle::{
+    DemangleOptions, Kind, NodeFactory, NodeId, SymbolicReference, SymbolicReferenceKind, SymbolicReferenceResolver,
+    demangle, demangle_full, demangle_symbol, demangle_type,
+};
+
+/// Test lines that do not demangle to the expected text, with the reason.
+const KNOWN_FAILURES: &[(&str, &str)] = &[];
+
+struct DataResult {
+    checked: usize,
+    skipped_old_mangling: usize,
+    skipped_not_a_test: usize,
+    failures: Vec<String>,
+}
+
+fn check_data(file: &str, options: &DemangleOptions) -> DataResult {
+    let path = format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"));
+    let data = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let mut result = DataResult { checked: 0, skipped_old_mangling: 0, skipped_not_a_test: 0, failures: Vec::new() };
+    for line in data.lines() {
+        let Some((mangled, expected)) = line.split_once(" ---> ") else {
+            result.skipped_not_a_test += usize::from(!line.trim().is_empty());
+            continue;
+        };
+        let mangled = mangled.trim_end();
+        // `swift-demangle -classify` puts thunk and calling-convention classes first (`{T:target,C} `); that is
+        // not demangling.
+        let expected = match expected.strip_prefix('{').and_then(|rest| rest.split_once("} ")) {
+            Some((_, rest)) => rest,
+            None => expected,
+        };
+        // The old Swift 1-3 mangling is out of scope.
+        if mangled.starts_with("_T") && !mangled.starts_with("_T0") {
+            result.skipped_old_mangling += 1;
+            continue;
+        }
+        result.checked += 1;
+        let mut got = demangle_symbol(mangled.as_bytes(), options, None);
+        // `swift-demangle` prints a name that does not demangle unchanged; so do the expectations.
+        if got.is_none() && expected == mangled {
+            got = Some(mangled.to_string());
+        }
+        if got.as_deref() != Some(expected) && !KNOWN_FAILURES.iter().any(|(name, _)| *name == mangled) {
+            result.failures.push(format!("{mangled}\n  expected: {expected}\n  got:      {got:?}"));
+        }
+    }
+    result
+}
+
+#[test]
+fn swift_manglings_full() {
+    let result = check_data("manglings.txt", &DemangleOptions::full());
+    eprintln!(
+        "manglings.txt: {} checked, {} old-mangling lines skipped, {} non-test lines skipped, {} failures",
+        result.checked,
+        result.skipped_old_mangling,
+        result.skipped_not_a_test,
+        result.failures.len()
+    );
+    assert!(result.failures.is_empty(), "{}", result.failures.join("\n"));
+}
+
+#[test]
+fn swift_manglings_simplified() {
+    let result = check_data("simplified-manglings.txt", &DemangleOptions::simplified());
+    eprintln!(
+        "simplified-manglings.txt: {} checked, {} old-mangling lines skipped, {} non-test lines skipped, {} failures",
+        result.checked,
+        result.skipped_old_mangling,
+        result.skipped_not_a_test,
+        result.failures.len()
+    );
+    assert!(result.failures.is_empty(), "{}", result.failures.join("\n"));
+}
+
+/// Simplified and full output, as `xcrun swift-demangle [--simplified] --compact` (Swift 6.4.2) prints them.
+fn check(mangled: &str, simplified: &str, full: &str) {
+    assert_eq!(demangle(mangled).as_deref(), Some(simplified), "simplified {mangled}");
+    assert_eq!(demangle_full(mangled).as_deref(), Some(full), "full {mangled}");
+}
+
+#[test]
+fn punycode_identifiers() {
+    check("$s4main009bcher_kvaV", "bücher", "main.bücher");
+}
+
+#[test]
+fn word_substitutions() {
+    // `05OtherC0` reuses the word `Long` of `SomeLongName`.
+    check("$s4main12SomeLongNameV05OtherC0V", "SomeLongName.OtherLong", "main.SomeLongName.OtherLong");
+}
+
+#[test]
+fn standard_substitutions() {
+    check("$sSS", "String", "Swift.String");
+    check("$sSaySiG", "[Int]", "[Swift.Int]");
+    check("$sSi1aSivp", "Int.a", "Swift.Int.a : Swift.Int");
+    check("$s4main3fooyySiF", "foo(_:)", "main.foo(Swift.Int) -> ()");
+    check("$s4main1SV1xSivg", "S.x.getter", "main.S.x.getter : Swift.Int");
+}
+
+#[test]
+fn generics() {
+    check("$s4main3mapySayq_GSayxG_q_xXEtr0_lF", "map<A, B>(_:_:)", "main.map<A, B>([A], (A) -> B) -> [B]");
+    check("$s4main3maxyxx_xtSLRzlF", "max<A>(_:_:)", "main.max<A where A: Swift.Comparable>(A, A) -> A");
+    check("$s4main1SV3fooyyAA1PRzlF", "S.foo<A>()", "main.S.foo<A where A: main.P>() -> ()");
+}
+
+#[test]
+fn closures() {
+    check("$s4main3fooyyFyycfU_", "closure #1 in foo()", "closure #1 () -> () in main.foo() -> ()");
+    check(
+        "$s4main3fooyyFyycfU0_yyXEfU_",
+        "closure #1 in closure #2 in foo()",
+        "closure #1 () -> () in closure #2 () -> () in main.foo() -> ()",
+    );
+    check(
+        "$s4main3fooyyFTA.12",
+        "partial apply for foo()",
+        "partial apply forwarder for main.foo() -> () with unmangled suffix \".12\"",
+    );
+}
+
+#[test]
+fn specializations() {
+    check(
+        "$sSa6appendyyxnFSi_Tg5",
+        "specialized Array.append(_:)",
+        "generic specialization <Swift.Int> of Swift.Array.append(__owned A) -> ()",
+    );
+}
+
+#[test]
+fn protocol_witnesses_and_metadata() {
+    check(
+        "$s4main1SVAA1PA2aDP3fooyyFTW",
+        "protocol witness for P.foo() in conformance S",
+        "protocol witness for main.P.foo() -> () in conformance main.S : main.P in main",
+    );
+    check(
+        "$s4main1SVAA1PAAMc",
+        "protocol conformance descriptor for S",
+        "protocol conformance descriptor for main.S : main.P in main",
+    );
+    check("$s4main1CCMa", "type metadata accessor for C", "type metadata accessor for main.C");
+    check("$sSo8NSObjectC4mainE3fooyyF", "NSObject.foo()", "(extension in main):__C.NSObject.foo() -> ()");
+    // `Md` and `MR` come from Apple's toolchain, not the release sources.
+    check(
+        "_$s10Foundation6LocaleVSgMd",
+        "demangling cache variable for type metadata for Locale?",
+        "demangling cache variable for type metadata for Foundation.Locale?",
+    );
+    check(
+        "_$s10Foundation6LocaleVSgMR",
+        "mangled name ref for type metadata for Locale?",
+        "mangled name ref for type metadata for Foundation.Locale?",
+    );
+}
+
+#[test]
+fn prefixes() {
+    for name in ["$sSS", "_$sSS", "$SSS", "_$SSS", "_T0SS", "$eSS", "_$eSS"] {
+        assert_eq!(demangle_full(name).as_deref(), Some("Swift.String"), "{name}");
+    }
+}
+
+#[test]
+fn not_demangled() {
+    for name in [
+        "",
+        "$s",
+        "_$s",
+        "foo",
+        "_ZN3foo3barEv",
+        "_RNvC7mycrate3foo",
+        "?foo@@YAXXZ",
+        // The old mangling is out of scope.
+        "_TtSi",
+        "_TF4main3fooFT_T_",
+        // Truncated, trailing garbage, a bad substitution, a bad punycode identifier.
+        "$s4main3fooyyF0",
+        "$s4main1AV5",
+        "$s4main004zz_zV",
+    ] {
+        assert_eq!(demangle(name), None, "{name:?}");
+        assert_eq!(demangle_full(name), None, "{name:?}");
+    }
+    // Swift names never look like Itanium ones and vice versa.
+    // Like `swift-demangle`, a name whose operators leave several nodes prints them all ("mainfoo").
+    assert_eq!(demangle_full("$s4main3foo").as_deref(), Some("mainfoo"));
+    assert!(rampage_swift_demangle::is_swift_symbol(b"_$sSS"));
+    assert!(!rampage_swift_demangle::is_swift_symbol(b"_ZN3foo3barEv"));
+    assert!(!rampage_swift_demangle::is_swift_symbol(b"_TtSi"));
+}
+
+#[test]
+fn bare_type_manglings() {
+    assert_eq!(demangle_type(b"SaySiG", &DemangleOptions::full(), None).as_deref(), Some("[Swift.Int]"));
+    assert_eq!(demangle_type(b"SS_SitD", &DemangleOptions::simplified(), None).as_deref(), Some("(String, Int)"));
+    assert_eq!(demangle_type(b"SS_Sit_", &DemangleOptions::simplified(), None), None);
+    assert_eq!(demangle_type(b"SS_Sit", &DemangleOptions::simplified(), None).as_deref(), Some("(String, Int)"));
+    assert_eq!(demangle_type(b"", &DemangleOptions::simplified(), None), None);
+}
+
+/// Resolves every context reference to `main.Thing`.
+struct ToyResolver {
+    seen: Vec<SymbolicReference>,
+}
+
+impl SymbolicReferenceResolver for ToyResolver {
+    fn resolve(&mut self, reference: SymbolicReference, nodes: &mut NodeFactory) -> Option<NodeId> {
+        self.seen.push(reference);
+        if reference.kind != SymbolicReferenceKind::Context {
+            return None;
+        }
+        let structure = nodes.create_node(Kind::Structure);
+        let module = nodes.create_text_node(Kind::Module, b"main");
+        let name = nodes.create_text_node(Kind::Identifier, b"Thing");
+        nodes.add_child(structure, module);
+        nodes.add_child(structure, name);
+        let ty = nodes.create_node(Kind::Type);
+        nodes.add_child(ty, structure);
+        Some(ty)
+    }
+}
+
+#[test]
+fn symbolic_references() {
+    let mangled = b"\x01\x10\x00\x00\x00Sg";
+    // Without a resolver a symbolic reference does not demangle.
+    assert_eq!(demangle_type(mangled, &DemangleOptions::full(), None), None);
+    let mut resolver = ToyResolver { seen: Vec::new() };
+    assert_eq!(demangle_type(mangled, &DemangleOptions::full(), Some(&mut resolver)).as_deref(), Some("main.Thing?"));
+    assert_eq!(resolver.seen.len(), 1);
+    assert_eq!(resolver.seen[0].offset, 0x10);
+    assert_eq!(resolver.seen[0].position, 1);
+    // An array of the referenced type, then the reference again through the substitution it registered.
+    let mangled = b"Say\x02\xfc\xff\xff\xffG_AAt";
+    let mut resolver = ToyResolver { seen: Vec::new() };
+    assert_eq!(
+        demangle_type(mangled, &DemangleOptions::simplified(), Some(&mut resolver)).as_deref(),
+        Some("([Thing], Thing)")
+    );
+    assert_eq!(resolver.seen[0].offset, -4);
+    // A truncated reference.
+    let mut resolver = ToyResolver { seen: Vec::new() };
+    assert_eq!(demangle_type(b"\x01\x10\x00", &DemangleOptions::full(), Some(&mut resolver)), None);
+}
+
+#[test]
+fn hostile_nesting_and_length() {
+    // Deeply nested types: the parser and the printer bound their recursion.
+    let deep = format!("$s4main1xSa{}Sivp", "Say".repeat(5000));
+    let _ = demangle_full(&deep);
+    let deep = format!("$s4main1x{}Si{}vp", "Say".repeat(3000), "G".repeat(3000));
+    let _ = demangle(&deep);
+    // Past the C++ printer's depth limit (768) `swift-demangle` prints `<<too complex>>`; the port reports the name
+    // as not demangled. Shallower nesting still prints.
+    assert_eq!(demangle_full(&deep), None);
+    let nested = format!("$s4main1x{}Si{}vp", "Say".repeat(100), "G".repeat(100));
+    let out = demangle_full(&nested).unwrap_or_default();
+    assert!(
+        out.starts_with("main.x : [[[") && out.contains("[[Swift.Int]]") && out.matches('[').count() == 100,
+        "{out}"
+    );
+    // Substitutions double the printed size at each step: output is capped at 4096 bytes.
+    let mut doubling = String::from("$s4main1xSS");
+    for _ in 0..40 {
+        doubling.push_str("_ABt");
+    }
+    let _ = demangle_full(&doubling);
+    if let Some(out) = demangle_full(&format!("$s4main1x{}vp", "SS".repeat(800))) {
+        assert!(out.len() <= 4096);
+    }
+    // Too long to look at.
+    assert_eq!(demangle(&format!("$s{}", "a".repeat(20_000))), None);
+}
+
+/// A deterministic xorshift generator.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn fuzz_corpus() -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/swift-corpus");
+    for set in ["dev", "acceptance"] {
+        let Ok(entries) = std::fs::read_dir(format!("{root}/{set}")) else { continue };
+        for entry in entries.flatten() {
+            if entry.path().to_string_lossy().ends_with(".truth.tsv")
+                && let Ok(text) = std::fs::read_to_string(entry.path())
+            {
+                names.extend(
+                    text.lines().filter_map(|line| line.split_once('\t')).map(|(name, _)| name.as_bytes().to_vec()),
+                );
+            }
+        }
+    }
+    for file in ["manglings.txt", "simplified-manglings.txt"] {
+        let text =
+            std::fs::read_to_string(format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap_or_default();
+        names.extend(
+            text.lines()
+                .filter_map(|line| line.split_once(" ---> "))
+                .map(|(name, _)| name.trim_end().as_bytes().to_vec()),
+        );
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[test]
+fn fuzz_never_panics() {
+    const ALPHABET: &[u8] = b"$_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\x01\x02\x09.";
+    let corpus = fuzz_corpus();
+    assert!(!corpus.is_empty());
+    let mut rng = Rng(0x5157_1f7d_dead_beef);
+    let options = [DemangleOptions::simplified(), DemangleOptions::full()];
+    let mut resolver = ToyResolver { seen: Vec::new() };
+    let iterations = 500_000;
+    let mut demangled = 0;
+    for iteration in 0..iterations {
+        let input: Vec<u8> = if iteration % 4 == 0 {
+            // Random bytes after a Swift prefix.
+            let mut input = b"$s".to_vec();
+            for _ in 0..rng.below(64) {
+                input.push(if rng.below(4) == 0 { rng.next() as u8 } else { ALPHABET[rng.below(ALPHABET.len())] });
+            }
+            input
+        } else {
+            // A corpus name with a few mutations: replaced, inserted, deleted or duplicated bytes.
+            let mut input = corpus[rng.below(corpus.len())].clone();
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(input.len() + 1);
+                match rng.below(4) {
+                    0 if at < input.len() => input[at] = ALPHABET[rng.below(ALPHABET.len())],
+                    1 => input.insert(at, ALPHABET[rng.below(ALPHABET.len())]),
+                    2 if at < input.len() => {
+                        input.remove(at);
+                    }
+                    _ => {
+                        let end = (at + rng.below(16)).min(input.len());
+                        let copy = input[at..end].to_vec();
+                        input.splice(at..at, copy);
+                    }
+                }
+            }
+            input
+        };
+        let options = &options[iteration % 2];
+        if let Some(out) = demangle_symbol(&input, options, None) {
+            assert!(out.len() <= 4096);
+            demangled += 1;
+        }
+        if iteration % 8 == 0 {
+            let _ = demangle_symbol(&input, options, Some(&mut resolver));
+            let _ = demangle_type(input.get(2..).unwrap_or_default(), options, Some(&mut resolver));
+            resolver.seen.clear();
+        }
+    }
+    eprintln!("fuzz: {iterations} inputs from {} corpus names, {demangled} demangled", corpus.len());
+    // Mutated names still exercise the whole grammar: many of them demangle.
+    assert!(demangled > iterations / 20, "{demangled}");
+}

@@ -116,6 +116,16 @@ VENDORED = [
         "The Apache License 2.0 text is reproduced under the Ghidra decompiler above.",
         [],
     ),
+    (
+        "Swift demangler",
+        "Apache-2.0 WITH Swift-exception",
+        "https://github.com/swiftlang/swift/tree/swift-6.4.2-RELEASE/lib/Demangling",
+        "crates/rampage-swift-demangle is a Rust port of the Swift project's demangler (Demangler.cpp,\n"
+        "NodePrinter.cpp, Punycode.cpp and the headers and .def tables they use) at swift-6.4.2-RELEASE,\n"
+        "Copyright (c) 2014-2025 Apple Inc. and the Swift project authors, ported to Rust and modified by the\n"
+        "Rampage Authors. Each ported file names its origin and its modifications.",
+        ["crates/rampage-swift-demangle/LICENSE-swift.txt"],
+    ),
 ]
 COPYLEFT =re.compile(r"\b(A?GPL|LGPL|MPL|EPL|CDDL|EUPL|OSL|CECILL)", re.IGNORECASE)
 # The pristine Apache-2.0 text (template appendix, no project copyright), used when a package ships no file.

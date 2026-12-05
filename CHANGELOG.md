@@ -61,6 +61,17 @@ see the [stability policy](docs/stability.md) for what the version promises.
   unwind entry, mostly). Every function's unwind actions, try blocks, catches, start and try code ranges match an
   independent decoder's on the static C++ runtime and on Notepad++ ([plan](docs/plans/2026-12-05-msvc-fh4.md)).
 
+### Swift names
+
+- Swift symbols and imports are demangled wherever C++ names are (function names, `language_metadata` and
+  `rampage language inspect`), in the short form `swift-demangle --simplified` prints (`closure #1 in
+  foo()`, `protocol witness for ParsableArguments.init() in conformance Math`); where two functions' short forms
+  collide, their names take the full form. The new crate `rampage-swift-demangle` is a Rust port of the Swift
+  project's demangler at swift-6.4.2-RELEASE (Apache-2.0 with the runtime library exception, credited in NOTICE),
+  with a resolver hook for the symbolic references of Swift metadata. On the Swift corpus (8 builds, 59,347 names)
+  every name demangles, equal to `swift-demangle --simplified` and to `swift-demangle` for all of them. The old
+  Swift 1-3 mangling (`_T` without `0`) stays mangled ([plan](docs/plans/2026-12-05-swift-metadata.md)).
+
 ## 1.21.0 (2026-12-03)
 
 ### Decompiled parameter types

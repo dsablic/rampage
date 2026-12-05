@@ -273,8 +273,8 @@ targets debugged through an RSP stub, from a macOS or Linux host.
   are not read.
 - microMIPS code is not decoded; MIPS16e is, in 32-bit ELF files whose header marks it (most OpenWrt programs).
 - Object files: one library member per project, no 32-bit Mach-O objects, and no core dumps.
-- Not yet built: Swift metadata, C++ scalar field types, ARM64 and Itanium exception tables, and incremental
-  re-analysis after edits.
+- Not yet built: Swift type metadata (Swift names are demangled), C++ scalar field types, ARM64 and Itanium
+  exception tables, and incremental re-analysis after edits.
 - The benchmarks above use one model and one client; they are not general accuracy guarantees.
 
 [Known limits](docs/known-limits.md) has the full list, and the

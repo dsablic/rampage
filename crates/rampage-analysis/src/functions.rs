@@ -363,16 +363,28 @@ impl Names {
         for (&address, name) in &names {
             addresses.entry(name.clone()).or_insert(address);
         }
-        let mut display_counts = HashMap::new();
-        let displays: BTreeMap<_, _> = names
+        let count = |displays: &BTreeMap<u64, String>| {
+            let mut counts = HashMap::new();
+            for display in displays.values() {
+                *counts.entry(display.clone()).or_insert(0usize) += 1;
+            }
+            counts
+        };
+        let mut displays: BTreeMap<_, _> = names
             .iter()
-            .filter_map(|(&address, name)| {
-                crate::language::demangle(name).map(|display| {
-                    *display_counts.entry(display.clone()).or_insert(0usize) += 1;
-                    (address, display)
-                })
-            })
+            .filter_map(|(&address, name)| crate::language::demangle(name).map(|display| (address, display)))
             .collect();
+        // Simplified Swift names drop modules, types and argument types, so overloads and witnesses of the same
+        // requirement collide; those take the full form (still kept only where it is unique).
+        let simplified_counts = count(&displays);
+        for (address, display) in &mut displays {
+            if simplified_counts[display.as_str()] > 1
+                && let Some(full) = names.get(address).and_then(|name| crate::language::demangle_swift_full(name))
+            {
+                *display = full;
+            }
+        }
+        let display_counts = count(&displays);
         for (&address, name) in &names {
             addresses.entry(name.clone()).or_insert(address);
             if let Some(display) = displays.get(&address).filter(|display| {

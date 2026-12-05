@@ -1,0 +1,13 @@
+[package]
+name = "rampage-swift-demangle"
+version.workspace = true
+edition.workspace = true
+# The demangler is a port of the Swift project's (Apache-2.0 with the Runtime Library Exception, LICENSE-swift.txt).
+license = "Apache-2.0 WITH Swift-exception"
+autotests = false
+
+[dependencies]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

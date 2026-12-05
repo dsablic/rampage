@@ -1,7 +1,7 @@
 # Swift metadata
 
 Status: queue item 6, after `__CxxFrameHandler4` ([plan](2026-12-05-msvc-fh4.md)). Slice 0 (corpus and headroom)
-done 2026-12-05.
+done 2026-12-05. Slice 1 (demangling) done 2026-12-05.
 
 ## Why
 
@@ -54,11 +54,53 @@ output), the types and fields the descriptors list, and a quarter of a stripped 
 witness tables and descriptors. The rest (closures, specializations, plain functions) has no metadata naming it;
 that stays the signatures' and the decompiler's job.
 
+## Slice 1 result (2026-12-05)
+
+`crates/rampage-swift-demangle` ports `Demangler.cpp`, `NodePrinter.cpp` and `Punycode.cpp` at
+`swift-6.4.2-RELEASE` (no unsafe, no dependencies): the `$s`, `_$s`, `$e`, `_$e`, `$S`, `_$S` and `_T0` manglings,
+full and simplified printing, a resolver hook for symbolic references (slice 2 supplies the resolution). Apple's
+6.4.2 toolchain also emits `Md` (demangling cache variable) and `MR` (mangled-name reference), which the release
+sources lack; both were added as its `swift-demangle` prints them. `language.rs` routes Swift names to it, and a
+function whose simplified name collides with another's takes the full form.
+
+`swift_demangle_check` (`crates/rampage-eval/examples`), every name of each truth file, simplified against the
+truth's `swift-demangle --simplified` column and full against `xcrun swift-demangle --compact`:
+
+| Truth file | Names | Simplified equal | Full equal | Left mangled |
+| --- | --- | --- | --- | --- |
+| dev `math` arm64 / x86_64 | 5,684 / 5,685 | all | all | 0 |
+| dev `repeat` arm64 / x86_64 | 5,053 / 5,054 | all | all | 0 |
+| dev `roll` arm64 / x86_64 | 5,049 / 5,050 | all | all | 0 |
+| acceptance `yamlcheck` arm64 / x86_64 | 13,886 / 13,886 | all | all | 0 |
+| total | 59,347 | 100% | 100% | 0 |
+
+The Swift project's own test inputs (`manglings.txt`, `simplified-manglings.txt`, kept as crate test data) pass
+on every line in scope: 264 and 9 checked, 248 and 208 old-mangling (`_T`) lines skipped, 7 lines without an
+expectation skipped, no known failures. 500,000 fuzzed inputs (random bytes and mutated corpus names) neither
+panic nor hang. `rampage language inspect` on `math` (arm64) demangles all 5,081 Swift symbols; `rampage funcs`
+leaves 54 of its 981 named Swift functions mangled, where even the full form is shared (8 `one-time initialization
+function for configuration`, merged copies of one thunk).
+
+Review fixes (2026-12-05): word substitutions could copy an 8,000-byte word per input byte (a 14 KB name reached
+1.1 GB in the C++ design); an identifier longer than the 4,096-byte output now fails, and the arena caps text at
+1 MiB and child links at 2^20 (the same name: None in 0.2 ms, 2 MB). A `Tf...p` cut off at the end fails instead of
+looping until the node budget. Where `swift-demangle` would print `<<too complex>>` (nesting past 768) or
+`<null node pointer>`, the name counts as not demangled; no corpus name is affected. Mach-O `__T0` and `__$s` names
+lose one underscore first, as `swift-demangle` does (`__T0SS` is `String`). Stack: about 256 KiB at the crate's
+opt-level 2 (set in the workspace for dev builds), about 4 MiB unoptimized.
+
+Slice 2 notes (API, not built yet): slice 2 needs the parsed tree, not only text, so expose a tree API
+(`demangle_type_tree` returning the `NodeFactory` and the root). A resolver for nested symbolic references needs an
+entry that demangles a referenced mangled name into the existing factory, with a recursion-depth guard against
+self-referencing metadata. `NodeId` is not tagged with its arena: an id from one factory reads garbage (not a panic)
+in another, so the API should keep ids and their factory together.
+
 ## Slices
 
 1. **Demangle Swift.** Every Swift name rampage shows comes out demangled wherever C++ names do (imports, symbols,
-   `language_metadata`, decompiler output, search). Proposed (to confirm): a Rust port of the Swift demangler (the Swift
-   project's `Demangler.cpp`/`NodePrinter.cpp`, Apache-2.0 with the runtime library exception, current version),
+   `language_metadata`, decompiler output, search). Decided 2026-12-05: a Rust port of the Swift demangler (the Swift
+   project's `Demangler.cpp`/`NodePrinter.cpp` at `swift-6.4.2-RELEASE`, the installed toolchain's, Apache-2.0 with
+   the runtime library exception; credited in NOTICE),
    not `symbolic-demangle`: no second C++ build in the loader path, the current mangling grammar, and the
    simplified printing analysts read. Target: every own and imported `$s` name of both sets demangled, the
    simplified form equal to `swift-demangle --simplified` for at least 99%, no panic or hang on the fuzzed corpus

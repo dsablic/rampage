@@ -242,7 +242,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   it is read only when every table it names decodes; one malformed table leaves all of them in
   `undecoded_handlers` (with a warning when most decode). Code split into chained unwind fragments is not read, so
   a split function's try blocks miss it ([MSVC C++ metadata](file-formats.md#msvc-c-metadata)).
-- Not built yet: Swift metadata, C++ scalar field types (integers, floats, nested structures), ARM64 MSVC and Itanium
+- Swift: names are demangled (the current mangling, Swift 4.0/4.1 `_T0` and 4.2 `$S`; the old Swift 1-3 `_T` names
+  stay mangled), but Swift type metadata and protocol conformances (`__swift5_*` sections) are not read yet, so a
+  stripped Swift binary's own functions stay `sub_` ([plan](plans/2026-12-05-swift-metadata.md)).
+- ELF import names with a symbol version or `@plt` suffix (`foo@GLIBC_2.2.5`, `foo@plt`) stay mangled, C++ and
+  Swift alike.
+- Not built yet: C++ scalar field types (integers, floats, nested structures), ARM64 MSVC and Itanium
   exception tables, and per-function (rather than
   per-binary) invalidation of stored decompilations after edits.
 

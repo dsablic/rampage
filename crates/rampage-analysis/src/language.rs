@@ -22,6 +22,12 @@ pub fn demangle(name: &str) -> Option<String> {
     if name.starts_with('?') {
         return demangle_msvc(name);
     }
+    // Swift (`$s`, `_$s`, `$e`, `_$e`, and Swift 4's `$S`, `_$S` and `_T0`), in the short form
+    // `swift-demangle --simplified` prints. Neither these prefixes nor the old Swift `_T` mangling (left as it
+    // is) read as Itanium or Rust prefixes below, and no Itanium or Rust name carries a Swift prefix.
+    if rampage_swift_demangle::is_swift_symbol(name.as_bytes()) {
+        return rampage_swift_demangle::demangle(name);
+    }
     let normalized = name.strip_prefix("__Z").map(|tail| format!("_Z{tail}"));
     let name = normalized.as_deref().unwrap_or(name);
     // The Itanium demangler also parses bare type encodings, so a C function named `f`, `i` or `v` would read as
@@ -36,6 +42,15 @@ pub fn demangle(name: &str) -> Option<String> {
         cpp_demangle::Symbol::new(name).ok()?.structured_demangle(&mut output, &Default::default()).ok()?;
     }
     Some(output.0)
+}
+
+/// The full Swift demangling (modules, types, argument types; what `swift-demangle` prints) of a Swift name, for
+/// where the simplified form [`demangle`] gives is ambiguous. `None` for any other name.
+pub fn demangle_swift_full(name: &str) -> Option<String> {
+    if name.len() > 4096 || !rampage_swift_demangle::is_swift_symbol(name.as_bytes()) {
+        return None;
+    }
+    rampage_swift_demangle::demangle_full(name)
 }
 
 /// Whether `name` (with a Mach-O `__Z` already shortened to `_Z`) carries an Itanium or Rust mangling prefix:
@@ -214,6 +229,31 @@ mod tests {
         assert_eq!(demangle("_ZN3foo3bar17h0123456789abcdefE").as_deref(), Some("foo::bar"));
         assert_eq!(demangle("main"), None);
         assert_eq!(demangle(&"_Z".repeat(3000)), None);
+    }
+
+    #[test]
+    fn demangles_swift_names_and_keeps_them_apart_from_itanium() {
+        let name = "_$s4main3fooyyFyycfU_";
+        assert_eq!(demangle(name).as_deref(), Some("closure #1 in foo()"));
+        assert_eq!(demangle("$s4main3fooyySiF").as_deref(), Some("foo(_:)"));
+        assert_eq!(demangle("_T0SS").as_deref(), Some("String"));
+        assert_eq!(
+            demangle("_$s10Foundation6LocaleVSgMd").as_deref(),
+            Some("demangling cache variable for type metadata for Locale?")
+        );
+        // A broken Swift name stays mangled rather than falling through to the Itanium demangler.
+        assert_eq!(demangle("_$s4main3fooyyF0"), None);
+        // Mach-O Swift 4.0/4.1 names carry one more underscore; a C name with that prefix stays as it is.
+        assert_eq!(demangle("__T0SS").as_deref(), Some("String"));
+        assert_eq!(demangle("__T0foo"), None);
+        // Versioned ELF names stay mangled, C++ and Swift alike (see docs/known-limits.md).
+        assert_eq!(demangle("_ZN3Foo3barEi@plt"), None);
+        assert_eq!(demangle("$sSS@plt"), None);
+        // The old Swift mangling is not demangled, and is not misread as Itanium or Rust.
+        assert_eq!(demangle("_TtSi"), None);
+        assert_eq!(demangle("_TF4main3fooFT_T_"), None);
+        assert_eq!(demangle("_ZN3Foo3barEi").as_deref(), Some("Foo::bar(int)"));
+        assert_eq!(demangle("_RNvC3foo3bar").as_deref(), Some("foo::bar"));
     }
 
     #[test]

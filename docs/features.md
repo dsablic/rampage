@@ -203,7 +203,8 @@ runtime's typeinfo vtables, as arm64 images linked with the default chained fixu
 [debug signature import](debug-signatures.md)). In x86 and x64 PE images, MSVC vftables are found through the RTTI
 complete object locator before slot 0 and reported with their class, subobject offset and slot targets; every slot
 also seeds a function start, so virtual methods reached through no direct call are discovered. MCP serves this
-evidence as `class_evidence`, and demangled names with Objective-C classes, superclasses, methods and properties as
+evidence as `class_evidence`, and demangled names (Itanium and MSVC C++, Rust, and Swift as
+`swift-demangle --simplified` prints it) with Objective-C classes, superclasses, methods and properties as
 `language_metadata`; both are core tools, listed without enabling a group. See
 [MSVC C++ metadata](file-formats.md#msvc-c-metadata). Objective-C message sends (`objc_msgSend` and its variants,
 arm64 selector stubs, `objc_alloc_init`) are resolved to their selector and, where the receiver class is evident

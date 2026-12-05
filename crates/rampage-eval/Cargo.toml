@@ -30,6 +30,7 @@ libc = "0.2"
 
 [dev-dependencies]
 assert_cmd.workspace = true
+rampage-swift-demangle.workspace = true
 
 [[test]]
 name = "integration"

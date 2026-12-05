@@ -28,6 +28,13 @@ It includes third-party components under their own terms:
   Exact sources, adaptations and complete notices are retained under
   crates/rampage-api/resources/type-headers and in THIRD-PARTY-NOTICES.
 
+- Swift demangler (Apache License 2.0 with Runtime Library Exception).
+  crates/rampage-swift-demangle is a Rust port of the Swift project's demangler
+  (lib/Demangling at swift-6.4.2-RELEASE), Copyright (c) 2014-2025 Apple Inc. and
+  the Swift project authors, ported to Rust and modified by the Rampage Authors.
+  Each ported file names its origin and notes its modifications. See
+  crates/rampage-swift-demangle/LICENSE-swift.txt.
+
 Dependencies obtained through Cargo are distributed under their own licenses,
 retained in their respective packages; all are permissive (MIT, Apache-2.0,
 BSD, ISC, Zlib, Unicode, and similar).

@@ -26,6 +26,7 @@ rampage-plugin = { path = "crates/rampage-plugin" }
 rampage-plugin-contract = { path = "crates/rampage-plugin-contract" }
 rampage-unpack = { path = "crates/rampage-unpack" }
 rampage-dex = { path = "crates/rampage-dex" }
+rampage-swift-demangle = { path = "crates/rampage-swift-demangle" }
 anyhow = "1.0.104"
 assert_cmd = "2.2.2"
 # Fallback decoders for architectures without a native, spec-generated one.
@@ -69,6 +70,10 @@ codegen-units = 1
 
 # Tests decompile constantly; an unoptimized embedded Ghidra decompiler dominates their runtime.
 [profile.dev.package.rampage-decompiler]
+opt-level = 2
+
+# Deep, hostile Swift manglings recurse hundreds of frames; optimized frames are small and fast.
+[profile.dev.package.rampage-swift-demangle]
 opt-level = 2
 
 [profile.dev.package."*"]
