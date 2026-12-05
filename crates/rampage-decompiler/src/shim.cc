@@ -1496,7 +1496,10 @@ bool deriveLocked(Handle *handle, uintb entry) {
             // analysis, as on an engine that never derived it.
             auto before = std::make_unique<FuncProto>();
             before->copy(function->getFuncProto());
-            handle->derivedPieces[entry] = lockDerivedPrototype(handle, function);
+            // Locked first, recorded after: under C++14 `map[entry] = lock(...)` may insert the key before the lock
+            // throws (GCC does), leaving a piece without a restore point that setAside then trips over.
+            PrototypePieces pieces = lockDerivedPrototype(handle, function);
+            handle->derivedPieces[entry] = std::move(pieces);
             handle->derivedRestore[entry] = std::move(before);
         } catch (const ghidra::RampageDeadline &) {
             // Interrupted, not underivable: no verdict is cached.
@@ -3070,8 +3073,11 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         if (handle->preparingTypeHintContext) {
             const std::vector<rampage::TypeHint> empty;
             try {
-                handle->calleeTypeShapes[addr] = rampage::collectCalleeTypeShape(fd,
+                // Collected before the key exists: C++14 lets `map[addr] = collect(...)` insert first (GCC does), and
+                // a throwing collection would leave an empty shape behind.
+                rampage::CalleeTypeShape shape = rampage::collectCalleeTypeShape(fd,
                     hints == handle->typeHints.end() ? empty : hints->second, savedLocals);
+                handle->calleeTypeShapes[addr] = std::move(shape);
             } catch (const LowlevelError &) {
                 // Optional wrapper discovery is not a new admission rule for ordinary decompilation.
                 // Explicitly requested hint contexts still refuse unsupported native shapes.

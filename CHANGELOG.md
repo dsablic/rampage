@@ -4,6 +4,15 @@ All notable changes to rampage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org);
 see the [stability policy](docs/stability.md) for what the version promises.
 
+## Unreleased
+
+### Fixes
+
+- GCC builds (Linux): a callee whose derived prototype could not be locked left a stale entry behind, and a later
+  decompilation that set that callee aside failed with `decompiler: map::at`. The C++14 shim recorded the lock
+  before computing it, an order GCC chooses and clang does not; it now computes first. A callee type shape that
+  failed to collect could likewise leave an empty shape cached. Seen on Linux ARM64 since 1.21.0.
+
 ## 1.22.0 (2026-12-05)
 
 ### Shared class types
