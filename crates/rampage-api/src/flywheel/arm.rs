@@ -474,6 +474,26 @@ pub(super) fn archive_bodies(
     })
 }
 
+/// Every function body of the corpus's training archives, hashed as the hashed arm takes them
+/// ([`crate::signatures::library_body_hashes`]), with the archive it came from: read in parallel, in manifest order.
+pub(super) fn archive_hashes(
+    engine: &Engine,
+) -> Result<Vec<(&ArmArchive, Vec<crate::signatures::LibraryBodyHashes>)>, FlywheelError> {
+    let archives = &engine.corpus.manifest.arm_archives;
+    let indices: Vec<usize> = (0..archives.len()).collect();
+    engine.parallel(&indices, |index| {
+        let archive = &archives[index];
+        let arch: rampage_arch::Arch = archive.arch.parse().map_err(FlywheelError::Corpus)?;
+        let path = engine.corpus.path(&archive.path);
+        let (read, bodies) = crate::signatures::library_body_hashes(&path, Some(arch), &|| false)
+            .map_err(|error| FlywheelError::Corpus(format!("{}: {error}", path.display())))?;
+        if read.is_some_and(|read| read != arch) {
+            return Err(FlywheelError::Corpus(format!("{}: the archive is {read:?}, not {arch}", archive.path)));
+        }
+        Ok((archive, bodies))
+    })
+}
+
 /// Generates the arm from the training split's truth (see the module documentation) and `source`, with why each
 /// archive name made no row ([`ArchiveNames`]; empty without archives).
 pub fn generate_from(
@@ -836,7 +856,11 @@ mod tests {
     /// and one of another name collides; the negative's own library code has no name and collides with any row.
     #[test]
     fn negative_runtime_functions_keep_their_names_in_the_collision_check() {
-        let truth = |name: &str, origin: &str| TruthFunction { name: name.to_owned(), origin: origin.to_owned() };
+        let truth = |name: &str, origin: &str| TruthFunction {
+            name: name.to_owned(),
+            origin: origin.to_owned(),
+            aliases: Vec::new(),
+        };
         let body = [0x55, 0x48, 0x89, 0xe5, 0xc3];
         let pattern = [Some(0x55), Some(0x48), None, Some(0xe5), Some(0xc3)];
 

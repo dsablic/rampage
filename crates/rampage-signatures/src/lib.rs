@@ -48,6 +48,7 @@ mod compressed;
 mod diagnostics;
 pub mod fid;
 pub mod fuzzy;
+mod hash_rows;
 pub mod heuristics;
 mod heuristics_data;
 mod operands;
@@ -67,6 +68,7 @@ pub use diagnostics::{
     CalleeNameInput, CalleeNameSource, FingerprintStatus, GateDiagnostics, KeyDiagnostics, LookupState,
     MatchDiagnostics, MatchVia,
 };
+pub use hash_rows::{BodyHashes, HashRows, body_hashes};
 use iced_x86::{ConstantOffsets, Decoder, DecoderOptions, Instruction, OpKind, Register};
 pub use operands::{OperandClass, operand_classes};
 pub use pat::{

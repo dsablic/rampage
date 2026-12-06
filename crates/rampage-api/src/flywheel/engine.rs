@@ -24,16 +24,28 @@ pub const RUNTIME: &str = "runtime";
 /// Bumped when the cached truth or baseline format or meaning changes, so old entries are not reused.
 const CACHE_FORMAT: &str = "flywheel-cache-v4";
 /// Bumped when the meaning of truth read from a PDB changes (names, aliases, origins), so old entries are not reused.
-const PDB_TRUTH_FORMAT: &str = "pdb-truth-v2";
+const PDB_TRUTH_FORMAT: &str = "pdb-truth-v3";
 /// Largest `library_names` file read.
 const MAX_LIBRARY_NAMES_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One truth function: its name in the symbolized twin and where it comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TruthFunction {
     pub name: String,
     /// The library that defines it, or `runtime` (libc, compiler runtime) when the library object does not.
     pub origin: String,
+    /// PDB truth only: the address's other public names, in the same spelling. Each is as right as `name`: the
+    /// image gives the address every one of them (`write` and `_write`, the UCRT's POSIX alias and its definition).
+    /// ELF truth has none, so there an alias of a folded body still counts as wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+impl TruthFunction {
+    /// Whether `name` names this function: its canonical name or, for PDB truth, another public name of it.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name == name || self.aliases.iter().any(|alias| alias == name)
+    }
 }
 
 /// How one scored address came out.
@@ -84,7 +96,7 @@ impl Loaded {
         let mut outcomes = BTreeMap::new();
         for (address, truth) in &self.truth {
             let outcome = match names.get(address) {
-                Some(name) if *name == truth.name => Outcome::Correct,
+                Some(name) if truth.is_named(name) => Outcome::Correct,
                 Some(_) => Outcome::Wrong,
                 None => Outcome::Missed,
             };
@@ -677,7 +689,8 @@ fn derive_truth(
             _ => RUNTIME.to_owned(),
         };
         // Spelled as identification reports names: without Zig's build-local declaration counters.
-        truth.insert(address, TruthFunction { name: canonical_name(&symbol.name).into_owned(), origin });
+        let name = canonical_name(&symbol.name).into_owned();
+        truth.insert(address, TruthFunction { name, origin, aliases: Vec::new() });
     }
     Ok(truth)
 }
@@ -764,15 +777,23 @@ fn pdb_truth_function(
         .or_else(|| libraries.iter().find(|library| aliases.iter().any(|alias| library.names.contains(alias))));
     let module_is_program =
         program.module.is_some_and(|program| record.modules.iter().any(|module| file_name(module) == Some(program)));
-    let (name, origin) = if module_is_program || aliases.iter().any(|alias| program.names.contains(alias)) {
+    let (named, origin) = if module_is_program || aliases.iter().any(|alias| program.names.contains(alias)) {
         // The program's own code, unless a library defines it too: its library-side names are right there.
         let library_side = library.and_then(|_| library_side(record, program.names, libraries, x86))?;
-        (pdb_canonical_name(&library_side, x86)?, RUNTIME.to_owned())
+        (library_side, RUNTIME.to_owned())
     } else {
         let origin = library.map_or_else(|| RUNTIME.to_owned(), |library| library.origin.clone());
-        (pdb_canonical_name(record, x86)?, origin)
+        (record.clone(), origin)
     };
-    Some(TruthFunction { name: canonical_name(&name).into_owned(), origin })
+    let name = canonical_name(&pdb_canonical_name(&named, x86)?).into_owned();
+    let aliases: BTreeSet<String> = named
+        .publics
+        .iter()
+        .map(|public| rampage_loaders::pdb::undecorated_linkage_name(public, x86))
+        .map(|public| canonical_name(&public.split_whitespace().collect::<Vec<_>>().join("_")).into_owned())
+        .filter(|public| *public != name)
+        .collect();
+    Some(TruthFunction { name, origin, aliases: aliases.into_iter().collect() })
 }
 
 /// `record` with only its library-side public names: those a library defines (an inline function the program's
@@ -1127,7 +1148,7 @@ impl Engine {
             let target = loaded.binary.target();
             for (address, name) in &proposals.names[&index] {
                 let Some(truth) = loaded.truth.get(address) else { continue };
-                if truth.origin == RUNTIME || &truth.name != name || loaded.baseline.get(address) == Some(name) {
+                if truth.origin == RUNTIME || !truth.is_named(name) || loaded.baseline.get(address) == Some(name) {
                     continue;
                 }
                 let seen = loaded
@@ -1484,7 +1505,7 @@ mod pdb_truth_tests {
     }
 
     fn function(name: &str, origin: &str) -> Option<TruthFunction> {
-        Some(TruthFunction { name: name.to_owned(), origin: origin.to_owned() })
+        Some(TruthFunction { name: name.to_owned(), origin: origin.to_owned(), aliases: Vec::new() })
     }
 
     /// The archive a procedure's module came from decides the origin before any name does; names decide only

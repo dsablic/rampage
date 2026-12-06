@@ -806,6 +806,50 @@ pub fn library_bodies(
     Ok((chosen, out, report))
 }
 
+/// One function body of a static library's member, hashed as the flywheel's hashed arm takes it (docs/flywheel.md,
+/// "Hashed rows"): named as [`build_library_signatures`] names its rows, over its symbol size or over the extent
+/// discovery found for it.
+#[derive(Debug, Clone)]
+pub struct LibraryBodyHashes {
+    pub name: String,
+    /// Scheme 2 over the object as loaded, relocations applied in the loader's layout, with its own image as the
+    /// mask context and its own function names for the callee key: what `function build-signatures` records.
+    pub loaded: Option<rampage_signatures::BodyHashes>,
+    /// Scheme 2 over the object's bytes with every relocated field zero and an empty mask context. A linked copy
+    /// hashes the same exactly where scheme 2 masks (zeroes) every field a relocation patched, and its other bytes
+    /// are the object's.
+    pub zeroed: Option<rampage_signatures::BodyHashes>,
+}
+
+/// Every function body of the static library at `path`, hashed both ways [`LibraryBodyHashes`] describes, in archive
+/// order; with the library's architecture.
+pub fn library_body_hashes(
+    path: &std::path::Path,
+    arch: Option<rampage_arch::Arch>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Option<rampage_arch::Arch>, Vec<LibraryBodyHashes>), ApiError> {
+    let mut report = library_report(0);
+    let mut out = Vec::new();
+    let chosen = each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, _| {
+        let binary = &project.binary;
+        let (functions, bodies) = object_bodies(binary, extents);
+        let target = binary.target();
+        let image = MaskContext::from_binary(binary);
+        let named = rampage_signatures::canonical_functions(binary);
+        let callee = |address: u64| named.get(&address).map(|symbol| symbol.name.as_str());
+        let scheme = rampage_signatures::CURRENT_SCHEME;
+        for body in bodies {
+            let loaded = rampage_signatures::body_hashes(scheme, &target, &image, &body.bytes, body.address, callee);
+            let zeroed: Vec<u8> = body.pattern.iter().map(|byte| byte.unwrap_or(0)).collect();
+            let empty = MaskContext::default();
+            let zeroed = rampage_signatures::body_hashes(scheme, &target, &empty, &zeroed, body.address, |_| None);
+            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed });
+        }
+        Ok(functions)
+    })?;
+    Ok((chosen, out))
+}
+
 #[cfg(test)]
 mod x86_coff_tests {
     use std::collections::{BTreeMap, BTreeSet};

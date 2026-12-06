@@ -19,10 +19,10 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use rampage_api::flywheel::{
-    Bundled, Corpus, Engine, FAMILY, GateConfig, NOVEL_SLICE, Paths, PromotedSet, Row, SliceDelta, Split,
-    SplitEvaluation, compare,
+    ArmSource, Bundled, Corpus, Engine, FAMILY, GateConfig, NOVEL_SLICE, Paths, PromotedSet, Row, SliceDelta, Split,
+    SplitEvaluation, compare, generate_hash_arm,
 };
-use rampage_signatures::{BundledMetadata, BundledProfile, CallGraph, FLYWHEEL_PROFILE_PREFIX, PatternDb};
+use rampage_signatures::{BundledMetadata, BundledProfile, CallGraph, FLYWHEEL_PROFILE_PREFIX, HashRows, PatternDb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,7 +38,11 @@ const ARCHES: [&str; 4] = ["x86_64", "aarch64", "x86", "arm"];
 pub struct BundleArgs {
     /// A pack directory holding promoted flywheel entries (`entries.json`): the promoted pack, or one installed by
     /// `rampage packs import`.
-    #[arg(long, conflicts_with_all = ["remove", "arm"], required_unless_present_any = ["remove", "arm", "call_graph"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["remove", "arm"],
+        required_unless_present_any = ["remove", "arm", "call_graph", "hash_arm", "hashes_from"]
+    )]
     from: Option<PathBuf>,
     /// Bundle the deterministic arm for the corpus (its training rows, default operand wildcards) as one entry,
     /// gated like any other against the bundled baseline.
@@ -56,6 +60,18 @@ pub struct BundleArgs {
     /// library function's call sequence. Gated on its own like any other change; revert it with git.
     #[arg(long, conflicts_with_all = ["remove", "from", "arm"])]
     call_graph: bool,
+    /// Bundle the corpus's hashed arm (docs/flywheel.md, "Hashed rows"): SHA-256 keys of masked training bodies and
+    /// their names, never the bodies, added to the bundled databases' hash entries where they hold no such key. It
+    /// replaces an earlier hashed arm. The entry is also written to `hash-entry.json` in the bundle's directory.
+    #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph", "hashes_from"])]
+    hash_arm: bool,
+    /// With `--hash-arm`: the bodies the rows come from (default: the corpus's default arm source).
+    #[arg(long, requires = "hash_arm")]
+    hash_source: Option<ArmSource>,
+    /// Bundle the hashed-arm entry a previous `--hash-arm` wrote (`hash-entry.json`), gated on this corpus: the same
+    /// rows measured on another corpus.
+    #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph"])]
+    hashes_from: Option<PathBuf>,
     /// Bundle only these entries (revert ids, comma-separated or repeated); default: every entry of the pack.
     #[arg(long, value_delimiter = ',', requires = "from")]
     entries: Vec<String>,
@@ -119,6 +135,32 @@ pub struct BundledEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
     pub rows: Vec<Row>,
+    /// A hashed arm's rows, per architecture: hash keys and names only, added to the bundled databases' hash
+    /// entries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hashes: BTreeMap<String, HashRows>,
+    /// Where a hashed arm's rows come from, for the bundled index's provenance profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_profile: Option<HashProfile>,
+}
+
+/// A hashed arm's provenance, as the bundled index's profile records it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HashProfile {
+    /// The target libraries and their training versions.
+    pub library: String,
+    pub target: String,
+    pub compiler: String,
+    pub optimization: String,
+}
+
+/// The id prefix of a hashed-arm entry.
+const HASH_ARM_PREFIX: &str = "hashes-";
+
+/// The bundled index profile id of the hashed rows of `arch`.
+fn hash_profile_id(arch: &str) -> String {
+    format!("{FLYWHEEL_PROFILE_PREFIX}hashes-{arch}")
 }
 
 /// The bundled source file.
@@ -134,8 +176,17 @@ impl BundledSource {
     /// The licences of the code every entry's rows were made from, joined with `AND` (a compound expression in
     /// parentheses), `NOASSERTION` when any is unknown.
     pub fn license(&self) -> String {
+        self.license_where(|entry| entry.hashes.is_empty())
+    }
+
+    /// The licences of the code the hashed arms' rows were made from, as [`BundledSource::license`] joins them.
+    pub fn hash_license(&self) -> String {
+        self.license_where(|entry| !entry.hashes.is_empty())
+    }
+
+    fn license_where(&self, wanted: impl Fn(&BundledEntry) -> bool) -> String {
         let mut licenses = std::collections::BTreeSet::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter().filter(|entry| wanted(entry)) {
             match entry.license.as_deref().map(str::trim) {
                 Some(license) if !license.is_empty() && license != "NOASSERTION" => {
                     if license.contains(" OR ") || license.contains('(') || license.contains(" WITH ") {
@@ -156,6 +207,17 @@ impl BundledSource {
 
     pub fn rows(&self, arch: &str) -> Vec<Row> {
         self.entries.iter().flat_map(|entry| entry.rows.iter().filter(|row| row.arch == arch).cloned()).collect()
+    }
+
+    /// Every entry's hash rows for `arch` together.
+    pub fn hashes(&self, arch: &str) -> Result<HashRows, String> {
+        let mut rows = HashRows::default();
+        for entry in &self.entries {
+            if let Some(more) = entry.hashes.get(arch) {
+                rows = rows.union(more).map_err(|error| format!("{}: {error}", entry.id))?;
+            }
+        }
+        Ok(rows)
     }
 
     fn text(&self) -> Result<String, String> {
@@ -255,13 +317,24 @@ pub fn regenerate(repo: &Path, before: &BundledSource, after: &BundledSource) ->
                  regenerate it"
             ));
         }
+        let hashes_before = before.hashes(arch)?;
+        let hashes_after = after.hashes(arch)?;
         let rows = after.rows(arch);
         let wanted = patterns(arch, &rows)?;
-        if wanted.as_ref().map(PatternDb::records) == expected.as_ref().map(PatternDb::records) {
+        let same_patterns = wanted.as_ref().map(PatternDb::records) == expected.as_ref().map(PatternDb::records);
+        if same_patterns && hashes_before == hashes_after {
             databases.push(database);
             continue;
         }
-        database.set_patterns(wanted).map_err(|error| format!("{arch}: {error}"))?;
+        if !same_patterns {
+            database.set_patterns(wanted).map_err(|error| format!("{arch}: {error}"))?;
+        }
+        if hashes_before != hashes_after {
+            database.remove_hash_rows(&hashes_before).map_err(|error| {
+                format!("{arch}: {error}: the bundled asset's hash rows are not the ones {SOURCE} lists; refusing to regenerate it")
+            })?;
+            database.insert_hash_rows(&hashes_after).map_err(|error| format!("{arch}: {error}"))?;
+        }
         changed.insert(arch.to_owned());
         let new_gz = database.to_gzip().map_err(|error| format!("{arch}: {error}"))?;
         let digest = {
@@ -304,6 +377,11 @@ pub fn regenerate(repo: &Path, before: &BundledSource, after: &BundledSource) ->
                 ),
             });
         }
+        let hash_id = hash_profile_id(arch);
+        metadata.profiles.retain(|profile| profile.id != hash_id);
+        if !hashes_after.is_empty() {
+            metadata.profiles.push(hash_profile(after, arch, &hashes_after));
+        }
         let new_index = format!("{}\n", serde_json::to_string_pretty(&metadata).map_err(|error| error.to_string())?);
         let reloaded = BundledMetadata::parse(&new_index)
             .and_then(|metadata| metadata.load(&new_gz))
@@ -330,6 +408,45 @@ pub fn regenerate(repo: &Path, before: &BundledSource, after: &BundledSource) ->
         changed,
         call_graph_changed: false,
     })
+}
+
+/// The bundled index profile of the hashed rows `rows` of `arch` that `source`'s hashed-arm entries hold.
+fn hash_profile(source: &BundledSource, arch: &str, rows: &HashRows) -> BundledProfile {
+    let entries: Vec<&BundledEntry> = source.entries.iter().filter(|entry| entry.hashes.contains_key(arch)).collect();
+    let join = |field: &dyn Fn(&HashProfile) -> &str| {
+        let values: std::collections::BTreeSet<&str> =
+            entries.iter().filter_map(|entry| entry.hash_profile.as_ref()).map(field).collect();
+        if values.is_empty() { "unrecorded".to_owned() } else { values.into_iter().collect::<Vec<_>>().join("; ") }
+    };
+    let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    let corpora: std::collections::BTreeSet<&str> = entries.iter().map(|entry| entry.corpus_version.as_str()).collect();
+    BundledProfile {
+        id: hash_profile_id(arch),
+        library: join(&|profile| profile.library.as_str()),
+        version: format!(
+            "{} hash answers, {} callee-key answers and {} withheld hashes from entries {}",
+            rows.entries.len(),
+            rows.calls.len(),
+            rows.ambiguous.len() + rows.ambiguous_calls.len(),
+            ids.join(", ")
+        ),
+        target: join(&|profile| profile.target.as_str()),
+        compiler: join(&|profile| profile.compiler.as_str()),
+        optimization: join(&|profile| profile.optimization.as_str()),
+        license: source.hash_license(),
+        source: format!(
+            "SHA-256 hashes of masked function bodies and public function names only, no code; provenance in {SOURCE}"
+        ),
+        source_recipe: format!(
+            "entries {}; corpora {}; gated held out against the bundled baseline by rampage-eval bundle",
+            ids.join(", "),
+            corpora.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+        archive_sha256: None,
+        archive_identity_unavailable: Some(
+            "hashed rows gated on a flywheel corpus, not a build of one source archive".to_owned(),
+        ),
+    }
 }
 
 /// Reads the bundled source.
@@ -395,6 +512,8 @@ pub fn merged(source: &BundledSource, pack: &Path, ids: &[String]) -> Result<(Bu
             bundled_unix_ms: now,
             license: license.clone(),
             rows: entry.rows.clone(),
+            hashes: BTreeMap::new(),
+            hash_profile: None,
         });
         added.push(entry.revert_id.clone());
     }
@@ -490,8 +609,134 @@ pub fn with_arm(
             .map_or(0, |d| d.as_millis() as u64),
         license: Some(engine.corpus.license_of((!libraries.is_empty()).then_some(libraries))),
         rows: arm.rows,
+        hashes: BTreeMap::new(),
+        hash_profile: None,
     });
     Ok((out, id))
+}
+
+/// The bundled databases of `repo` without `source`'s hash rows: what a new hashed arm's rows must not collide with.
+fn base_databases(
+    repo: &Path,
+    source: &BundledSource,
+) -> Result<BTreeMap<String, rampage_signatures::SignatureDb>, String> {
+    let mut out = BTreeMap::new();
+    for arch in ARCHES {
+        let gz_path = repo.join(DATA).join(format!("corpus-{arch}.json.gz"));
+        if !gz_path.is_file() {
+            continue;
+        }
+        let index = String::from_utf8(read_bytes(&repo.join(DATA).join(format!("corpus-{arch}.index.json")))?)
+            .map_err(|error| error.to_string())?;
+        let metadata = BundledMetadata::parse(&index).map_err(|error| format!("{arch} index: {error}"))?;
+        let mut database = metadata.load(&read_bytes(&gz_path)?).map_err(|error| format!("{arch} asset: {error}"))?;
+        database.remove_hash_rows(&source.hashes(arch)?).map_err(|error| format!("{arch}: {error}"))?;
+        out.insert(arch.to_owned(), database);
+    }
+    Ok(out)
+}
+
+/// The source with `entry`, a hashed-arm entry, in place of any earlier one, its rows cut to the keys the bundled
+/// databases (without the earlier hashed arm) do not hold, so adding them changes no answer those give.
+pub fn with_hash_entry(source: &BundledSource, repo: &Path, mut entry: BundledEntry) -> Result<BundledSource, String> {
+    let mut out = source.clone();
+    for replaced in out.entries.iter().filter(|existing| existing.id.starts_with(HASH_ARM_PREFIX)) {
+        eprintln!("bundle: the hashed arm replaces the bundled one, {}", replaced.id);
+    }
+    out.entries.retain(|existing| !existing.id.starts_with(HASH_ARM_PREFIX));
+    let base = base_databases(repo, source)?;
+    let mut kept = BTreeMap::new();
+    for (arch, rows) in &entry.hashes {
+        let Some(database) = base.get(arch) else {
+            eprintln!("bundle: no bundled database for {arch}; its {} hash rows are left out", rows.len());
+            continue;
+        };
+        let absent = database.absent_hash_rows(rows);
+        eprintln!(
+            "bundle: {arch}: {} of {} hash rows are keys the bundled database already holds, left out",
+            rows.len() - absent.len(),
+            rows.len()
+        );
+        if !absent.is_empty() {
+            kept.insert(arch.clone(), absent);
+        }
+    }
+    entry.hashes = kept;
+    let text = serde_json::to_string(&entry.hashes).map_err(|error| error.to_string())?;
+    let digest = {
+        use sha2::Digest;
+        rampage_arch::hex::bytes(&sha2::Sha256::digest(text.as_bytes()))
+    };
+    entry.id = format!("{HASH_ARM_PREFIX}{}", &digest[..12]);
+    entry.candidate_hash = digest;
+    if source.entries.iter().any(|existing| existing.id == entry.id) {
+        return Err(format!("{} is bundled already; nothing to do", entry.id));
+    }
+    out.entries.push(entry);
+    Ok(out)
+}
+
+/// The hashed arm of `engine`'s corpus from `hash_source` as a bundled entry (its rows not yet cut to the bundled
+/// databases: [`with_hash_entry`] does that), with the arm's statistics.
+pub fn hash_arm_entry(engine: &Engine, hash_source: ArmSource) -> Result<(BundledEntry, Value), String> {
+    let arm = generate_hash_arm(engine, hash_source).map_err(|error| error.to_string())?;
+    let manifest = &engine.corpus.manifest;
+    let targets: Vec<String> = manifest
+        .libraries
+        .iter()
+        .filter(|library| library.get("role").and_then(Value::as_str).is_none_or(|role| role == "target"))
+        .map(|library| {
+            let name = library.get("name").and_then(Value::as_str).unwrap_or("?");
+            let versions: Vec<&str> = library
+                .get("versions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|version| version.get("split").and_then(Value::as_str) == Some("train"))
+                .filter_map(|version| version.get("version").and_then(Value::as_str))
+                .collect();
+            format!("{name} {}", versions.join(", "))
+        })
+        .collect();
+    let pe = manifest.binaries.iter().any(|binary| binary.twin_pdb.is_some());
+    let set = |field: &dyn Fn(&rampage_api::flywheel::CorpusBinary) -> &str| {
+        let values: std::collections::BTreeSet<&str> = manifest.binaries.iter().map(field).collect();
+        values.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    let toolchains = manifest
+        .toolchains
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(tool, version)| format!("{tool}: {}", version.as_str().unwrap_or("?")));
+    let profile = HashProfile {
+        library: format!("{} (training versions; from the corpus {})", targets.join("; "), engine.corpus.version()),
+        target: format!("{} {}", set(&|binary| binary.arch.as_str()), if pe { "pc-windows-msvc" } else { "linux" }),
+        compiler: toolchains.collect::<Vec<_>>().join("; "),
+        optimization: set(&|binary| binary.opt.as_str()),
+    };
+    let entry = BundledEntry {
+        id: String::new(),
+        family: FAMILY.to_owned(),
+        candidate_hash: String::new(),
+        source_pack: format!("flywheel hashed arm (source: {})", hash_source.name()),
+        corpus_version: arm.corpus_version.clone(),
+        promoted_baseline: Some("bundled".to_owned()),
+        proposer_run: None,
+        promoted_unix_ms: now_ms(),
+        promoted_heldout_delta: None,
+        bundled_heldout_delta: None,
+        bundled_unix_ms: now_ms(),
+        license: Some(engine.corpus.license()),
+        rows: Vec::new(),
+        hashes: arm.rows,
+        hash_profile: Some(profile),
+    };
+    Ok((entry, json!(arm.stats)))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// The gate rerun: every split with the regenerated bundled databases against the repository's current ones (both
@@ -545,7 +790,29 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
         return Err("--final-reason needs a reason".to_owned());
     }
     let before = load_source(&repo)?;
+    let mut hash_stats = None;
+    let mut hash_entry = None;
     let (mut after, action, ids) = match (&args.from, &args.remove) {
+        (None, None) if args.hash_arm || args.hashes_from.is_some() => {
+            let entry = match &args.hashes_from {
+                Some(path) => serde_json::from_str::<BundledEntry>(&super::read(path)?)
+                    .map_err(|error| format!("{}: {error}", path.display()))?,
+                None => {
+                    let source = args.hash_source.unwrap_or_else(|| ArmSource::default_for(&engine.corpus));
+                    let (entry, stats) = hash_arm_entry(&engine, source)?;
+                    eprintln!("bundle: hashed arm: {}", serde_json::to_string(&stats).unwrap_or_default());
+                    hash_stats = Some(stats);
+                    entry
+                }
+            };
+            if entry.hashes.is_empty() || !entry.rows.is_empty() {
+                return Err("a hashed-arm entry holds hash rows and no pattern rows".to_owned());
+            }
+            hash_entry = Some(entry.clone());
+            let after = with_hash_entry(&before, &repo, entry)?;
+            let id = after.entries.last().map(|entry| entry.id.clone()).unwrap_or_default();
+            (after, "add", vec![id])
+        }
         (None, None) if args.arm => {
             let (after, id) = with_arm(&before, &engine, &gate, &args.arm_exclude, &args.arm_library)?;
             (after, "add", vec![id])
@@ -568,7 +835,9 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
             after.entries.remove(position);
             (after, "remove", vec![id.clone()])
         }
-        _ => return Err("give --from <pack>, --arm, --call-graph or --remove <id>".to_owned()),
+        _ => {
+            return Err("give --from <pack>, --arm, --hash-arm, --hashes-from, --call-graph or --remove <id>".to_owned());
+        }
     };
     let mut ids = ids;
 
@@ -690,6 +959,11 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
     });
     let out_dir = paths.root().join("bundle").join(&label);
     std::fs::create_dir_all(&out_dir).map_err(|error| format!("{}: {error}", out_dir.display()))?;
+    if let Some(entry) = &hash_entry {
+        // The uncut entry, to gate the same rows on another corpus (`--hashes-from`).
+        let text = serde_json::to_string_pretty(entry).map_err(|error| error.to_string())?;
+        std::fs::write(out_dir.join("hash-entry.json"), format!("{text}\n")).map_err(|error| error.to_string())?;
+    }
     if verdict {
         // Any failure between the first write and the patch restores every file.
         let written = (|| -> Result<Vec<u8>, String> {
@@ -735,6 +1009,13 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
             "final": final_eval.as_ref().map(|evaluation| delta_json(evaluation, "all")),
             "final_novel": final_eval.as_ref().map(|evaluation| delta_json(evaluation, NOVEL_SLICE)),
         },
+        "hash_arm": hash_stats,
+        "slices": {
+            "train": slice_metrics(&evaluations[&Split::Train]),
+            "negative": slice_metrics(&evaluations[&Split::Negative]),
+            "heldout": slice_metrics(heldout_eval),
+            "final": final_eval.as_ref().map(slice_metrics),
+        },
         "applied_to_working_tree": verdict && !args.patch_only,
         "patch": if verdict { Some(out_dir.join("change.patch")) } else { None },
         "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -749,6 +1030,28 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
     println!("{markdown}");
     eprintln!("summary: {}", out_dir.join("summary.md").display());
     Ok(if verdict { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// Per reported slice (overall, architecture, origin, program group, novelty), the metrics before and after: the
+/// operator's view of a bundle (never served to a proposer).
+fn slice_metrics(evaluation: &SplitEvaluation) -> Value {
+    let before = evaluation.reference_metrics();
+    let reported = |slice: &str| {
+        slice == "all"
+            || ["arch:", "origin:", "program_group:", "novelty:", "compiler:"]
+                .iter()
+                .any(|kind| slice.starts_with(kind))
+    };
+    let slices: serde_json::Map<String, Value> = evaluation
+        .metrics()
+        .into_iter()
+        .filter(|(slice, _)| reported(slice))
+        .map(|(slice, after)| {
+            let value = json!({"before": before.get(&slice), "after": after});
+            (slice, value)
+        })
+        .collect();
+    Value::Object(slices)
 }
 
 fn restore(repo: &Path, changes: &[Change]) -> Result<(), String> {
@@ -796,12 +1099,30 @@ fn summary_markdown(summary: &Value, after: &BundledSource, ids: &[String]) -> S
             delta["f1"].as_f64().unwrap_or(0.0)
         ));
     }
+    for (label, key) in [("held out", "heldout"), ("negative", "negative"), ("final (claim read)", "final")] {
+        let Some(slices) = summary["slices"][key].as_object() else { continue };
+        text.push_str(&format!(
+            "\nAfter, {label}:\n\n| Slice | TP | FP | FN | Precision | Recall |\n|---|---:|---:|---:|---:|---:|\n"
+        ));
+        for (slice, metrics) in slices {
+            let after = &metrics["after"];
+            text.push_str(&format!(
+                "| {slice} | {} | {} | {} | {:.4} | {:.4} |\n",
+                after["tp"],
+                after["fp"],
+                after["fn"],
+                after["precision"].as_f64().unwrap_or(0.0),
+                after["recall"].as_f64().unwrap_or(0.0)
+            ));
+        }
+    }
     text.push_str(&format!("\nBundled entries after this change ({} rows):\n", summary["rows"]));
     for entry in &after.entries {
         text.push_str(&format!(
-            "- `{}` ({} rows, {}, corpus {}, promoted against {}): remove with `rampage-eval bundle --remove {}`\n",
+            "- `{}` ({} rows, {} hash keys, {}, corpus {}, promoted against {}): remove with `rampage-eval bundle --remove {}`\n",
             entry.id,
             entry.rows.len(),
+            entry.hashes.values().map(HashRows::len).sum::<usize>(),
             entry.source_pack,
             entry.corpus_version,
             entry.promoted_baseline.as_deref().unwrap_or("bundled"),
@@ -991,6 +1312,8 @@ mod tests {
             bundled_unix_ms: 0,
             license: license.map(str::to_owned),
             rows: vec![],
+            hashes: BTreeMap::new(),
+            hash_profile: None,
         };
         let source = |licenses: &[Option<&str>]| BundledSource {
             schema_version: 1,
@@ -1038,6 +1361,8 @@ mod tests {
             bundled_unix_ms: 2,
             license: Some("Zlib".to_owned()),
             rows: vec![row],
+            hashes: BTreeMap::new(),
+            hash_profile: None,
         });
         let gz = repo.join(DATA).join("corpus-x86_64.json.gz");
         let index = repo.join(DATA).join("corpus-x86_64.index.json");
@@ -1082,6 +1407,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A hashed-arm entry is cut to the keys the bundled database lacks, lands in its hash entries with its own
+    /// provenance profile, and comes out again exactly; the PAT namespace is untouched.
+    #[test]
+    fn hashed_rows_join_the_hash_entries_only_where_no_key_is_held_and_come_out_again() {
+        let root = std::env::temp_dir().join(format!("rampage-bundle-hashes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = scratch_repo(&root);
+        let empty = load_source(&repo).unwrap();
+        let gz = repo.join(DATA).join("corpus-x86.json.gz");
+        let index = repo.join(DATA).join("corpus-x86.index.json");
+        let (original_json, original_index) = (decoded(&gz), std::fs::read_to_string(&index).unwrap());
+        let shipped = rampage_signatures::SignatureDb::from_gzip(&std::fs::read(&gz).unwrap()).unwrap();
+        let held = shipped.hash_rows().entries.into_iter().next().unwrap();
+
+        let fresh = format!("{:064x}", 0xabcdef_u64);
+        let mut rows = HashRows::default();
+        rows.entries.insert(fresh.clone(), "msvc_test_function".to_owned());
+        rows.entries.insert(held.0.clone(), "another_name".to_owned());
+        rows.ambiguous.insert(format!("{:064x}", 0x1234_u64));
+        let entry = BundledEntry {
+            id: String::new(),
+            family: FAMILY.to_owned(),
+            candidate_hash: String::new(),
+            source_pack: "flywheel hashed arm (source: archives)".to_owned(),
+            corpus_version: "synthetic-1".to_owned(),
+            promoted_baseline: Some("bundled".to_owned()),
+            proposer_run: None,
+            promoted_unix_ms: 1,
+            promoted_heldout_delta: None,
+            bundled_heldout_delta: None,
+            bundled_unix_ms: 2,
+            license: Some("LicenseRef-Test".to_owned()),
+            rows: Vec::new(),
+            hashes: BTreeMap::from([("x86".to_owned(), rows)]),
+            hash_profile: Some(HashProfile {
+                library: "test runtime".to_owned(),
+                target: "x86 pc-windows-msvc".to_owned(),
+                compiler: "clang-cl".to_owned(),
+                optimization: "O2".to_owned(),
+            }),
+        };
+        let added = with_hash_entry(&empty, &repo, entry).unwrap();
+        let kept = &added.entries.last().unwrap().hashes["x86"];
+        assert!(added.entries.last().unwrap().id.starts_with(HASH_ARM_PREFIX));
+        assert_eq!(kept.entries.len(), 1, "the key the shipped database holds is left out");
+        assert_eq!(kept.ambiguous.len(), 1);
+
+        let regenerated = regenerate(&repo, &empty, &added).unwrap();
+        assert_eq!(regenerated.changed, std::collections::BTreeSet::from(["x86".to_owned()]));
+        for change in &regenerated.changes {
+            std::fs::write(repo.join(&change.path), &change.after).unwrap();
+        }
+        let metadata = BundledMetadata::parse(&std::fs::read_to_string(&index).unwrap()).unwrap();
+        let database = metadata.load(&std::fs::read(&gz).unwrap()).unwrap();
+        assert_eq!(database.hash_rows().entries.get(&fresh).map(String::as_str), Some("msvc_test_function"));
+        assert_eq!(database.hash_rows().entries.get(&held.0), Some(&held.1), "a shipped answer never changes");
+        assert_eq!(database.pat_records(), shipped.pat_records());
+        let profile = metadata.profiles.iter().find(|profile| profile.id == "flywheel-hashes-x86").unwrap();
+        assert_eq!(profile.license, "LicenseRef-Test");
+        assert!(profile.source.contains("no code"));
+
+        let removed = regenerate(&repo, &added, &empty).unwrap();
+        for change in &removed.changes {
+            std::fs::write(repo.join(&change.path), &change.after).unwrap();
+        }
+        assert_eq!(decoded(&gz), original_json);
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
+        let original: Value = serde_json::from_str(&original_index).unwrap();
+        assert_eq!(after["profiles"], original["profiles"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn bundling_a_synthetic_pack_passes_the_gate_and_writes_a_patch_and_removing_it_reverts() {
         let root = std::env::temp_dir().join(format!("rampage-bundle-run-{}", std::process::id()));
@@ -1117,6 +1514,9 @@ mod tests {
             arm_exclude: vec![],
             arm_library: vec![],
             call_graph: false,
+            hash_arm: false,
+            hash_source: None,
+            hashes_from: None,
             entries: vec![],
             remove,
             corpus: corpus.clone(),
