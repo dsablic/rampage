@@ -147,8 +147,10 @@ impl Project {
             let existing = self.existing_names(&analysis.program);
             let calls = call_sequences(&self.binary, &analysis.program);
             let arch = self.binary.arch.to_string();
-            let refuse = dynamically_linked_names(&only, &image);
-            for (address, name) in call_graph_names_excluding(graph, &arch, &calls, &named, &existing, None, &refuse) {
+            // Propagation starts from the names above, so an answer held back for this image's imports never
+            // names its callees. It does not refuse such names itself: the graph's names come from its own
+            // training corpus, so a refused name could only be another library's (a static MinGW `strlen`).
+            for (address, name) in call_graph_names(graph, &arch, &calls, &named, &existing) {
                 found.entry(address).or_insert((name, CALL_GRAPH.to_owned()));
             }
         }
@@ -279,15 +281,6 @@ impl Project {
     }
 }
 
-/// The names none of `databases` gives in `image`, as it reaches their code through a DLL
-/// ([`SignatureDb::dynamically_linked_names`]): no other evidence, such as the call graph, may give them either.
-pub(crate) fn dynamically_linked_names<'d>(
-    databases: &[&'d SignatureDb],
-    image: &MaskContext,
-) -> std::collections::BTreeSet<&'d str> {
-    databases.iter().flat_map(|database| database.dynamically_linked_names(image)).collect()
-}
-
 /// The names the call graph gives one binary, as identification reports them: new names, seeded with the signature
 /// names and every name the binary already has (which are never handed out again); and, so a report is the same
 /// after its names are applied, the names propagation from the signature names alone gives that a function already
@@ -299,12 +292,11 @@ pub fn call_graph_names(
     signatures: &BTreeMap<u64, String>,
     existing: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, String> {
-    call_graph_names_excluding(graph, arch, calls, signatures, existing, None, &std::collections::BTreeSet::new())
+    call_graph_names_excluding(graph, arch, calls, signatures, existing, None)
 }
 
-/// [`call_graph_names`] without the sequences seen only in the build `exclude` (a training binary measured leaving
-/// its own build out of a graph made from the training split), never giving a name in `refuse` (names the binary
-/// cannot hold, [`dynamically_linked_names`]).
+/// [`call_graph_names`] without the sequences seen only in the build `exclude`: a training binary measured leaving
+/// its own build out of a graph made from the training split.
 pub fn call_graph_names_excluding(
     graph: &CallGraph,
     arch: &str,
@@ -312,12 +304,11 @@ pub fn call_graph_names_excluding(
     signatures: &BTreeMap<u64, String>,
     existing: &BTreeMap<u64, String>,
     exclude: Option<&str>,
-    refuse: &std::collections::BTreeSet<&str>,
 ) -> BTreeMap<u64, String> {
     let mut seeds = signatures.clone();
     seeds.extend(existing.iter().map(|(address, name)| (*address, name.clone())));
-    let mut names = graph.propagate_refusing(arch, calls, &seeds, exclude, refuse);
-    for (address, name) in graph.propagate_refusing(arch, calls, signatures, exclude, refuse) {
+    let mut names = graph.propagate(arch, calls, &seeds, exclude);
+    for (address, name) in graph.propagate(arch, calls, signatures, exclude) {
         if existing.get(&address) == Some(&name) {
             names.entry(address).or_insert(name);
         }

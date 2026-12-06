@@ -233,18 +233,6 @@ impl SignatureDb {
             && self.dll_keys.iter().any(|list| list.keys.contains(key) && list.imported_by(image.imports()))
     }
 
-    /// The names of the answers this database does not give in `image` ([`DllKeys`]): code the image reaches
-    /// through a DLL, so other evidence (the call graph) must not name it either.
-    pub fn dynamically_linked_names(&self, image: &MaskContext) -> BTreeSet<&str> {
-        self.dll_keys
-            .iter()
-            .filter(|list| list.imported_by(image.imports()))
-            .flat_map(|list| &list.keys)
-            .filter_map(|key| self.entries.get(key).or_else(|| self.calls.get(key)))
-            .map(String::as_str)
-            .collect()
-    }
-
     /// Drops every exact (scheme 1) answer and tombstone: no bundled database ships them.
     pub fn drop_exact(&mut self) {
         self.exact.clear();
@@ -494,8 +482,6 @@ mod tests {
         assert_eq!(named(&dynamic), [(0x2000, "kept".to_owned()), (0x3000, "printf".to_owned())]);
         assert_eq!(named(&ordinary).len(), 3);
         assert_eq!(named(&MaskContext::default()).len(), 3);
-        assert_eq!(db.dynamically_linked_names(&dynamic), BTreeSet::from(["printf"]));
-        assert!(db.dynamically_linked_names(&ordinary).is_empty());
 
         for loaded in
             [SignatureDb::from_gzip(&db.to_gzip().unwrap()).unwrap(), SignatureDb::from_json(&db.to_json()).unwrap()]

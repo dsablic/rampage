@@ -207,10 +207,8 @@ pub(super) fn identify_parts(
     let names = identify_program_sources(&databases, &parts.binary.target(), parts.image, parts.bodies);
     let mut names: BTreeMap<u64, String> =
         names.into_iter().map(|(address, (_, name))| (address, name.into_owned())).collect();
-    // As the product's identification does: the call graph names callees of named functions, never a name the
-    // image reaches through a DLL.
+    // As the product's identification does: the call graph names callees of named functions.
     if let Some((graph, exclude)) = graph {
-        let refuse = crate::signatures::dynamically_linked_names(&databases, parts.image);
         let added = crate::signatures::call_graph_names_excluding(
             graph,
             &arch.to_string(),
@@ -218,7 +216,6 @@ pub(super) fn identify_parts(
             &names,
             parts.existing,
             exclude,
-            &refuse,
         );
         for (address, name) in added {
             names.entry(address).or_insert(name);
