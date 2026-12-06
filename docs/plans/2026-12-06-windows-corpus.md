@@ -69,6 +69,7 @@ The UCRT comes from the Windows SDK; each CRT version is paired with an SDK in t
 - **2. Arm from `.lib`:** archive members as a body source. Tests use owned `.lib` fixtures.
 - **3. Gate, final read, bundle:** held-out gate, one ledgered final read, bundling, NOTICE and docs.
 - **4. Acceptance** on Microsoft-built binaries.
+- **5. False names on Microsoft-built binaries:** rules for the hashed rows, with Assemblage as the development set.
 
 ## Slice 0: headroom (done 2026-12-06)
 
@@ -856,6 +857,212 @@ would address the causes, for a later slice:
 - Names that changed between CRT versions (`__scrt_is_managed_app`, the FH3 functions), as aliases if the
   maintainer accepts that a body right under an older name is right.
 - Source B's first run, for figures on current VS 2022 builds of known programs.
+
+## Slice 5: false names on Microsoft-built binaries (2026-12-06)
+
+Goal: precision of at least 0.99 on the Assemblage subset (slice 4: 0.9280, 743 false names in 10,321), with rules
+that hold in general rather than for these binaries. Assemblage was the development set for this slice, so its
+figures below are no longer a holdout. The GitHub Actions job (source B) stays the untouched holdout; it was not
+dispatched. The corpus's final split was not read again.
+
+### Per-row analysis
+
+`rampage-eval pe-names --explain` prints, for each name given, the path that gave it (masked hash, callee key or
+call graph), its key, the hashed body's length and how many of its branches leave it. `bundle --hash-provenance`
+writes every body the hashed arm hashed before its rules (architecture, hash, callee key, name, source archive or
+binary, CRT version, origin, length). Joining the two gives each false name its row.
+
+- **Lookup path:** 706 of the 743 came from a masked-hash entry, 36 from a callee key, 1 from the call graph.
+- **Version agreement:** 265 came from keys seen in one training version only. It is not a usable rule: the UCRT
+  rows come from one SDK, so every UCRT key is seen in "one version".
+- **Short bodies:** 450 were on bodies under 32 bytes. 281 are the 18-byte STL accessors of slice 4
+  (`sub rsp,28h; call X; add rax,N; add rsp,28h; ret`). Masked, they equal `__fpecode`, `__pxcptinfoptrs` and
+  `__current_exception`, which call `__acrt_getptd`; the accessors call a getter of their own. Only the callee
+  tells them apart. The archive rows had no callee key for these bodies: their callees are extern symbols with no
+  body in the member, and the key named only callees defined in the same object. Callee keys now also name extern
+  targets.
+- **Linkage:** 303 false names were UCRT-only names (`libucrt.lib` defines them, `msvcrt.lib` does not) on `/MD`
+  images, which import `ucrtbase` or `api-ms-win-crt-*` and so cannot hold that code; 1 such name was correct. The
+  same holds for `libvcruntime`/`vcruntime140` and `libcpmt`/`msvcp140`. Over all three, the linkage rule alone
+  removes 525 false names and 261 correct ones, none of them on runtime functions: the 261 are STL header
+  instances in program code that `libcpmt` also holds, named right by chance.
+- **Funclets:** exception funclets and handler stubs (`_ehhandler$`, `_unwindfunclet$`, `catch$`, `::dtor$N`)
+  differ only in the address of their table. Any name on one is a guess.
+- **Header code:** `libcpmt` and `msvcprt` hold STL template instances (COMDAT select-any, which is how cl emits
+  header code). A program that instantiates the same template gets the same body, so the name is the program's as
+  often as the runtime's. The 35 "STL code in the program" and most of the 59 version aliases of slice 4 are such
+  rows.
+- **`is_managed_app`** is not a rename: the UCRT's static `is_managed_app` is byte-identical to VS 2015's
+  `__scrt_is_managed_app`, while 14.29+ startup code has a different body. 38 of the 43 were on `/MD` images and
+  fall to the linkage rule.
+
+### Rules
+
+Applied in `generate_hash_arm` (`crates/rampage-api/src/flywheel/hash_arm.rs`) in this order:
+
+1. **Short bodies answer by callee key.** A body under 20 bytes that branches to another function answers only
+   through its callee key; its masked hash becomes a tombstone. Short leaf bodies keep answering by hash.
+2. **Funclet names are never given.**
+3. **Header code in `std` is dropped:** names of select-any COMDAT functions in namespace `std` (decorated
+   `@std@@`, or a procedure name starting `std::`).
+4. **Linkage.** Per DLL, the names of the hashed bodies of its static library that the static-under-`/MD`
+   counterpart lacks: `libucrt` less `msvcrt` for `ucrtbase` and `api-ms-win-crt-*`, `libvcruntime` less
+   `vcruntime` for `vcruntime140`, `libcpmt` less `msvcprt` for `msvcp140`. The names come from the bodies the arm
+   hashed (each archive member's names), not from the archives' whole symbol tables. Header code is left out (see
+   the review). The rows then list the keys of their own answers under those names (`dll_keys`), and in an image
+   that imports the DLL such a key is a collision. As first built, the rule was a list of names applied to every
+   answer after identification; the review below replaced that.
+
+Then the existing withholding runs, now with the linkage rule applied, so it withholds only answers that would
+really be given.
+
+**Trade-off curve** (Assemblage through `pe-names --hash-entry`, which swaps in a candidate entry and runs without
+the call graph; corpus figures from `bundle --hash-arm --patch-only`). Every variant has rules 2 to 4, and none
+gives a false name on the corpus's training, held-out or negative splits.
+
+| Short-body rule | Assemblage precision | Runtime recall | Held-out recall |
+| --- | ---: | ---: | ---: |
+| none | 0.9891 (96 false) | 0.2940 | 0.5908 |
+| **under 20 bytes, with a callee (chosen)** | **0.9913 (76 false)** | **0.2925** | **0.5902** |
+| under 24 bytes, with a callee | 0.9912 | 0.2869 | 0.5892 |
+| under 32 bytes, with a callee | 0.9922 | 0.2766 | 0.5804 |
+| under 20 bytes, all | 0.9922 | 0.2786 | 0.5781 |
+| under 24 bytes, all | 0.9932 | 0.2712 | 0.5689 |
+
+**The threshold was chosen on Assemblage**, the development set, and the curve does not settle it. Rules 2 to 4
+alone give 0.9891. The differences between thresholds are within noise: 20 bytes gives 0.9913 and 24 bytes 0.9912,
+a single name apart. 20 bytes was taken because it covers the 18-byte accessors with the least recall loss; a
+higher threshold, or one that also applies to leaf bodies, buys at most 0.002 of precision for up to 2.1 points of
+runtime recall and 2.1 points of held-out recall. Only the Microsoft-compiler workflow (source B), which these
+rules have not seen, can confirm the threshold. With the call graph, the chosen rule gave 0.9918, and 0.9914 after
+the review's change to the linkage lists (the official score below).
+
+### Corpus gate
+
+`bundle --hash-arm --hash-source both --replace hashes-44f447dedfe8 --accept-loss "<reason>"` replaced slice 3's
+rows with **`hashes-1a62258774fa`** (10,995 x86 and 9,171 x64 keys; slice 3: 10,448 and 8,887) in one change, gated
+against the bundle that still held the old rows:
+
+| Split | Change against slice 3's rows | After |
+| --- | --- | --- |
+| held out | −1,437 names, +0 false | recall 0.5902 (slice 3: 0.6111), precision 1.0000 |
+| held out, novel bodies | −2 | |
+| training | −1,961, +0 false | |
+| negatives (own code) | +0 | |
+| final split | not read | (slice 3's read #1: precision 0.9999, recall 0.5929) |
+
+The change failed three loss rules (`train_slice_regression`, `heldout_f1_gain`, `heldout_slice_regression`) and
+passed every false-positive rule. The loss was accepted, and the entry records the reason, the rules and the
+held-out change (`accepted_loss`, `replaced: hashes-44f447dedfe8`). The reason given: the rules cost held-out recall
+with no false name gained or lost on the corpus, for precision on Microsoft-built programs.
+
+Held-out recall by linkage is 0.6079 (`/MT`) and 0.3728 (`/MD`; slice 3: 0.38); x86 0.5248, x64 0.6668. It fell
+2.1 points overall, about what the rules take from the training runtime (header code, funclets, short bodies with
+a callee). The final split was not re-read: the procedure did not need it, and the ledger holds one read. By the
+held-out loss, final recall would be near 0.57; that is an estimate, not a reading.
+
+Rule hits in the arm: short bodies 84 x86 and 47 x64; funclet answers 157 and 200; header answers 1,476 and 1,366;
+withheld 59 and 48. Linkage names per DLL (UCRT, vcruntime, msvcp), header code left out: 2,529/263/1,556 x86 and
+2,326/290/770 x64; the keys of the shipped answers under them: 2,408/394/565 and 2,034/544/536.
+
+The same rows change nothing on the x86_64 ELF corpus `libid-00da6363626a` (`bundle --remove hashes-1a62258774fa
+--patch-only`: +0 on every split) or on the 14 i386 library cases of the signature corpus (4,804 correct names with the database before any hashed rows and with these, no wrong or spurious name; the Zig runtime case was not rebuilt). The x86
+database is 805 KB (664 KB before this slice), the x64 one 2,334 KB (2,219 KB).
+
+### Assemblage after
+
+Bundled databases at `hashes-1a62258774fa`, `msvc_acceptance.py` unchanged:
+
+| Slice | Names | False | Precision before | Precision after | Runtime recall before | Runtime recall after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all | 8,722 | 75 | 0.9280 | **0.9914** | 0.3081 | **0.2925** |
+| `/MT` | 4,184 | 59 | 0.9571 | 0.9859 | 0.2958 | 0.2828 |
+| `/MD` | 4,455 | 14 | 0.9030 | 0.9969 | 0.3203 | 0.3021 |
+| `/MDd` | 83 | 2 | 0.9407 | 0.9759 | – | – |
+| x86 | 3,214 | 41 | | 0.9872 | | 0.2128 |
+| x64 | 5,508 | 34 | | 0.9938 | | 0.3747 |
+
+- Runtime recall by origin: `msvc-crt` 0.2849 to 0.2657, `ucrt` 0.3601 to 0.3524, ConcRT 0.0005 to 0.
+- At runtime functions alone, precision is 8,547 / (8,547 + 43) = 0.9950 (before 0.9863).
+- 457 fewer runtime functions are named (9,004 to 8,547): 163 funclets, 145 header code in `std`, about 118 short
+  bodies whose callee key does not match, and 37 others now withheld or ambiguous; 7 gained.
+- Names outside the runtime fell from 463 to 20: the 463 were mostly STL instances in program code, right by
+  chance.
+
+**False names by cause** (labels from `msvc_acceptance.py`):
+
+| Cause | Before | After | What remains |
+| --- | ---: | ---: | --- |
+| Body under 32 bytes | 450 | 28 | 9 UCRT `try_get_*` stubs (26 bytes, one per API, the same but for the import they load) in two x86 `/MT` binaries; 9 short program accessors under a `msvcprt` local name (`_Transcode_result::_Value`, `_Whitespace_bitmap_t::_Test`); 4 program bodies of 8 to 11 bytes under header-inline UCRT names on `/MD` images (see M2 below); 6 singles. |
+| A runtime function under another runtime name | 94 | 33 | `__crt_seh_guarded_call` lambdas, whose names carry per-build hashes (14); FH3 helpers under their 14.29+ names on VS 2015 code (`__TypeMatch`, `__CxxCallCatchBlock`, `_GetEstablisherFrame` and others: 9); `is_managed_app` on `/MT` (6); 4 singles. |
+| Version alias | 59 | 0 | |
+| A code label names another function | 39 | 0 | |
+| STL code in the program, another STL name | 35 | 2 | |
+| ConcRT code under another name | 32 | 10 | |
+| Program code under a runtime or library name | 28 | 0 | |
+| No PDB function there | 6 | 2 | `notify_debugger` in `msvcrtd` code, probably right. |
+| **All** | **743** | **75** | |
+
+### Review (2026-12-06)
+
+A fresh-context review found nothing critical; these were fixed.
+
+- **The linkage lists applied to every row (I1).** They were name lists consulted after identification, so they
+  also held back other entries' answers of the same names. On x86_64, 174 names of musl, Zig compiler-rt, Rust and
+  windows-gnu rows were in the UCRT list (`fma`, `pow`, `printf`, `abort`, `strerror`, the complex functions) and
+  10 in the vcruntime list (`cnd_*`, `mtx_*`, `thrd_*`). Zig 0.14+ and MSYS2 UCRT64 images import
+  `api-ms-win-crt-*` or `ucrtbase` yet link that code statically. The lists now hold the keys of the hashed
+  rows' own answers (`DllKeys`, `dll_keys`), per entry, so removing an entry takes out only its own keys.
+  Windows-gnu signature-corpus cases (x86_64, Zig 0.17.0, zlib, LZ4, Lua, SQLite, zstd and libpng at O1 and O2;
+  mbedTLS fails to link for this target, as before), scored with `pe-names` against their PDBs, which import
+  `api-ms-win-crt-*`: 528 names, 496 correct, 32 false with the name lists, and the same with the key lists. These
+  libraries' names do not overlap the lists, so the cases show no loss either way; the risk was for libc names in
+  such images.
+- **Two naming paths skipped the rule (I2)**, fuzzy matching's exact evidence (also its callee names) and plugin
+  triage, and **the drop came after identification (I3)**, so a dropped name could still key its callers. The
+  image's imports now travel in its `MaskContext` (`MaskContext::from_binary` reads them), and a listed key is a
+  collision during lookup. Every path that identifies an image therefore applies the rule, a held-back name never
+  enters the names callee keys are built from, and the withholding check sees what identification gives. A test
+  covers the fuzzy path. This replaces the separate helper the review suggested: there is no caller left to route.
+- **Call-graph propagation (M6).** A held-back answer never seeds propagation. Refusing held-back names inside
+  propagation was tried and dropped: it cost a correct `strlen` on both zlib windows-gnu cases. The graph's names
+  come from its own training corpus, so a name it offers is never only the MSVC rows', and refusing it by name is
+  the same mistake as I1.
+- **Remove-then-add skipped the regression check (I4).** `bundle --replace <id>` now swaps a hashed arm in one
+  change gated against the bundle that still holds it. A loss fails, unless `--accept-loss "<reason>"` accepts the
+  failed loss rules, which never covers a false-positive rule; the reason, rules and held-out change are recorded in
+  the entry. A hashed arm already bundled must be named. The bundle was redone this way, and the remove and add
+  commits were replaced by one, so the history never lacks MSVC rows.
+- **M1**: the threshold paragraph above now says it was chosen on Assemblage and that the curve's differences are
+  noise.
+- **M2**: header code is left out of the linkage lists. Header-inline UCRT functions (`printf`, `fprintf`,
+  `swprintf`, `_vfprintf_l`) are compiled into `/MD` programs. With them out, Assemblage gains 11 correct names
+  and 4 false ones: program bodies of 8 to 11 bytes under such names (`??2@YAPAXIPAX@Z`, placement `new`, on
+  stb_image's `resample_row_1`). Precision 0.9918 to 0.9914.
+- **M3**: `in_std` matches a `std` scope anywhere in a decorated name, template arguments included. The docs say so.
+- **M4**: decorated x64 funclets (`?dtor$0@?0??f@@YAXXZ@4HA`, `?catch$N@`, `?fin$N@`, `?filt$N@`) are funclets.
+- **M5**: falls out of I1 (per-entry keys).
+- **M7**: the lists come from the names of the bodies the arm hashed, not from the archives' whole symbol tables.
+- **M8**: the development-set caveat is in docs/signature-corpus.md; the CHANGELOG's "never given" now holds on
+  every naming path.
+- **M9**: delay-loaded runtime DLLs are not seen (the import list holds only the regular import table); in
+  known-limits.
+
+### Verdict
+
+Precision on the Assemblage subset is 0.9914, above the 0.99 target, at runtime recall 0.2925 (0.3081 before) and
+corpus held-out recall 0.5902 (0.6111). The rules were developed on Assemblage, so that figure is optimistic; source
+B is the clean check, and the only one that can confirm the short-body threshold. Open:
+- FH3 and `is_managed_app` on VS 2015 code: aliases, if the maintainer accepts a newer CRT's name for the same body.
+- `__crt_seh_guarded_call` lambdas carry per-build hashes in their names, so any such name is wrong on another
+  build. They could be dropped like funclets.
+- `try_get_*` stubs differ only in the import they load. A callee key would need import names, which keys do not
+  carry yet; that might also recover some of the 118 short bodies lost.
+- Short program bodies under header-inline UCRT names on `/MD` images (4 here, after M2).
+- ConcRT has no rows.
+- The final split's recall for these rows is unread.
+- Delay-loaded runtime DLLs are not seen.
+- The Zig runtime i386 case was not rebuilt.
 
 ## Success criteria
 

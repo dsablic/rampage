@@ -12,19 +12,25 @@ database is not rerun.
 
 | Architecture | Masked signature entries | Flywheel PAT rows | Callee keys | Recorded build profiles |
 | --- | ---: | ---: | ---: | ---: |
-| x86-64 | 17,091 | 7,694 | 1,899 | 42 |
+| x86-64 | 16,293 | 7,694 | 2,505 | 42 |
 | AArch64 | 7,037 | 9,188 | 402 | 29 |
-| i386 | 8,418 | 0 | 1,885 | 16 |
+| i386 | 7,670 | 0 | 2,644 | 16 |
 | ARM/Thumb | 2,117 | 0 | 0 | 14 |
 
 The x86-64 and i386 counts include the MSVC runtime's hashed rows (Visual C++ CRT and Universal CRT), bundled by
 `rampage-eval bundle --hash-arm` under one `flywheel-hashes-<arch>` profile each. Those profiles carry the licence
 refs `LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK`: the rows are SHA-256 hashes of
 masked function bodies and function names, with no Microsoft code ([NOTICE](../NOTICE);
-[flywheel.md](flywheel.md#hashed-rows)). The 15 i386 cases (the seven libraries at O1 and O2 through
-`tools/signature-corpus.py`, and the Zig compiler runtime) were rebuilt and scored with `rampage-eval run --family
-libid` against full twin truth, with the i386 database before and after those rows: 4,845 correct names either
-way, and no wrong or spurious one.
+[flywheel.md](flywheel.md#hashed-rows)). The same databases list, per runtime DLL, the keys of the rows'
+answers that only its static library holds, so that an image importing the DLL is not given them; answers of other
+rows under the same names are untouched. The rows (`hashes-1a62258774fa`) name 59% of the runtime functions on the
+Windows corpus's held-out split with no wrong name, and 29% on 294 Microsoft-built Assemblage binaries at precision
+0.991. That subset was the development set for the rules that keep program code from runtime names, so its figure
+is optimistic; see the [known limits](known-limits.md#library-identification).
+The 15 i386 cases (the seven libraries at O1 and O2 through `tools/signature-corpus.py`, and the Zig compiler
+runtime) were rebuilt and scored with `rampage-eval run --family libid` against full twin truth, with the i386
+database before and after the first hashed rows: 4,845 correct names either way, and no wrong or spurious one. The
+14 library cases give the same 4,804 correct names, and no wrong or spurious one, with the current rows.
 
 Thumb also gets the separately built [embedded firmware set](#embedded-firmware-set) for microcontroller
 libraries. Counts describe index keys, not unique recognized functions. An index's `signatures` count is the masked entries

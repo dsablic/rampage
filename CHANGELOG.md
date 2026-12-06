@@ -10,12 +10,24 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 - Stripped x86 and x64 MSVC binaries get their runtime's function names: the bundled signature databases now hold
   the Visual C++ CRT and Universal CRT (CRT 14.29 to 14.40, SDK 10.0.19041). On clang-cl builds against CRT 14.43
-  and 14.44, which they were not built from, they named 59% of the runtime functions with 2 wrong names in 20,328
-  (any public name of an address counts). On 294 binaries built with Microsoft's compiler and linker (a subset of
-  the Assemblage dataset) they named 31% at precision 0.93, below the 99% acceptance target; most wrong names are
-  on short C++ library code in the program (see the known limits).
+  and 14.44, which they were not built from, they name 59% of the runtime functions on the held-out builds with no wrong
+  name (any public name of an address counts). On 294 binaries built with Microsoft's compiler and linker (a subset of
+  the Assemblage dataset) they name 29% at precision 0.991: 75 wrong names in 8,722 (see the known limits).
+  - That subset was used to develop four rules that took it from precision 0.93 (743 wrong names), so its figure
+    is optimistic. The rules cost 2.1 points of recall on the clang-cl held-out builds (61% to 59%, still with no
+    wrong name).
+  - In an image that imports `ucrtbase`, `vcruntime140` or `msvcp140`, the runtime rows give no name only the
+    matching static library defines, by any naming path (signature application, fuzzy matching, plugin triage).
+    Other libraries' rows keep such names: a MinGW or Zig program's own `printf` is still named.
+  - Exception funclets and handler stubs are never named.
+  - STL template code in `std` is never named, since the program's own instances have the same bodies.
+  - A body under 20 bytes that calls another function is named only when what it calls matches.
   The rows are SHA-256 hashes of masked function bodies and function names; no Microsoft code is included (see
   NOTICE). The x86 and x64 databases grow by about 1 MB.
+- `rampage-eval pe-names` gains `--explain` (which lookup gave each name, its key and body length) and
+  `--hash-entry` (score a candidate hashed-arm entry); `rampage-eval bundle --hash-arm` gains `--hash-provenance`,
+  and `--replace <id>` to swap a bundled hashed arm in one gated change (a loss passes only with
+  `--accept-loss "<reason>"`, recorded in the entry). A hashed arm already bundled must now be named.
 
 - `function build-signatures` and the MCP `build_signatures` tool, given a 32-bit x86 COFF object (`.obj`) or a
   `.lib`, name functions without the x86 decoration (`_strlen`, `_f@4`, `@f@8` and `f@@8` give `strlen` and

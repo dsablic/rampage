@@ -263,18 +263,24 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 
 - Bundled signatures recognise the library builds they were made from, not every version of a library.
 - MSVC runtime (Visual C++ CRT and UCRT) names come from CRT 14.29 to 14.40 with the 10.0.19041 SDK. On clang-cl
-  and lld-link builds against later CRTs they named 59% of the runtime functions (53% x86, 66% x64; `/MD` and `/MT`
-  together) with precision 0.9999, counting a name correct when it is any public name of the address. By runtime
-  linkage: `/MT` 61% (final split); `/MD` builds, which link only the runtime's static startup code, 33% (final) and
-  38% (held out). On 294 binaries built with Microsoft's compiler and linker (a subset of the Assemblage dataset,
-  mostly `/MD` C++ programs built with VS 2015 to 2022), they named 31% of the runtime functions, at precision 0.93,
-  below the 99% acceptance target: 7 names in 100 were wrong. Most of those are on short C++ code in the program
-  itself (STL accessors whose 18-byte bodies equal the UCRT's `__fpecode`); some are runtime functions under a
-  newer CRT's name (`is_managed_app` for VS 2015's `__scrt_is_managed_app`). Treat runtime names on functions
-  under 32 bytes in C++ programs with suspicion. The Concurrency Runtime (`libconcrt`) is not covered. Functions
-  shorter than 32 bytes, x86 functions discovery misses, and bodies whose image-relative jump tables or extents
-  differ from the archive's stay unnamed. No ARM64, ATL, MFC or STL templates instantiated in user code. See the
+  and lld-link builds against later CRTs they named 59% of the runtime functions on the held-out split (52% x86,
+  67% x64; `/MT` 61%, `/MD` 37%, since `/MD` builds link only the runtime's static startup code) with no wrong
+  name, counting a name correct when it is any public name of the address. On 294 binaries built with Microsoft's
+  compiler and linker (a subset of the Assemblage dataset, mostly `/MD` C++ programs built with VS 2015 to 2022),
+  they named 29% of the runtime functions at precision 0.991 (75 wrong names in 8,722; `/MD` 0.997, `/MT` 0.986).
+  That subset was used to develop the rules that brought it there from 0.93, so read it as an optimistic figure.
+  The wrong names left are mostly runtime functions under another CRT version's name (VS 2015's exception-handling
+  helpers, `__scrt_is_managed_app` as `is_managed_app`), `__crt_seh_guarded_call` lambdas whose names hold
+  per-build hashes, and the UCRT's `try_get_*` stubs, which differ only in the import they load. To keep program
+  code from taking runtime names, some runtime functions are never named: exception funclets and handler stubs,
+  STL template code in `std`, and bodies under 20 bytes that call another function unless what they call is known.
+  The Concurrency Runtime (`libconcrt`) is not covered. x86 functions discovery misses and bodies whose
+  image-relative jump tables or extents differ from the archive's stay unnamed. No ARM64, ATL or MFC. See the
   [Windows corpus](flywheel.md#windows-corpus).
+- Runtime names that only the static runtime defines are held back in an image that imports the runtime's DLL
+  (`ucrtbase` or `api-ms-win-crt-*`, `vcruntime140`, `msvcp140`). A DLL loaded only through delay-load imports is
+  not seen, since the import list identification reads holds only the regular import table, so such an image is
+  treated as linking the runtime statically.
 - rampage's PDB reader refuses some link.exe PDBs whole ("empty or oversized function name"): one of 295 in the
   Assemblage subset. Such a binary gets no PDB names.
 - The bundled corpus's recall on matched library versions is below the 80% the project aims for; see the

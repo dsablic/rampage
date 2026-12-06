@@ -279,7 +279,28 @@ makes hashed rows instead: a scheme-2 database whose keys are SHA-256 values of 
   the truth names of what it calls.
 - **Rules:** one database over every source and version, so a hash seen with two names is ambiguous and falls back
   to callee keys. With `--hash-names external`, every answer whose name no training archive of its architecture
-  defines as an external symbol is then dropped. Then every answer it alone gives a training or negative function
+  defines as an external symbol is then dropped. Four rules follow (slice 5 of the
+  [Windows corpus plan](plans/2026-12-06-windows-corpus.md)):
+  - A body under 20 bytes that branches to another function answers only through its callee key. Such a body is a
+    call and a few instructions, and a program's own accessor masks to the same bytes as a runtime one; only what it
+    calls tells them apart.
+  - Exception funclet names (`_ehhandler$`, `_unwindfunclet$`, `catch$`, `dtor$N`, and decorated x64 funclets
+    such as `?dtor$0@...`) are never given: their bodies differ only in the address of their table.
+  - Header code (a select-any COMDAT, which is how cl emits inline and template functions) whose name mentions
+    namespace `std` is dropped: its own scope or, in a decorated name, any `std` scope in it, template arguments
+    included. A program instantiates the same templates, so the body is as often the program's as the runtime's.
+  - Linkage: the names of the bodies each runtime library holds that its static-under-`/MD` counterpart does not
+    (`libucrt` less `msvcrt`, `libvcruntime` less `vcruntime`, `libcpmt` less `msvcprt`), header code left out,
+    since a program compiles that into itself either way. The rows list the keys of their own answers under those
+    names per DLL (`ucrtbase` and `api-ms-win-crt-*`, `vcruntime140`, `msvcp140`; `dll_keys`). In an image that
+    imports the DLL, a listed key is a collision: it gives no name, and nothing below it in that database (PAT rows)
+    answers for the body. The list holds keys, not names, so it never touches another entry's answers: a
+    statically linked musl, Zig or MinGW `printf` keeps its name in an image that also imports the UCRT. The image's
+    imports come with its mask context, so every path that identifies an image (signature application, fuzzy
+    matching's exact evidence, plugin triage, the flywheel) applies the rule, and call-graph propagation never
+    offers a listed answer's name there either.
+
+  Then every answer it alone gives a training or negative function
   that is not one of its truth names, or code outside the truth, is withheld, until none is left. Exact (scheme 1)
   answers are dropped, as no bundled database ships them.
 - **PAT rows keep their answers:** a bundled database consults its PAT rows only for a body its hash namespaces know
@@ -468,21 +489,23 @@ and the bundled databases' C names match the x86 spelling.
     then accepted only that; it now accepts any public name of the address, below);
   - 8 from call-graph propagation (`_handle_nan` named `atan`, also in training).
 
-**What ships: hashed rows** ([plan, slice 3](plans/2026-12-06-windows-corpus.md)). The pattern rows above hold the
-CRT's bytes and are not bundled. The bundled databases hold the [hashed rows](#hashed-rows) of source `both`
-(`hashes-44f447dedfe8`, 10,448 x86 and 8,887 x64 keys):
+**What ships: hashed rows** ([plan, slices 3 and 5](plans/2026-12-06-windows-corpus.md)). The pattern rows above
+hold the CRT's bytes and are not bundled. The bundled databases hold the [hashed rows](#hashed-rows) of source
+`both` (`hashes-1a62258774fa`, 10,995 x86 and 9,171 x64 keys, with the slice 5 rules). Slice 3's rows, before those
+rules, are in the first four lines:
 
 | Rows (same corpus) | Held-out precision | Held-out recall | Held-out false names | Negative false names |
 | --- | ---: | ---: | ---: | ---: |
 | hashed, archives | 1.0000 | 0.5515 | 0 | 0 |
 | hashed, binaries | 0.9987 | 0.6341 | 58 | 0 |
-| hashed, both (bundled) | 1.0000 | 0.6111 | 0 | 0 |
+| hashed, both (slice 3) | 1.0000 | 0.6111 | 0 | 0 |
 | final read #1, hashed both | 0.9999 | 0.5929 | 2 | – |
+| hashed, both, slice 5 rules (bundled) | 1.0000 | 0.5902 | 0 | 0 |
 
-The same rows change nothing on the x86_64 ELF corpus `libid-00da6363626a` (it has no x86 binaries), nor on the 15
-i386 cases of the [signature corpus](signature-corpus.md) rebuilt and identified before and after (4,845 correct
-names either way, no wrong or spurious one). They name 56% of the runtime functions in the negatives and none of
-their own code. Precision on this corpus counts a name as correct when it is any public name of the address (below).
+Neither set changes anything on the x86_64 ELF corpus `libid-00da6363626a` (it has no x86 binaries), nor on the
+i386 cases of the [signature corpus](signature-corpus.md) rebuilt and identified before and after (slice 3: 4,845
+correct names in 15 cases either way; slice 5: 4,804 in the 14 library cases; no wrong or spurious one). The
+bundled rows name 55% of the runtime functions in the negatives and none of their own code. Precision on this corpus counts a name as correct when it is any public name of the address (below).
 
 **Names: every name the libraries give** (maintainer, 2026-12-06). About a quarter of the names the bundled rows
 carry are not external symbols: static symbols, and procedure names only the archives' debug records carry. They
@@ -503,9 +526,12 @@ and `/MT` or `/MD` is read from the imports. Two sources feed it:
 - the manual workflow `.github/workflows/msvc-acceptance.yml`, which builds pinned programs with VS 2022 and
   publishes only the figures.
 
-On 294 Assemblage binaries precision was 0.9280 and runtime recall 0.31, below the 99% acceptance target and the
-corpus' figures. ConcRT, which no row covers, is reported apart. The causes are
-in the [plan, slice 4](plans/2026-12-06-windows-corpus.md#slice-4-acceptance-on-microsoft-built-binaries-2026-12-06).
+On 294 Assemblage binaries the slice 3 rows gave precision 0.9280 and runtime recall 0.31, below the 99%
+acceptance target ([plan, slice 4](plans/2026-12-06-windows-corpus.md#slice-4-acceptance-on-microsoft-built-binaries-2026-12-06)).
+The slice 5 rules, developed on that subset, give 0.9914 (75 wrong names in 8,722; `/MD` 0.9969, `/MT` 0.9859) at
+runtime recall 0.29 (`msvc-crt` 0.27, `ucrt` 0.35), and cost 2.1 points of held-out recall on the corpus. ConcRT,
+which no row covers, is reported apart. The causes and the trade-off are in the
+[plan, slice 5](plans/2026-12-06-windows-corpus.md#slice-5-false-names-on-microsoft-built-binaries-2026-12-06).
 
 ## The gate
 
@@ -920,6 +946,7 @@ rampage-eval bundle --arm --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --arm --arm-library zstd,lua --arm-exclude NAME,... --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --call-graph --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --hash-arm [--hash-source both] [--hash-names all|external] --corpus target/flywheel/corpus/<version>
+rampage-eval bundle --hash-arm --replace hashes-... [--accept-loss "<reason>"] --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --hashes-from target/flywheel/bundle/<label>/hash-entry.json --corpus target/flywheel/corpus/<other>
 rampage-eval bundle --remove rv-... --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --refresh-index
@@ -949,19 +976,28 @@ arm entry), with the licence of the code its rows come from, through the same ga
 ledger (with the bundled ids) and reports its deltas. It never decides the verdict: it is the claim check for what
 ships, and a failed attempt does not spend a read. A library-scoped arm records only its libraries' licences.
 
-`bundle --hash-arm` bundles the corpus's [hashed rows](#hashed-rows) as one entry (`hashes-<id>`, replacing an
-earlier hashed arm). Its rows are cut to the keys the bundled databases, without the earlier hashed arm, do not
-hold, and added to their hash entries under a `flywheel-hashes-<arch>` profile; `libid.json` records the keys and
+`bundle --hash-arm` bundles the corpus's [hashed rows](#hashed-rows) as one entry (`hashes-<id>`). A hashed arm
+already bundled must be named: `--replace <id>` takes it out and puts the new one in as one change, gated against
+the bundle that still holds the old rows, so a name the new rows give up counts as lost. A replacement that loses
+names passes only with `--accept-loss "<reason>"`, which lets it through rules that measure lost names
+(`train_slice_regression`, `heldout_f1_gain`, `heldout_slice_regression`, `heldout_novel_f1_gain`), never a
+false-positive rule, and records the reason, the rules and the held-out change in the entry's `accepted_loss`
+(with `replaced` naming the old entry). Its rows are cut to the keys the bundled databases, without the earlier
+hashed arm, do not hold, and added to their hash entries under a `flywheel-hashes-<arch>` profile; `libid.json` records the keys and
 names and where they come from (target libraries, training versions, toolchains). The uncut entry is written to
 `hash-entry.json` in the bundle's directory, and `--hashes-from` gates the same rows on another corpus (an ELF
 corpus, to check that they change nothing there). The summary carries every split's per-slice metrics (overall,
 architecture, compiler, origin, program group, novelty), the final read's included.
 
 The shipped databases carry two arms and one hashed arm:
-- **`hashes-44f447dedfe8`**: the MSVC runtime's hashed rows (10,448 x86 and 8,887 x64 keys) from the Windows corpus
-  `libid-132d1366522a`, source `both`. Gate: held out +41,970 names (novel +276) for no false name; training
-  +41,648 for none; nothing on the negatives' own code. Final read #1: +20,326 for +2 (precision 0.9999, recall
-  0.5929). No change on the x86_64 ELF corpus `libid-00da6363626a` or on the signature corpus's 15 i386 cases.
+- **`hashes-1a62258774fa`**: the MSVC runtime's hashed rows (10,995 x86 and 9,171 x64 keys) from the Windows corpus
+  `libid-132d1366522a`, source `both`, with the short-body, funclet, header-code and linkage rules. It replaced
+  `hashes-44f447dedfe8` in one change (`--replace`): held out −1,437 names (novel −2) and training −1,961, with no
+  false name added or removed anywhere, so the loss rules failed and the loss was accepted with its reason recorded
+  (`--accept-loss`). With the rows, held out +40,533 names for no false name (recall 0.5902), training +39,687 for
+  none, nothing on the negatives' own code. The final
+  split was not read again (the old rows' read #1: precision 0.9999, recall 0.5929). No change on the x86_64 ELF
+  corpus `libid-00da6363626a` or on the signature corpus's 14 i386 library cases.
 - **`arm-e77075a92a73`**: 3218 rows for zlib, LZ4 and cJSON from corpus `libid-ed988c9a220e`. Against the bundled
   baseline it gained 7713 held-out names (783 novel) for 4 false positives, and none on training or the negatives.
 - **`arm-fe9ae8b57e9e`**: 13664 rows for zstd and Lua from corpus `libid-00da6363626a`, without
