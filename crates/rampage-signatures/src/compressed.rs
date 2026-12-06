@@ -75,6 +75,7 @@ impl SignatureDb {
         db.ambiguous_calls = strict.ambiguous_calls;
         db.pat = strict.pat;
         db.fid = strict.fid;
+        db.dll_names = strict.dll_names;
         db.validate_compressed()?;
         Ok(db)
     }
@@ -167,6 +168,9 @@ impl SignatureDb {
         }
         self.pat = patterns;
         self.fid = fid;
+        for names in &other.dll_names {
+            crate::hash_rows::merge_dll_names(&mut self.dll_names, names);
+        }
         Ok(())
     }
 
@@ -312,9 +316,10 @@ impl SignatureDb {
             + self.ambiguous_calls.len()
             + self.pat_records()
             + self.fid_records();
-        if total > MAX_ENTRIES {
+        if total + self.dll_names.iter().map(|names| names.names.len()).sum::<usize>() > MAX_ENTRIES {
             return Err(SignatureDbError::LimitExceeded("entries"));
         }
+        crate::validate_dll_names(&self.dll_names).map_err(SignatureDbError::InvalidDatabase)?;
         for (map, ambiguous) in [
             (&self.entries, &self.ambiguous),
             (&self.exact, &self.ambiguous_exact),
@@ -532,6 +537,8 @@ struct StrictDb {
     pat: Option<crate::PatternDb>,
     #[serde(default, deserialize_with = "crate::fid::deserialize_namespace")]
     fid: Option<crate::fid::FidNamespace>,
+    #[serde(default)]
+    dll_names: Vec<crate::DllNames>,
 }
 
 fn hash_map<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {

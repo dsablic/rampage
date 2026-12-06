@@ -54,6 +54,31 @@ struct Function {
     /// The name identification gave it, if any.
     got: Option<String>,
     correct: bool,
+    /// With `--explain`: how the name was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explain: Option<Explained>,
+}
+
+/// How identification gave one name (`pe-names --explain`).
+#[derive(Serialize, Clone)]
+struct Explained {
+    /// The database that named it (`rampage-builtin`, or the call graph).
+    source: String,
+    /// For the bundled corpus database: `masked`, `callees` or `unknown` (a PAT row, or a name the lookup could not
+    /// attribute).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<rampage_signatures::MatchVia>,
+    /// The body's masked hash and callee key (lowercase hex), if it has them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callee_key: Option<String>,
+    /// The length of the body identification hashed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hashed_size: Option<u64>,
+    /// How many direct branches and calls the body makes to targets outside itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_branches: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +93,8 @@ struct Named {
     labels: Vec<String>,
     /// Whether the name is one of `labels` (see `label_names`).
     correct: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explain: Option<Explained>,
 }
 
 fn file_name(path: &str) -> String {
@@ -105,7 +132,23 @@ fn placed(placement: &PdbPlacement, address: u64) -> Option<(String, String)> {
     placement.module_at(address).map(|(module, object)| (module.clone(), file_name(object)))
 }
 
-pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
+/// The bundled database of `binary`'s architecture with `entry`'s hash rows in place of the bundled hashed arm's.
+fn with_hash_entry(binary: &Binary, entry: &Path) -> Result<rampage_signatures::SignatureDb, String> {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = crate::bundle::load_source(&repo)?;
+    let text = std::fs::read_to_string(entry).map_err(|error| format!("{}: {error}", entry.display()))?;
+    let entry: crate::bundle::BundledEntry =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", entry.display()))?;
+    let arch = binary.arch.to_string();
+    let mut database = rampage_signatures::bundled_ref(binary.arch).ok_or("no bundled database")?.clone();
+    database.remove_hash_rows(&source.hashes(&arch)?)?;
+    if let Some(rows) = entry.hashes.get(&arch) {
+        database.insert_hash_rows(&database.absent_hash_rows(rows))?;
+    }
+    Ok(database)
+}
+
+pub fn run(pe: &Path, pdb: &Path, explain: bool, hash_entry: Option<&Path>) -> Result<ExitCode, String> {
     let binary = Binary::open(pe).map_err(|error| format!("{}: {error}", pe.display()))?;
     let (records, placement, _) = rampage_loaders::pdb::matched_function_records_and_placement(&binary, pdb)
         .map_err(|error| format!("{}: {error}", pdb.display()))?;
@@ -129,8 +172,12 @@ pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
             break;
         }
     }
-    let application =
-        project.identify_functions(None, true, false).map_err(|error| format!("{}: {error}", pe.display()))?;
+    let custom = hash_entry.map(|entry| with_hash_entry(&project.binary, entry)).transpose()?;
+    let application = project
+        .identify_functions(custom.as_ref(), custom.is_none(), false)
+        .map_err(|error| format!("{}: {error}", pe.display()))?;
+    let explained =
+        if explain { explanations(&project, &application.matches, custom.as_ref())? } else { BTreeMap::new() };
     let mut names: BTreeMap<u64, String> =
         application.matches.into_iter().map(|matched| (matched.address, matched.name)).collect();
     let mut functions = Vec::new();
@@ -162,6 +209,7 @@ pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
             discovered: extents.contains_key(&record.address),
             got,
             correct,
+            explain: explained.get(&record.address).cloned(),
         });
     }
     let spurious = names
@@ -178,6 +226,7 @@ pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
                 object: holder.map(|(_, object)| object),
                 labels,
                 correct,
+                explain: explained.get(&address).cloned(),
             }
         })
         .collect();
@@ -185,6 +234,47 @@ pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
         Report { arch, dlls, clr, functions, spurious, discovered: extents.len(), warnings: application.warnings };
     println!("{}", serde_json::to_string(&report).map_err(|error| error.to_string())?);
     Ok(ExitCode::SUCCESS)
+}
+
+/// For each match, how it was given ([`Explained`]): the bundled corpus database's lookup explained with every name
+/// identification gave as the callee names.
+fn explanations(
+    project: &Project,
+    matches: &[rampage_api::SignatureMatch],
+    custom: Option<&rampage_signatures::SignatureDb>,
+) -> Result<BTreeMap<u64, Explained>, String> {
+    let binary = &project.binary;
+    let extents = project.identification_extents().map_err(|error| error.to_string())?;
+    let (database, source) = match custom {
+        Some(custom) => (Some(custom), rampage_api::USER_SIGNATURES),
+        None => (rampage_signatures::bundled_ref(binary.arch), rampage_api::packs::BUILTIN_PACK),
+    };
+    let target = binary.target();
+    let image = rampage_signatures::MaskContext::from_binary(binary);
+    let callees: BTreeMap<u64, String> =
+        matches.iter().map(|matched| (matched.address, matched.name.clone())).collect();
+    let mut out = BTreeMap::new();
+    for matched in matches {
+        let mut explained = Explained {
+            source: matched.source.clone(),
+            via: None,
+            key: None,
+            callee_key: None,
+            hashed_size: None,
+            external_branches: None,
+        };
+        let body = extents.get(&matched.address).and_then(|&size| binary.read(matched.address, size));
+        if let (Some(database), Some(body)) = (database.filter(|_| matched.source == source), body) {
+            let diagnostics = database.explain_in(&target, &image, body, matched.address, &callees);
+            explained.via = Some(diagnostics.via);
+            explained.key = diagnostics.body_hash;
+            explained.callee_key = diagnostics.callee_key;
+            explained.hashed_size = Some(body.len() as u64);
+            explained.external_branches = Some(diagnostics.external_target_count);
+        }
+        out.insert(matched.address, explained);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

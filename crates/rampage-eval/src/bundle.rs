@@ -73,6 +73,11 @@ pub struct BundleArgs {
     /// external symbol).
     #[arg(long, requires = "hash_arm", default_value = "all")]
     hash_names: HashNames,
+    /// With `--hash-arm`: also write every body the arm hashed, before its rules, to this file as JSON lines
+    /// (architecture, masked hash, callee key, name, source, version, origin, length), to diagnose which rows name
+    /// what. It holds hashes and names only.
+    #[arg(long, requires = "hash_arm")]
+    hash_provenance: Option<PathBuf>,
     /// Bundle the hashed-arm entry a previous `--hash-arm` wrote (`hash-entry.json`), gated on this corpus: the same
     /// rows measured on another corpus.
     #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph"])]
@@ -875,6 +880,7 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
                         source: args.hash_source.unwrap_or_else(|| ArmSource::default_for(&engine.corpus)),
                         names: args.hash_names,
                         patterns,
+                        provenance: args.hash_provenance.clone(),
                     };
                     let (entry, stats) = hash_arm_entry(&engine, &options)?;
                     eprintln!("bundle: hashed arm: {}", serde_json::to_string(&stats).unwrap_or_default());
@@ -1630,6 +1636,7 @@ mod tests {
             hash_arm: false,
             hash_source: None,
             hash_names: HashNames::All,
+            hash_provenance: None,
             hashes_from: None,
             refresh_index: false,
             entries: vec![],

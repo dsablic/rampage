@@ -68,7 +68,7 @@ pub use diagnostics::{
     CalleeNameInput, CalleeNameSource, FingerprintStatus, GateDiagnostics, KeyDiagnostics, LookupState,
     MatchDiagnostics, MatchVia,
 };
-pub use hash_rows::{BodyHashes, HashRows, body_hashes};
+pub use hash_rows::{BodyHashes, DllNames, HashRows, body_hashes, drop_dynamically_linked, validate_dll_names};
 use iced_x86::{ConstantOffsets, Decoder, DecoderOptions, Instruction, OpKind, Register};
 pub use operands::{OperandClass, operand_classes};
 pub use pat::{
@@ -1222,6 +1222,9 @@ pub struct SignatureDb {
     /// requires an explicit trusted semantic adapter; v1 rejects mixed native/PAT/FID databases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fid: Option<fid::FidNamespace>,
+    /// Names that are never given in an image linking their library dynamically (see [`DllNames`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dll_names: Vec<DllNames>,
     /// The exact hashes behind each entry, known for databases built in this process: when a later binary makes the
     /// masked hash ambiguous, the earlier function still gets its exact fallback. Not saved, as it would double
     /// the file for what only building needs; a loaded entry that becomes ambiguous simply stops answering.
@@ -1256,6 +1259,8 @@ struct JsonDb {
     pat: Option<PatternDb>,
     #[serde(default, deserialize_with = "fid::deserialize_namespace")]
     fid: Option<fid::FidNamespace>,
+    #[serde(default)]
+    dll_names: Vec<DllNames>,
 }
 
 /// Maximum direct signature-database JSON input, checked before parsing or allocating decoded data.
@@ -1342,6 +1347,7 @@ impl SignatureDb {
             ambiguous_calls: BTreeSet::new(),
             pat: None,
             fid: None,
+            dll_names: Vec::new(),
             entry_exact: BTreeMap::new(),
             entry_calls: BTreeMap::new(),
         }
@@ -1807,7 +1813,11 @@ impl SignatureDb {
         db.ambiguous_calls = wire.ambiguous_calls;
         db.pat = wire.pat;
         db.fid = wire.fid;
+        db.dll_names = wire.dll_names;
         db.validate_fid_namespace().map_err(serde::de::Error::custom)?;
+        if let Err(problem) = validate_dll_names(&db.dll_names) {
+            return Err(serde::de::Error::custom(problem));
+        }
         if !KNOWN_SCHEMES.contains(&db.scheme) {
             let message = format!("unknown signature hash scheme {} (this version knows 1 to 4)", db.scheme);
             return Err(serde::de::Error::custom(message));

@@ -45,6 +45,75 @@ use super::engine::{Engine, RUNTIME};
 /// Most rounds of withholding answers that name other code; each round identifies every training and negative binary.
 const MAX_WITHHOLD_ROUNDS: usize = 16;
 
+/// Bodies shorter than this many bytes that branch to another function answer only through their callee keys. Such
+/// a body is a call and a few instructions around it: a program's STL accessor built by cl
+/// (`sub rsp,28h; call getter; add rax,8; add rsp,28h; ret`, 18 bytes) masks to the same bytes as the UCRT's
+/// `__fpecode`, which calls `__acrt_getptd`, and only what it calls tells them apart. Short bodies that call nothing
+/// keep answering by their masked hash.
+const SHORT_BODY: usize = 20;
+
+/// Archives whose code a program linking the runtime dynamically reaches through a DLL instead, with the DLLs'
+/// name prefixes: the UCRT, the VC runtime and the C++ library.
+const DYNAMIC_LIBRARIES: [(&str, &[&str]); 3] = [
+    ("libucrt.lib", &["ucrtbase", "api-ms-win-crt-"]),
+    ("libvcruntime.lib", &["vcruntime140"]),
+    ("libcpmt.lib", &["msvcp140"]),
+];
+
+/// Archives a program linking the runtime dynamically still links statically (startup code and import stubs).
+const STATIC_UNDER_DYNAMIC: [&str; 3] = ["msvcrt.lib", "msvcprt.lib", "vcruntime.lib"];
+
+/// Whether `name` is an exception funclet's: an x86 handler or unwind stub (`_ehhandler$f`, `_unwindfunclet$f$0`,
+/// `_catch$f$0`) or an x64 funclet (`` `f'::`1'::dtor$0 ``, `f$fin$0`). A funclet's body is set by its parent's
+/// frame layout, so it says which function it belongs to no more than a frame offset does.
+pub fn is_funclet(name: &str) -> bool {
+    let name = name.trim_start_matches('_');
+    if ["ehhandler$", "unwindfunclet$", "catch$", "filt$", "fin$"].iter().any(|prefix| name.starts_with(prefix)) {
+        return true;
+    }
+    let Some((head, index)) = name.rsplit_once('$') else { return false };
+    !index.is_empty()
+        && index.bytes().all(|byte| byte.is_ascii_digit())
+        && ["dtor", "catch", "filt", "fin", "except"]
+            .iter()
+            .any(|kind| head.strip_suffix(kind).is_some_and(|rest| rest.ends_with("::") || rest.ends_with('$')))
+}
+
+/// Whether `name` (decorated, or a procedure name) is in the C++ library's namespace `std`.
+fn in_std(name: &str) -> bool {
+    name.contains("@std@@") || name.starts_with("std::") || name.starts_with("`std::")
+}
+
+/// Per architecture, the names each of [`DYNAMIC_LIBRARIES`] defines that none of [`STATIC_UNDER_DYNAMIC`] does.
+fn dll_names<'h>(archives: impl Iterator<Item = &'h Hashed>) -> BTreeMap<String, Vec<rampage_signatures::DllNames>> {
+    let mut by_library: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for hashed in archives {
+        if let Some(library) = &hashed.library {
+            by_library.entry((hashed.arch.as_str(), library.as_str())).or_default().insert(hashed.name.as_str());
+        }
+    }
+    let arches: BTreeSet<&str> = by_library.keys().map(|(arch, _)| *arch).collect();
+    let mut out: BTreeMap<String, Vec<rampage_signatures::DllNames>> = BTreeMap::new();
+    for arch in arches {
+        let statics: BTreeSet<&str> = STATIC_UNDER_DYNAMIC
+            .iter()
+            .filter_map(|library| by_library.get(&(arch, library)))
+            .flatten()
+            .copied()
+            .collect();
+        for (library, dlls) in DYNAMIC_LIBRARIES {
+            let Some(names) = by_library.get(&(arch, library)) else { continue };
+            let names: BTreeSet<String> =
+                names.iter().filter(|name| !statics.contains(*name)).map(|name| (*name).to_owned()).collect();
+            if !names.is_empty() {
+                let dlls = dlls.iter().map(|dll| (*dll).to_owned()).collect();
+                out.entry(arch.to_owned()).or_default().push(rampage_signatures::DllNames { dlls, names });
+            }
+        }
+    }
+    out
+}
+
 /// Which names the hashed arm's answers may carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -85,6 +154,9 @@ pub struct HashArmOptions {
     pub names: HashNames,
     /// Per architecture (as the corpus spells it), the PAT rows whose bodies get no key.
     pub patterns: BTreeMap<String, PatternDb>,
+    /// Where to write every body hashed, before any rule, as JSON lines (architecture, masked hash, callee key, name,
+    /// source, version, origin and length): for diagnosing which rows name what.
+    pub provenance: Option<std::path::PathBuf>,
 }
 
 /// How the training binaries' linked target-library functions compare with the archives' hashes (one architecture):
@@ -125,6 +197,15 @@ pub struct HashArmStats {
     pub pattern_named: BTreeMap<String, usize>,
     /// Keys left out because a body a given PAT row names has them, per architecture.
     pub pattern_keys: BTreeMap<String, usize>,
+    /// Masked-hash answers of bodies under [`SHORT_BODY`] bytes that branch out, turned into tombstones (their callee
+    /// keys answer in their place), per architecture.
+    pub short: BTreeMap<String, usize>,
+    /// Answers dropped because they name an exception funclet, per architecture.
+    pub funclets: BTreeMap<String, usize>,
+    /// Answers dropped because they name header code of the C++ library, per architecture.
+    pub header: BTreeMap<String, usize>,
+    /// Per architecture, how many names each [`rampage_signatures::DllNames`] list holds.
+    pub dll_names: BTreeMap<String, Vec<usize>>,
     /// Answers withheld because they named other code in a training or negative binary, per architecture.
     pub withheld: BTreeMap<String, usize>,
     /// Rounds the withholding took.
@@ -154,6 +235,15 @@ struct Hashed {
     hashes: BodyHashes,
     /// A given PAT row names the body.
     pattern_named: bool,
+    /// `binary`, `archive-loaded` or `archive-zeroed`.
+    source: &'static str,
+    /// The library version it came from (the CRT's, or the SDK's for the UCRT archives) and its origin.
+    version: String,
+    origin: String,
+    /// The archive's file name, for an archive body.
+    library: Option<String>,
+    /// The archive defines the function as header code (see [`crate::signatures::LibraryBodyHashes::header`]).
+    header: bool,
 }
 
 /// Generates the hashed arm of `engine`'s corpus as `options` say (see the module documentation).
@@ -189,7 +279,17 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
                 let pattern_named = options.patterns.get(arch).is_some_and(|patterns| {
                     matches!(patterns.match_in(&target, &loaded.image, body, *address), PatternMatch::Unique { .. })
                 });
-                out.push(Hashed { arch: arch.clone(), name: truth.name.clone(), hashes, pattern_named });
+                out.push(Hashed {
+                    arch: arch.clone(),
+                    name: truth.name.clone(),
+                    hashes,
+                    pattern_named,
+                    source: "binary",
+                    version: engine.binary(index).library_version.clone(),
+                    origin: truth.origin.clone(),
+                    library: None,
+                    header: false,
+                });
             }
         }
         Ok(out)
@@ -211,15 +311,31 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
                 let name = rampage_signatures::canonical_name(&body.name).into_owned();
                 let arch = archive.arch.clone();
                 let pattern_named = body.pattern_named;
+                let header = body.header;
+                let hashed = |hashes, source| Hashed {
+                    arch: arch.clone(),
+                    name: name.clone(),
+                    hashes,
+                    pattern_named,
+                    source,
+                    version: archive.library_version.clone(),
+                    origin: archive.origin.clone(),
+                    library: Some(archive_file_name(&archive.path)),
+                    header,
+                };
                 if let Some(hashes) = body.loaded {
-                    loaded_hashes.push(Hashed { arch: arch.clone(), name: name.clone(), hashes, pattern_named });
+                    loaded_hashes.push(hashed(hashes, "archive-loaded"));
                 }
                 if let Some(hashes) = body.zeroed {
-                    zeroed_hashes.push(Hashed { arch, name, hashes, pattern_named });
+                    zeroed_hashes.push(hashed(hashes, "archive-zeroed"));
                 }
             }
         }
         stats.linked = linked_matches(&binaries, &loaded_hashes, &zeroed_hashes);
+    }
+
+    if let Some(path) = &options.provenance {
+        write_provenance(path, binaries.iter().chain(&loaded_hashes).chain(&zeroed_hashes))?;
     }
 
     // One database per architecture over every source and version together: ambiguity is decided across all.
@@ -246,8 +362,36 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
             add(hashed)?;
         }
     }
+    // A short body that branches to another function answers only through its callee key.
+    let used: Vec<&Hashed> = match source {
+        ArmSource::Binaries => binaries.iter().collect(),
+        ArmSource::Archives => loaded_hashes.iter().chain(&zeroed_hashes).collect(),
+        ArmSource::Both => binaries.iter().chain(&loaded_hashes).chain(&zeroed_hashes).collect(),
+    };
+    for hashed in used.iter().filter(|hashed| hashed.hashes.len < SHORT_BODY && hashed.hashes.external_branches > 0) {
+        if let Some(database) = databases.get_mut(&hashed.arch)
+            && database.require_callees(&hashed.hashes.masked)
+        {
+            *stats.short.entry(hashed.arch.clone()).or_default() += 1;
+        }
+    }
+    // Names of header code in the C++ library's namespace, which programs instantiate too.
+    let mut header: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for hashed in loaded_hashes.iter().chain(&zeroed_hashes).filter(|hashed| hashed.header && in_std(&hashed.name)) {
+        header.entry(hashed.arch.clone()).or_default().insert(hashed.name.clone());
+    }
+    let dll_names = dll_names(loaded_hashes.iter().chain(&zeroed_hashes));
     for (arch, database) in &mut databases {
         database.drop_exact();
+        let funclets = database.retain_answers(|name| !is_funclet(name));
+        stats.funclets.insert(arch.clone(), funclets);
+        let names = header.get(arch);
+        let dropped = database.retain_answers(|name| !names.is_some_and(|names| names.contains(name)));
+        stats.header.insert(arch.clone(), dropped);
+        for names in dll_names.get(arch).into_iter().flatten() {
+            stats.dll_names.entry(arch.clone()).or_default().push(names.names.len());
+            database.add_dll_names(names);
+        }
         if options.names == HashNames::External {
             let names = external.get(arch);
             let dropped = database.retain_answers(|name| names.is_some_and(|names| names.contains(name)));
@@ -297,7 +441,13 @@ fn withhold_until_clean(
             let loaded = engine.get(index)?;
             let Some(database) = databases.get(&engine.binary(index).arch) else { return Ok(Vec::new()) };
             let target = loaded.binary.target();
-            let names = identify_program_sources(&[database], &target, &loaded.image, &loaded.bodies());
+            let mut names = identify_program_sources(&[database], &target, &loaded.image, &loaded.bodies());
+            // As identification does: no name of a library the image links dynamically.
+            rampage_signatures::drop_dynamically_linked(
+                &[database],
+                &crate::signatures::imported_dlls(&loaded.binary),
+                &mut names,
+            );
             let negative = engine.binary(index).split == Role::Negative;
             let names: BTreeMap<u64, String> =
                 names.into_iter().map(|(address, (_, name))| (address, name.into_owned())).collect();
@@ -337,6 +487,33 @@ fn withhold_until_clean(
     Err(FlywheelError::Corpus(format!(
         "the hashed arm still names other code after {MAX_WITHHOLD_ROUNDS} rounds of withholding"
     )))
+}
+
+/// The file name of an archive's corpus path, lower case (`libucrt.lib`).
+fn archive_file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase()
+}
+
+/// Writes `hashed` to `path` as JSON lines (see [`HashArmOptions::provenance`]).
+fn write_provenance<'h>(path: &std::path::Path, hashed: impl Iterator<Item = &'h Hashed>) -> Result<(), FlywheelError> {
+    use std::io::Write;
+    let failed = |error: std::io::Error| FlywheelError::Corpus(format!("{}: {error}", path.display()));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(failed)?);
+    for body in hashed {
+        let line = serde_json::json!({
+            "arch": body.arch,
+            "hash": rampage_arch::hex::bytes(&body.hashes.masked),
+            "callees": body.hashes.callees.map(|key| rampage_arch::hex::bytes(&key)),
+            "name": body.name,
+            "source": body.source,
+            "version": body.version,
+            "origin": body.origin,
+            "library": body.library,
+            "len": body.hashes.len,
+        });
+        writeln!(out, "{line}").map_err(failed)?;
+    }
+    out.flush().map_err(failed)
 }
 
 /// The names each (architecture, masked hash) of `hashed` carries.
@@ -382,7 +559,7 @@ mod tests {
     use super::*;
 
     fn options(source: ArmSource, names: HashNames) -> HashArmOptions {
-        HashArmOptions { source, names, patterns: BTreeMap::new() }
+        HashArmOptions { source, names, patterns: BTreeMap::new(), provenance: None }
     }
 
     fn corpus_arch(arch: &str) -> &'static str {
@@ -489,6 +666,33 @@ mod tests {
             assert_eq!(external.stats.names_kept, "external");
             let _ = std::fs::remove_dir_all(&cache);
         }
+    }
+
+    #[test]
+    fn funclet_names_are_recognised() {
+        for name in [
+            "_ehhandler$?getDecoratedName@UnDecorator@@CA?AVDName@@XZ",
+            "__ehhandler$_wmain",
+            "_unwindfunclet$??0?$basic_stringstream@DU?$char_traits@D@std@@QAE@XZ$0",
+            "_catch$?f@@YAXXZ$0",
+            "`std::locale::global'::`1'::dtor$0",
+            "`dllmain_crt_process_attach'::`1'::fin$0",
+            "_dup$fin$0",
+            "`notify_debugger'::`1'::filt$0",
+        ] {
+            assert!(is_funclet(name), "{name}");
+        }
+        for name in ["_ehhandler", "f$0", "printf", "?dtor@x@@QAEXXZ", "lambda$1", "__fpecode"] {
+            assert!(!is_funclet(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn std_names_cover_decorated_and_procedure_spellings() {
+        assert!(in_std("?eq_int_type@?$_Narrow_char_traits@DH@std@@SA_NAEBH0@Z"));
+        assert!(in_std("std::_Tree_val<std::_Tree_simple_types<int>>::_Rrotate"));
+        assert!(!in_std("?what@exception@@UBEPBDXZ"));
+        assert!(!in_std("__acrt_getptd"));
     }
 
     /// A body a given PAT row names gets no key, so the row keeps answering for it in a bundled database.

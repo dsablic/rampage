@@ -7,6 +7,7 @@
 //! names, never the bytes they were computed from. Exact (scheme 1) answers are not part of it, as no bundled
 //! database ships them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_arch::Target;
@@ -17,12 +18,15 @@ use crate::{
 };
 
 /// The hashes of one function body as a database records it: the masked hash under the database's scheme, the exact
-/// (scheme 1) hash, and the callee key when every function the body branches to outside itself is named.
+/// (scheme 1) hash, and the callee key when every function the body branches to outside itself is named; with the
+/// body's length in bytes and how many direct branches and calls it makes to targets outside itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyHashes {
     pub masked: FunctionHash,
     pub exact: Option<FunctionHash>,
     pub callees: Option<FunctionHash>,
+    pub len: usize,
+    pub external_branches: usize,
 }
 
 /// The hashes of the body `bytes` at `address` under `scheme`, as building a database from a binary records them;
@@ -36,10 +40,64 @@ pub fn body_hashes<'n>(
     callee: impl Fn(u64) -> Option<&'n str>,
 ) -> Option<BodyHashes> {
     let print = fingerprint_scheme(scheme, target, image, bytes, address)?;
-    let callees = print.callee_key(address..address.saturating_add(bytes.len() as u64), callee);
+    let body = address..address.saturating_add(bytes.len() as u64);
+    let external_branches = print.branch_targets.iter().filter(|target| !body.contains(target)).count();
+    let callees = print.callee_key(body, callee);
     let masked = print.finish()?;
     let exact = (scheme != LEGACY_SCHEME).then(|| function_hash(target, bytes, address)).flatten();
-    Some(BodyHashes { masked, exact, callees })
+    Some(BodyHashes { masked, exact, callees, len: bytes.len(), external_branches })
+}
+
+/// Names of a library that a program can also reach through a DLL (the MSVC runtime's UCRT, VC runtime and C++
+/// library as `ucrtbase.dll`, `vcruntime140.dll` and `msvcp140.dll`): only the library's static form defines them,
+/// so in an image that imports one of `dlls` they name code the image does not hold. Identification gives none of
+/// them there ([`drop_dynamically_linked`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DllNames {
+    /// Lowercase prefixes of DLL names (`ucrtbase`, `api-ms-win-crt-`).
+    pub dlls: BTreeSet<String>,
+    pub names: BTreeSet<String>,
+}
+
+/// Checks a database's [`DllNames`]: every list names at least one DLL prefix, lowercase and non-empty, and its
+/// names are valid function names.
+pub fn validate_dll_names(lists: &[DllNames]) -> Result<(), &'static str> {
+    for list in lists {
+        if list.dlls.is_empty()
+            || list.dlls.iter().any(|dll| dll.is_empty() || dll.len() > 255 || *dll != dll.to_ascii_lowercase())
+        {
+            return Err("invalid DLL name prefix");
+        }
+        if list.names.iter().any(|name| name.is_empty() || name.len() > 4096 || name.contains('\0')) {
+            return Err("invalid function name");
+        }
+    }
+    Ok(())
+}
+
+/// Adds `names` to `lists`: into the list of the same DLLs, or as a new one.
+pub(crate) fn merge_dll_names(lists: &mut Vec<DllNames>, names: &DllNames) {
+    match lists.iter_mut().find(|list| list.dlls == names.dlls) {
+        Some(list) => list.names.extend(names.names.iter().cloned()),
+        None => lists.push(names.clone()),
+    }
+}
+
+/// Removes from `names` every name that `databases[index]` (the database that gave it) says the image cannot hold:
+/// one of its [`DllNames`] whose DLLs the image imports (`imports`: the imported DLLs' names, any case). Names other
+/// databases gave are kept. Returns how many went.
+pub fn drop_dynamically_linked<'d>(
+    databases: &[&SignatureDb],
+    imports: &[String],
+    names: &mut BTreeMap<u64, (usize, Cow<'d, str>)>,
+) -> usize {
+    let imports: Vec<String> = imports.iter().map(|dll| dll.to_ascii_lowercase()).collect();
+    let before = names.len();
+    names.retain(|_, (index, name)| {
+        !databases.get(*index).is_some_and(|database| database.linked_dynamically(&imports, name))
+    });
+    before - names.len()
 }
 
 /// A database's hash namespaces without its exact answers: what a bundled database may hold of a body, keys and
@@ -59,11 +117,18 @@ pub struct HashRows {
     /// Callee keys that never answer.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ambiguous_calls: BTreeSet<String>,
+    /// Names never given in an image that imports their library's DLL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dll_names: Vec<DllNames>,
 }
 
 impl HashRows {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.calls.is_empty() && self.ambiguous.is_empty() && self.ambiguous_calls.is_empty()
+        self.entries.is_empty()
+            && self.calls.is_empty()
+            && self.ambiguous.is_empty()
+            && self.ambiguous_calls.is_empty()
+            && self.dll_names.iter().all(|list| list.names.is_empty())
     }
 
     /// How many keys it holds in all.
@@ -84,6 +149,9 @@ impl HashRows {
         }
         out.ambiguous.extend(other.ambiguous.iter().cloned());
         out.ambiguous_calls.extend(other.ambiguous_calls.iter().cloned());
+        for names in &other.dll_names {
+            merge_dll_names(&mut out.dll_names, names);
+        }
         Ok(out)
     }
 
@@ -103,6 +171,7 @@ impl HashRows {
             calls: answers(&self.calls),
             ambiguous: tombstones(&self.ambiguous),
             ambiguous_calls: tombstones(&self.ambiguous_calls),
+            dll_names: self.dll_names.clone(),
         }
     }
 }
@@ -118,6 +187,31 @@ impl SignatureDb {
     /// key.
     pub fn add_hashes(&mut self, hashes: &BodyHashes, name: &str) {
         self.add(hashes.masked, hashes.exact, hashes.callees, name);
+    }
+
+    /// Makes the masked hash `hash` answer only through callee keys, as a hash seen with two names does: its answer,
+    /// becomes a tombstone, and the callee keys recorded for its bodies answer in its place. Returns whether there
+    /// was an answer; a hash without one is left as it is.
+    pub fn require_callees(&mut self, hash: &FunctionHash) -> bool {
+        let hash = hex(hash);
+        if !self.entries.contains_key(&hash) {
+            return false;
+        }
+        self.make_ambiguous(hash);
+        true
+    }
+
+    /// Records that `names.names` are never given in an image importing any of `names.dlls` ([`DllNames`]).
+    pub fn add_dll_names(&mut self, names: &DllNames) {
+        merge_dll_names(&mut self.dll_names, names);
+    }
+
+    /// Whether `name` is one this database never gives in an image importing `imports` (lowercase DLL names).
+    pub fn linked_dynamically(&self, imports: &[String], name: &str) -> bool {
+        self.dll_names.iter().any(|list| {
+            list.names.contains(name)
+                && imports.iter().any(|dll| list.dlls.iter().any(|prefix| dll.starts_with(prefix.as_str())))
+        })
     }
 
     /// Drops every exact (scheme 1) answer and tombstone: no bundled database ships them.
@@ -181,6 +275,7 @@ impl SignatureDb {
             calls: self.calls.clone(),
             ambiguous: self.ambiguous.clone(),
             ambiguous_calls: self.ambiguous_calls.clone(),
+            dll_names: self.dll_names.clone(),
         }
     }
 
@@ -197,6 +292,8 @@ impl SignatureDb {
             calls: rows.calls.iter().filter(|(key, _)| calls(key)).map(|(k, v)| (k.clone(), v.clone())).collect(),
             ambiguous: rows.ambiguous.iter().filter(|key| masked(key)).cloned().collect(),
             ambiguous_calls: rows.ambiguous_calls.iter().filter(|key| calls(key)).cloned().collect(),
+            // Not keys: adding them only stops names from answering in images importing their DLLs.
+            dll_names: rows.dll_names.clone(),
         }
     }
 
@@ -216,6 +313,9 @@ impl SignatureDb {
         self.calls.extend(rows.calls.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.ambiguous.extend(rows.ambiguous.iter().cloned());
         self.ambiguous_calls.extend(rows.ambiguous_calls.iter().cloned());
+        for names in &rows.dll_names {
+            merge_dll_names(&mut self.dll_names, names);
+        }
         Ok(())
     }
 
@@ -224,7 +324,10 @@ impl SignatureDb {
         let present = rows.entries.iter().all(|(key, name)| self.entries.get(key) == Some(name))
             && rows.calls.iter().all(|(key, name)| self.calls.get(key) == Some(name))
             && rows.ambiguous.iter().all(|key| self.ambiguous.contains(key))
-            && rows.ambiguous_calls.iter().all(|key| self.ambiguous_calls.contains(key));
+            && rows.ambiguous_calls.iter().all(|key| self.ambiguous_calls.contains(key))
+            && rows.dll_names.iter().all(|names| {
+                self.dll_names.iter().any(|list| list.dlls == names.dlls && list.names.is_superset(&names.names))
+            });
         if !present {
             return Err(format!("the {} database does not hold every hash row to remove", self.arch));
         }
@@ -240,6 +343,12 @@ impl SignatureDb {
         for key in &rows.ambiguous_calls {
             self.ambiguous_calls.remove(key);
         }
+        for names in &rows.dll_names {
+            for list in self.dll_names.iter_mut().filter(|list| list.dlls == names.dlls) {
+                list.names.retain(|name| !names.names.contains(name));
+            }
+        }
+        self.dll_names.retain(|list| !list.names.is_empty());
         Ok(())
     }
 }
@@ -289,6 +398,80 @@ mod tests {
         assert_eq!(db.identify_in(&target(), &context, &body(1), 0x1000), None);
         assert!(!db.withhold(&target(), &context, &body(1), 0x1000, |_| None));
         assert_eq!(db.identify_in(&target(), &context, &body(2), 0x1000), Some("two"));
+    }
+
+    /// A hash that must answer through its callee key: its answer becomes a tombstone, and the key of the body's
+    /// callees answers instead; a hash without an answer is left alone.
+    #[test]
+    fn requiring_callees_leaves_only_the_callee_key() {
+        // call rel32; add rax, 8; ret: a short body that calls another function.
+        let bytes = [0xe8, 0x00, 0x10, 0x00, 0x00, 0x48, 0x83, 0xc0, 0x08, 0x48, 0x83, 0xc0, 0x10, 0xc3];
+        let named = |_: u64| Some("getter");
+        let hashes = body_hashes(CURRENT_SCHEME, &target(), &MaskContext::default(), &bytes, 0x1000, named).unwrap();
+        assert_eq!(hashes.external_branches, 1);
+        assert_eq!(hashes.len, bytes.len());
+        let mut db = SignatureDb::empty_current(Arch::X86_64);
+        db.add_hashes(&hashes, "accessor");
+        assert!(db.require_callees(&hashes.masked));
+        assert!(!db.require_callees(&hashes.masked), "already a tombstone");
+        db.drop_exact();
+        let context = MaskContext::default();
+        assert_eq!(db.identify_in(&target(), &context, &bytes, 0x1000), None);
+        assert_eq!(db.identify_with_callees(&target(), &context, &bytes, 0x1000, named), Some("accessor"));
+        let other = |_: u64| Some("program_getter");
+        assert_eq!(db.identify_with_callees(&target(), &context, &bytes, 0x1000, other), None);
+        let unknown = hashes_of(&body(9));
+        assert!(!db.require_callees(&unknown.masked));
+        assert!(!db.hash_rows().ambiguous.contains(&hex(&unknown.masked)));
+    }
+
+    fn hashes_of(bytes: &[u8]) -> BodyHashes {
+        hashes(bytes)
+    }
+
+    /// Names a library's DLL holds are dropped only in an image importing that DLL, only from the database that
+    /// lists them, and survive saving, loading and the hash-row round trip.
+    #[test]
+    fn dll_names_drop_names_only_where_the_dll_is_imported() {
+        let list = DllNames {
+            dlls: BTreeSet::from(["ucrtbase".to_owned(), "api-ms-win-crt-".to_owned()]),
+            names: BTreeSet::from(["__fpecode".to_owned()]),
+        };
+        let mut db = SignatureDb::empty_current(Arch::X86_64);
+        db.add_hashes(&hashes(&body(1)), "one");
+        db.add_dll_names(&list);
+        let other = SignatureDb::empty_current(Arch::X86_64);
+        let found = || {
+            BTreeMap::from([
+                (0x10, (0, Cow::Borrowed("__fpecode"))),
+                (0x20, (0, Cow::Borrowed("one"))),
+                (0x30, (1, Cow::Borrowed("__fpecode"))),
+            ])
+        };
+        let databases = [&db, &other];
+        let mut names = found();
+        assert_eq!(
+            drop_dynamically_linked(&databases, &["API-MS-WIN-CRT-RUNTIME-L1-1-0.DLL".to_owned()], &mut names),
+            1
+        );
+        assert_eq!(names.keys().copied().collect::<Vec<_>>(), [0x20, 0x30]);
+        let mut names = found();
+        assert_eq!(drop_dynamically_linked(&databases, &["kernel32.dll".to_owned()], &mut names), 0);
+
+        let loaded = SignatureDb::from_gzip(&db.to_gzip().unwrap()).unwrap();
+        assert!(loaded.linked_dynamically(&["ucrtbase.dll".to_owned()], "__fpecode"));
+        let loaded = SignatureDb::from_json(&db.to_json()).unwrap();
+        assert!(loaded.linked_dynamically(&["ucrtbase.dll".to_owned()], "__fpecode"));
+
+        let rows = db.hash_rows();
+        let mut base = SignatureDb::empty_current(Arch::X86_64);
+        let before = base.to_json();
+        base.insert_hash_rows(&base.absent_hash_rows(&rows)).unwrap();
+        assert!(base.linked_dynamically(&["ucrtbase.dll".to_owned()], "__fpecode"));
+        base.remove_hash_rows(&rows).unwrap();
+        assert_eq!(base.to_json(), before);
+        let upper = DllNames { dlls: BTreeSet::from(["UCRT".to_owned()]), ..list };
+        assert_eq!(validate_dll_names(&[upper]), Err("invalid DLL name prefix"));
     }
 
     #[test]

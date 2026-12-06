@@ -91,7 +91,18 @@ enum Command {
     /// Print one PE's PDB truth beside the names identification gives the PE (bundled databases only) as JSON:
     /// every PDB function with its names, the modules and archives it was linked from and rampage's name for it.
     /// The PE is analysed without its PDB. For the MSVC acceptance (tools/flywheel/msvc_acceptance.py).
-    PeNames { pe: PathBuf, pdb: PathBuf },
+    PeNames {
+        pe: PathBuf,
+        pdb: PathBuf,
+        /// Also say, for each name the bundled signature database gave, which key gave it (masked hash, callee key
+        /// or PAT row), with the key and the hashed body's length: for diagnosing which rows name what.
+        #[arg(long)]
+        explain: bool,
+        /// Identify with this hashed-arm entry (`hash-entry.json` from `bundle --hash-arm`) in place of the bundled
+        /// one, without the call graph: to measure rows before bundling them.
+        #[arg(long)]
+        hash_entry: Option<PathBuf>,
+    },
     /// Score a heuristic family on stripped targets against their truth, per slice. Prints
     /// {"slices": {"<name>": report}, "gates": {..}} as JSON and a one-line summary per slice on stderr; exits 1
     /// when any slice fails its gate (any wrong answer; for libid any spurious name; recall or precision below
@@ -322,7 +333,9 @@ fn main() -> ExitCode {
         Command::TypeTruth { debug, stripped } => type_truth(&debug, stripped.as_deref()),
         Command::Strip { input, output, keep_symbols } => strip(&input, &output, keep_symbols),
         Command::StripPe { input, output } => strip_pe_file(&input, &output),
-        Command::PeNames { pe, pdb } => msvc_acceptance::run(&pe, &pdb),
+        Command::PeNames { pe, pdb, explain, hash_entry } => {
+            msvc_acceptance::run(&pe, &pdb, explain, hash_entry.as_deref())
+        }
         Command::Run(args) => run(*args),
         Command::AgentBench(args) => agent_bench_run::run(*args),
         Command::FlywheelEval(args) => flywheel_run::eval(*args),

@@ -134,7 +134,10 @@ impl Project {
             .collect();
         let image = MaskContext::from_binary(&self.binary);
         let only: Vec<&SignatureDb> = databases.iter().map(|&(_, database)| database).collect();
-        let names = identify_program_sources(&only, &self.binary.target(), &image, &bodies);
+        let mut names = identify_program_sources(&only, &self.binary.target(), &image, &bodies);
+        // A database's names of a library this image links dynamically name code it does not hold.
+        let imports = imported_dlls(&self.binary);
+        rampage_signatures::drop_dynamically_linked(&only, &imports, &mut names);
         let mut found: BTreeMap<u64, (String, String)> = names
             .into_iter()
             .map(|(address, (index, name))| (address, (name.into_owned(), databases[index].0.to_owned())))
@@ -193,6 +196,18 @@ impl Project {
             .filter(|(address, name)| !is_default_name(name, *address))
             .map(|(address, name)| (address, rampage_signatures::canonical_name(&name).into_owned()))
             .collect()
+    }
+
+    /// Each discovered function's body extent as identification hashes it (address to length in bytes): the extent
+    /// from its start to its last block's end. Functions whose extent is empty or not fully mapped are left out.
+    pub fn identification_extents(&self) -> Result<BTreeMap<u64, u64>, ApiError> {
+        let analysis = self.analysis()?;
+        Ok(analysis
+            .program
+            .functions
+            .iter()
+            .filter_map(|function| Some((function.address, function.body(&self.binary)?.len() as u64)))
+            .collect())
     }
 
     /// The starter signature database bundled for this binary's architecture, or `None` when none ships for it.
@@ -262,6 +277,14 @@ impl Project {
             preflight,
         )
     }
+}
+
+/// The DLLs `binary` imports from.
+pub(crate) fn imported_dlls(binary: &rampage_loaders::Binary) -> Vec<String> {
+    let mut dlls: Vec<String> = binary.imports.iter().filter_map(|import| import.library.clone()).collect();
+    dlls.sort();
+    dlls.dedup();
+    dlls
 }
 
 /// The names the call graph gives one binary, as identification reports them: new names, seeded with the signature
@@ -603,11 +626,11 @@ fn library_report(members: usize) -> LibrarySignatureReport {
 
 /// What [`each_library_object`] hands its visitor for one member: the analysed object, its discovered extents and
 /// the member's selector.
-type MemberVisitor<'a> = dyn FnMut(&Project, &BTreeMap<u64, u64>, &str) -> Result<usize, ApiError> + 'a;
+type MemberVisitor<'a> = dyn FnMut(&Project, &BTreeMap<u64, u64>, &str, &[u8]) -> Result<usize, ApiError> + 'a;
 
 /// Loads every relocatable object of the static library at `path` in archive order, named as rows name functions
 /// ([`name_static_cpp_as_procedures`], [`undecorate_x86_coff`]), analyses it and passes it to `visit`, which
-/// returns how many named functions it took; a member giving none is counted as skipped. Members of another
+/// returns how many named functions it took (with the member's own bytes); a member giving none is counted as skipped. Members of another
 /// architecture than the first one loaded are skipped. Fills `report` and returns the architecture.
 fn each_library_object(
     path: &std::path::Path,
@@ -667,7 +690,7 @@ fn each_library_object(
             }
             Err(_) => BTreeMap::new(),
         };
-        let named = visit(&project, &extents, &member.selector())?;
+        let named = visit(&project, &extents, &member.selector(), bytes)?;
         if named == 0 {
             skip("no named functions");
             continue;
@@ -699,7 +722,7 @@ pub fn build_library_signatures(
     let mut report = library_report(0);
     let mut database: Option<SignatureDb> = None;
     let mut lines = Vec::new();
-    each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, _| {
+    each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, _, _| {
         match &mut database {
             Some(database) => database
                 .try_extend_from_binary_with_extents(&project.binary, extents)
@@ -785,7 +808,7 @@ pub fn library_bodies(
 ) -> Result<(Option<rampage_arch::Arch>, Vec<LibraryBody>, LibrarySignatureReport), ApiError> {
     let mut report = library_report(0);
     let mut out = Vec::new();
-    let chosen = each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, member| {
+    let chosen = each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, member, _| {
         let (functions, bodies) = object_bodies(&project.binary, extents);
         let target = project.binary.target();
         let image = rampage_signatures::MaskContext::from_binary(&project.binary);
@@ -822,6 +845,25 @@ pub struct LibraryBodyHashes {
     /// A row of the given PAT namespace names the body, as loaded or zeroed (each with the mask context it is hashed
     /// with).
     pub pattern_named: bool,
+    /// The object defines the function as header code: in a COMDAT section any duplicate may satisfy
+    /// (`IMAGE_COMDAT_SELECT_ANY`), as compilers emit inline functions and template instances, which every program
+    /// compiled with the same header holds too. A `/Gy` function of the library's own source is a COMDAT that
+    /// allows no duplicate.
+    pub header: bool,
+}
+
+/// The names of the functions a COFF object defines as header code ([`LibraryBodyHashes::header`]), as its
+/// symbol table spells them; empty for anything else.
+fn coff_header_functions(object_bytes: &[u8]) -> std::collections::BTreeSet<String> {
+    use object::{Object, ObjectComdat};
+    let Ok(file) = object::File::parse(object_bytes) else { return Default::default() };
+    if !matches!(file.format(), object::BinaryFormat::Coff) {
+        return Default::default();
+    }
+    file.comdats()
+        .filter(|comdat| comdat.kind() == object::ComdatKind::Any)
+        .filter_map(|comdat| comdat.name().ok().map(str::to_owned))
+        .collect()
 }
 
 /// The external symbols the static library at `path` defines (its archive symbol index), spelled as its members'
@@ -856,20 +898,47 @@ pub fn library_body_hashes(
 ) -> Result<(Option<rampage_arch::Arch>, Vec<LibraryBodyHashes>), ApiError> {
     let mut report = library_report(0);
     let mut out = Vec::new();
-    let chosen = each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, _| {
+    let chosen = each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, _, bytes| {
         let binary = &project.binary;
         let (functions, bodies) = object_bodies(binary, extents);
         let target = binary.target();
         let image = MaskContext::from_binary(binary);
         let named = rampage_signatures::canonical_functions(binary);
-        let callee = |address: u64| named.get(&address).map(|symbol| symbol.name.as_str());
+        // Calls to another member's function reach its slot in the `extern` segment, named as the rows name it.
+        let externs: BTreeMap<u64, &str> = binary
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == rampage_loaders::SymbolKind::Function && symbol.size == 0)
+            .map(|symbol| (symbol.address, symbol.name.as_str()))
+            .collect();
+        let callee = |address: u64| {
+            named.get(&address).map(|symbol| symbol.name.as_str()).or_else(|| externs.get(&address).copied())
+        };
+        let x86 = binary.arch == rampage_arch::Arch::X86;
+        // Spelled as the member's functions are named: a local C++ function by its procedure name, x86 C names
+        // undecorated.
+        let procedures = rampage_loaders::pdb::coff_local_procedure_names(bytes);
+        let header: std::collections::BTreeSet<String> = coff_header_functions(bytes)
+            .iter()
+            .map(|name| match procedures.get(name).filter(|_| name.starts_with('?')) {
+                Some(procedure) => procedure_spelling(procedure),
+                None if x86 => rampage_loaders::pdb::undecorated_linkage_name(name, true).to_owned(),
+                None => name.clone(),
+            })
+            .collect();
         let scheme = rampage_signatures::CURRENT_SCHEME;
         for body in bodies {
             let loaded = rampage_signatures::body_hashes(scheme, &target, &image, &body.bytes, body.address, callee);
             let zeroed_bytes: Vec<u8> = body.pattern.iter().map(|byte| byte.unwrap_or(0)).collect();
             let empty = MaskContext::default();
+            // A zeroed call lands on the next instruction, inside the body: the branches out are the loaded body's.
             let zeroed =
-                rampage_signatures::body_hashes(scheme, &target, &empty, &zeroed_bytes, body.address, |_| None);
+                rampage_signatures::body_hashes(scheme, &target, &empty, &zeroed_bytes, body.address, |_| None).map(
+                    |hashes| rampage_signatures::BodyHashes {
+                        external_branches: loaded.map_or(hashes.external_branches, |loaded| loaded.external_branches),
+                        ..hashes
+                    },
+                );
             let named = |context: &MaskContext, bytes: &[u8]| {
                 patterns.is_some_and(|patterns| {
                     matches!(
@@ -879,7 +948,8 @@ pub fn library_body_hashes(
                 })
             };
             let pattern_named = named(&image, &body.bytes) || named(&empty, &zeroed_bytes);
-            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed, pattern_named });
+            let header = header.contains(&body.name);
+            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed, pattern_named, header });
         }
         Ok(functions)
     })?;

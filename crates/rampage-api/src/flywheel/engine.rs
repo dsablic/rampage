@@ -204,7 +204,9 @@ pub(super) fn identify_parts(
     // Layered as production identification layers it: the embedded firmware set after the corpus, for
     // firmware-like targets only (a candidate bundle replaces the corpus, not the embedded set).
     databases.extend(rampage_signatures::bundled_embedded_for(parts.binary));
-    let names = identify_program_sources(&databases, &parts.binary.target(), parts.image, parts.bodies);
+    let mut names = identify_program_sources(&databases, &parts.binary.target(), parts.image, parts.bodies);
+    let imports = crate::signatures::imported_dlls(parts.binary);
+    rampage_signatures::drop_dynamically_linked(&databases, &imports, &mut names);
     let mut names: BTreeMap<u64, String> =
         names.into_iter().map(|(address, (_, name))| (address, name.into_owned())).collect();
     // As the product's identification does: the call graph names callees of named functions.
