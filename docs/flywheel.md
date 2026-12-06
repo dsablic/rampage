@@ -212,9 +212,22 @@ merges two names, costs nothing. The default is every class with that ladder; va
 comparison, not for choosing by held-out score. `--wildcards LIST` (or `none`, v1's exact rows) generates another arm for comparison; a corpus server
 always gates against the default.
 
-It reads training and negative binaries only. The arm is saved under `baseline/libid/<corpus key>-<key>/`
-(`arm.json` and a data pack of its rows), keyed by the corpus identity, the rampage build, the minimum length and
-the wildcard classes, and regenerated when any changes (`--regenerate` forces it). The report adds rows by tier,
+**Bodies from archives.** A corpus whose manifest lists `arm_archives` (the [Windows corpus](#windows-corpus):
+the training versions' runtime `.lib` files) gives the arm a second body source. Each member's functions are read
+as `rampage function build-signatures` reads them: the object's bytes over the symbol's size and over the extent
+discovery finds, each byte a relocation patches a wildcard (relocation-exact), and named as those rows are named.
+These bodies join the training binaries' bodies in one set of groups, so the rules above apply across both sources
+at once: a body any archive or version names differently from another is ambiguous, and a row that also matches
+another name or non-truth code in a training or negative binary is dropped. `--source binaries|archives|both`
+chooses the source; the default is `both` when the corpus lists archives and `binaries` otherwise, so an ELF
+corpus's arm, its rows and its directory key are what they were before archives existed. For an arm with archives
+the report adds why held-out library functions stay unnamed (the residue classes, read from held-out truth for the
+operator only), and `archive-names.json` beside `arm.json` records why each archive name made no row.
+
+It reads training and negative binaries (and training archives) only. The arm is saved under
+`baseline/libid/<corpus key>-<key>/` (`arm.json` and a data pack of its rows), keyed by the corpus identity, the
+rampage build, the minimum length, the wildcard classes and the source, and regenerated when any changes
+(`--regenerate` forces it). The report adds rows by tier,
 fallbacks by tier and reason, and (from held-out truth, for the operator only) how many same-length novel
 functions a widened training pattern matches. The command evaluates the arm through the same gate
 against the bundled databases, and reports bundled-only and bundled-plus-arm metrics on every split, overall and
@@ -263,7 +276,7 @@ A second libid corpus measures naming of the MSVC runtime in stripped PE binarie
 
 ```sh
 tools/flywheel/fetch-windows.sh          # xwin: CRT and SDK sysroots into target/flywheel/xwin/<crt>-<sdk>/
-tools/flywheel/build-windows.sh --jobs 2 # target/flywheel/corpus/<version>/, about two minutes
+tools/flywheel/build-windows.sh --jobs 2 # target/flywheel/corpus/<version>/, about three minutes
 rampage-eval flywheel-baseline --family libid --corpus target/flywheel/corpus/<version>
 ```
 
@@ -287,9 +300,19 @@ the SDK paired with it. The SDK changes with the split too, so the UCRT is held 
 | heldout | 14.30.17.0, 14.34.17.4, 14.38.17.8, 14.42.17.12 | 10.0.22621 |
 | final | 14.43.17.13, 14.44.17.14 | 10.0.26100 |
 
+Programs are held out too, so a row that only works in the training programs' layout cannot score.
+- **Training** binaries link the five drivers `w1`–`w5`.
+- **Held-out and final** binaries link other programs:
+  - the drivers `h1_records.c`, `h2_numeric.c` and `h3_text.cpp`;
+  - one program of each negative library (zlib `z1`, LZ4 `l1`, `inih1`, `expr1`), with the library's sources
+    compiled against the binary's own CRT.
+
+  The library code there is the program's own (`program_names` in the manifest): a CRT name on it is a false
+  positive.
+
 **Configurations.**
 
-- The five owned drivers in `tools/flywheel/drivers/windows/` are compiled with Homebrew LLVM's `clang-cl`, for x86
+- The owned drivers in `tools/flywheel/drivers/windows/` are compiled with Homebrew LLVM's `clang-cl`, for x86
   and x64, `/MT` and `/MD`, `/Od` and `/O2`.
 - They are linked with `lld-link /DEBUG /OPT:REF /OPT:ICF /Brepro /timestamp:0 /incremental:no`. `/DEBUG` alone
   implies `/OPT:NOREF`, which keeps unreachable runtime code in the image.
@@ -300,7 +323,7 @@ the SDK paired with it. The SDK changes with the split too, so the UCRT is held 
 - Negatives are inih, tinyexpr, zlib, LZ4 and the two owned programs, linked against CRT 14.40 (training). The CRT
   functions in them are `runtime`, so no CRT name may land on their own code.
 
-The result (`libid-…`, 480 binaries: 160 training, 160 held-out, 80 final, 80 negative) is byte-reproducible and
+The result (`libid-…`, 576 binaries: 160 training, 224 held-out, 112 final, 80 negative) is byte-reproducible and
 checked against `expected-digests-windows.json`: a binary whose digest differs, or one that either side lacks,
 fails the build and no manifest is written (`--record-digests` records a new reference on purpose). A sysroot
 fetched from another channel manifest than the recipe's `manifest_sha256` stops the build as well.
@@ -313,6 +336,9 @@ fetched from another channel manifest than the recipe's `manifest_sha256` stops 
 - `obj/<id>.obj`: the driver's object.
 - `lib/<crt>-<sdk>-<arch>-<runtime>.names.json`: per origin (`msvc-crt`, `ucrt`), the functions the runtime
   archives define (`llvm-nm`, with import-library members left out) and the archives' file names.
+- `lib/archives/<crt>/<arch>/*.lib`: the training versions' runtime archives, listed in the manifest's
+  `arm_archives` (path, SHA-256, arch, origin, CRT version) for the deterministic arm. The manifest refuses an
+  archive whose version a held-out or final binary links.
 
 The manifest adds `twin_pdb` and `library_names` (with their SHA-256, which a manifest that names either file
 must give) to the ELF schema. Both are part of the corpus identity and of the truth cache key. An ELF corpus keeps the identity and the cache keys it had before.
@@ -358,24 +384,32 @@ way. A mismatch would silently score correct names as false positives. The rule:
   has more than one name across its training binaries, so such bodies give no row rather than a name that is
   wrong elsewhere.
 - **A function only a procedure record names** (static functions) takes its procedure name, with whitespace
-  written `_` (`` `anonymous_namespace'::f ``). Its origin comes from the archive its module was linked from. A
-  static C++ function's archive symbol is decorated, so rows built from archives (slice 2) must name such
-  functions with this spelling; that is not done yet.
+  written `_` (`` `anonymous_namespace'::f ``). Its origin comes from the archive its module was linked from.
+  Rows built from COFF objects use the same spelling. A static C++ function's symbol is decorated with a
+  per-build hash, so the signature builder names it by the procedure name in the object's CodeView records
+  (`S_LPROC32`, `S_LPROC32_ID`).
 - **Program and origin checks** compare in the same spelling: the driver object's function names, the archives'
   names, and every alias of the address. A procedure whose module is the driver's object is the program's.
 
 The deterministic arm takes its row names from this truth. Arm rows and truth therefore agree by construction,
 and the bundled databases' C names match the x86 spelling.
 
-**Measured** (the plan's slice 1 has the numbers):
+**Measured** (`libid-0f5ebed3d2a7`; the plan's slice 2 has the full tables, the residue and the false names):
 
-- The bundled databases name nothing.
-- The arm reaches held-out recall 0.2455 at precision 0.9992.
-- 96.9% of held-out bodies also occur in training, above the 95% at which a corpus server refuses a corpus.
-- The arm's rows name no CRT function in the negatives, which link a training CRT. Their fixed bytes carry the
-  drivers' layout, which training and held-out share.
+| Arm source | Rows | Held-out precision | Held-out recall | Held-out false names | Negative false names |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| none (bundled only) | – | – | 0.0000 | 0 | 0 |
+| binaries | 2,438 | 0.9977 | 0.5260 | 84 | 4 |
+| archives | 8,228 | 0.9997 | 0.4594 | 8 | 0 |
+| both (default) | 8,998 | 0.9983 | 0.5280 | 60 | 0 |
 
-The corpus is therefore not yet a gate for proposals. Slice 2 changes the masking and the split.
+- 91.6% of held-out bodies also occur in training. That is above the 50% warning and below the 95% refusal, so
+  the recipe keeps the default thresholds.
+- In the negatives the arm names 41–47% of the CRT functions (`origin:runtime`, not gated). The collision
+  rule compares a row with those functions under their truth names.
+- Most false names under `both` come from binary rows: sibling template instances whose bodies coincide in
+  held-out versions. The other 8 come from call-graph propagation (`_handle_nan` named `atan`, also in
+  training).
 
 ## The gate
 

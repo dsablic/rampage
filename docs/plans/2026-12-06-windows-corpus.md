@@ -188,6 +188,162 @@ What it means for slice 2 and the gate:
 
 The final split was not read.
 
+## Slice 2: arm from `.lib` and held-out programs (done 2026-12-06)
+
+**Archives as a body source.** The corpus manifest lists the training CRT and UCRT archives (`arm_archives`:
+path, SHA-256, arch, origin and CRT version), and the build copies them to `lib/archives/<version>/<arch>/`. The
+arm reads every member through `rampage_api::signatures::library_bodies`. Each defined function becomes one body
+over its symbol size and one over its discovered extent, and every byte a relocation patches is a wildcard. The
+arm's rules apply across binaries and archives together:
+- a body with two names is ambiguous;
+- a row that matches another name, or code that is not truth, in any training or negative binary is dropped.
+
+`--source binaries|archives|both` selects the source; the default is `both` when the corpus lists archives.
+Only a non-binary source enters the arm's cache key. ELF corpora have no archives, so their arm is unchanged.
+
+**Static C++ names.** An object's symbol table names a static C++ function by a decorated name with a per-build
+hash (`?hidden_scale@?A0x1b2c3d4e@@YAHH@Z`), while PDB truth names it by its procedure name. The signature builder
+now reads the object's CodeView procedure records (`S_LPROC32`, `S_LPROC32_ID`) and names such a function by its
+procedure name, whitespace written `_`. This is the spelling truth uses, and it is stable across builds. A test
+checks that the fixture archive's static function (`` `anonymous_namespace'::hidden_scale ``) and every other
+truth function are found under the truth name, on both arches. This also changes `function build-signatures`.
+
+**Held-out programs.** Training binaries link the drivers `w1` to `w5`. Held-out and final binaries link
+different programs:
+- three new owned drivers: `h1_records.c`, `h2_numeric.c` and `h3_text.cpp`;
+- zlib, LZ4, inih and tinyexpr programs (`z1`, `l1`, `inih1`, `expr1`).
+
+The library code in those programs is program truth (`program_names` in the manifest), and their CRT functions
+are gated. The negatives stay as they were, built against training CRT 14.40.
+- **The negatives' CRT functions.** Their own code is not truth; their CRT functions are `runtime` truth and are
+  scored as an `origin:` slice.
+- **The corpus.** It is now `libid-0f5ebed3d2a7` with 576 binaries: 160 training, 224 held-out, 112 final and
+  80 negative, plus 50 archives. A rebuild in another directory matched all 576 recorded digests.
+
+**A collision bug, fixed.** The collision rule treated every function in a negative binary as non-truth,
+including the negatives' training-version CRT functions. So every row that matched its own name there was
+dropped. That rule, not the layout in the rows, caused most of what slice 1 reported:
+- the negatives' 0 correct names;
+- the low recall.
+
+With the fix, a negative's `runtime` functions keep their truth name in the collision check. On the ELF
+corpus the arm's rows are unchanged: no row matched a same-named runtime function in a negative
+(1,016,118 candidate pairs checked on `libid-00da6363626a`). The masking changes proposed after slice 1 were not
+needed for this and were not made.
+
+**Overlap.** 47,357 of 51,696 held-out bodies (91.6%) also occur in training. This is below
+`refuse_heldout_overlap` (95%) and above the 50% warning. The recipe keeps the default thresholds.
+
+**Measured** (`libid-0f5ebed3d2a7`; train, held-out and negative only; gated scope as in slice 1):
+
+| Split | Slice | State | TP | FP | FN | Precision | Recall |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| train | all | bundled | 0 | 0 | 62,138 | – | 0.0000 |
+| train | all | + binary arm | 35,950 | 8 | 26,188 | 0.9998 | 0.5786 |
+| train | all | + archive arm | 30,280 | 8 | 31,858 | 0.9997 | 0.4873 |
+| train | all | + both | 35,900 | 8 | 26,238 | 0.9998 | 0.5777 |
+| heldout | all | bundled | 0 | 0 | 68,680 | – | 0.0000 |
+| heldout | all | + binary arm | 36,123 | 84 | 32,557 | 0.9977 | 0.5260 |
+| heldout | all | + archive arm | 31,554 | 8 | 37,126 | 0.9997 | 0.4594 |
+| heldout | all | + both | 36,263 | 60 | 32,417 | 0.9983 | 0.5280 |
+| heldout | x86 | + binary arm | 16,712 | 37 | 20,341 | 0.9978 | 0.4510 |
+| heldout | x86 | + archive arm | 14,926 | 0 | 22,127 | 1.0000 | 0.4028 |
+| heldout | x86 | + both | 16,758 | 29 | 20,295 | 0.9983 | 0.4523 |
+| heldout | x64 | + binary arm | 19,411 | 47 | 12,216 | 0.9976 | 0.6137 |
+| heldout | x64 | + archive arm | 16,628 | 8 | 14,999 | 0.9995 | 0.5258 |
+| heldout | x64 | + both | 19,505 | 31 | 12,122 | 0.9984 | 0.6167 |
+| heldout | msvc-crt | + binary arm | 7,613 | 1 | 9,999 | 0.9999 | 0.4323 |
+| heldout | msvc-crt | + archive arm | 6,354 | 0 | 11,258 | 1.0000 | 0.3608 |
+| heldout | msvc-crt | + both | 7,633 | 1 | 9,979 | 0.9999 | 0.4334 |
+| heldout | ucrt | + binary arm | 28,510 | 83 | 22,558 | 0.9971 | 0.5583 |
+| heldout | ucrt | + archive arm | 25,200 | 8 | 25,868 | 0.9997 | 0.4935 |
+| heldout | ucrt | + both | 28,630 | 59 | 22,438 | 0.9979 | 0.5606 |
+| heldout | novel | + binary arm | 2,591 | 18 | 18,732 | 0.9931 | 0.1215 |
+| heldout | novel | + archive arm | 2,400 | 0 | 18,923 | 1.0000 | 0.1126 |
+| heldout | novel | + both | 2,751 | 2 | 18,572 | 0.9993 | 0.1290 |
+| negative | all | every state | 0 | 0 (binary arm: 4) | 4,236 | – | – |
+| negative | runtime | + binary arm | 10,451 | 4 | 11,948 | 0.9996 | 0.4666 |
+| negative | runtime | + archive arm | 9,208 | 0 | 13,191 | 1.0000 | 0.4111 |
+| negative | runtime | + both | 10,485 | 0 | 11,914 | 1.0000 | 0.4681 |
+
+Bundled alone names nothing in any slice. The per-arch and per-origin rows for train follow held-out within a
+few points (train x86 0.52, x64 0.65 with the binary arm). The table has 2,438 rows with the binary arm, 8,228
+with the archive arm and 8,998 with both.
+
+The archive arm read 141,794 bodies in 15,218 groups. It dropped:
+
+| Dropped | Groups |
+| --- | ---: |
+| too short | 3,686 |
+| too long | 236 |
+| ambiguous | 2,639 |
+| colliding | 112 |
+| refused by the schema | 274 |
+
+It generated in about 61 s.
+
+**Gates against bundled:**
+- The fast gate's `train_fp_increase` fails for all three sources, because of the 8 `atan` names below.
+- `negative_matches` fails only for the binary arm.
+- The held-out gate passes for all three.
+
+**Held-out residue under the archive arm** (37,118 unnamed CRT and UCRT functions; by origin in the report's
+`heldout_residue`):
+
+| Class | Functions | What it is |
+| --- | ---: | --- |
+| too short (function) | 13,999 | below the 32-byte minimum: `mainCRTStartup` (224), `__acrt_initialize`, thunks |
+| not discovered | 11,731 | no discovered function at the truth address (slice 0 saw this on x86 only) |
+| archive: ambiguous | 7,273 | one body, several names: `_RTC_Initialize`/`_RTC_Terminate`, `__acrt_update_locale_info`/`..._multibyte_info`, `_msize`/`_msize_base`; 8 groups are one name with two origins |
+| present: length differs | 1,574 | the archive body and the linked function differ in length |
+| archive: refused | 920 | the schema refuses the row, mostly lambda instances of `__crt_seh_guarded_call` |
+| too long | 560 | above 2,080 bytes |
+| archive: too short | 498 | the archive body is below the minimum |
+| absent, no archive | 244 | link-time or SDK code no training archive holds: `_filter_x86_sse2_floating_point_exception` (112), `__acrt_LCMapStringA_stat`, the `_l_helper` functions |
+| archive: colliding | 236 | the row matched other code |
+| present, bytes differ | 71 | same length, differing bytes: 1–2 bytes 2, 3–8 61, 9–32 5, 33+ 3 |
+| absent, in own archives | 12 | defined only in the held-out version's archives |
+
+Under `both` the residue is 32,357: ambiguous falls to 3,986, and same-length bodies that differ by 1–2 bytes
+rise to 560 (binary rows cover them with operand masks).
+
+**False names by cause** (held-out, `both` unless stated):
+
+- **`_handle_nan` named `atan`** (x64, 8 per split, train included, every source). This is not a row match: the
+  bodies differ in 310 bytes. The call-graph propagation of the bundled databases names it, seeded by a name
+  the arm gives. It is also why `train_fp_increase` fails.
+- **Sibling template instances** (52 under `both`, from binary rows only):
+  - the `output_processor<..., string_output_adapter>` methods named as their `stream_output_adapter` siblings
+    (4 per arch);
+  - `__vcrt_uninitialize_locks` named `__acrt_uninitialize_locks`;
+  - `__acrt_lowio_unlock_fh` named `..._lock_fh`.
+
+  These bodies differed in training and coincide in held-out versions. Archive rows give none of them.
+- **`strtoul` named `strtoull`:** binary arm only.
+- **`mainCRTStartup` → `entry`.** No source names `mainCRTStartup`: it is too short for a row. `entry` is the
+  loader's name for the entry point, and the gate does not score loader names, so it counts as unnamed (FN), not
+  as a false name.
+- **`__getpid` → `GetCurrentProcessId`.** No arm names `_getpid` (8 held-out functions, all unnamed), and no
+  `GetCurrentProcessId` false name occurs in any split. The thunk-naming rule from slice 0 does not show up here.
+
+**Decisions:**
+- **Static C++ naming:** use the CodeView procedure name, because it matches truth by construction and is stable
+  across builds.
+- **Program split:** training links `w1`–`w5`; held-out and final link `h1`–`h3` and the library programs.
+- **Overlap:** keep the default thresholds.
+- **Default source:** `both`. It has the best recall (0.5280 held out, 0.1290 on novel bodies), and its false
+  names come from binary rows and call-graph propagation. The archive arm alone has 8 false names instead of
+  60, at 0.4594 recall. Slice 3 chooses what to bundle.
+
+Open:
+- call-graph propagation that names `_handle_nan` `atan`;
+- binary rows that join sibling template instances;
+- x86 discovery (11,731 functions);
+- `__crt_seh_guarded_call` lambda rows that the schema refuses;
+- one name with two origins counted as ambiguous (8 groups).
+
+The final split was not read.
+
 ## Success criteria
 
 - No name on negative binaries; precision of at least 99% on the held-out and final splits.

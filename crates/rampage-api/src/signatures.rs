@@ -463,12 +463,51 @@ fn undecorate_x86_coff(binary: &mut Binary) {
     }
 }
 
-/// Relocation-exact pattern records for the named functions of `binary`, a relocatable object: each function's
-/// bytes with the relocated fields left out, over its symbol size and over the extent discovery found for it.
-fn object_patterns(binary: &Binary, extents: &BTreeMap<u64, u64>, lines: &mut Vec<String>) -> usize {
-    let Some(relocated) = binary.relocated() else { return 0 };
+/// Names a COFF object's static C++ functions as a PDB linked from it does: by the procedure name of the object's
+/// own CodeView record, whitespace written `_` (`` `anonymous_namespace'::hidden ``, `tail<unsigned_char_*>`), not
+/// by their decorated symbol (`?hidden@?A0x1f@@YAHH@Z`). No public record names a static function, so the PDB's
+/// procedure record is the only name a linked image's truth has for it; global C++ functions keep their decorated
+/// names, which their public records carry. `object_bytes` are the object's own bytes.
+fn name_static_cpp_as_procedures(binary: &mut Binary, object_bytes: &[u8]) {
+    if binary.format != rampage_loaders::Format::Pe
+        || binary.relocated().is_none()
+        || !binary.symbols.iter().any(|symbol| symbol.name.starts_with('?'))
+    {
+        return;
+    }
+    let procedures = rampage_loaders::pdb::coff_local_procedure_names(object_bytes);
+    for symbol in &mut binary.symbols {
+        if symbol.name.starts_with('?')
+            && let Some(procedure) = procedures.get(&symbol.name)
+        {
+            symbol.name = procedure_spelling(procedure);
+        }
+    }
+}
+
+/// A procedure name as rows and PDB truth spell it: each run of whitespace written `_`, since no row name may hold
+/// whitespace (`` `anonymous namespace'::f `` reads as `` `anonymous_namespace'::f ``).
+pub fn procedure_spelling(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
+/// One function body of a relocatable object, as rows are made from it: its name, start, the body with every byte
+/// a relocation patched (or left unapplied) a wildcard, and the raw bytes.
+struct ObjectBody {
+    name: String,
+    address: u64,
+    pattern: Vec<Option<u8>>,
+    bytes: Vec<u8>,
+}
+
+/// The named functions of `binary`, a relocatable object, each over its symbol size and over the extent discovery
+/// found for it, with the relocated fields left out: relocation-exact bodies. Also returns how many named
+/// functions the object has.
+fn object_bodies(binary: &Binary, extents: &BTreeMap<u64, u64>) -> (usize, Vec<ObjectBody>) {
+    let Some(relocated) = binary.relocated() else { return (0, Vec::new()) };
     let functions = rampage_signatures::canonical_functions(binary);
     let big_endian = binary.target().big_endian;
+    let mut bodies = Vec::new();
     for symbol in functions.values() {
         let end = symbol.address.saturating_add(symbol.size);
         let discovered = extents.get(&symbol.address).copied().filter(|&found| found != end);
@@ -491,10 +530,23 @@ fn object_patterns(binary: &Binary, extents: &BTreeMap<u64, u64>, lines: &mut Ve
                     }
                 }
             }
-            lines.extend(rampage_signatures::pat_record(&symbol.name, &body));
+            bodies.push(ObjectBody {
+                name: symbol.name.clone(),
+                address: symbol.address,
+                pattern: body,
+                bytes: bytes.to_vec(),
+            });
         }
     }
-    functions.len()
+    (functions.len(), bodies)
+}
+
+/// Relocation-exact pattern records for the named functions of `binary`, a relocatable object: each function's
+/// bytes with the relocated fields left out, over its symbol size and over the extent discovery found for it.
+fn object_patterns(binary: &Binary, extents: &BTreeMap<u64, u64>, lines: &mut Vec<String>) -> usize {
+    let (functions, bodies) = object_bodies(binary, extents);
+    lines.extend(bodies.iter().filter_map(|body| rampage_signatures::pat_record(&body.name, &body.pattern)));
+    functions
 }
 
 /// Why a library member's bytes are no object to build signatures from, judged by its format before loading it.
@@ -513,22 +565,11 @@ fn member_skip_reason(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Builds a signature database from every relocatable object in the static library at `path` (an `ar` archive,
-/// an MSVC `.lib`, or the `arch` slice of a universal library): masked-hash signatures as for a binary, plus
-/// relocation-exact patterns, which leave out exactly the bytes a relocation patched, where the hashes can only
-/// mask what an instruction's form says may move (MIPS `%hi`/`%lo` pairs they keep). Members are read in archive
-/// order and the result is the same for the same library.
-pub fn build_library_signatures(
-    path: &std::path::Path,
-    arch: Option<rampage_arch::Arch>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<LibrarySignatures, ApiError> {
-    let load = |source| ApiError::Load { path: path.to_owned(), source };
-    let data = rampage_loaders::ar::map(path).map_err(load)?;
-    let library = rampage_loaders::ar::read_library(&data, arch).map_err(load)?;
-    let mut report = LibrarySignatureReport {
+/// A fresh report for a library of `members` members.
+fn library_report(members: usize) -> LibrarySignatureReport {
+    LibrarySignatureReport {
         arch: None,
-        members: library.archive.members.len(),
+        members,
         members_used: 0,
         skipped: BTreeMap::new(),
         functions: 0,
@@ -536,12 +577,32 @@ pub fn build_library_signatures(
         callee_keys: 0,
         pat_records: 0,
         warnings: Vec::new(),
-    };
-    let mut skip = |reason: &str| *report.skipped.entry(reason.to_owned()).or_insert(0) += 1;
-    let mut database: Option<SignatureDb> = None;
-    let mut lines = Vec::new();
-    let mut functions = 0;
+    }
+}
+
+/// What [`each_library_object`] hands its visitor for one member: the analysed object, its discovered extents and
+/// the member's selector.
+type MemberVisitor<'a> = dyn FnMut(&Project, &BTreeMap<u64, u64>, &str) -> Result<usize, ApiError> + 'a;
+
+/// Loads every relocatable object of the static library at `path` in archive order, named as rows name functions
+/// ([`name_static_cpp_as_procedures`], [`undecorate_x86_coff`]), analyses it and passes it to `visit`, which
+/// returns how many named functions it took; a member giving none is counted as skipped. Members of another
+/// architecture than the first one loaded are skipped. Fills `report` and returns the architecture.
+fn each_library_object(
+    path: &std::path::Path,
+    arch: Option<rampage_arch::Arch>,
+    cancelled: &dyn Fn() -> bool,
+    report: &mut LibrarySignatureReport,
+    visit: &mut MemberVisitor<'_>,
+) -> Result<Option<rampage_arch::Arch>, ApiError> {
+    let load = |source| ApiError::Load { path: path.to_owned(), source };
+    let data = rampage_loaders::ar::map(path).map_err(load)?;
+    let library = rampage_loaders::ar::read_library(&data, arch).map_err(load)?;
+    *report = library_report(library.archive.members.len());
+    let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
+    let mut skip = |reason: &str| *skipped.entry(reason.to_owned()).or_insert(0) += 1;
     let wanted = arch.or(library.arch);
+    let mut chosen: Option<rampage_arch::Arch> = None;
     let mut load_errors = Vec::new();
     for member in library.archive.members.iter().take(MAX_LIBRARY_MEMBERS) {
         if cancelled() {
@@ -549,7 +610,11 @@ pub fn build_library_signatures(
         }
         let start = usize::try_from(member.offset).unwrap_or(usize::MAX);
         let bytes = data.get(start..start.saturating_add(usize::try_from(member.size).unwrap_or(usize::MAX)));
-        if let Some(reason) = bytes.map_or(Some("truncated"), member_skip_reason) {
+        let Some(bytes) = bytes else {
+            skip("truncated");
+            continue;
+        };
+        if let Some(reason) = member_skip_reason(bytes) {
             skip(reason);
             continue;
         }
@@ -567,11 +632,13 @@ pub fn build_library_signatures(
             skip("not a relocatable object");
             continue;
         }
+        name_static_cpp_as_procedures(&mut binary, bytes);
         undecorate_x86_coff(&mut binary);
-        if database.as_ref().is_some_and(|database| database.arch() != binary.arch) {
+        if chosen.is_some_and(|chosen| chosen != binary.arch) {
             skip("another architecture");
             continue;
         }
+        chosen = Some(binary.arch);
         let project = Project::new(binary);
         let extents: BTreeMap<u64, u64> = match project.analysis() {
             Ok(analysis) => {
@@ -579,43 +646,64 @@ pub fn build_library_signatures(
             }
             Err(_) => BTreeMap::new(),
         };
-        match &mut database {
-            Some(database) => database
-                .try_extend_from_binary_with_extents(&project.binary, &extents)
-                .map_err(|error| ApiError::Invalid(error.to_string()))?,
-            None => database = Some(SignatureDb::from_binary_with_extents(&project.binary, &extents)),
-        }
-        let named = object_patterns(&project.binary, &extents, &mut lines);
+        let named = visit(&project, &extents, &member.selector())?;
         if named == 0 {
             skip("no named functions");
             continue;
         }
-        functions += named;
+        report.functions += named;
         report.members_used += 1;
     }
+    report.skipped = skipped;
     report.warnings.extend(load_errors.into_iter().map(|error| format!("member not loaded: {error}")));
-    if functions == 0 && database.is_some() {
-        return Err(ApiError::Invalid(format!(
-            "the objects of {} hold no named function with a size, so no signatures were built ({} members: {})",
-            path.display(),
-            report.members,
-            report.skipped.iter().map(|(reason, count)| format!("{count} {reason}")).collect::<Vec<_>>().join(", ")
-        )));
-    }
     if library.archive.members.len() > MAX_LIBRARY_MEMBERS {
         report.warnings.push(format!(
             "{} members past the first {MAX_LIBRARY_MEMBERS} were left out",
             library.archive.members.len() - MAX_LIBRARY_MEMBERS
         ));
     }
+    Ok(chosen)
+}
+
+/// Builds a signature database from every relocatable object in the static library at `path` (an `ar` archive,
+/// an MSVC `.lib`, or the `arch` slice of a universal library): masked-hash signatures as for a binary, plus
+/// relocation-exact patterns, which leave out exactly the bytes a relocation patched, where the hashes can only
+/// mask what an instruction's form says may move (MIPS `%hi`/`%lo` pairs they keep). Members are read in archive
+/// order and the result is the same for the same library.
+pub fn build_library_signatures(
+    path: &std::path::Path,
+    arch: Option<rampage_arch::Arch>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<LibrarySignatures, ApiError> {
+    let mut report = library_report(0);
+    let mut database: Option<SignatureDb> = None;
+    let mut lines = Vec::new();
+    each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, _| {
+        match &mut database {
+            Some(database) => database
+                .try_extend_from_binary_with_extents(&project.binary, extents)
+                .map_err(|error| ApiError::Invalid(error.to_string()))?,
+            None => database = Some(SignatureDb::from_binary_with_extents(&project.binary, extents)),
+        }
+        Ok(object_patterns(&project.binary, extents, &mut lines))
+    })?;
+    let summary = report.skipped.iter().map(|(reason, count)| format!("{count} {reason}")).collect::<Vec<_>>();
     let Some(mut database) = database else {
         return Err(ApiError::Invalid(format!(
             "no member of {} is a relocatable object rampage loads, so no signatures were built ({} members: {})",
             path.display(),
             report.members,
-            report.skipped.iter().map(|(reason, count)| format!("{count} {reason}")).collect::<Vec<_>>().join(", ")
+            summary.join(", ")
         )));
     };
+    if report.functions == 0 {
+        return Err(ApiError::Invalid(format!(
+            "the objects of {} hold no named function with a size, so no signatures were built ({} members: {})",
+            path.display(),
+            report.members,
+            summary.join(", ")
+        )));
+    }
     // Patterns within the PAT namespace's own bounds, in archive order.
     let mut text = String::new();
     let mut kept = 0;
@@ -644,11 +732,57 @@ pub fn build_library_signatures(
         }
     }
     report.arch = Some(database.arch().to_string());
-    report.functions = functions;
     report.signatures = database.len();
     report.callee_keys = database.callee_keys();
     report.pat_records = database.pat_records();
     Ok(LibrarySignatures { database, report })
+}
+
+/// One function body of a static library's member, as the flywheel's deterministic arm takes it (docs/flywheel.md,
+/// "The deterministic arm"): named as [`build_library_signatures`] names its rows, with every byte a relocation
+/// patched a wildcard.
+#[derive(Debug, Clone)]
+pub struct LibraryBody {
+    /// The member's selector (`library.lib(member.obj)`).
+    pub member: String,
+    pub name: String,
+    /// The function's start within the member's loaded object.
+    pub address: u64,
+    /// The relocation-exact body: the object's bytes, each byte of a relocated field a wildcard.
+    pub pattern: Vec<Option<u8>>,
+    /// Each byte's operand class ([`rampage_signatures::operand_classes`] on the object), when the architecture has
+    /// them.
+    pub classes: Option<Vec<Option<rampage_signatures::OperandClass>>>,
+}
+
+/// Every function body of the static library at `path` (see [`LibraryBody`]), over its symbol size and over the
+/// extent discovery found for it, in archive order; with the library's architecture and the report of the read.
+pub fn library_bodies(
+    path: &std::path::Path,
+    arch: Option<rampage_arch::Arch>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Option<rampage_arch::Arch>, Vec<LibraryBody>, LibrarySignatureReport), ApiError> {
+    let mut report = library_report(0);
+    let mut out = Vec::new();
+    let chosen = each_library_object(path, arch, cancelled, &mut report, &mut |project, extents, member| {
+        let (functions, bodies) = object_bodies(&project.binary, extents);
+        let target = project.binary.target();
+        let image = rampage_signatures::MaskContext::from_binary(&project.binary);
+        for body in bodies {
+            let classes = rampage_signatures::operand_classes(&target, &image, &body.bytes, body.address);
+            out.push(LibraryBody {
+                member: member.to_owned(),
+                name: body.name,
+                address: body.address,
+                pattern: body.pattern,
+                classes,
+            });
+        }
+        Ok(functions)
+    })?;
+    report.arch = chosen.map(|arch| arch.to_string());
+    report.pat_records = out.len();
+    Ok((chosen, out, report))
 }
 
 #[cfg(test)]

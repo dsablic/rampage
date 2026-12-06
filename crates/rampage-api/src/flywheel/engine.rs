@@ -1275,6 +1275,7 @@ mod pdb_truth_tests {
                 final_split: String::new(),
             },
             binaries: vec![binary],
+            arm_archives: Vec::new(),
         };
         Corpus::from_manifest(root(), manifest).unwrap()
     }
@@ -1312,6 +1313,33 @@ mod pdb_truth_tests {
             // lib_double folded into lib_twice: one address, so one function.
             assert_eq!(truth.len(), expected.len(), "{arch}");
             assert!(truth.values().all(|function| function.origin == "pelib"), "{arch}: {truth:?}");
+        }
+    }
+
+    /// Bodies read from the library's archive (the arm's archive source) are named as the PDB truth names the
+    /// linked functions, static C++ included (`` `anonymous_namespace'::hidden_scale ``, not its decorated symbol),
+    /// and each matches the linked function's bytes wherever relocations do not reach.
+    #[test]
+    fn archive_bodies_are_named_and_found_as_the_pdb_truth() {
+        for arch in ["x64", "x86"] {
+            let truth = truth(arch, &format!("pe-{arch}.pdb")).unwrap();
+            let (_, bodies, _) =
+                crate::signatures::library_bodies(&root().join(format!("pelib-{arch}.lib")), None, &|| false).unwrap();
+            let names: BTreeSet<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
+            assert!(names.contains("`anonymous_namespace'::hidden_scale"), "{arch}: {names:?}");
+            assert!(!names.iter().any(|name| name.starts_with("?hidden_scale")), "{arch}: {names:?}");
+            let image = Binary::open(root().join(format!("pe-{arch}.exe"))).unwrap();
+            for (address, function) in &truth {
+                // lib_double is folded into lib_twice; its archive body is lib_double's own.
+                let named: Vec<_> = bodies.iter().filter(|body| body.name == function.name).collect();
+                assert!(!named.is_empty(), "{arch}: no archive body is named {}", function.name);
+                let found = named.iter().any(|body| {
+                    image
+                        .read(*address, body.pattern.len() as u64)
+                        .is_some_and(|bytes| pattern_matches(&body.pattern, bytes))
+                });
+                assert!(found, "{arch}: no body named {} matches the linked function at {address:#x}", function.name);
+            }
         }
     }
 

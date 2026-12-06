@@ -11,6 +11,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - `function build-signatures` on a 32-bit x86 COFF object or `.lib` names its rows without the x86 decoration
   (`_strlen`, `_f@4`, `@f@8` and `f@@8` give `strlen` and `f`), as x64, ELF and the bundled databases spell
   them. C++ names stay decorated.
+- `function build-signatures` on a COFF `.lib` names a static (internal-linkage) C++ function by the
+  procedure name in the object's CodeView records, with whitespace written `_`
+  (`` `anonymous_namespace'::hidden_scale ``). Previously it used the decorated symbol, which carries a
+  per-build hash (`?A0x…`) and so never matched another build. This is how a PDB names such a function.
 
 ## 1.22.1 (2026-12-05)
 

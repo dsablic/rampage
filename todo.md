@@ -634,11 +634,23 @@ fixture for each item. Start with 0.1 and 0.2.
    names, bundled; inputs local through `xwin`), gated on clang-cl PEs per CRT version. Slice 0 done: on x64 `/MT`
    drivers the bundled databases name 6 of 2,702 runtime functions; rows from another CRT version's archives 1,433,
    from the same version's 1,727. Slice 1 done: `fetch-windows.sh` and `build-windows.sh` (480 reproducible PEs,
-   truth from the PDB); held-out recall of the arm 0.2455 at precision 0.9992, bundled 0. Findings: held-out
-   overlap 96.9% (a server refuses the corpus), and the arm names no CRT function in the negatives (rows carry the
-   shared drivers' layout). Next: slice 2, the arm from `.lib`, with PE masking and a split that holds out
-   programs.
-   - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none).
+   truth from the PDB). Slice 2 done:
+   - The arm also reads the training CRT archives (relocation-exact masks; static C++ functions named by their
+     CodeView procedure name).
+   - Held-out and final binaries link programs that no training binary links (576 PEs).
+   - A collision-rule bug that dropped rows matching the negatives' CRT copies is fixed.
+
+   Held-out recall with the default source (binaries and archives) is 0.5280 at precision 0.9983, archives
+   alone 0.4594 at 0.9997, bundled 0. Overlap is 91.6%, under the refusal threshold. Next: slice 3, the gate,
+   the final read and the bundle.
+   - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none);
+     11,731 held-out CRT functions are not discovered.
+   - [ ] Call-graph propagation names `_handle_nan` `atan` (x64, 8 per split); the fast gate's
+     `train_fp_increase` fails on it.
+   - [ ] Binary-derived rows name sibling template instances (`string_output_adapter` methods as the
+     `stream_output_adapter` ones); archive rows do not.
+   - [ ] 920 held-out functions get no row because the schema refuses their lambda instances of
+     `__crt_seh_guarded_call`.
 
 Between tracks: the UI assessment tab, `mine-transcripts`, demoting rarely used core tools.
 

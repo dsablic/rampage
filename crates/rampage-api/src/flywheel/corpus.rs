@@ -39,6 +39,25 @@ pub struct CorpusManifest {
     pub libraries: Vec<serde_json::Value>,
     pub split: SplitConfig,
     pub binaries: Vec<CorpusBinary>,
+    /// Static libraries of the training split that the deterministic arm reads as a second body source, beside the
+    /// training binaries (docs/flywheel.md, "The deterministic arm"). Empty for a corpus without them (every ELF
+    /// corpus), which keeps the identity and the arm it had before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arm_archives: Vec<ArmArchive>,
+}
+
+/// One static library the deterministic arm takes bodies from: a training version's archive, pinned by its digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArmArchive {
+    /// The archive, relative to the corpus root.
+    pub path: String,
+    pub sha256: String,
+    pub arch: String,
+    /// The origin its functions have in the truth (`msvc-crt`, `ucrt`): the library of rows made from it.
+    pub origin: String,
+    /// The library version it belongs to: never a version a held-out or final binary links.
+    pub library_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,16 +241,24 @@ impl Corpus {
             ];
             for (path, digest) in files {
                 let (Some(path), Some(digest)) = (path, digest) else { continue };
-                let actual = sha256_file(&corpus.path(path))?;
-                if &actual != digest {
-                    return Err(FlywheelError::Corpus(format!(
-                        "{}: SHA-256 {actual} differs from the manifest's {digest}; rebuild the corpus",
-                        corpus.path(path).display()
-                    )));
-                }
+                corpus.check_digest(path, digest)?;
             }
         }
+        for archive in &corpus.manifest.arm_archives {
+            corpus.check_digest(&archive.path, &archive.sha256)?;
+        }
         Ok(corpus)
+    }
+
+    fn check_digest(&self, path: &str, digest: &str) -> Result<(), FlywheelError> {
+        let actual = sha256_file(&self.path(path))?;
+        if actual != digest {
+            return Err(FlywheelError::Corpus(format!(
+                "{}: SHA-256 {actual} differs from the manifest's {digest}; rebuild the corpus",
+                self.path(path).display()
+            )));
+        }
+        Ok(())
     }
 
     /// Loads the manifest without hashing the files.
@@ -270,6 +297,9 @@ impl Corpus {
         if manifest.binaries.is_empty() || manifest.binaries.len() > MAX_BINARIES {
             return invalid(format!("a corpus lists 1 to {MAX_BINARIES} binaries"));
         }
+        let inside = |path: &str| {
+            !Path::new(path).is_absolute() && !Path::new(path).components().any(|part| part.as_os_str() == "..")
+        };
         let mut ids = BTreeSet::new();
         let mut versions: BTreeMap<(&str, Role), BTreeSet<&str>> = BTreeMap::new();
         for binary in &manifest.binaries {
@@ -285,7 +315,7 @@ impl Corpus {
                 binary.library_names.as_ref(),
             ];
             for path in paths.into_iter().flatten() {
-                if Path::new(path).is_absolute() || Path::new(path).components().any(|part| part.as_os_str() == "..") {
+                if !inside(path) {
                     return invalid(format!("{}: path {path} must stay inside the corpus", binary.id));
                 }
             }
@@ -318,6 +348,28 @@ impl Corpus {
                 {
                     return invalid(format!("{library} {shared} is in both the {other_name} and the {name} split"));
                 }
+            }
+        }
+        // The arm reads training archives only: one of a version the held-out or final binaries link would put
+        // their code in the baseline.
+        let measured: BTreeSet<&str> = manifest
+            .binaries
+            .iter()
+            .filter(|binary| matches!(binary.split, Role::Heldout | Role::Final))
+            .map(|binary| binary.library_version.as_str())
+            .collect();
+        for archive in &manifest.arm_archives {
+            if !inside(&archive.path) {
+                return invalid(format!("arm archive {} must stay inside the corpus", archive.path));
+            }
+            if archive.arch.parse::<rampage_arch::Arch>().is_err() {
+                return invalid(format!("arm archive {}: unknown architecture {}", archive.path, archive.arch));
+            }
+            if measured.contains(archive.library_version.as_str()) {
+                return invalid(format!(
+                    "arm archive {} is of version {}, which held-out or final binaries link",
+                    archive.path, archive.library_version
+                ));
             }
         }
         let fast = fast_programs(&manifest);
@@ -460,7 +512,24 @@ fn identity(manifest: &CorpusManifest) -> String {
         .collect();
     binaries.sort();
     let split = serde_json::to_string(&manifest.split).unwrap_or_default();
-    sha256_text(&format!("{}\0{split}\0{}", manifest.version, binaries.join("\n")))
+    let mut text = format!("{}\0{split}\0{}", manifest.version, binaries.join("\n"));
+    // Only a corpus with arm archives has these: one without keeps the identity it had before they existed.
+    if !manifest.arm_archives.is_empty() {
+        let mut archives: Vec<String> = manifest
+            .arm_archives
+            .iter()
+            .map(|archive| {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    archive.path, archive.sha256, archive.arch, archive.origin, archive.library_version
+                )
+            })
+            .collect();
+        archives.sort();
+        text.push_str("\0arm_archives\0");
+        text.push_str(&archives.join("\n"));
+    }
+    sha256_text(&text)
 }
 
 #[cfg(test)]
@@ -517,6 +586,7 @@ mod tests {
                 final_split: String::new(),
             },
             binaries,
+            arm_archives: Vec::new(),
         }
     }
 
@@ -610,5 +680,49 @@ mod tests {
     fn a_corpus_without_pdbs_keeps_its_identity() {
         let corpus = Corpus::from_manifest(PathBuf::from("/"), manifest("v1")).unwrap();
         assert_eq!(corpus.identity(), "d155af7b56460ecc66e75834f08fea69668691d8136cd7ae2d607f548cfca7d6");
+    }
+}
+
+#[cfg(test)]
+mod arm_archive_tests {
+    use super::*;
+
+    fn with_archive(version: &str) -> CorpusManifest {
+        let mut manifest: CorpusManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": SCHEMA_VERSION, "family": "libid", "name": "t", "version": "v1",
+            "split": {"rule": "version", "fast_programs_per_library": 1},
+            "binaries": [
+                {"id": "a", "program": "p", "library": "crt", "library_version": "1", "split": "train",
+                 "arch": "x86_64", "compiler": "c", "opt": "O2", "stripped": "a", "twin": "a",
+                 "stripped_sha256": "1", "twin_sha256": "1"},
+                {"id": "b", "program": "q", "library": "crt", "library_version": "2", "split": "heldout",
+                 "arch": "x86_64", "compiler": "c", "opt": "O2", "stripped": "b", "twin": "b",
+                 "stripped_sha256": "2", "twin_sha256": "2"}
+            ]
+        }))
+        .unwrap();
+        manifest.arm_archives.push(ArmArchive {
+            path: "lib/archives/libc.lib".to_owned(),
+            sha256: "abc".to_owned(),
+            arch: "x86_64".to_owned(),
+            origin: "crt".to_owned(),
+            library_version: version.to_owned(),
+        });
+        manifest
+    }
+
+    /// Arm archives are part of the identity, and one of a version the held-out split links is refused.
+    #[test]
+    fn arm_archives_are_training_versions_and_part_of_the_identity() {
+        let with = Corpus::from_manifest(PathBuf::from("/"), with_archive("1")).unwrap();
+        let mut without = with_archive("1");
+        without.arm_archives.clear();
+        let without = Corpus::from_manifest(PathBuf::from("/"), without).unwrap();
+        assert_ne!(with.identity(), without.identity());
+        let error = Corpus::from_manifest(PathBuf::from("/"), with_archive("2")).unwrap_err();
+        assert!(error.message().contains("which held-out or final binaries link"), "{error}");
+        let mut escaping = with_archive("1");
+        escaping.arm_archives[0].path = "../libc.lib".to_owned();
+        assert!(Corpus::from_manifest(PathBuf::from("/"), escaping).is_err());
     }
 }

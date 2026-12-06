@@ -536,6 +536,78 @@ pub fn undecorated_linkage_name(name: &str, x86: bool) -> &str {
     undecorated_c(name).filter(|name| !name.is_empty()).unwrap_or(name)
 }
 
+/// The most CodeView symbol bytes [`coff_local_procedure_names`] reads from one object.
+const MAX_OBJECT_SYMBOL_BYTES: usize = 64 * 1024 * 1024;
+
+/// The procedure names a COFF object's own CodeView records (`.debug$S`, `S_LPROC32` and `S_LPROC32_ID`) give its
+/// static functions, by the symbol each record's code offset is relocated against: `?hidden@?A0x1f@@YAHH@Z` reads
+/// as `` `anonymous namespace'::hidden ``, `??$tail@PEAE@@YAXPEAE0@Z` as `tail<unsigned char *>`. A linker copies
+/// these records into the PDB unchanged, so this is the name a PDB built from the object gives the function when no
+/// public record names it, which is every static function's case. Only symbols that are not global are listed.
+/// Anything malformed ends the read with what was found so far: the names are a spelling aid, never required.
+pub fn coff_local_procedure_names(object_bytes: &[u8]) -> BTreeMap<String, String> {
+    use object::{ObjectSection, ObjectSymbol, RelocationTarget};
+
+    let mut names = BTreeMap::new();
+    let Ok(file) = object::File::parse(object_bytes) else { return names };
+    if file.format() != object::BinaryFormat::Coff {
+        return names;
+    }
+    let mut budget = MAX_OBJECT_SYMBOL_BYTES;
+    for section in file.sections() {
+        if section.name() != Ok(".debug$S") {
+            continue;
+        }
+        let Ok(data) = section.data() else { continue };
+        let Some(rest) = budget.checked_sub(data.len()) else { break };
+        budget = rest;
+        // Symbols the section's relocations name, by the offset of the field they patch.
+        let targets: BTreeMap<u64, object::SymbolIndex> = section
+            .relocations()
+            .filter_map(|(offset, relocation)| match relocation.target() {
+                RelocationTarget::Symbol(index) => Some((offset, index)),
+                _ => None,
+            })
+            .collect();
+        if data.get(..4) != Some(&4u32.to_le_bytes()[..]) {
+            continue;
+        }
+        let mut subsection = 4usize;
+        while let (Ok(kind), Ok(length)) = (uint(data, subsection), uint(data, subsection + 4)) {
+            let start = subsection + 8;
+            let Some(end) = start.checked_add(length as usize).filter(|&end| end <= data.len()) else { break };
+            if kind & 0x7fff_ffff == 0xf1 {
+                let mut record = start;
+                while record + 4 <= end {
+                    let Ok(size) = ushort(data, record) else { break };
+                    let next = record + 2 + usize::from(size);
+                    if next > end || size < 2 {
+                        break;
+                    }
+                    let local = matches!(ushort(data, record + 2), Ok(0x110f | 0x1146));
+                    if local
+                        && let Some(name) = data.get(record + 39..next).and_then(|tail| {
+                            let tail = &tail[..tail.iter().position(|&byte| byte == 0)?];
+                            std::str::from_utf8(tail)
+                                .ok()
+                                .filter(|name| !name.is_empty() && name.len() <= MAX_NAME_BYTES)
+                        })
+                        && let Some(symbol) =
+                            targets.get(&((record + 32) as u64)).and_then(|&index| file.symbol_by_index(index).ok())
+                        && !symbol.is_global()
+                        && let Ok(linkage) = symbol.name()
+                    {
+                        names.entry(linkage.to_owned()).or_insert_with(|| name.to_owned());
+                    }
+                    record = next;
+                }
+            }
+            subsection = end.next_multiple_of(4);
+        }
+    }
+    names
+}
+
 fn with_backing_source<T>(binary: &Binary, work: impl FnOnce() -> Result<T, LoadError>) -> Result<T, LoadError> {
     binary.validate_backing_source()?;
     let result = work();

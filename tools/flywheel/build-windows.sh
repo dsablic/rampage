@@ -3,11 +3,13 @@
 # Builds the flywheel's Windows library-identification corpus (docs/flywheel.md, "Windows corpus") from the recipe
 # tools/flywheel/corpus-windows.json, against the CRT and SDK sysroots tools/flywheel/fetch-windows.sh fetched.
 #
-# The target library is the MSVC runtime. Each owned driver in tools/flywheel/drivers/windows/ is compiled with
-# clang-cl and linked with lld-link against one CRT version (and the UCRT of the SDK paired with it), per
-# architecture (x86, x64), runtime (/MT static, /MD) and optimisation (/Od, /O2). CRT versions are split into
-# train, held-out and final in the recipe. Negative libraries and owned programs are linked the same way against a
-# training CRT; no CRT name may land on their own code.
+# The target library is the MSVC runtime. Programs are compiled with clang-cl and linked with lld-link against one
+# CRT version (and the UCRT of the SDK paired with it), per architecture (x86, x64), runtime (/MT static, /MD) and
+# optimisation (/Od, /O2). CRT versions are split into train, held-out and final in the recipe, and so are
+# programs: training binaries link the owned training drivers (the recipe's `drivers`), held-out and final binaries
+# other programs (`heldout_programs`: owned held-out drivers, and negative libraries' programs with the library
+# compiled against the binary's CRT, whose functions are listed as the program's own). Negative libraries and
+# owned programs are linked the same way against a training CRT; no CRT name may land on their own code.
 #
 # Each link gives one image: twin/<id>.exe with twin/<id>.pdb beside it (where the truth comes from, GUID and age
 # checked), and the same image as bin/<id>.exe with no PDB beside it (what is evaluated). obj/<id>.obj is the
@@ -15,9 +17,11 @@
 # (`msvc-crt`, `ucrt`), the functions the CRT archives define (llvm-nm, import members left out) and the archives'
 # file names (a static function the PDB names only undecorated takes the origin of its archive); for negatives,
 # lib/<library>-<version>-<arch>-<runtime>-<opt>.names.json lists the negative library's own functions.
+# lib/archives/<version>/<arch>/ holds a clone of every runtime archive of the training versions, which the
+# manifest lists in arm_archives with its SHA-256: the deterministic arm's second body source.
 #
 # Output: OUT/<version>/ with bin/, twin/, obj/, lib/ and manifest.json (the schema build-corpus.sh writes, plus
-# twin_pdb and library_names), where <version> is "libid-" and the first 12 hex digits of a SHA-256 over this
+# twin_pdb, library_names and arm_archives), where <version> is "libid-" and the first 12 hex digits of a SHA-256 over this
 # script, the recipe, the package pins, the driver sources and the toolchain versions. The same inputs give the
 # same version.
 #
@@ -87,9 +91,13 @@ elif what == 'negative-crt':
     print(recipe['negative_crt'] + '|' + sdk)
 elif what == 'drivers':
     print('\n'.join(crt['drivers']))
+elif what == 'heldout-programs':
+    for program in crt['heldout_programs']:
+        print(program['driver'] + '|' + program.get('library', ''))
 elif what == 'negatives':
+    only = sys.argv[3] if len(sys.argv) > 3 else None
     for library in recipe['libraries']:
-        if library['role'] != 'negative':
+        if library['role'] != 'negative' or (only and library['name'] != only):
             continue
         for version in library['versions']:
             print('|'.join([library['name'], version['version'], version.get('url', ''), version.get('sha256', ''),
@@ -118,6 +126,7 @@ version_input() {
     cat "$0" "$recipe" "$pins"
     {
         query drivers
+        query heldout-programs | cut -d'|' -f1
         query negatives | cut -d'|' -f9 | tr ' ' '\n'
     } | LC_ALL=C sort -u | while read -r driver; do
         [[ -n "$driver" ]] || continue
@@ -251,36 +260,20 @@ row() {
     printf '%s\n' "$*" >"$work/rows/$1.row"
 }
 
-# build_crt_cell CRT SDK SPLIT ARCH TARGET MACHINE LIB RUNTIME OPT: every driver against one CRT configuration.
-build_crt_cell() {
-    local crt=$1 sdk=$2 split=$3 arch=$4 target=$5 machine=$6 lib=$7 runtime=$8 opt=$9
-    local sysroot=".work/xwin/$crt-$sdk" names="lib/$crt-$sdk-$arch-$runtime.names.json"
-    local include_flags=()
-    for driver in "${drivers[@]}"; do
-        local program
-        program=$(basename "${driver%.*}")
-        local id="msvc-crt-$crt-$program-$arch-$runtime-$opt"
-        link_binary "$id" "$sysroot" "$target" "$machine" "$lib" "$runtime" "$opt" ".work/drivers/$driver"
-        row "$id" "msvc-crt/$program" msvc-crt "$crt" "$split" "$arch" "clang-cl-$runtime" "$opt" "$names"
-    done
-    echo "  built msvc-crt $crt-$sdk $arch-$runtime-$opt"
-}
-
-# build_negative_cell NEGATIVE_RECORD ARCH TARGET MACHINE LIB RUNTIME OPT: a negative library and its drivers,
-# against the negative CRT.
-build_negative_cell() {
-    local name library_version _url _sha256 source_root include defines sources negative_drivers
-    IFS="|" read -r name library_version _url _sha256 source_root include defines sources negative_drivers <<<"$1"
-    local arch=$2 target=$3 machine=$4 lib=$5 runtime=$6 opt=$7
-    local crt sdk
-    IFS="|" read -r crt sdk <<<"$negative_crt"
-    local sysroot=".work/xwin/$crt-$sdk" tag="$name-$library_version-$arch-$runtime-$opt"
+# compile_library NEGATIVE_RECORD SYSROOT TARGET RUNTIME OPT TAG: compiles a negative library's sources into
+# .work/TAG/ against SYSROOT and writes lib/TAG.names.json (its functions, origin the library's name). Sets the
+# caller's include_flags (the library's include directories and defines, for its drivers), library_objects and
+# library_names_file (empty for a library without sources).
+compile_library() {
+    local name library_version _url _sha256 source_root include defines sources _drivers
+    IFS="|" read -r name library_version _url _sha256 source_root include defines sources _drivers <<<"$1"
+    local sysroot=$2 target=$3 runtime=$4 opt=$5 tag=$6
     local objects=".work/$tag"
     mkdir -p "$root/$objects"
-    local include_flags=()
+    include_flags=()
     for directory in $include; do include_flags+=("/I.work/src/$source_root/$directory"); done
     for define in $defines; do include_flags+=("/D$define"); done
-    local library_objects=()
+    library_objects=()
     for source in $sources; do
         local object
         object="$objects/$(basename "$source" .c).obj"
@@ -288,14 +281,59 @@ build_negative_cell() {
             "${include_flags[@]}"
         library_objects+=("$object")
     done
-    local names=""
+    library_names_file=""
     if [[ ${#library_objects[@]} -gt 0 ]]; then
-        names="lib/$tag.names.json"
+        library_names_file="lib/$tag.names.json"
         (cd "$root" && defined_functions "${library_objects[@]}") | python3 -I -c "
 import json, sys
 print(json.dumps([{'origin': sys.argv[1], 'names': sorted(set(sys.stdin.read().split()))}], indent=0))" "$name" \
-            >"$root/$names"
+            >"$root/$library_names_file"
     fi
+}
+
+# build_crt_cell CRT SDK SPLIT ARCH TARGET MACHINE LIB RUNTIME OPT: every program of the split against one CRT
+# configuration: the training drivers for a training CRT, the held-out programs for a held-out or final one. A
+# held-out program with a library links it, compiled against the same CRT, and its functions are the program's.
+build_crt_cell() {
+    local crt=$1 sdk=$2 split=$3 arch=$4 target=$5 machine=$6 lib=$7 runtime=$8 opt=$9
+    local sysroot=".work/xwin/$crt-$sdk" names="lib/$crt-$sdk-$arch-$runtime.names.json"
+    local programs=()
+    if [[ "$split" == train ]]; then
+        for driver in "${drivers[@]}"; do programs+=("$driver|"); done
+    else
+        programs=("${heldout_programs[@]}")
+    fi
+    for record in "${programs[@]}"; do
+        local driver library program
+        IFS="|" read -r driver library <<<"$record"
+        program=$(basename "${driver%.*}")
+        local id="msvc-crt-$crt-$program-$arch-$runtime-$opt"
+        local include_flags=() library_objects=() library_names_file="" owner=msvc-crt
+        if [[ -n "$library" ]]; then
+            compile_library "$(query negatives "$library")" "$sysroot" "$target" "$runtime" "$opt" \
+                "msvc-crt-$crt-$library-$arch-$runtime-$opt"
+            owner=$library
+        fi
+        link_binary "$id" "$sysroot" "$target" "$machine" "$lib" "$runtime" "$opt" ".work/drivers/$driver" \
+            "${library_objects[@]}"
+        row "$id" "$owner/$program" msvc-crt "$crt" "$split" "$arch" "clang-cl-$runtime" "$opt" "$names" \
+            ${library_names_file:+"$library_names_file"}
+    done
+    echo "  built msvc-crt $crt-$sdk $arch-$runtime-$opt ($split)"
+}
+
+# build_negative_cell NEGATIVE_RECORD ARCH TARGET MACHINE LIB RUNTIME OPT: a negative library and its drivers,
+# against the negative CRT.
+build_negative_cell() {
+    local name library_version _url _sha256 _source_root _include _defines _sources negative_drivers
+    IFS="|" read -r name library_version _url _sha256 _source_root _include _defines _sources negative_drivers <<<"$1"
+    local arch=$2 target=$3 machine=$4 lib=$5 runtime=$6 opt=$7
+    local crt sdk
+    IFS="|" read -r crt sdk <<<"$negative_crt"
+    local sysroot=".work/xwin/$crt-$sdk" tag="$name-$library_version-$arch-$runtime-$opt"
+    local include_flags=() library_objects=() library_names_file=""
+    compile_library "$1" "$sysroot" "$target" "$runtime" "$opt" "$tag"
+    local names=$library_names_file
     for driver in $negative_drivers; do
         local program
         program=$(basename "${driver%.*}")
@@ -308,6 +346,7 @@ print(json.dumps([{'origin': sys.argv[1], 'names': sorted(set(sys.stdin.read().s
 }
 
 mapfile -t drivers < <(query drivers)
+mapfile -t heldout_programs < <(query heldout-programs)
 mapfile -t arches < <(query arches)
 mapfile -t runtimes < <(query runtimes)
 mapfile -t optimizations < <(query optimizations)
@@ -319,6 +358,29 @@ for record in "${crts[@]}"; do
         IFS="|" read -r arch _target _machine lib <<<"$arch_record"
         for runtime in "${runtimes[@]}"; do
             library_names "$crt" "$sdk" "$arch" "$lib" "$runtime"
+        done
+    done
+done
+
+# The training versions' runtime archives, cloned (copy-on-write where the file system allows) into lib/archives/ for
+# the deterministic arm: one copy per (version, arch, file), the UCRT once per SDK.
+: >"$work/arm-archives"
+for record in "${crts[@]}"; do
+    IFS="|" read -r crt sdk split <<<"$record"
+    [[ "$split" == train ]] || continue
+    for arch_record in "${arches[@]}"; do
+        IFS="|" read -r arch _target _machine lib <<<"$arch_record"
+        for runtime in "${runtimes[@]}"; do
+            while IFS="|" read -r origin archive; do
+                archive_version=$crt
+                [[ "$origin" == msvc-crt ]] || archive_version=$sdk
+                destination="lib/archives/$archive_version/$arch/$(basename "$archive")"
+                [[ -f "$root/$destination" ]] && continue
+                mkdir -p "$(dirname "$root/$destination")"
+                cp -c "$xwin_dir/$crt-$sdk/$archive" "$root/$destination" 2>/dev/null ||
+                    cp "$xwin_dir/$crt-$sdk/$archive" "$root/$destination"
+                printf '%s|%s|%s|%s\n' "$destination" "$arch" "$origin" "$archive_version" >>"$work/arm-archives"
+            done < <(query archives "$runtime" "$lib")
         done
     done
 done
@@ -374,6 +436,7 @@ for row in sorted((root / ".work" / "rows").glob("*.row")):
     fields = row.read_text().split()
     identifier, program, library, library_version, split, arch, compiler, opt = fields[:8]
     names = fields[8] if len(fields) > 8 else ""
+    program_library = fields[9] if len(fields) > 9 else ""
     entry = {
         "id": identifier,
         "program": program,
@@ -390,6 +453,10 @@ for row in sorted((root / ".work" / "rows").glob("*.row")):
     }
     if names:
         entry["library_names"] = names
+    if program_library:
+        # A held-out program's library (zlib, ...): its functions are the program's own, never truth.
+        entry["program_names"] = sorted({name for origin in json.loads((root / program_library).read_text())
+                                         for name in origin["names"]})
     for key in ("stripped", "twin", "program_object", "twin_pdb", "library_names"):
         if key in entry:
             entry[key + "_sha256"] = digest(entry[key])
@@ -408,6 +475,11 @@ manifest = {
     ],
     "split": recipe["split"],
     "binaries": binaries,
+    "arm_archives": [
+        {"path": path, "sha256": digest(path), "arch": arch, "origin": origin, "library_version": version}
+        for path, arch, origin, version in (line.split("|") for line in
+                                            (root / ".work" / "arm-archives").read_text().split())
+    ],
 }
 digests = {entry["id"]: entry["stripped_sha256"] for entry in binaries}
 expected_path = pathlib.Path(expected_path)

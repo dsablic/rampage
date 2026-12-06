@@ -26,12 +26,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub use arm::{ARM_FILE, Arm, ArmStats, DEFAULT_WILDCARDS as ARM_WILDCARDS};
+pub use arm::{
+    ARCHIVE_NAMES_FILE, ARM_FILE, ArchiveNames, Arm, ArmSource, ArmStats, DEFAULT_WILDCARDS as ARM_WILDCARDS, Residue,
+    heldout_residue, read_archive_names,
+};
 pub use candidate::{
     Candidate, MAX_MODULE_BYTES, MAX_PATTERN_BYTES, MAX_ROWS, Row, RowSource, databases, format_pattern, layer,
     parse_pattern, rows_hash, write_pack,
 };
-pub use corpus::{Corpus, CorpusBinary, CorpusManifest, MANIFEST, Role, Split, SplitConfig};
+pub use corpus::{ArmArchive, Corpus, CorpusBinary, CorpusManifest, MANIFEST, Role, Split, SplitConfig};
 pub use engine::{
     BodyKey, Bundled, Counts, Engine, Gains, Layer, Loaded, NovelReach, Outcome, Overlap, Proposals, SliceMetrics,
     TruthFunction, gated_slice, slice_counts,
@@ -57,10 +60,25 @@ pub fn arm_with(engine: &Engine, min_pattern_bytes: usize, wildcards: &[OperandC
     arm::load_or_generate(engine, min_pattern_bytes, wildcards)
 }
 
-/// The directory the arm for `engine`'s corpus, `min_pattern_bytes` and `wildcards` is kept in (its record and data
-/// pack).
-pub fn arm_directory(engine: &Engine, min_pattern_bytes: usize, wildcards: &[OperandClass]) -> PathBuf {
-    arm::directory(engine, min_pattern_bytes, wildcards)
+/// [`arm_with`] from `source` instead of the corpus's default ([`ArmSource::default_for`]), for comparing sources.
+pub fn arm_from(
+    engine: &Engine,
+    min_pattern_bytes: usize,
+    wildcards: &[OperandClass],
+    source: ArmSource,
+) -> Result<Arm, FlywheelError> {
+    arm::load_or_generate_from(engine, min_pattern_bytes, wildcards, source)
+}
+
+/// The directory the arm for `engine`'s corpus, `min_pattern_bytes`, `wildcards` and `source` is kept in (its
+/// record and data pack).
+pub fn arm_directory(
+    engine: &Engine,
+    min_pattern_bytes: usize,
+    wildcards: &[OperandClass],
+    source: ArmSource,
+) -> PathBuf {
+    arm::directory(engine, min_pattern_bytes, wildcards, source)
 }
 
 /// The flywheel's working directory (by default `target/flywheel`): scratch candidates, promoted packs, caches,

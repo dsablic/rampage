@@ -201,6 +201,13 @@ into; the patterns leave those out and nothing else. A record whose fixed bytes 
 is not written, since it would only withhold names. The receipt counts members used and skipped, functions,
 signatures, callee keys and `pat_records`.
 
+Names follow the spelling a PDB gives:
+- In a 32-bit x86 COFF member, C names lose their decoration (`_strlen` → `strlen`).
+- A static C++ function would otherwise be named by its decorated symbol, which holds a per-build hash
+  (`?A0x…`). It takes the procedure name from the member's CodeView records instead, with whitespace written
+  `_` (`` `anonymous_namespace'::hidden_scale ``).
+- Other C++ names stay decorated.
+
 Members are judged by their format before loading: short import objects, machine-independent alias objects and
 other non-objects are counted under `skipped` by kind, a member that loads but names no sized function as `no named
 functions`, and a library none of whose objects names one is refused. A cancelled MCP call stops between members

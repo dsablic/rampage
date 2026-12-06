@@ -9,9 +9,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use rampage_api::flywheel::{
-    ARM_WILDCARDS, Arm, Corpus, Engine, FAMILY, GateConfig, Layer, NOVEL_SLICE, OperandClass, Paths, PromotedSet,
-    RECOGNISED_SLICE, Role, Split, SplitEvaluation, arm_directory, build_id, evaluate_dev_with_cases, evaluate_split,
-    layer, pack_layer, promoted_layer, revert,
+    ARM_WILDCARDS, Arm, ArmSource, Corpus, Engine, FAMILY, GateConfig, Layer, NOVEL_SLICE, OperandClass, Paths,
+    PromotedSet, RECOGNISED_SLICE, Role, Split, SplitEvaluation, arm_directory, build_id, evaluate_dev_with_cases,
+    evaluate_split, layer, pack_layer, promoted_layer, revert,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -241,6 +241,11 @@ pub struct FlywheelBaselineArgs {
     /// server gates against; other sets are for comparison only.
     #[arg(long)]
     wildcards: Option<String>,
+    /// Where the arm takes bodies from: `binaries` (the training binaries' truth functions), `archives` (the
+    /// corpus's training archives) or `both`. The default is both when the corpus lists archives, else binaries;
+    /// other sources are for comparison only.
+    #[arg(long)]
+    source: Option<String>,
 }
 
 /// `--wildcards`: the default set when absent, none for `none`.
@@ -401,6 +406,7 @@ fn arm_summary(arm: &Arm) -> Value {
         "build_id": arm.build_id,
         "min_pattern_bytes": arm.min_pattern_bytes,
         "wildcards": arm.wildcards,
+        "source": arm.source,
         "elapsed_ms": arm.elapsed_ms,
     })
 }
@@ -455,12 +461,16 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
         (0..engine.corpus.manifest.binaries.len()).filter(|&index| engine.binary(index).split != Role::Final).collect();
     let load = engine.load_all(&all).map_err(|error| error.to_string())?;
     let wildcards = parse_wildcards(args.wildcards.as_deref())?;
-    let directory = arm_directory(&engine, gate.min_pattern_bytes, &wildcards);
+    let source = match args.source.as_deref() {
+        Some(text) => text.parse::<ArmSource>()?,
+        None => ArmSource::default_for(&engine.corpus),
+    };
+    let directory = arm_directory(&engine, gate.min_pattern_bytes, &wildcards, source);
     if args.regenerate {
         let _ = std::fs::remove_file(directory.join(rampage_api::flywheel::ARM_FILE));
     }
     let arm_started = Instant::now();
-    let arm = rampage_api::flywheel::arm_with(&engine, gate.min_pattern_bytes, &wildcards)
+    let arm = rampage_api::flywheel::arm_from(&engine, gate.min_pattern_bytes, &wildcards, source)
         .map_err(|error| error.to_string())?;
     let arm_ms = arm_started.elapsed().as_millis() as u64;
     let layers: Vec<Layer> = layer("arm", &arm.rows).map_err(|error| error.to_string())?.into_iter().collect();
@@ -564,10 +574,14 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
     for split in [Split::Train, Split::Heldout, Split::Negative] {
         let evaluation = &evaluations[&split];
         let (bundled, armed) = (evaluation.reference_metrics(), evaluation.metrics());
-        for slice in REFERENCE_SLICES {
-            if split != Split::Heldout && slice != "all" {
-                continue;
-            }
+        // Overall (and novel and recognised, held out), then per architecture and per origin; `origin:` slices
+        // count every outcome and are never gated.
+        let mut slices: Vec<&str> =
+            REFERENCE_SLICES.into_iter().filter(|slice| split == Split::Heldout || *slice == "all").collect();
+        slices.extend(
+            armed.keys().filter(|slice| slice.starts_with("arch:") || slice.starts_with("origin:")).map(String::as_str),
+        );
+        for slice in slices {
             for (label, metrics) in [("bundled", &bundled), ("bundled + arm", &armed)] {
                 text.push_str(&format!("| {} {}", split.name(), metrics_row(label, slice, metrics.get(slice))));
             }
@@ -603,6 +617,26 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
         reach.differing_bytes.iter().map(|(bucket, count)| format!("{bucket}: {count}")).collect::<Vec<_>>().join(", "),
         reach.widened_matches,
     ));
+    // With archives, why held-out functions stay unnamed (operator only; reads held-out truth).
+    let mut report = report;
+    if arm.source != ArmSource::Binaries {
+        let names = rampage_api::flywheel::read_archive_names(&directory).unwrap_or_default();
+        let residue =
+            rampage_api::flywheel::heldout_residue(&engine, &layers, &arm.rows, &names, gate.min_pattern_bytes)
+                .map_err(|error| error.to_string())?;
+        text.push_str(&format!(
+            "\nHeld-out residue (operator only; reads held-out truth): {} library functions unnamed.\n\n\
+             | Class | Functions | Most frequent names |\n|---|---:|---|\n",
+            residue.unnamed
+        ));
+        for (class, count) in &residue.classes {
+            let examples = residue.examples.get(class).map_or_else(String::new, |names| {
+                names.iter().take(6).map(|(name, count)| format!("`{name}` {count}")).collect::<Vec<_>>().join(", ")
+            });
+            text.push_str(&format!("| {class} | {count} | {examples} |\n"));
+        }
+        report["heldout_residue"] = json!(residue);
+    }
     let pretty = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     std::fs::write(directory.join("report.json"), format!("{pretty}\n")).map_err(|error| error.to_string())?;

@@ -652,6 +652,10 @@ pub fn make_view(
     if binaries.is_empty() {
         return Err(format!("the corpus has no binary in {roles:?}"));
     }
+    // The arm's archives are training data: a view with truth keeps them, a blind view has none.
+    if truth {
+        files.extend(corpus.manifest.arm_archives.iter().map(|archive| (archive.path.clone(), archive.path.clone())));
+    }
     std::fs::create_dir_all(view).map_err(|error| format!("{}: {error}", view.display()))?;
     let mut copied = BTreeSet::new();
     for (from, to) in &files {
@@ -670,6 +674,7 @@ pub fn make_view(
     if !truth {
         manifest.split.final_split = String::new();
         manifest.libraries = Vec::new();
+        manifest.arm_archives = Vec::new();
     }
     let text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
     let path = view.join(rampage_api::flywheel::MANIFEST);

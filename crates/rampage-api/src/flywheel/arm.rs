@@ -21,6 +21,14 @@
 //! held-out split.
 //!
 //! The arm is generated, not proposed: it reads only training and negative binaries, never the held-out split.
+//!
+//! **Bodies from archives.** A corpus may list training archives (`arm_archives`, the Windows corpus's CRT `.lib`
+//! files) as a second body source ([`ArmSource`]). Each archive member's functions are read as
+//! `rampage function build-signatures` reads them: relocation-exact bodies, every byte a relocation patches a
+//! wildcard, named as those rows are named (x86 C names undecorated, static C++ functions by their procedure
+//! names). They join the training binaries' bodies in the same groups and pass the same rules, so a body two
+//! archives or versions name differently is ambiguous, and a row matching another name in any training or negative
+//! binary is dropped. A corpus without archives has the arm it had before they existed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -29,7 +37,7 @@ use rampage_signatures::OperandClass;
 use serde::{Deserialize, Serialize};
 
 use super::candidate::{MAX_PATTERN_BYTES, Row, RowSource, format_pattern, rows_hash, write_pack};
-use super::corpus::Split;
+use super::corpus::{ArmArchive, Corpus, Split};
 use super::engine::{Engine, RUNTIME, pattern_matches};
 use super::{FlywheelError, build_id, read_bounded, sha256_text, write_atomic};
 
@@ -41,6 +49,67 @@ const ARM_FORMAT: &str = "flywheel-arm-v2";
 /// The operand classes the arm wildcards unless told otherwise: all of them (see the module documentation).
 pub const DEFAULT_WILDCARDS: [OperandClass; 7] = OperandClass::ALL;
 const MAX_ARM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The file beside the arm's record that lists, for archive bodies, why a name made no row (operator diagnostics).
+pub const ARCHIVE_NAMES_FILE: &str = "archive-names.json";
+
+/// Where the arm takes its bodies from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArmSource {
+    /// The training binaries' truth functions, as scheme 2 masks them: the only source of a corpus without archives.
+    #[default]
+    Binaries,
+    /// The corpus's training archives (`arm_archives`) alone: relocation-exact bodies.
+    Archives,
+    /// Both together, under one set of rules.
+    Both,
+}
+
+impl ArmSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            ArmSource::Binaries => "binaries",
+            ArmSource::Archives => "archives",
+            ArmSource::Both => "both",
+        }
+    }
+
+    /// The source an arm of `corpus` uses unless told otherwise: the archives and the binaries together when the
+    /// corpus lists archives, else the binaries.
+    pub fn default_for(corpus: &Corpus) -> ArmSource {
+        if corpus.manifest.arm_archives.is_empty() { ArmSource::Binaries } else { ArmSource::Both }
+    }
+
+    fn binaries(self) -> bool {
+        self != ArmSource::Archives
+    }
+
+    fn archives(self) -> bool {
+        self != ArmSource::Binaries
+    }
+
+    fn is_binaries(&self) -> bool {
+        *self == ArmSource::Binaries
+    }
+}
+
+impl std::str::FromStr for ArmSource {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "binaries" => Ok(ArmSource::Binaries),
+            "archives" => Ok(ArmSource::Archives),
+            "both" => Ok(ArmSource::Both),
+            other => Err(format!("unknown arm source `{other}` (binaries, archives or both)")),
+        }
+    }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
 
 /// What the generator saw and why bodies were left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +142,15 @@ pub struct ArmStats {
     pub widening_fallbacks: BTreeMap<String, usize>,
     /// Rows by the tier that made them (`exact`, or the wildcarded classes joined by `+`).
     pub rows_by_tier: BTreeMap<String, usize>,
+    /// Archive bodies read (a function over its symbol size and over its discovered extent, when they differ).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive_bodies: usize,
+    /// Distinct (architecture, relocation-exact body) groups holding an archive body.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive_groups: usize,
+    /// Rows covering at least one archive body.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive_rows: usize,
 }
 
 /// The arm for one corpus, build and minimum pattern length.
@@ -87,6 +165,9 @@ pub struct Arm {
     pub min_pattern_bytes: usize,
     /// The operand classes wildcarded (none for v1's exact rows).
     pub wildcards: Vec<OperandClass>,
+    /// Where the bodies came from; absent for the training binaries alone.
+    #[serde(default, skip_serializing_if = "ArmSource::is_binaries")]
+    pub source: ArmSource,
     pub generated_unix_ms: u64,
     pub elapsed_ms: u64,
     pub stats: ArmStats,
@@ -100,19 +181,40 @@ impl Arm {
     }
 }
 
-/// The directory holding the arm for `engine`'s corpus, this build and `min_bytes`: `baseline/libid/<key>/`.
-pub fn directory(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -> PathBuf {
+/// The directory holding the arm for `engine`'s corpus, this build, `min_bytes`, `wildcards` and `source`:
+/// `baseline/libid/<key>/`. The training binaries alone keep the key they had before archives existed.
+pub fn directory(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass], source: ArmSource) -> PathBuf {
     let classes = wildcard_set(wildcards).iter().map(|class| class.name()).collect::<Vec<_>>().join(",");
-    let key =
-        sha256_text(&format!("{ARM_FORMAT}\0{}\0{}\0{min_bytes}\0{classes}", engine.corpus.identity(), build_id()));
+    let mut text = format!("{ARM_FORMAT}\0{}\0{}\0{min_bytes}\0{classes}", engine.corpus.identity(), build_id());
+    if !source.is_binaries() {
+        text.push_str(&format!("\0source={}", source.name()));
+    }
+    let key = sha256_text(&text);
     engine.paths.root().join("baseline").join(super::FAMILY).join(format!("{}-{}", engine.corpus.key(), &key[..12]))
 }
 
-/// The arm, loaded when one was generated for this corpus, build and minimum length, else generated and saved
-/// (its record and a data pack of its rows).
+/// [`load_or_generate_from`] with the corpus's default source ([`ArmSource::default_for`]).
 pub fn load_or_generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -> Result<Arm, FlywheelError> {
+    load_or_generate_from(engine, min_bytes, wildcards, ArmSource::default_for(&engine.corpus))
+}
+
+/// The arm, loaded when one was generated for this corpus, build, minimum length, wildcards and source, else
+/// generated and saved (its record and a data pack of its rows).
+pub fn load_or_generate_from(
+    engine: &Engine,
+    min_bytes: usize,
+    wildcards: &[OperandClass],
+    source: ArmSource,
+) -> Result<Arm, FlywheelError> {
+    if source.archives() && engine.corpus.manifest.arm_archives.is_empty() {
+        return Err(FlywheelError::Invalid(format!(
+            "the arm source `{}` needs archives, and corpus {} lists none",
+            source.name(),
+            engine.corpus.version()
+        )));
+    }
     let wildcards = wildcard_set(wildcards);
-    let directory = directory(engine, min_bytes, &wildcards);
+    let directory = directory(engine, min_bytes, &wildcards, source);
     let path = directory.join(ARM_FILE);
     let saved = || -> Result<Option<Arm>, FlywheelError> {
         if !path.is_file() {
@@ -124,6 +226,7 @@ pub fn load_or_generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandC
                 && arm.build_id == build_id()
                 && arm.min_pattern_bytes == min_bytes
                 && arm.wildcards == wildcards
+                && arm.source == source
         }))
     };
     if let Some(arm) = saved()? {
@@ -134,7 +237,13 @@ pub fn load_or_generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandC
     if let Some(arm) = saved()? {
         return Ok(arm);
     }
-    let arm = generate(engine, min_bytes, &wildcards)?;
+    let (arm, archive_names) = generate_from(engine, min_bytes, &wildcards, source)?;
+    if source.archives() {
+        write_atomic(
+            &directory.join(ARCHIVE_NAMES_FILE),
+            serde_json::to_string(&archive_names).map_err(super::FlywheelError::json)?.as_bytes(),
+        )?;
+    }
     write_pack(
         &directory,
         "flywheel-arm-libid",
@@ -182,8 +291,36 @@ struct Group {
     tiers: Vec<Vec<Option<u8>>>,
     names: BTreeSet<String>,
     origins: BTreeSet<String>,
-    example: (usize, u64),
+    /// Where one member was seen: a training binary's id or an archive member, and the address there.
+    example: (String, u64),
+    /// Whether an archive body is a member.
+    archive: bool,
 }
+
+impl Group {
+    fn new(pattern: Vec<Option<u8>>, tiers: Vec<Vec<Option<u8>>>, example: (String, u64)) -> Group {
+        Group { pattern, tiers, names: BTreeSet::new(), origins: BTreeSet::new(), example, archive: false }
+    }
+
+    /// Adds one member's name, origin and pattern at each tier: a tier's pattern keeps a byte only where every
+    /// member agrees.
+    fn add(&mut self, widened: &[Vec<Option<u8>>], name: String, origin: String) {
+        for (tier, pattern) in self.tiers.iter_mut().zip(widened) {
+            for (slot, byte) in tier.iter_mut().zip(pattern) {
+                if slot != byte {
+                    *slot = None;
+                }
+            }
+        }
+        self.names.insert(name);
+        self.origins.insert(origin);
+    }
+}
+
+/// Why the archive bodies of each (architecture, name) made no row, by reason (`too_short`, `ambiguous`, ...),
+/// with how many of its bodies each reason left out; a name some row covers is listed under `row`. For the
+/// operator's residue report, never for a proposer.
+pub type ArchiveNames = BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>;
 
 /// The wildcard sets the arm tries, widest first: `wildcards`, then relocations alone, then none (exact rows).
 /// A widened row the schema refuses (too few fixed bytes), or that is ambiguous or colliding, leaves its bodies to
@@ -255,7 +392,7 @@ impl RowMaker<'_> {
         pattern: &[Option<u8>],
         names: &BTreeSet<String>,
         origins: &BTreeSet<String>,
-        example: (usize, u64),
+        example: &(String, u64),
     ) -> Result<Result<Row, Dropped>, FlywheelError> {
         let length = pattern.len();
         if length < self.min_bytes {
@@ -287,7 +424,7 @@ impl RowMaker<'_> {
             length: None,
             source: Some(RowSource {
                 case: super::failures::case_id(arch, &text),
-                binary: self.engine.binary(example.0).id.clone(),
+                binary: example.0.clone(),
                 address: format!("{:#x}", example.1),
             }),
         };
@@ -298,8 +435,32 @@ impl RowMaker<'_> {
     }
 }
 
-/// Generates the arm from the training split's truth (see the module documentation).
-pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -> Result<Arm, FlywheelError> {
+/// Every function body of the corpus's training archives (`arm_archives`), with the archive it came from: read in
+/// parallel, in manifest order.
+fn archive_bodies(engine: &Engine) -> Result<Vec<(&ArmArchive, Vec<crate::signatures::LibraryBody>)>, FlywheelError> {
+    let archives = &engine.corpus.manifest.arm_archives;
+    let indices: Vec<usize> = (0..archives.len()).collect();
+    engine.parallel(&indices, |index| {
+        let archive = &archives[index];
+        let arch: rampage_arch::Arch = archive.arch.parse().map_err(FlywheelError::Corpus)?;
+        let path = engine.corpus.path(&archive.path);
+        let (read, bodies, _) = crate::signatures::library_bodies(&path, Some(arch), &|| false)
+            .map_err(|error| FlywheelError::Corpus(format!("{}: {error}", path.display())))?;
+        if read.is_some_and(|read| read != arch) {
+            return Err(FlywheelError::Corpus(format!("{}: the archive is {read:?}, not {arch}", archive.path)));
+        }
+        Ok((archive, bodies))
+    })
+}
+
+/// Generates the arm from the training split's truth (see the module documentation) and `source`, with why each
+/// archive name made no row ([`ArchiveNames`]; empty without archives).
+pub fn generate_from(
+    engine: &Engine,
+    min_bytes: usize,
+    wildcards: &[OperandClass],
+    source: ArmSource,
+) -> Result<(Arm, ArchiveNames), FlywheelError> {
     let started = std::time::Instant::now();
     let wildcards = wildcard_set(wildcards);
     let tiers = tiers(&wildcards);
@@ -308,7 +469,8 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
     let mut stats = ArmStats::default();
 
     // Each training library body, by (architecture, masked pattern), with its pattern at every tier.
-    let found = engine.parallel(&train, |index| {
+    let from_binaries = if source.binaries() { train.clone() } else { Vec::new() };
+    let found = engine.parallel(&from_binaries, |index| {
         let loaded = engine.get(index)?;
         let target = loaded.binary.target();
         let mut bodies = Vec::new();
@@ -342,23 +504,30 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
         stats.below_gate += below_gate;
         let arch = engine.binary(index).arch.clone();
         for (address, masked, widened, name, origin) in bodies {
-            let group = groups.entry((arch.clone(), format_pattern(&masked))).or_insert_with(|| Group {
-                pattern: masked,
-                tiers: widened.clone(),
-                names: BTreeSet::new(),
-                origins: BTreeSet::new(),
-                example: (index, address),
-            });
-            for (tier, pattern) in group.tiers.iter_mut().zip(&widened) {
-                for (slot, byte) in tier.iter_mut().zip(pattern) {
-                    if slot != byte {
-                        *slot = None;
-                    }
-                }
-            }
-            group.names.insert(name);
-            group.origins.insert(origin);
+            let example = (engine.binary(index).id.clone(), address);
+            let group = groups
+                .entry((arch.clone(), format_pattern(&masked)))
+                .or_insert_with(|| Group::new(masked, widened.clone(), example));
+            group.add(&widened, name, origin);
         }
+    }
+    // Each training archive's bodies, relocation-exact, joining the same groups under the same rules.
+    if source.archives() {
+        for (archive, bodies) in archive_bodies(engine)? {
+            for body in bodies {
+                stats.archive_bodies += 1;
+                let widened: Vec<_> =
+                    tiers.iter().map(|tier| widen(&body.pattern, body.classes.as_deref(), tier)).collect();
+                let name = rampage_signatures::canonical_name(&body.name).into_owned();
+                let example = (format!("{}:{}", archive.path, body.member), body.address);
+                let group = groups
+                    .entry((archive.arch.clone(), format_pattern(&body.pattern)))
+                    .or_insert_with(|| Group::new(body.pattern, widened.clone(), example));
+                group.add(&widened, name, archive.origin.clone());
+                group.archive = true;
+            }
+        }
+        stats.archive_groups = groups.values().filter(|group| group.archive).count();
     }
     stats.bodies = groups.len();
 
@@ -370,7 +539,13 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
         let negative = engine.binary(index).split == super::corpus::Role::Negative;
         for &(start, end) in &loaded.functions {
             let Some(length) = end.checked_sub(start) else { continue };
-            let name = if negative { None } else { loaded.truth.get(&start).map(|truth| truth.name.clone()) };
+            // In a negative binary only the runtime keeps its truth name (a training CRT the negatives link): its
+            // negative library's code is never a target name's.
+            let name = loaded
+                .truth
+                .get(&start)
+                .filter(|truth| !negative || truth.origin == RUNTIME)
+                .map(|truth| truth.name.clone());
             functions
                 .entry((engine.binary(index).arch.clone(), length as usize))
                 .or_default()
@@ -383,6 +558,8 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
     let maker = RowMaker { engine, functions, arches: engine.corpus.arches(), min_bytes };
     let mut rows = Vec::new();
     let mut covered: BTreeSet<(String, String)> = BTreeSet::new();
+    // Why each exact group holding an archive body made no row (its exact-tier drop), for the archive names.
+    let mut archive_drops: BTreeMap<(String, String), Dropped> = BTreeMap::new();
     // Widened patterns already tried: a narrower tier can produce the same pattern, with the same outcome.
     let mut tried: BTreeSet<(String, String)> = BTreeSet::new();
     for (level, tier) in tiers.iter().enumerate() {
@@ -410,17 +587,25 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
             if widens {
                 stats.widened_groups += 1;
             }
-            match maker.row(&arch, pattern, &names, &origins, first.example)? {
+            match maker.row(&arch, pattern, &names, &origins, &first.example)? {
                 Ok(row) => {
                     if widens {
                         stats.widened_rows += 1;
                         stats.widened_bodies += members.iter().filter(|key| !covered.contains(**key)).count();
                     }
+                    if members.iter().any(|key| groups[*key].archive) {
+                        stats.archive_rows += 1;
+                    }
                     *stats.rows_by_tier.entry(tier_name(tier)).or_default() += 1;
                     covered.extend(members.into_iter().cloned());
                     rows.push(row);
                 }
-                Err(dropped) if exact => dropped.count(&mut stats),
+                Err(dropped) if exact => {
+                    dropped.count(&mut stats);
+                    for key in members.into_iter().filter(|key| groups[*key].archive) {
+                        archive_drops.insert(key.clone(), dropped);
+                    }
+                }
                 Err(dropped) => {
                     *stats.widening_fallbacks.entry(format!("{}: {}", tier_name(tier), dropped.name())).or_default() +=
                         1
@@ -429,7 +614,24 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
         }
     }
     stats.rows = rows.len();
-    Ok(Arm {
+    let mut archive_names = ArchiveNames::new();
+    for (key, group) in groups.iter().filter(|(_, group)| group.archive) {
+        let reason = if covered.contains(key) {
+            "row"
+        } else {
+            archive_drops.get(key).map_or("not_tried", |dropped| dropped.name())
+        };
+        for name in &group.names {
+            *archive_names
+                .entry(key.0.clone())
+                .or_default()
+                .entry(name.clone())
+                .or_default()
+                .entry(reason.to_owned())
+                .or_default() += 1;
+        }
+    }
+    let arm = Arm {
         schema_version: 2,
         family: super::FAMILY.to_owned(),
         corpus_version: engine.corpus.version().to_owned(),
@@ -437,11 +639,148 @@ pub fn generate(engine: &Engine, min_bytes: usize, wildcards: &[OperandClass]) -
         build_id: build_id().to_owned(),
         min_pattern_bytes: min_bytes,
         wildcards,
+        source,
         generated_unix_ms: super::now_ms(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         stats,
         rows,
-    })
+    };
+    Ok((arm, archive_names))
+}
+
+/// Why an arm with archives leaves held-out library functions unnamed: an operator's diagnosis, read from held-out
+/// truth and never shown to a proposer (docs/flywheel.md, "Windows corpus").
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Residue {
+    /// Held-out target-library functions the arm and the bundled databases leave unnamed.
+    pub unnamed: usize,
+    /// Of those, by class (see [`heldout_residue`]).
+    pub classes: BTreeMap<String, usize>,
+    /// The classes per origin.
+    pub by_origin: BTreeMap<String, BTreeMap<String, usize>>,
+    /// The most frequent names of each class, with how often each is unnamed.
+    pub examples: BTreeMap<String, Vec<(String, usize)>>,
+}
+
+/// The archive names saved beside the arm in `directory`, when its source had archives.
+pub fn read_archive_names(directory: &std::path::Path) -> Option<ArchiveNames> {
+    let text = read_bounded(&directory.join(ARCHIVE_NAMES_FILE), MAX_ARM_BYTES).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Classifies every held-out target-library function `layers` (the arm's) leave unnamed:
+///
+/// - `not_discovered`: discovery found no function there, so no row can name it;
+/// - `too_short` / `too_long`: its body is shorter than `min_bytes` or longer than a row allows;
+/// - `present:matches_but_unnamed`: a row of its name matches the body, yet identification gave no name (another
+///   row matches too);
+/// - `present:bytes_differ:<n>`: rows of its name have its length but differ in `<n>` fixed bytes at least;
+/// - `present:length_differs`: rows of its name exist, none of its length;
+/// - `archive:<reason>`: archive bodies of its name made no row (`ambiguous`, `colliding`, `too_short`, ...);
+/// - `absent:in_own_archives`: no training archive defines the name, while the binary's own (held-out) archives
+///   do: new in that version, or named differently in training;
+/// - `absent:no_archive`: no archive the binary was linked from lists the name: link-time or compiler-generated
+///   code, or a name only a procedure record spells.
+pub fn heldout_residue(
+    engine: &Engine,
+    layers: &[super::engine::Layer],
+    rows: &[Row],
+    archive_names: &ArchiveNames,
+    min_bytes: usize,
+) -> Result<Residue, FlywheelError> {
+    let mut by_name: BTreeMap<(&str, &str), Vec<Vec<Option<u8>>>> = BTreeMap::new();
+    for row in rows {
+        by_name.entry((row.arch.as_str(), row.name.as_str())).or_default().push(row.matcher()?);
+    }
+    let indices = engine.corpus.indices(Split::Heldout);
+    let proposals = engine.propose(&indices, layers)?;
+    let mut residue = Residue::default();
+    let mut names: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for &index in &indices {
+        let loaded = engine.get(index)?;
+        let entry = engine.binary(index);
+        let arch = entry.arch.as_str();
+        let own: BTreeSet<String> = match &entry.library_names {
+            Some(file) => {
+                let text = read_bounded(&engine.corpus.path(file), 64 * 1024 * 1024)?;
+                let origins: Vec<serde_json::Value> = serde_json::from_str(&text).map_err(FlywheelError::json)?;
+                let x86 = arch == "x86";
+                origins
+                    .iter()
+                    .flat_map(|origin| origin["names"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|name| name.as_str().map(|name| undecorated(name, x86)))
+                    .collect()
+            }
+            None => BTreeSet::new(),
+        };
+        let given = &proposals.names[&index];
+        for (address, truth) in &loaded.truth {
+            if truth.origin == super::engine::RUNTIME || given.contains_key(address) {
+                continue;
+            }
+            let class = match loaded.body(*address) {
+                None => "not_discovered".to_owned(),
+                Some(body) if body.len() < min_bytes => "too_short".to_owned(),
+                Some(body) if body.len() > MAX_PATTERN_BYTES => "too_long".to_owned(),
+                Some(body) => match by_name.get(&(arch, truth.name.as_str())) {
+                    Some(patterns) => {
+                        let same: Vec<_> = patterns.iter().filter(|pattern| pattern.len() == body.len()).collect();
+                        if same.is_empty() {
+                            "present:length_differs".to_owned()
+                        } else if same.iter().any(|pattern| pattern_matches(pattern, body)) {
+                            "present:matches_but_unnamed".to_owned()
+                        } else {
+                            let differing = same
+                                .iter()
+                                .map(|pattern| {
+                                    pattern
+                                        .iter()
+                                        .zip(body)
+                                        .filter(|(want, have)| want.is_some_and(|w| w != **have))
+                                        .count()
+                                })
+                                .min()
+                                .unwrap_or(0);
+                            let bucket = match differing {
+                                1..=2 => "1-2",
+                                3..=8 => "3-8",
+                                9..=32 => "9-32",
+                                _ => "33+",
+                            };
+                            format!("present:bytes_differ:{bucket}")
+                        }
+                    }
+                    None => match archive_names.get(arch).and_then(|names| names.get(&truth.name)) {
+                        Some(reasons) => {
+                            let reason = ["ambiguous", "colliding", "refused", "too_short", "too_long", "row"]
+                                .into_iter()
+                                .find(|reason| reasons.contains_key(*reason))
+                                .unwrap_or("not_tried");
+                            format!("archive:{reason}")
+                        }
+                        None if own.contains(&truth.name) => "absent:in_own_archives".to_owned(),
+                        None => "absent:no_archive".to_owned(),
+                    },
+                },
+            };
+            residue.unnamed += 1;
+            *residue.classes.entry(class.clone()).or_default() += 1;
+            *residue.by_origin.entry(truth.origin.clone()).or_default().entry(class.clone()).or_default() += 1;
+            *names.entry(class).or_default().entry(truth.name.clone()).or_default() += 1;
+        }
+    }
+    for (class, counts) in names {
+        let mut ordered: Vec<(String, usize)> = counts.into_iter().collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ordered.truncate(12);
+        residue.examples.insert(class, ordered);
+    }
+    Ok(residue)
+}
+
+/// A name from an archive's symbol table in truth's spelling: x86 C decoration removed.
+fn undecorated(name: &str, x86: bool) -> String {
+    rampage_loaders::pdb::undecorated_linkage_name(name, x86).to_owned()
 }
 
 #[cfg(test)]
@@ -475,5 +814,101 @@ mod tests {
         assert_eq!(tiers(&[Relocation]), [vec![Relocation], vec![]]);
         assert_eq!(tiers(&[Imm8, Disp8]), [vec![Disp8, Imm8], vec![]], "relocations only when chosen");
         assert_eq!(tiers(&[]), [Vec::<OperandClass>::new()], "no classes: v1's exact rows");
+    }
+}
+
+#[cfg(test)]
+mod archive_source_tests {
+    use super::*;
+    use crate::flywheel::{CorpusManifest, Paths};
+
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flywheel/pe").canonicalize().unwrap()
+    }
+
+    /// The owned PE fixture as a one-binary training corpus whose arm archive is the fixture library's `.lib`
+    /// (tests/fixtures/flywheel/pe/build.sh), or none.
+    fn engine(arch: &str, with_archive: bool, cache: &std::path::Path) -> Engine {
+        let digest = |name: &str| crate::flywheel::sha256_file(&root().join(name)).unwrap();
+        let name = if arch == "x64" { "x86_64" } else { "x86" };
+        let mut manifest = serde_json::json!({
+            "schema_version": 2, "family": "libid", "name": "pe", "version": format!("pe-{arch}"),
+            "split": {"rule": "version", "fast_programs_per_library": 1},
+            "binaries": [{
+                "id": format!("pe-{arch}"), "program": "pelib/peprog", "library": "pelib", "library_version": "1",
+                "split": "train", "arch": name, "compiler": "clang-cl", "opt": "O2",
+                "stripped": format!("pe-{arch}.exe"), "twin": format!("pe-{arch}.exe"),
+                "program_object": format!("peprog-{arch}.obj"),
+                "stripped_sha256": digest(&format!("pe-{arch}.exe")), "twin_sha256": digest(&format!("pe-{arch}.exe")),
+                "twin_pdb": format!("pe-{arch}.pdb"), "twin_pdb_sha256": digest(&format!("pe-{arch}.pdb")),
+                "library_names": format!("pelib-{arch}.names.json"),
+                "library_names_sha256": digest(&format!("pelib-{arch}.names.json")),
+            }],
+        });
+        if with_archive {
+            manifest["arm_archives"] = serde_json::json!([{
+                "path": format!("pelib-{arch}.lib"), "sha256": digest(&format!("pelib-{arch}.lib")), "arch": name,
+                "origin": "pelib", "library_version": "1",
+            }]);
+        }
+        let manifest: CorpusManifest = serde_json::from_value(manifest).unwrap();
+        let corpus = Corpus::from_manifest(root(), manifest).unwrap();
+        Engine::new(corpus, Paths::new(cache.to_owned()), 1)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("rampage-arm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        directory
+    }
+
+    /// Archive bodies are named as the PDB truth names them, static C++ included; the two byte-identical library
+    /// functions are ambiguous across the archive and give no row; and every archive row names its own function in
+    /// the training binary.
+    #[test]
+    fn archive_rows_follow_the_arm_rules_and_the_truth_spelling() {
+        for arch in ["x64", "x86"] {
+            let cache = scratch(&format!("rules-{arch}"));
+            let engine = engine(arch, true, &cache);
+            let (arm, names) = generate_from(&engine, 1, &[], ArmSource::Archives).unwrap();
+            assert!(arm.stats.archive_bodies > 0 && arm.stats.archive_rows > 0, "{arch}: {:?}", arm.stats);
+            assert_eq!(arm.stats.training_functions, 0, "{arch}: the archives alone");
+            let names = &names[if arch == "x64" { "x86_64" } else { "x86" }];
+            for folded in ["lib_twice", "lib_double"] {
+                assert!(names[folded].contains_key("ambiguous"), "{arch}: {folded} {:?}", names[folded]);
+            }
+            assert!(names.contains_key("`anonymous_namespace'::hidden_scale"), "{arch}: {names:?}");
+            assert!(!names.keys().any(|name| name.starts_with('?') && name.contains("hidden")), "{arch}: {names:?}");
+            let loaded = engine.get(0).unwrap();
+            for row in &arm.rows {
+                let pattern = row.matcher().unwrap();
+                let named: Vec<&str> = loaded
+                    .truth
+                    .iter()
+                    .filter(|(address, _)| loaded.body(**address).is_some_and(|body| pattern_matches(&pattern, body)))
+                    .map(|(_, truth)| truth.name.as_str())
+                    .collect();
+                assert!(named.iter().all(|name| *name == row.name), "{arch}: {} matches {named:?}", row.name);
+            }
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+    }
+
+    /// The source defaults to both when the corpus lists archives, and to the binaries (the arm before archives)
+    /// otherwise, where asking for archives is an error.
+    #[test]
+    fn the_source_follows_the_corpus() {
+        let cache = scratch("source");
+        let with = engine("x64", true, &cache);
+        let without = engine("x64", false, &cache);
+        assert_eq!(ArmSource::default_for(&with.corpus), ArmSource::Both);
+        assert_eq!(ArmSource::default_for(&without.corpus), ArmSource::Binaries);
+        let error = load_or_generate_from(&without, 1, &[], ArmSource::Archives).unwrap_err();
+        assert!(error.to_string().contains("needs archives"), "{error}");
+        assert_ne!(
+            directory(&with, 32, &DEFAULT_WILDCARDS, ArmSource::Both),
+            directory(&with, 32, &DEFAULT_WILDCARDS, ArmSource::Binaries)
+        );
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

@@ -2243,6 +2243,7 @@ mod tests {
                 final_split: String::new(),
             },
             binaries: vec![binary("a", Role::Train), binary("f", Role::Final)],
+            arm_archives: Vec::new(),
         };
         Corpus::from_manifest(root.to_path_buf(), manifest).unwrap()
     }
