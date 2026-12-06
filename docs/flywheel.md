@@ -495,6 +495,17 @@ function and its oldnames alias (`_write`, `write`), or functions identical-code
 image gives that address, so a name equal to any of them scores correct; the canonical name is still the one
 reported. ELF truth keeps only the canonical name, so there an alias of a folded body still counts as wrong.
 
+**Acceptance on Microsoft-built binaries.** `rampage-eval pe-names PE PDB` prints a PE's PDB functions beside the
+names the bundled databases give the PE, and `tools/flywheel/msvc_acceptance.py RAMPAGE_EVAL DIR` scores a
+directory of PE+PDB pairs with the rule above. Runtime functions are the ones the PDB places in a runtime archive,
+and `/MT` or `/MD` is read from the imports. Two sources feed it:
+- a subset of the Assemblage dataset, selected with `tools/flywheel/assemblage_select.py`;
+- the manual workflow `.github/workflows/msvc-acceptance.yml`, which builds pinned programs with VS 2022 and
+  publishes only the figures.
+
+On 294 Assemblage binaries precision was 0.9270 and runtime recall 0.31, below the corpus' figures. The causes are
+in the [plan, slice 4](plans/2026-12-06-windows-corpus.md#slice-4-acceptance-on-microsoft-built-binaries-2026-12-06).
+
 ## The gate
 
 Gate settings come from a TOML file (`--gate`); keys it leaves out keep their defaults. The defaults are

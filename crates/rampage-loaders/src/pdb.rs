@@ -365,6 +365,9 @@ pub struct PdbFunctionRecord {
     /// The file each procedure record's module was linked from: the module's object itself, or the archive
     /// (`.lib`) it is a member of.
     pub objects: std::collections::BTreeSet<String>,
+    /// The module and file the linker's section contribution at this address came from, as in `modules` and
+    /// `objects`: the only placement a function only public records name has (assembly, import thunks).
+    pub contributor: Option<(String, String)>,
 }
 
 /// Reads every function record of an explicitly selected PDB after matching its GUID and age to `binary`'s RSDS
@@ -374,19 +377,33 @@ pub fn matched_function_records(
     binary: &Binary,
     path: &Path,
 ) -> Result<(Vec<PdbFunctionRecord>, PdbProvenance), LoadError> {
+    let (records, _, provenance) = matched_function_records_and_contributions(binary, path)?;
+    Ok((records, provenance))
+}
+
+/// [`matched_function_records`] with the PDB's section contributions (virtual addresses), which place code no
+/// function record names, such as exception-handling funclets.
+pub fn matched_function_records_and_contributions(
+    binary: &Binary,
+    path: &Path,
+) -> Result<(Vec<PdbFunctionRecord>, Vec<PdbContribution>, PdbProvenance), LoadError> {
     binary.validate_backing_source()?;
     let input = read_pdb_input(path, open_pdb_file)?;
     input.provenance.require_identity()?;
-    let records = with_backing_source(binary, || {
+    let (records, contributions) = with_backing_source(binary, || {
         let mut budget = Budget { bytes: MAX_SOURCE_BYTES, work: MAX_STRUCTURAL_WORK };
         let msf = preflight_msf(&input.bytes, &mut budget)?;
         preflight_symbols(&msf, &mut budget)?;
-        let (identity, mut records) = read_function_records(&input.bytes, budget)?;
+        let (identity, mut records, mut contributions) = read_function_records(&input.bytes, budget)?;
         match_report(binary, || {
             Ok(PdbReport { functions: Vec::new(), warnings: Vec::new(), identity: Some(identity) })
         })?;
         let parsed = object::File::parse(binary.image_bytes())?;
         let base = parsed.relative_address_base();
+        for contribution in &mut contributions {
+            contribution.address =
+                contribution.address.checked_add(base).ok_or_else(|| malformed("contribution VA overflows"))?;
+        }
         let mut out = Vec::with_capacity(records.len());
         for (rva, mut record) in std::mem::take(&mut records) {
             record.address = rva.checked_add(base).ok_or_else(|| malformed("function VA overflows"))?;
@@ -408,16 +425,16 @@ pub fn matched_function_records(
             }
             out.push(record);
         }
-        Ok(out)
+        Ok((out, contributions))
     })?;
-    Ok((records, input.provenance))
+    Ok((records, contributions, input.provenance))
 }
 
-/// The PDB's identity and its function records by RVA (addresses not yet based).
-fn read_function_records(
-    bytes: &[u8],
-    budget: Budget,
-) -> Result<(PdbIdentity, BTreeMap<u64, PdbFunctionRecord>), LoadError> {
+/// A PDB's identity, its function records by RVA and its section contributions (addresses not yet based).
+type FunctionRecords = (PdbIdentity, BTreeMap<u64, PdbFunctionRecord>, Vec<PdbContribution>);
+
+/// The PDB's identity, its function records by RVA and its section contributions (addresses not yet based).
+fn read_function_records(bytes: &[u8], budget: Budget) -> Result<FunctionRecords, LoadError> {
     let source = BoundedSource { bytes, remaining: budget.bytes, remaining_work: budget.work };
     let mut pdb = PDB::open(source).map_err(malformed)?;
     let info = pdb.pdb_information().map_err(malformed)?;
@@ -430,6 +447,7 @@ fn read_function_records(
     let mut records = BTreeMap::new();
     let mut names_bytes = 0usize;
     let mut modules = debug.modules().map_err(malformed)?;
+    let mut module_names = Vec::new();
     let mut count = 0usize;
     while let Some(module) = modules.next().map_err(malformed)? {
         count += 1;
@@ -446,10 +464,61 @@ fn read_function_records(
                 &mut names_bytes,
             )?;
         }
+        module_names.push(names);
     }
     let globals = pdb.global_symbols().map_err(malformed)?;
     collect_records(globals.iter(), &sections, None, &mut records, &mut names_bytes)?;
-    Ok((identity, records))
+    let contributions = attach_contributors(&debug, &sections, &module_names, &mut records)?;
+    Ok((identity, records, contributions))
+}
+
+/// One section contribution of a PDB: the bytes the linker placed from one module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdbContribution {
+    /// Virtual address (an RVA until based).
+    pub address: u64,
+    pub size: u64,
+    /// The module's name and the file it was linked from, as in [`PdbFunctionRecord::modules`] and `objects`.
+    pub module: String,
+    pub object: String,
+}
+
+/// Sets each record's [`PdbFunctionRecord::contributor`]: the module of the section contribution holding its
+/// address, and returns the contributions. Contributions outside every section or naming no module are skipped;
+/// they place nothing.
+fn attach_contributors(
+    debug: &::pdb::DebugInformation<'_>,
+    sections: &[::pdb::ImageSectionHeader],
+    modules: &[(String, String)],
+    records: &mut BTreeMap<u64, PdbFunctionRecord>,
+) -> Result<Vec<PdbContribution>, LoadError> {
+    let mut placed = Vec::new();
+    let mut contributions = debug.section_contributions().map_err(malformed)?;
+    let mut count = 0usize;
+    while let Some(contribution) = contributions.next().map_err(malformed)? {
+        count += 1;
+        if count > MAX_FUNCTIONS * 4 {
+            return Err(malformed("section contributions exceed limit"));
+        }
+        let Some(section) =
+            usize::from(contribution.offset.section).checked_sub(1).and_then(|index| sections.get(index))
+        else {
+            continue;
+        };
+        let Some(module) = modules.get(contribution.module) else { continue };
+        let start = u64::from(section.virtual_address) + u64::from(contribution.offset.offset);
+        let end = start + u64::from(contribution.size);
+        for (_, record) in records.range_mut(start..end) {
+            record.contributor = Some(module.clone());
+        }
+        placed.push(PdbContribution {
+            address: start,
+            size: u64::from(contribution.size),
+            module: module.0.clone(),
+            object: module.1.clone(),
+        });
+    }
+    Ok(placed)
 }
 
 fn collect_records(

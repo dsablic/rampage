@@ -266,7 +266,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   and lld-link builds against later CRTs they named 59% of the runtime functions (53% x86, 66% x64; `/MD` and `/MT`
   together) with precision 0.9999, counting a name correct when it is any public name of the address. By runtime
   linkage: `/MT` 61% (final split); `/MD` builds, which link only the runtime's static startup code, 33% (final) and
-  38% (held out). Binaries built with Microsoft's compiler and linker are not measured yet. Functions shorter than
+  38% (held out). On 294 binaries built with Microsoft's compiler and linker (a subset of the Assemblage dataset,
+  mostly `/MD` C++ programs built with VS 2015 to 2022), they named 31% of the runtime functions, at precision 0.93:
+  7 names in 100 were wrong. Most of those are on short C++ code in the program itself (STL accessors whose
+  18-byte bodies equal the UCRT's `__fpecode`); some are runtime functions under a newer CRT's name
+  (`is_managed_app` for VS 2015's `__scrt_is_managed_app`). Treat runtime names on functions under 32 bytes in
+  C++ programs with suspicion. Functions shorter than
   32 bytes, x86
   functions discovery misses, and bodies whose image-relative jump tables or extents differ from the archive's stay
   unnamed. No ARM64, ATL, MFC or STL templates instantiated in user code. See the

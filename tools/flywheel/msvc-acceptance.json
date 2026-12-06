@@ -1,0 +1,56 @@
+{
+ "description": "Programs the MSVC acceptance builds with cl.exe and link.exe (docs/plans/2026-12-06-windows-corpus.md, slice 4, source B). None of them is in the Windows corpus. Sources are downloaded and checked against these digests; nothing built from them is published.",
+ "sources": [
+  {
+   "name": "sqlite",
+   "version": "3.47.2",
+   "license": "blessing (public domain)",
+   "file": "sqlite-amalgamation-3470200.zip",
+   "url": "https://www.sqlite.org/2024/sqlite-amalgamation-3470200.zip",
+   "sha256": "aa73d8748095808471deaa8e6f34aa700e37f2f787f4425744f53fdd15a89c40"
+  },
+  {
+   "name": "lua",
+   "version": "5.4.7",
+   "license": "MIT",
+   "file": "lua-5.4.7.tar.gz",
+   "url": "https://www.lua.org/ftp/lua-5.4.7.tar.gz",
+   "sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30"
+  },
+  {
+   "name": "tinyxml2",
+   "version": "10.0.0",
+   "license": "Zlib",
+   "file": "tinyxml2-10.0.0.tar.gz",
+   "url": "https://github.com/leethomason/tinyxml2/archive/refs/tags/10.0.0.tar.gz",
+   "sha256": "3bdf15128ba16686e69bce256cc468e76c7b94ff2c7f391cc5ec09e40bff3839"
+  }
+ ],
+ "programs": [
+  {
+   "name": "sqlite3",
+   "cflags": [],
+   "sources": ["sqlite-amalgamation-3470200/shell.c", "sqlite-amalgamation-3470200/sqlite3.c"]
+  },
+  {
+   "name": "lua",
+   "cflags": [],
+   "sources": [
+    "lua-5.4.7/src/lapi.c", "lua-5.4.7/src/lcode.c", "lua-5.4.7/src/lctype.c", "lua-5.4.7/src/ldebug.c",
+    "lua-5.4.7/src/ldo.c", "lua-5.4.7/src/ldump.c", "lua-5.4.7/src/lfunc.c", "lua-5.4.7/src/lgc.c",
+    "lua-5.4.7/src/llex.c", "lua-5.4.7/src/lmem.c", "lua-5.4.7/src/lobject.c", "lua-5.4.7/src/lopcodes.c",
+    "lua-5.4.7/src/lparser.c", "lua-5.4.7/src/lstate.c", "lua-5.4.7/src/lstring.c", "lua-5.4.7/src/ltable.c",
+    "lua-5.4.7/src/ltm.c", "lua-5.4.7/src/lundump.c", "lua-5.4.7/src/lvm.c", "lua-5.4.7/src/lzio.c",
+    "lua-5.4.7/src/lauxlib.c", "lua-5.4.7/src/lbaselib.c", "lua-5.4.7/src/lcorolib.c", "lua-5.4.7/src/ldblib.c",
+    "lua-5.4.7/src/liolib.c", "lua-5.4.7/src/lmathlib.c", "lua-5.4.7/src/loadlib.c", "lua-5.4.7/src/loslib.c",
+    "lua-5.4.7/src/lstrlib.c", "lua-5.4.7/src/ltablib.c", "lua-5.4.7/src/lutf8lib.c", "lua-5.4.7/src/linit.c",
+    "lua-5.4.7/src/lua.c"
+   ]
+  },
+  {
+   "name": "xmltest",
+   "cflags": ["/EHsc"],
+   "sources": ["tinyxml2-10.0.0/tinyxml2.cpp", "tinyxml2-10.0.0/xmltest.cpp"]
+  }
+ ]
+}

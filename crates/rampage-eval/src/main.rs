@@ -15,6 +15,7 @@ mod flywheel_code;
 mod flywheel_code_sandbox;
 mod flywheel_code_workspace;
 mod flywheel_run;
+mod msvc_acceptance;
 mod parity;
 mod parity_completion;
 mod parity_graph_files;
@@ -87,6 +88,10 @@ enum Command {
     },
     /// Write an exact PE32+ x64 twin without terminal COFF names; never relink or open a PDB.
     StripPe { input: PathBuf, output: PathBuf },
+    /// Print one PE's PDB truth beside the names identification gives the PE (bundled databases only) as JSON:
+    /// every PDB function with its names, the modules and archives it was linked from and rampage's name for it.
+    /// The PE is analysed without its PDB. For the MSVC acceptance (tools/flywheel/msvc_acceptance.py).
+    PeNames { pe: PathBuf, pdb: PathBuf },
     /// Score a heuristic family on stripped targets against their truth, per slice. Prints
     /// {"slices": {"<name>": report}, "gates": {..}} as JSON and a one-line summary per slice on stderr; exits 1
     /// when any slice fails its gate (any wrong answer; for libid any spurious name; recall or precision below
@@ -317,6 +322,7 @@ fn main() -> ExitCode {
         Command::TypeTruth { debug, stripped } => type_truth(&debug, stripped.as_deref()),
         Command::Strip { input, output, keep_symbols } => strip(&input, &output, keep_symbols),
         Command::StripPe { input, output } => strip_pe_file(&input, &output),
+        Command::PeNames { pe, pdb } => msvc_acceptance::run(&pe, &pdb),
         Command::Run(args) => run(*args),
         Command::AgentBench(args) => agent_bench_run::run(*args),
         Command::FlywheelEval(args) => flywheel_run::eval(*args),

@@ -785,8 +785,19 @@ fn pdb_truth_function(
         let origin = library.map_or_else(|| RUNTIME.to_owned(), |library| library.origin.clone());
         (record.clone(), origin)
     };
-    let name = canonical_name(&pdb_canonical_name(&named, x86)?).into_owned();
-    let aliases: BTreeSet<String> = named
+    pdb_record_truth(&named, origin, x86)
+}
+
+/// One PDB function as truth under `origin`, in truth's spelling (see [`derive_pdb_truth`]): its canonical name, of
+/// its public names (procedure names when it has none) the one [`rampage_signatures::alias_rank`] prefers, and its
+/// other public names as aliases. `None` for a record without a name.
+pub fn pdb_record_truth(
+    record: &rampage_loaders::pdb::PdbFunctionRecord,
+    origin: String,
+    x86: bool,
+) -> Option<TruthFunction> {
+    let name = canonical_name(&pdb_canonical_name(record, x86)?).into_owned();
+    let aliases: BTreeSet<String> = record
         .publics
         .iter()
         .map(|public| rampage_loaders::pdb::undecorated_linkage_name(public, x86))
@@ -1468,6 +1479,10 @@ mod pdb_truth_tests {
         let hidden = records.iter().find(|record| record.procedures.contains("lib_hidden")).unwrap();
         assert!(hidden.publics.is_empty(), "a static function has no public record");
         assert!(hidden.modules.iter().any(|module| module.ends_with("pelib-x64.obj")), "{:?}", hidden.modules);
+        // The section contribution places every function, a procedure in the module its record names.
+        assert!(records.iter().all(|record| record.contributor.is_some()), "{records:?}");
+        let (module, _) = hidden.contributor.as_ref().unwrap();
+        assert!(hidden.modules.contains(module), "{module} not in {:?}", hidden.modules);
     }
 
     fn record(procedures: &[&str], publics: &[&str], modules: &[&str], objects: &[&str]) -> PdbFunctionRecord {
@@ -1479,6 +1494,7 @@ mod pdb_truth_tests {
             publics: set(publics),
             modules: set(modules),
             objects: set(objects),
+            contributor: None,
         }
     }
 

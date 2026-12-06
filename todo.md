@@ -653,9 +653,18 @@ fixture for each item. Start with 0.1 and 0.2.
    20,328). PDB truth now scores any public name of an address as right (the `write`/`_write` alias was a scoring
    bug). Names: every name the libraries' symbol tables and debug records give ship (maintainer, 2026-12-06,
    option (a)); external names only (`--hash-names external`, held-out recall 0.4822) was not taken.
-   Next: slice 4, acceptance on Microsoft-built binaries. Sources (agreed): a subset of the Assemblage dataset
-   (real cl.exe and link.exe builds with PDBs; its terms still to check), and a GitHub Actions job that builds
-   pinned open-source programs with real MSVC and scores them on the runner, publishing only numbers.
+   Slice 4 (acceptance) measured 2026-12-06 on 294 Assemblage cl.exe/link.exe builds, scored against their own
+   PDBs (`rampage-eval pe-names`, `tools/flywheel/msvc_acceptance.py`). **Precision 0.9270, under the 99%
+   criterion**, and runtime recall 0.31 (`/MT` 0.30, `/MD` 0.32). 516 of the 753 false names are bodies under 32
+   bytes: 18-byte STL accessors that call a getter they did not inline equal the UCRT's `__fpecode` and
+   `__pxcptinfoptrs`. 101 are runtime functions under another CRT version's name (`is_managed_app`). The rows were
+   not tuned. Source B, `.github/workflows/msvc-acceptance.yml` (VS 2022 builds of SQLite, Lua and tinyxml2), is
+   added; it runs after merge with `gh workflow run msvc-acceptance.yml --ref main`.
+   - [ ] Short-body rows (under 32 bytes): require a callee key or drop them; re-measure on the Assemblage subset.
+   - [ ] Negatives with cl-built C++ program code (STL accessors, templates), kept local.
+   - [ ] Names that changed between CRT versions (`__scrt_is_managed_app`, FH3 functions): aliases, if accepted.
+   - [ ] First run of the MSVC acceptance workflow; fix the build script if needed.
+   - [ ] rampage's PDB reader refuses one Assemblage PDB ("empty or oversized function name").
    - [ ] The 2 final-split false names (x86 `msvc-crt`), unread by design: look for them on the acceptance set.
    - [ ] `/MD` binaries: held-out recall 0.38 against 0.63 for `/MT`.
    - [ ] Call-graph name relations for the MSVC runtime (allowed as data; not built).

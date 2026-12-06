@@ -38,7 +38,7 @@ pub use candidate::{
 pub use corpus::{ArmArchive, Corpus, CorpusBinary, CorpusManifest, MANIFEST, Role, Split, SplitConfig};
 pub use engine::{
     BodyKey, Bundled, Counts, Engine, Gains, Layer, Loaded, NovelReach, Outcome, Overlap, Proposals, SliceMetrics,
-    TruthFunction, gated_slice, slice_counts,
+    TruthFunction, gated_slice, pdb_record_truth, slice_counts,
 };
 pub use evaluation::{
     ChangedCase, GateCheck, GateConfig, GateResult, NOVEL_SLICE, RECOGNISED_SLICE, SliceDelta, SplitEvaluation,

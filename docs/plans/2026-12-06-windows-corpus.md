@@ -650,6 +650,163 @@ Open:
 - call-graph name relations for the MSVC runtime (allowed by the decision, not built);
 - the PAT arm's `atan` call-graph name, sibling instances and lambda rows (the PAT arm does not ship).
 
+## Slice 4: acceptance on Microsoft-built binaries (2026-12-06)
+
+Two sources, both agreed by the maintainer: A, a subset of the Assemblage dataset, measured here; and B, a
+manually dispatched GitHub Actions job that builds pinned programs with VS 2022's cl.exe and link.exe. B is added
+but has not run (a dispatch needs the workflow on the default branch).
+
+**Scoring, shared by A and B.**
+- `rampage-eval pe-names PE PDB` analyses the PE without its PDB, with the bundled databases only (no packs), as
+  the flywheel's baseline does. It prints every function the PDB names (GUID and age checked) beside the name
+  identification gave it.
+- `tools/flywheel/msvc_acceptance.py` (stdlib) runs it over a directory of PE+PDB pairs and reports per binary and
+  per slice.
+- Names compare by the engine's rule, not `windows_headroom.py`'s demangled one: correct is the canonical name or
+  any other public name of the address, in PDB truth's spelling (`rampage_api::flywheel::pdb_record_truth`, split out
+  of the engine for this).
+- Runtime functions are those the PDB places in a runtime archive: `libcmt`, `libvcruntime`, `libcpmt`, `msvcrt`,
+  `vcruntime`, `msvcprt` and `libucrt`, `ucrt`. Placement comes from the procedure records' modules, or for a
+  function only publics name, from the linker's section contribution, which the PDB reader now also returns
+  (`PdbFunctionRecord::contributor`; the engine's truth does not use it).
+- The `d` archives are counted apart as debug CRT, and import thunks (a public in a module named after a DLL) are
+  left out.
+- `/MT` or `/MD` is read from the imports: `vcruntime140*`, `msvcp140*`, `ucrtbase*` and `api-ms-win-crt-*` mean
+  `/MD`.
+- Precision counts every name identification gives: correct names anywhere, against wrong names at PDB functions
+  and names where the PDB has no function.
+
+### A: Assemblage (Hugging Face `changliu8541/Assemblage_PE`)
+
+**What the dataset is.** The repository holds `binaries.tar.xz` (33.8 GB) and `winpe.sqlite.tar.xz` (9.3 GB);
+there is no `binaries.csv`, `functions.csv` or `winpe_pdbs` file. Both archives are zstd, not xz, despite the
+name. The SQLite unpacks to 102.7 GB, more than this disk could hold, so only its head was read:
+- its schema: `binaries`, `functions` (name, hash, source text, source file), `rvas`, `lines` and `pdbs`
+  (PDB path per binary);
+- function rows for the static runtime (`__scrt_common_main_seh`, `__acrt_*`, sources such as
+  `vctools\crt\vcstartup\src\startup\exe_common.inl`).
+
+So its truth does cover CRT functions, at least those with line records.
+
+**The PDBs ship in `binaries.tar.xz` itself**, named `<build>_<arch>_<mode>_<toolset>_<opt>_<project>.pdb`, beside
+the compiler's own `vc14x.pdb`. A PE names no build, so a PE is paired with its PDB by the CodeView GUID and age.
+Truth here is each PDB, read the way the corpus reads its twins, which is fuller than the SQLite: it also has
+functions only public records name.
+
+**Selection.** `tools/flywheel/assemblage_select.py` reads the archive twice, about 10 minutes each at 70 MB/s:
+- `index` records the identity of every PE and project PDB: 256,064 members, 81,209 PEs up to 2 MB, 91,570
+  PDBs, 79,597 pairs;
+- `select` keeps up to 15 Release and 4 Debug pairs per (arch, mode, toolset, optimisation) bucket, in GUID order,
+  with PEs from 8 KB to 1 MB and one build per project;
+- `extract` writes the 590 chosen members (497 MB).
+
+The buckets are what the dataset holds. Release x86 has only v140 O1/O2, v141 O2/Od, v142 O2 and v143 Ox. "O3" is
+the dataset's label (cl has no `/O3`). Debug has 6 buckets.
+
+The subset: 295 pairs, 271 Release and 24 Debug, 201 x64 and 94 x86. Nothing was executed. Every read went
+through rampage, llvm tools and `python3 -I`. The data lives under `target/acceptance/assemblage/` and is not
+committed.
+
+**Linkage.** Assemblage built with the projects' defaults, so `/MD` dominates. Of the 294 binaries scored, 254 are
+`/MD`, 25 `/MDd` and only 15 `/MT`. One PDB is refused by rampage's PDB reader ("empty or oversized function name";
+`x64_Release_v143_O1/.../Unlock`) and not scored.
+
+**Measured** (bundled databases at `hashes-44f447dedfe8`; recall over release-CRT runtime functions; `–` where
+there are none):
+
+| Slice | Binaries | Names | False | Precision | Runtime functions | Runtime recall | `msvc-crt` | `ucrt` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| all | 294 | 10,321 | 753 | **0.9270** | 29,222 | **0.3081** | 0.2849 | 0.3601 |
+| x86 `/MT` | 8 | 2,603 | 131 | 0.9497 | 9,999 | 0.2386 | 0.1515 | 0.2915 |
+| x64 `/MT` | 7 | 2,083 | 80 | 0.9616 | 4,557 | 0.4213 | 0.2756 | 0.5121 |
+| x86 `/MD` | 82 | 1,110 | 90 | 0.9189 | 4,838 | 0.1953 | 0.1953 | – |
+| x64 `/MD` | 172 | 4,407 | 445 | 0.8990 | 9,828 | 0.3819 | 0.3819 | – |
+| `/MDd` (x86 4, x64 21) | 25 | 118 | 7 | 0.9407 | 0 | – | – | – |
+| `/MT` | 15 | 4,686 | 211 | 0.9550 | 14,556 | 0.2958 | 0.1908 | 0.3601 |
+| `/MD` | 254 | 5,517 | 535 | 0.9030 | 14,666 | 0.3203 | 0.3203 | – |
+| v140 (VS 2015) | 50 | 2,676 | 163 | 0.9391 | 7,250 | 0.3327 | 0.1305 | 0.6546 |
+| v141 (VS 2017) | 98 | 2,952 | 346 | 0.8828 | 7,859 | 0.3179 | 0.2204 | 0.6770 |
+| v142 (VS 2019) | 79 | 2,419 | 117 | 0.9516 | 4,941 | 0.4242 | 0.4619 | 0.1411 |
+| v143 (VS 2022) | 67 | 2,274 | 127 | 0.9442 | 9,172 | 0.2178 | 0.3455 | 0.0511 |
+| Od | 54 | 1,242 | 20 | 0.9839 | 3,155 | 0.3597 | 0.3094 | 0.7282 |
+| O1 | 67 | 3,492 | 438 | 0.8746 | 7,433 | 0.3776 | 0.2940 | 0.5421 |
+| O2 | 95 | 3,061 | 179 | 0.9415 | 7,851 | 0.3459 | 0.2699 | 0.6208 |
+| "O3" | 44 | 1,163 | 12 | 0.9897 | 3,138 | 0.3668 | 0.4074 | 0.1244 |
+| Ox | 34 | 1,363 | 104 | 0.9237 | 7,645 | 0.1563 | 0.1889 | 0.1266 |
+| Release | 270 | 10,208 | 748 | 0.9267 | 29,222 | 0.3081 | 0.2849 | 0.3601 |
+| Debug | 24 | 113 | 5 | 0.9558 | 0 | – | – | – |
+
+- Of the 29,222 runtime functions, 7,054 (24%) are not discovered.
+- The debug CRT has 2,985 functions, of which 110 were named correctly; no rows were built from it.
+- 454 correct names fall outside the runtime: the bundled databases' open-source libraries, and STL code the
+  programs instantiate.
+- At runtime functions alone, precision is 9,004 / (9,004 + 125) = 0.9863.
+- With the 15 `/MT` binaries, the per-toolset `ucrt` figures rest on one or two binaries each, so read them as
+  anecdotes.
+
+**False names by cause** (753 in 134 of the 294 binaries; labels from `msvc_acceptance.py`, checked by hand on
+examples):
+
+| Cause | Count | What it is |
+| --- | ---: | --- |
+| Body under 32 bytes | 516 | 282 are 18-byte `sub rsp,28h; call X; add rax,N; add rsp,28h; ret` bodies: STL accessors (`_Vector_alloc::_Myend`, `_Mylast`, `deque::_Map`) built at `/O1`, `/O2` or `/Ox` that call a getter they did not inline. Masked, they equal the UCRT's per-thread accessors `__fpecode`, `__pxcptinfoptrs` and `__current_exception` (`call __acrt_getptd; add rax,N`). The rest are other short template bodies named as another instance (`_Narrow_char_traits::eq_int_type`, `std::min<unsigned __int64>`, `bad_function_call` constructors). 492 of the 516 are program code. |
+| A runtime function under another runtime name | 101 | 43 are `__scrt_is_managed_app` named `is_managed_app`: VS 2015's startup code names it differently from 14.29+, so the body is right and the name is another version's. Others: `__CxxCallCatchBlock` and the `_GetEstablisherFrame` family against 14.29's `__FrameHandler3::` members; wide/narrow and `string`/`stream` `output_processor` instances; `__crt_seh_guarded_call` lambdas (per-build hashes in the names); `_msize_base` → `_msize`. |
+| STL code in the program under another STL name | 47 | identical template bodies across STL versions, such as `chrono::time_point::time_since_epoch` named as a `_Tree_iterator` method |
+| No PDB function at the address, outside runtime archives | 39 | names of exception funclets (`_ehhandler$…`, `_unwindfunclet$…`, `dtor$0`) where the PDB lists no function |
+| Program code under a runtime or library name | 34 | `destroy_fls` on Dear ImGui's `IM_DELETE<T>` instances (14), `_Query_perf_counter` on GLFW's timer, `longjmp` on stb_truetype |
+| No PDB function at the address, in runtime code | 16 | funclet names inside runtime contributions, probably right but not checkable against the PDB |
+
+**What it says.**
+- **Precision is 0.9270, below the 99% criterion.** Most false names are on program code, not the runtime.
+- The corpus never saw code like that. Its held-out programs are C and owned C++ built by clang-cl. Assemblage's
+  programs are C++ built by cl, with STL accessors that `/O1`/`/O2` leave as calls.
+- The rows hash bodies under the PAT arm's 32-byte minimum, and an 18-byte accessor body is not unique.
+- Runtime recall is 0.31, against the corpus' final read of 0.59 (`/MT` 0.61, `/MD` 0.33). `/MD` (0.32) is about
+  what the corpus measured. `/MT` (0.30) is half: the 15 `/MT` binaries are mostly VS 2015 to 2019 builds (CRT 14.0
+  to 14.2x, older than the rows' 14.29+), and on x86 discovery misses a quarter of the runtime.
+
+### B: the GitHub Actions job
+
+`.github/workflows/msvc-acceptance.yml`:
+- `workflow_dispatch` only.
+- A `windows-2022` matrix job (x86, x64) sets up VS 2022 with `ilammy/msvc-dev-cmd` (pinned by SHA). It runs
+  `tools/flywheel/msvc-acceptance-build.ps1`, which builds the programs `tools/flywheel/msvc-acceptance.json` pins
+  (URL and SHA-256), compiled with cl.exe and linked with link.exe at `/MT` and `/MD`, `/O2` and `/O1`, with
+  `/Zi /DEBUG:FULL /OPT:REF /OPT:ICF`. The programs are the SQLite 3.47.2 amalgamation shell, Lua 5.4.7, and
+  tinyxml2 10.0.0's `xmltest` for C++. None of them is in the Windows corpus.
+- The binaries go to an `ubuntu-24.04` job as one artifact with `retention-days: 1`. That job builds
+  `rampage-eval` (release) and runs `msvc_acceptance.py`. It writes the table and the false names to the job
+  summary, and the JSON report as the `msvc-acceptance-results` artifact (numbers and names only).
+- A last job (`if: always()`, `actions: write`) deletes every `msvc-binaries-*` artifact of the run through the
+  API.
+- The workflow file says why: the repository is public, and nothing built against Microsoft's runtime is
+  published.
+
+To run it after merge, use `gh workflow run msvc-acceptance.yml --ref main`, then `gh run watch`. The figures are
+in the run's summary. The YAML passes actionlint. The build script has not run anywhere yet, so its first run may
+need fixes.
+
+To score any local PE+PDB directory:
+
+```sh
+cargo build --release -p rampage-eval
+python3 -I tools/flywheel/msvc_acceptance.py target/release/rampage-eval DIR [--meta meta.jsonl] --out report.json
+```
+
+### Verdict
+
+The corpus half of track 7 meets its corpus criteria: held-out and final precision of at least 99%, no name on the
+negatives. It does **not** meet the acceptance criterion. On 294 Microsoft-built binaries precision is 0.9270
+(0.9863 at runtime functions), and runtime recall is 0.31. As agreed, the rows were not tuned in this slice. What
+would address the causes, for a later slice:
+- Bodies under 32 bytes need a callee key, or no row. The 18-byte accessors differ only in what they call
+  (`__acrt_getptd` against a program's getter).
+- Program-side STL code built by cl in the negatives, so collisions with it are withheld, such as Assemblage-like
+  C++ built with real cl, kept local.
+- Names that changed between CRT versions (`__scrt_is_managed_app`, the FH3 functions), as aliases if the
+  maintainer accepts that a body right under an older name is right.
+- Source B's first run, for figures on current VS 2022 builds of known programs.
+
 ## Success criteria
 
 - No name on negative binaries; precision of at least 99% on the held-out and final splits.
