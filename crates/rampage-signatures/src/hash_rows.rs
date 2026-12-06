@@ -210,6 +210,17 @@ impl SignatureDb {
         true
     }
 
+    /// Makes the callee key `key` never answer: its answer becomes a tombstone. Returns whether there was an answer;
+    /// a key without one is left as it is.
+    pub fn refuse_callees(&mut self, key: &FunctionHash) -> bool {
+        let key = hex(key);
+        if self.calls.remove(&key).is_none() {
+            return false;
+        }
+        self.ambiguous_calls.insert(key);
+        true
+    }
+
     /// Lists every masked-hash and callee-key answer this database now gives under one of `names` as not given in
     /// an image importing any of `dlls` ([`DllKeys`]). Answers added later are not listed: call it again after
     /// anything that adds answers (withholding a masked hash promotes its callee keys). Returns how many keys the

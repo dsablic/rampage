@@ -21,7 +21,8 @@
 //!   external symbol (a static function's symbol, or a procedure name only a debug record carries) is dropped,
 //!   after ambiguity is decided over every name;
 //! - a body under [`SHORT_BODY`] bytes that branches out, and a deleting destructor, answer only through their callee
-//!   keys; funclet names, names with a part made up for one build ([`has_build_specific_part`]) and header code in
+//!   keys (a deleting destructor whose callees are all [`is_delete_helper`] not at all); funclet names, names with
+//!   compiler-made digits ([`has_build_specific_part`]) and header code in
 //!   `std` are never given; answers only a runtime DLL's static library holds are listed per DLL (docs/flywheel.md,
 //!   "Hashed rows");
 //! - every answer it gives a training or negative binary's function that is not one of that function's truth names
@@ -55,9 +56,9 @@ const MAX_WITHHOLD_ROUNDS: usize = 16;
 /// `__fpecode`, which calls `__acrt_getptd`, and only what it calls tells them apart. A check-and-abort wrapper is
 /// another: the VC runtime's `__vcrt_getptd` (`sub rsp,28h; call __vcrt_getptd_noexit; test rax,rax; je; add
 /// rsp,28h; ret; call abort`, 25 bytes) masks to the same bytes as a newer UCRT's `__acrt_getptd`, which calls the
-/// UCRT's own getter. The bound is the PAT arm's minimum row length (`min_pattern_bytes`), under which no pattern row
-/// is made for the same reason. Short bodies that call nothing keep answering by their masked hash.
-const SHORT_BODY: usize = 32;
+/// UCRT's own getter. The bound is the gate's default `min_pattern_bytes`, under which the pattern arm makes no row for
+/// the same reason. Short bodies that call nothing keep answering by their masked hash.
+const SHORT_BODY: usize = super::evaluation::DEFAULT_MIN_PATTERN_BYTES;
 
 /// Archives whose code a program linking the runtime dynamically reaches through a DLL instead, with the DLLs'
 /// name prefixes: the UCRT, the VC runtime and the C++ library.
@@ -96,10 +97,11 @@ pub fn is_funclet(name: &str) -> bool {
             .any(|kind| head.strip_suffix(kind).is_some_and(|rest| rest.ends_with("::") || rest.ends_with('$')))
 }
 
-/// Whether `name` carries a part the compiler makes up anew for each build of its source: a lambda's closure type,
+/// Whether `name` carries a part the compiler makes up from its translation unit: a lambda's closure type,
 /// `<lambda_` and 32 hex digits (decorated and procedure names alike), or an anonymous namespace's scope, `?A0x` and
-/// 8 hex digits. Such a name is one build's spelling of the function, so on code from any other build it is wrong
-/// even where the body is the same: another version of the library names the same lambda with other digits.
+/// 8 hex digits. The digits change whenever the source file changes, so another version of the library may name the
+/// same body with other digits, and a name the rows carry is right only where the digits held. The corpus holds one
+/// UCRT build, so it cannot tell which ones held: such names are never given.
 pub fn has_build_specific_part(name: &str) -> bool {
     let hex_run = |text: &str, digits: usize, end: char| {
         text.len() > digits
@@ -113,11 +115,27 @@ pub fn has_build_specific_part(name: &str) -> bool {
 /// Whether `name` is a C++ deleting destructor's (`??_G` scalar, `??_E` vector, or their procedure names): a
 /// compiler-generated wrapper that calls its class's destructor and then `operator delete` with the object's size.
 /// Its body says nothing of the class but through those calls, so two classes of one size give the same masked body.
+/// Procedure names are matched in either spelling, with spaces or with `_` as rows and truth write them.
 pub fn is_deleting_destructor(name: &str) -> bool {
+    let name = name.replace(' ', "_");
     name.starts_with("??_G")
         || name.starts_with("??_E")
-        || name.ends_with("`scalar deleting destructor'")
-        || name.ends_with("`vector deleting destructor'")
+        || name.ends_with("`scalar_deleting_destructor'")
+        || name.ends_with("`vector_deleting_destructor'")
+}
+
+/// Whether `name` is `operator delete`, `operator delete[]` or the array-destruction helper a vector deleting
+/// destructor calls (`` `eh vector destructor iterator' `` `??_M`, `` `vector destructor iterator' `` `??_I`, or
+/// `__ehvec_dtor`), in decorated or procedure spelling. A deleting destructor that calls nothing else had its class's destructor inlined, so what it
+/// calls says nothing of its class.
+pub fn is_delete_helper(name: &str) -> bool {
+    let name = name.replace(' ', "_");
+    ["??3@", "??_V@", "??_M@", "??_I@"].iter().any(|prefix| name.starts_with(prefix))
+        || name == "operator_delete"
+        || name == "operator_delete[]"
+        || name == "__ehvec_dtor"
+        || name.ends_with("`eh_vector_destructor_iterator'")
+        || name.ends_with("`vector_destructor_iterator'")
 }
 
 /// Whether `name` mentions the C++ library's namespace `std`: a decorated name with a `std` scope anywhere (its own
@@ -256,6 +274,9 @@ pub struct HashArmStats {
     /// Masked-hash answers of deleting destructors that branch out (not counted in `short`), turned into tombstones,
     /// per architecture.
     pub deleting_destructors: BTreeMap<String, usize>,
+    /// Callee-key answers of deleting destructors that call only `operator delete` or the array helpers, turned into
+    /// tombstones, per architecture.
+    pub deleting_destructors_delete_only: BTreeMap<String, usize>,
     /// Answers dropped because they name an exception funclet, per architecture.
     pub funclets: BTreeMap<String, usize>,
     /// Answers dropped because their name has a part made up for one build ([`has_build_specific_part`]), per
@@ -305,6 +326,8 @@ struct Hashed {
     library: Option<String>,
     /// The archive defines the function as header code (see [`crate::signatures::LibraryBodyHashes::header`]).
     header: bool,
+    /// The names its callee key was built from (empty without one).
+    callees: Vec<String>,
 }
 
 /// Generates the hashed arm of `engine`'s corpus as `options` say (see the module documentation).
@@ -332,11 +355,17 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
                 continue;
             }
             let Some(body) = loaded.body(*address) else { continue };
-            let callee = |at: u64| loaded.truth.get(&at).map(|truth| truth.name.as_str());
+            let called = std::cell::RefCell::new(Vec::new());
+            let callee = |at: u64| {
+                let name = loaded.truth.get(&at).map(|truth| truth.name.as_str());
+                called.borrow_mut().extend(name.map(str::to_owned));
+                name
+            };
             let arch = &engine.binary(index).arch;
             if let Some(hashes) =
                 rampage_signatures::body_hashes(CURRENT_SCHEME, &target, &loaded.image, body, *address, callee)
             {
+                let callees = if hashes.callees.is_some() { called.into_inner() } else { Vec::new() };
                 let pattern_named = options.patterns.get(arch).is_some_and(|patterns| {
                     matches!(patterns.match_in(&target, &loaded.image, body, *address), PatternMatch::Unique { .. })
                 });
@@ -350,6 +379,7 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
                     origin: truth.origin.clone(),
                     library: None,
                     header: false,
+                    callees,
                 });
             }
         }
@@ -373,6 +403,7 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
                 let arch = archive.arch.clone();
                 let pattern_named = body.pattern_named;
                 let header = body.header;
+                let callees = body.callees.clone();
                 let hashed = |hashes, source| Hashed {
                     arch: arch.clone(),
                     name: name.clone(),
@@ -383,6 +414,7 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
                     origin: archive.origin.clone(),
                     library: Some(archive_file_name(&archive.path)),
                     header,
+                    callees: callees.clone(),
                 };
                 if let Some(hashes) = body.loaded {
                     loaded_hashes.push(hashed(hashes, "archive-loaded"));
@@ -442,6 +474,20 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
             && database.require_callees(&hashed.hashes.masked)
         {
             *counter.entry(hashed.arch.clone()).or_default() += 1;
+        }
+    }
+    // A deleting destructor whose class destructor was inlined calls only `operator delete` (or the array helpers):
+    // its callee key is the same for every class of that size, so it never answers.
+    for hashed in used.iter().filter(|hashed| {
+        is_deleting_destructor(&hashed.name)
+            && !hashed.callees.is_empty()
+            && hashed.callees.iter().all(|name| is_delete_helper(name))
+    }) {
+        if let Some(key) = &hashed.hashes.callees
+            && let Some(database) = databases.get_mut(&hashed.arch)
+            && database.refuse_callees(key)
+        {
+            *stats.deleting_destructors_delete_only.entry(hashed.arch.clone()).or_default() += 1;
         }
     }
     // Names of header code in the C++ library's namespace, which programs instantiate too.
@@ -627,7 +673,7 @@ fn linked_matches(binaries: &[Hashed], loaded: &[Hashed], zeroed: &[Hashed]) -> 
 mod tests {
     use rampage_signatures::canonical_name;
 
-    use super::super::arm::archive_source_tests::{engine, root, scratch};
+    use super::super::arm::archive_source_tests::{engine, engine_with_archive, root, scratch};
     use super::super::arm::generate_from;
     use super::*;
 
@@ -802,18 +848,69 @@ mod tests {
         }
     }
 
+    /// Rules 1 and 2 through the arm, on owned archives: the fixture's anonymous-namespace function built without
+    /// CodeView keeps its decorated `?A0x` name and gives no answer; a deleting destructor whose destructor is out of
+    /// line answers only through its callee key; one whose destructor was inlined calls only `operator delete` and
+    /// gives no answer at all.
+    #[test]
+    fn name_rules_apply_through_the_arm() {
+        for arch in ["x64", "x86"] {
+            // Without CodeView the anonymous namespace's classes are named only by their `?A0x` decorated names.
+            let cache = scratch(&format!("hash-name-rules-{arch}"));
+            let engine = engine_with_archive(arch, &format!("rules/rules-nodebug-{arch}.lib"), &cache);
+            let arm = generate_hash_arm(&engine, &options(ArmSource::Archives, HashNames::All)).unwrap();
+            let names = arm.rows[corpus_arch(arch)].names();
+            assert!(names.iter().all(|name| !has_build_specific_part(name)), "{arch}: {names:?}");
+            assert!(arm.stats.build_specific[corpus_arch(arch)] >= 1, "{arch}: {:?}", arm.stats);
+            let _ = std::fs::remove_dir_all(&cache);
+
+            // `Outlined`'s deleting destructor calls its destructor, so it answers by callee key only; `Inlined`'s
+            // calls only `operator delete`, so it does not answer at all.
+            let cache = scratch(&format!("hash-dtor-rules-{arch}"));
+            let engine = engine_with_archive(arch, &format!("rules/rules-{arch}.lib"), &cache);
+            let arm = generate_hash_arm(&engine, &options(ArmSource::Archives, HashNames::All)).unwrap();
+            let rows = &arm.rows[corpus_arch(arch)];
+            let of = |class: &str, map: &BTreeMap<String, String>| {
+                let (scalar, vector) = (format!("??_G{class}@@"), format!("??_E{class}@@"));
+                map.values().filter(|name| name.starts_with(&scalar) || name.starts_with(&vector)).count()
+            };
+            assert_eq!(of("Outlined", &rows.entries), 0, "{arch}: {rows:?}");
+            assert_eq!(of("Outlined", &rows.calls), 1, "{arch}: {rows:?}");
+            assert_eq!(of("Inlined", &rows.entries) + of("Inlined", &rows.calls), 0, "{arch}: {rows:?}");
+            assert!(arm.stats.deleting_destructors_delete_only[corpus_arch(arch)] >= 1, "{arch}: {:?}", arm.stats);
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+    }
+
     #[test]
     fn deleting_destructors_are_recognised() {
         for name in [
             "??_GXMLElement@tinyxml2@@EEAAPEAXI@Z",
             "??_E?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@UEAAPEAXI@Z",
+            "`anonymous_namespace'::_ExceptionPtr_normal::`scalar_deleting_destructor'",
+            "type_info::`vector_deleting_destructor'",
             "std::bad_alloc::`scalar deleting destructor'",
-            "type_info::`vector deleting destructor'",
         ] {
             assert!(is_deleting_destructor(name), "{name}");
         }
         for name in ["??1XMLElement@tinyxml2@@UEAA@XZ", "??_7type_info@@6B@", "??3@YAXPEAX_K@Z", "_free_base"] {
             assert!(!is_deleting_destructor(name), "{name}");
+        }
+        for name in [
+            "??3@YAXPEAX_K@Z",
+            "??3@YAXPAXI@Z",
+            "??_V@YAXPEAX@Z",
+            "??_M@YAXPEAX_K1P6AX0@Z@Z",
+            "??_I@YGXPAXIIP6EX0@Z@Z",
+            "__ehvec_dtor",
+            "operator_delete",
+            "operator delete[]",
+            "`eh_vector_destructor_iterator'",
+        ] {
+            assert!(is_delete_helper(name), "{name}");
+        }
+        for name in ["??1type_info@@UEAA@XZ", "??2@YAPEAX_K@Z", "free", "_free_base", "operator_new"] {
+            assert!(!is_delete_helper(name), "{name}");
         }
     }
 

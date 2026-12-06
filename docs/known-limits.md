@@ -281,7 +281,7 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   functions under another CRT version's name (VS 2015's exception-handling helpers, `__scrt_is_managed_app` as
   `is_managed_app`), short program accessors under a C++ library local name, and Concurrency Runtime code. To keep
   program code from taking runtime names, some runtime functions are never named: exception funclets and handler
-  stubs, STL template code in `std`, functions whose names hold per-build parts (lambdas, anonymous namespaces),
+  stubs, STL template code in `std`, functions whose names hold compiler-made digits (lambdas, anonymous namespaces),
   and bodies under 32 bytes that call another function, or deleting destructors, unless what they call is known
   (so `type_info`'s deleting destructor, which calls only `operator delete`, is not named in `/MD` images).
   The Concurrency Runtime (`libconcrt`) is not covered. x86 functions discovery misses and bodies whose

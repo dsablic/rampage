@@ -844,6 +844,9 @@ pub struct LibraryBodyHashes {
     /// compiled with the same header holds too. A `/Gy` function of the library's own source is a COMDAT that
     /// allows no duplicate.
     pub header: bool,
+    /// The names of the functions the loaded body branches to, in its callee key's order: empty when it branches to
+    /// none or one of them has no name (and so it has no callee key).
+    pub callees: Vec<String>,
 }
 
 /// The names of the functions a COFF object defines as header code ([`LibraryBodyHashes::header`]), as its
@@ -922,7 +925,15 @@ pub fn library_body_hashes(
             .collect();
         let scheme = rampage_signatures::CURRENT_SCHEME;
         for body in bodies {
-            let loaded = rampage_signatures::body_hashes(scheme, &target, &image, &body.bytes, body.address, callee);
+            let called = std::cell::RefCell::new(Vec::new());
+            let recording = |address: u64| {
+                let name = callee(address);
+                called.borrow_mut().extend(name.map(str::to_owned));
+                name
+            };
+            let loaded = rampage_signatures::body_hashes(scheme, &target, &image, &body.bytes, body.address, recording);
+            let callees =
+                if loaded.is_some_and(|loaded| loaded.callees.is_some()) { called.into_inner() } else { Vec::new() };
             let zeroed_bytes: Vec<u8> = body.pattern.iter().map(|byte| byte.unwrap_or(0)).collect();
             let empty = MaskContext::default();
             // A zeroed call lands on the next instruction, inside the body: the branches out are the loaded body's.
@@ -943,7 +954,7 @@ pub fn library_body_hashes(
             };
             let pattern_named = named(&image, &body.bytes) || named(&empty, &zeroed_bytes);
             let header = header.contains(&body.name);
-            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed, pattern_named, header });
+            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed, pattern_named, header, callees });
         }
         Ok(functions)
     })?;

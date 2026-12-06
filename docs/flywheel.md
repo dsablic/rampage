@@ -281,13 +281,15 @@ makes hashed rows instead: a scheme-2 database whose keys are SHA-256 values of 
   to callee keys. With `--hash-names external`, every answer whose name no training archive of its architecture
   defines as an external symbol is then dropped. Six rules follow (slices 5 and 6 of the
   [Windows corpus plan](plans/2026-12-06-windows-corpus.md)):
-  - A body under 32 bytes (the PAT arm's minimum row) that branches to another function answers only through its
+  - A body under 32 bytes (the gate's default `min_pattern_bytes`) that branches to another function answers only through its
     callee key. Such a body is a call and a few instructions, and a program's own accessor or another library's
     check-and-abort wrapper masks to the same bytes as a runtime one; only what it calls tells them apart.
   - A deleting destructor (`??_G`, `??_E`) answers only through its callee key: it calls its class's destructor and
-    `operator delete` with the object's size, so two classes of one size share its body.
-  - A name with a part the compiler makes up per build (a lambda's `<lambda_` and 32 hex digits, an anonymous
-    namespace's `?A0x` and 8 hex digits) is never given: it is wrong on any other build of the library.
+    `operator delete` with the object's size, so two classes of one size share its body. One whose callees are only
+    `operator delete` and the array-delete helpers is not named at all.
+  - A name with digits the compiler makes up (a lambda's `<lambda_` and 32 hex digits, an anonymous namespace's
+    `?A0x` and 8 hex digits) is never given: the digits come from the translation unit and change whenever its source
+    file changes, and the corpus holds one UCRT build, so it cannot tell which names would hold on another.
   - Exception funclet names (`_ehhandler$`, `_unwindfunclet$`, `catch$`, `dtor$N`, and decorated x64 funclets
     such as `?dtor$0@...`) are never given: their bodies differ only in the address of their table.
   - Header code (a select-any COMDAT, which is how cl emits inline and template functions) whose name mentions
@@ -544,7 +546,7 @@ which no row covers, is reported apart. The causes and the trade-off are in the
 [plan, slice 5](plans/2026-12-06-windows-corpus.md#slice-5-false-names-on-microsoft-built-binaries-2026-12-06).
 The workflow's set B (Lua, SQLite, tinyxml2) then scored those rows at precision 0.9716; slice 6's rules for its
 three kinds of false name give 0.9945 on the Assemblage subset (43 wrong names in 7,807) at runtime recall 0.26,
-for 3.3 more points of corpus held-out recall. Set C has not run yet
+at a cost of 3.3 more points of corpus held-out recall. Set C has not run yet
 ([plan, slice 6](plans/2026-12-06-windows-corpus.md#slice-6-source-bs-failure-classes-the-ucrt-gap-and-source-c-2026-12-06)).
 
 ## The gate

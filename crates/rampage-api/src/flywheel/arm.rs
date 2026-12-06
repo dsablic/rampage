@@ -935,6 +935,19 @@ pub(super) mod archive_source_tests {
         Engine::new(corpus, Paths::new(cache.to_owned()), 1)
     }
 
+    /// [`engine`] with the archive `path` (relative to the fixture's directory) as a second arm archive of the same
+    /// origin and version.
+    pub(in crate::flywheel) fn engine_with_archive(arch: &str, path: &str, cache: &std::path::Path) -> Engine {
+        let base = engine(arch, true, cache);
+        let mut manifest = base.corpus.manifest.clone();
+        let mut extra = manifest.arm_archives[0].clone();
+        extra.path = path.to_owned();
+        extra.sha256 = crate::flywheel::sha256_file(&root().join(path)).unwrap();
+        manifest.arm_archives.push(extra);
+        let corpus = Corpus::from_manifest(root(), manifest).unwrap();
+        Engine::new(corpus, Paths::new(cache.to_owned()), 1)
+    }
+
     pub(in crate::flywheel) fn scratch(name: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!("rampage-arm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);

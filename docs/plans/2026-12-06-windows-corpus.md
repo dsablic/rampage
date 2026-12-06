@@ -1101,17 +1101,21 @@ fresh holdout (source C) that neither the rules nor anyone has seen. The corpus'
 
 Applied in `generate_hash_arm` (`crates/rampage-api/src/flywheel/hash_arm.rs`) beside slice 5's.
 
-1. **Names with a part made up per build are never given** (`has_build_specific_part`). A lambda's closure type
-   (`<lambda_` and 32 hex digits, decorated and procedure spellings alike) and an anonymous namespace's scope
-   (`?A0x` and 8 hex digits) are minted per build of the source. Such a name is right only on code from the very
-   library build the row came from, and wrong on every other, even where the body is the same: source B's 42
-   `__crt_seh_guarded_call<…>::operator()` names were the corpus UCRT's lambdas on a newer UCRT's identical
-   bodies. 167 x86 and 148 x64 answers were dropped (151 and 148 distinct names left the shipped rows).
+1. **Names with digits the compiler makes up are never given** (`has_build_specific_part`). A lambda's closure
+   type (`<lambda_` and 32 hex digits, decorated and procedure spellings alike) and an anonymous namespace's scope
+   (`?A0x` and 8 hex digits) take their digits from the translation unit, which change whenever its source file
+   changes. A row's name is then right on code built from the same source and wrong on code from any other version
+   of it, even where the body is the same: source B's 42 `__crt_seh_guarded_call<…>::operator()` names were the
+   corpus UCRT's lambdas on a newer UCRT's identical bodies. The corpus holds one UCRT build, so it cannot tell
+   which names would have held on another; the rule drops them all. 167 x86 and 148 x64 answers were dropped (151 and 148 distinct names left the shipped rows).
 2. **Deleting destructors answer only by callee key** (`is_deleting_destructor`: `??_G`, `??_E` and their
-   procedure names). The body is "call the destructor, then `operator delete` with the object's size", so two
+   procedure names, `` `scalar_deleting_destructor' `` and `` `vector_deleting_destructor' `` as the PDB spells them
+   and with spaces). The body is "call the destructor, then `operator delete` with the object's size", so two
    classes of one size share it, and only the destructor it calls tells them apart: source B's tinyxml2
    `XMLElement` took `basic_stringbuf`'s name. A callee key, not a drop, so the name stays where the destructor is
-   named too. 10 x86 and 12 x64 masked answers became tombstones.
+   named too. A key built only from `operator delete` and the array-delete helpers (`is_delete_helper`) tells
+   no class from another, so such a deleting destructor gives no answer at all (its callee key becomes a tombstone).
+   10 x86 and 12 x64 masked answers became tombstones.
 3. **The short-body bound is 32 bytes, not 20.** Why the collision rule missed `__acrt_getptd`/`__vcrt_getptd`:
    the rule withholds a body only where the training sources give it two names, and they never did. Every UCRT
    the corpus holds is one build (below), whose `__acrt_getptd` is a 148-byte body that allocates the per-thread
@@ -1119,15 +1123,16 @@ Applied in `generate_hash_arm` (`crates/rampage-api/src/flywheel/hash_arm.rs`) b
    __vcrt_getptd_noexit; test rax,rax; je; add rsp,28h; ret; call abort`; the 10.0.26100 UCRT's `__acrt_getptd`
    is the same wrapper around its own getter, so the two bodies meet only in a library the corpus lacks. What tells
    such wrappers apart is what they call, which is the short-body rule's premise, and 25 bytes is above its old
-   bound. 32 bytes is the PAT arm's minimum row (`min_pattern_bytes`), under which no pattern row is made for the
-   same reason. Slice 5 measured 32 bytes on Assemblage (precision 0.9922 against 0.9913 at 20) and chose 20
+   bound. 32 bytes is the gate's default `min_pattern_bytes` (`DEFAULT_MIN_PATTERN_BYTES`, which the rule now
+   shares), under which no pattern row is made for the same reason. Slice 5 measured 32 bytes on Assemblage (precision 0.9922 against 0.9913 at 20) and chose 20
    for recall, saying only source B could settle the threshold; source B's 25-byte collision does. 411 x86 and 252 x64 masked answers became tombstones
    (84 and 47 at 20 bytes).
 
 Together the rules leave none of source B's 50 false names standing: rule 1 drops the 42 lambda names from the
 rows, and the 6 `__vcrt_getptd` and 2 `??_E` names can now come only from a callee key, which would need
 `__vcrt_getptd_noexit` or `basic_stringbuf`'s destructor to be named in those binaries. That is a reading of the
-rules, not a run: source B's binaries were deleted with the run.
+rules, not a run: source B's binaries were deleted with the run. A `set=B` rerun measures it, as a regression check
+rather than a holdout (these rules were written from source B's failures); expect one dispatched alongside set C.
 
 ### UCRT recall on `/MT`: one UCRT build in the corpus
 
@@ -1236,8 +1241,8 @@ Source B has been seen, so the workflow gains a set C, which is now its default 
 
 Source B's three classes have general rules, and none of them costs a false name on the corpus. They cost recall:
 3.3 points held out on the corpus (0.5902 to 0.5574), and 2.9 points of runtime recall on Assemblage (0.2925 to
-0.2633) for precision 0.9914 to 0.9945 there. Source B's own figure after the fix is not a clean holdout figure
-and cannot be rerun; source C is the check. The UCRT gap is the bigger limit: on programs built against a UCRT
+0.2633) for precision 0.9914 to 0.9945 there. Source B's own figure after the fix is not a holdout figure: a
+`set=B` rerun is a regression check on the rules written from it, and source C is the holdout. The UCRT gap is the bigger limit: on programs built against a UCRT
 newer than 10.0.10240, such as every v142 and v143 program in the Assemblage subset and all of source B, the rows
 name about a tenth of the UCRT. Open:
 - UCRT rows from the Windows SDKs' own UCRT (above);

@@ -271,6 +271,10 @@ pub struct GateConfig {
     pub min_novel_f1_gain: f64,
 }
 
+/// The gate's default `min_pattern_bytes`: no pattern row is shorter, since short bodies (accessors, thunks) collide
+/// with unrelated code. The hashed arm's short-body rule uses the same bound.
+pub const DEFAULT_MIN_PATTERN_BYTES: usize = 32;
+
 impl Default for GateConfig {
     fn default() -> GateConfig {
         GateConfig {
@@ -280,7 +284,7 @@ impl Default for GateConfig {
             tp_per_fp: 100,
             max_train_fp_increase: 0,
             max_negative_matches: 0,
-            min_pattern_bytes: 32,
+            min_pattern_bytes: DEFAULT_MIN_PATTERN_BYTES,
             max_heldout_evaluations: 20,
             require_novel_gain: None,
             min_novel_f1_gain: 0.001,

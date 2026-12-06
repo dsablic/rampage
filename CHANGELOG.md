@@ -26,9 +26,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   - Exception funclets and handler stubs are never named.
   - STL template code in `std` is never named, since the program's own instances have the same bodies.
   - A body under 32 bytes that calls another function, and any deleting destructor, is named only when what it
-    calls matches.
-  - Names with a part the compiler makes up per build (lambdas, anonymous namespaces) are never given: they are
-    wrong on any other build of the runtime.
+    calls matches; a deleting destructor that calls only `operator delete` is not named.
+  - Names with digits the compiler makes up (lambdas, anonymous namespaces) are never given: the digits change
+    whenever the source file changes, and the corpus holds one UCRT build, so it cannot tell which would hold.
   The rows are SHA-256 hashes of masked function bodies and function names; no Microsoft code is included (see
   NOTICE). The x86 and x64 databases grow by about 1 MB.
 - `rampage-eval pe-names` gains `--explain` (which lookup gave each name, its key and body length) and
