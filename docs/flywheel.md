@@ -301,7 +301,9 @@ the SDK paired with it. The SDK changes with the split too, so the UCRT is held 
   functions in them are `runtime`, so no CRT name may land on their own code.
 
 The result (`libid-…`, 480 binaries: 160 training, 160 held-out, 80 final, 80 negative) is byte-reproducible and
-checked against `expected-digests-windows.json`.
+checked against `expected-digests-windows.json`: a binary whose digest differs, or one that either side lacks,
+fails the build and no manifest is written (`--record-digests` records a new reference on purpose). A sysroot
+fetched from another channel manifest than the recipe's `manifest_sha256` stops the build as well.
 
 **Layout.** Each link gives one image:
 
@@ -312,8 +314,8 @@ checked against `expected-digests-windows.json`.
 - `lib/<crt>-<sdk>-<arch>-<runtime>.names.json`: per origin (`msvc-crt`, `ucrt`), the functions the runtime
   archives define (`llvm-nm`, with import-library members left out) and the archives' file names.
 
-The manifest adds `twin_pdb` and `library_names` (with their SHA-256) to the ELF schema. Both are part of the
-corpus identity and of the truth cache key. An ELF corpus keeps the identity and the cache keys it had before.
+The manifest adds `twin_pdb` and `library_names` (with their SHA-256, which a manifest that names either file
+must give) to the ELF schema. Both are part of the corpus identity and of the truth cache key. An ELF corpus keeps the identity and the cache keys it had before.
 
 **Origins.**
 
@@ -321,7 +323,13 @@ corpus identity and of the truth cache key. An ELF corpus keeps the identity and
   `vcruntime` (`/MD`).
 - `ucrt` covers `libucrt` (`/MT` only: under `/MD` the UCRT is a DLL).
 - Both are gated. The UCRT keeps its own tag so the `origin:` slices report it apart.
+- A function's origin is the library whose archives its procedure's module was linked from; without a procedure
+  record, the library whose archives define one of its names.
 - Import thunks, linker-generated code and the SDK's import libraries are `runtime`.
+- A function the driver's object and a runtime archive both define is `runtime` too, under its public names that
+  the runtime defines: an inline header function (`std::exception::what`, `printf`) of which the linker kept one
+  copy, or a driver function that identical-code folding merged with a runtime one. A runtime name found there is
+  then not counted as a false positive.
 
 **Truth from the PDB.** A twin with a `twin_pdb` gets its truth from that PDB, never from the image's symbol
 table. The PDB's GUID and age are checked against the twin first, and a mismatch is refused.
@@ -333,18 +341,26 @@ table. The PDB's GUID and age are checked against the twin first, and a mismatch
 **Comparing names.** Truth and identification compare names as plain strings, so the two must be spelled the same
 way. A mismatch would silently score correct names as false positives. The rule:
 
-- **C names** are the public (linkage) names without 32-bit x86's decoration: `_strlen`, `_f@4` and `@f@8` read as
-  `strlen` and `f`. That is how x64, ELF and the bundled databases spell them.
+- **C names** are the public (linkage) names without 32-bit x86's decoration: `_strlen`, `_f@4`, `@f@8` and
+  `f@@8` read as `strlen` and `f`. That is how x64, ELF and the bundled databases spell them.
   `rampage_loaders::pdb::undecorated_linkage_name` applies it on x86 only, where x64 names may begin with `_`.
+- **Rows built from x86 COFF objects** (`function build-signatures` or `build_signatures` on an x86 `.lib`) are named through
+  `undecorated_linkage_name(name, true)` before any alias is ranked: an object's symbol table decorates static C
+  functions too (`_lib_hidden`), not only global ones, so without it every C row would carry the decoration that
+  truth and identification leave out.
 - **C++ names** stay decorated (`?what@exception@std@@UEBAPEBDXZ`). A decorated name tells overloads apart and is
   the same in every binary. The PDB's procedure name (`std::exception::what`) is neither.
 - **The canonical name** of an address is one of its public names in that spelling: the one `alias_rank`
   prefers, as for ELF aliases. Like ELF, scoring accepts only the canonical name: an alias of a folded body
   counts as wrong.
+- **Folded aliases depend on the binary.** Which aliases `/OPT:REF` keeps varies with what each program
+  references, so one body can have a different canonical name in different binaries. The arm drops a body that
+  has more than one name across its training binaries, so such bodies give no row rather than a name that is
+  wrong elsewhere.
 - **A function only a procedure record names** (static functions) takes its procedure name, with whitespace
-  written `_` (`` `anonymous_namespace'::f ``). Its origin comes from the archive its module was linked from when no
-  archive name matches. A static C++ function's archive symbol is decorated, so rows built from archives (slice 2)
-  must name such functions with this spelling.
+  written `_` (`` `anonymous_namespace'::f ``). Its origin comes from the archive its module was linked from. A
+  static C++ function's archive symbol is decorated, so rows built from archives (slice 2) must name such
+  functions with this spelling; that is not done yet.
 - **Program and origin checks** compare in the same spelling: the driver object's function names, the archives'
   names, and every alias of the address. A procedure whose module is the driver's object is the program's.
 

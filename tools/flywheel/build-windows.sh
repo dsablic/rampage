@@ -22,12 +22,15 @@
 # same version.
 #
 # Reproducibility: tools/flywheel/expected-digests-windows.json records the stripped binaries' SHA-256 of a
-# reference build (`--record-digests` writes it); every build compares against it and reports each that differs.
+# reference build (`--record-digests` writes it); every other build compares against it and fails, writing no
+# manifest, when a binary's digest differs from the recorded one or either side lacks a binary the other has.
 #
 # Everything built here links Microsoft's runtime: it lives under target/ and is never committed. A sysroot that
-# is missing or was not completely fetched stops the build with the command to run.
+# is missing, was not completely fetched or was fetched from another channel manifest than the recipe's pins
+# stops the build with the command to run.
 #
-# Requires: Homebrew LLVM (clang-cl, lld-link, llvm-nm), curl, python3, and the sysroots of fetch-windows.sh.
+# Requires: bash 4 or later (mapfile), Homebrew LLVM (clang-cl, lld-link, llvm-nm), curl, python3, and the
+# sysroots of fetch-windows.sh.
 #
 # Usage: tools/flywheel/build-windows.sh [--out DIR] [--xwin DIR] [--source-cache DIR] [--jobs N] [--record-digests]
 set -euo pipefail
@@ -45,7 +48,7 @@ llvm_nm="$llvm/llvm-nm"
 lld_link=${FLYWHEEL_LLD_LINK:-/opt/homebrew/bin/lld-link}
 
 usage() {
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 while [[ $# -gt 0 ]]; do
@@ -133,12 +136,20 @@ fi
 
 mapfile -t crts < <(query crts)
 negative_crt=$(query negative-crt)
-# Every sysroot must be complete before anything is built.
+manifest_sha=$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))['xwin']['manifest_sha256'])" \
+    "$recipe")
+# Every sysroot must be complete, and fetched from the recipe's pinned channel manifest, before anything is built.
 for record in "${crts[@]}"; do
     IFS="|" read -r crt sdk _split <<<"$record"
     if [[ ! -f "$xwin_dir/$crt-$sdk/.complete" ]]; then
         echo "$xwin_dir/$crt-$sdk is missing or incomplete; run: tools/flywheel/fetch-windows.sh --out $xwin_dir" \
             "--only $crt" >&2
+        exit 1
+    fi
+    fetched_sha=$(sed -n 's/^manifest //p' "$xwin_dir/$crt-$sdk/.complete")
+    if [[ "$fetched_sha" != "$manifest_sha" ]]; then
+        echo "$xwin_dir/$crt-$sdk was fetched from channel manifest '${fetched_sha:-unknown}', not the recipe's" \
+            "$manifest_sha; delete it and run: tools/flywheel/fetch-windows.sh --out $xwin_dir --only $crt" >&2
         exit 1
     fi
 done
@@ -398,24 +409,28 @@ manifest = {
     "split": recipe["split"],
     "binaries": binaries,
 }
-(root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-print(f"{len(binaries)} binaries; manifest {root / 'manifest.json'}")
-
 digests = {entry["id"]: entry["stripped_sha256"] for entry in binaries}
 expected_path = pathlib.Path(expected_path)
 if record == "true":
     expected_path.write_text(json.dumps({"corpus_version": version, "stripped_sha256": digests}, indent=1,
                                         sort_keys=True) + "\n")
     print(f"recorded {len(digests)} expected digests in {expected_path}")
-elif expected_path.is_file():
+else:
+    # No manifest unless every binary is the reference build's: a corpus without one is not used, and rebuilds.
+    if not expected_path.is_file():
+        sys.exit(f"REPRODUCIBILITY: {expected_path} is missing; record it with --record-digests")
     reference = json.loads(expected_path.read_text())
     wanted = reference.get("stripped_sha256", {})
     differing = sorted(key for key in digests if key in wanted and wanted[key] != digests[key])
     missing = sorted(set(wanted) - set(digests))
-    if differing or missing:
-        print(f"REPRODUCIBILITY: {len(differing)} binaries differ from {expected_path.name} "
-              f"(recorded for {reference.get('corpus_version')}), {len(missing)} missing; first: "
-              f"{(differing + missing)[:5]}", file=sys.stderr)
-    else:
-        print(f"reproducibility: all {len(wanted)} recorded digests match")
+    unrecorded = sorted(set(digests) - set(wanted))
+    if differing or missing or unrecorded:
+        sys.exit(f"REPRODUCIBILITY: against {expected_path.name} (recorded for {reference.get('corpus_version')}), "
+                 f"{len(differing)} binaries differ, {len(missing)} were not built, {len(unrecorded)} are not "
+                 f"recorded; first: {(differing + missing + unrecorded)[:5]}. No manifest written; if the change is "
+                 f"intended, rebuild with --record-digests")
+    print(f"reproducibility: all {len(wanted)} recorded digests match")
+
+(root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+print(f"{len(binaries)} binaries; manifest {root / 'manifest.json'}")
 PYTHON

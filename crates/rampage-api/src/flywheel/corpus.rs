@@ -289,6 +289,15 @@ impl Corpus {
                     return invalid(format!("{}: path {path} must stay inside the corpus", binary.id));
                 }
             }
+            // Truth comes from these files: one not pinned by its digest could change under the corpus identity.
+            for (field, path, digest) in [
+                ("twin_pdb", &binary.twin_pdb, &binary.twin_pdb_sha256),
+                ("library_names", &binary.library_names, &binary.library_names_sha256),
+            ] {
+                if path.is_some() && digest.is_none() {
+                    return invalid(format!("{}: {field} is set without {field}_sha256", binary.id));
+                }
+            }
             if binary.arch.parse::<rampage_arch::Arch>().is_err() {
                 return invalid(format!("{}: unknown architecture {}", binary.id, binary.arch));
             }
@@ -574,5 +583,32 @@ mod tests {
         let mut escaping = manifest("v1");
         escaping.binaries[0].twin = "../outside".to_owned();
         assert!(Corpus::from_manifest(PathBuf::from("/"), escaping).is_err());
+    }
+
+    #[test]
+    fn pdb_and_library_names_need_their_digests() {
+        for field in ["twin_pdb", "library_names"] {
+            let mut unpinned = manifest("v1");
+            let binary = &mut unpinned.binaries[0];
+            match field {
+                "twin_pdb" => binary.twin_pdb = Some("twin/a.pdb".to_owned()),
+                _ => binary.library_names = Some("lib/a.names.json".to_owned()),
+            }
+            let error = Corpus::from_manifest(PathBuf::from("/"), unpinned.clone()).unwrap_err();
+            assert!(error.message().contains(&format!("{field} is set without {field}_sha256")), "{error}");
+            let binary = &mut unpinned.binaries[0];
+            binary.twin_pdb_sha256 = binary.twin_pdb.as_ref().map(|_| "pdb".to_owned());
+            binary.library_names_sha256 = binary.library_names.as_ref().map(|_| "names".to_owned());
+            let pinned = Corpus::from_manifest(PathBuf::from("/"), unpinned).unwrap();
+            let base = Corpus::from_manifest(PathBuf::from("/"), manifest("v1")).unwrap();
+            assert_ne!(pinned.identity(), base.identity(), "{field}'s digest is part of the identity");
+        }
+    }
+
+    /// A corpus without PDBs or library-name files (every ELF corpus) keeps the identity it had before they existed.
+    #[test]
+    fn a_corpus_without_pdbs_keeps_its_identity() {
+        let corpus = Corpus::from_manifest(PathBuf::from("/"), manifest("v1")).unwrap();
+        assert_eq!(corpus.identity(), "d155af7b56460ecc66e75834f08fea69668691d8136cd7ae2d607f548cfca7d6");
     }
 }

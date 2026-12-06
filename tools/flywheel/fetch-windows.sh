@@ -16,7 +16,7 @@
 #
 # Nothing fetched here is committed: it all lives under target/.
 #
-# Requires: xwin (the version the recipe pins), curl, python3.
+# Requires: bash 4 or later, xwin (the version the recipe pins), curl, python3.
 #
 # Usage: tools/flywheel/fetch-windows.sh [--out DIR] [--only CRT_VERSION] [--record-pins]
 #   --record-pins  writes the digests of the files downloaded into windows-packages.json instead of checking them
@@ -94,6 +94,10 @@ missing = sorted(set(wanted) - set(digests))
 if differing or unpinned or missing:
     print(f"{crt}-{sdk}: {len(differing)} downloads differ from {pins_path.name}, {len(unpinned)} are not pinned, "
           f"{len(missing)} pinned are missing; first: {(differing + unpinned + missing)[:5]}", file=sys.stderr)
+    # A download cut short leaves a file that differs from its pin; xwin keeps it and will not fetch it again.
+    for key in differing:
+        print(f"  differs: {files[key]} (if its download was interrupted, delete this file and fetch again)",
+              file=sys.stderr)
     sys.exit(1)
 print(f"{crt}-{sdk}: {len(digests)} downloads match their pins")
 PYTHON

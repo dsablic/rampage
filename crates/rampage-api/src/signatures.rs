@@ -444,6 +444,25 @@ fn relocated_bytes(site: &rampage_loaders::relocatable::RelocationSite, big_endi
     site.address..site.address.saturating_add(width)
 }
 
+/// Spells the symbols of a 32-bit x86 COFF object as identification and the flywheel's PDB truth spell them: C
+/// names without MSVC's decoration (`_f`, `_f@4`, `@f@8` and `f@@8` read as `f`), static functions' included, and
+/// C++ names decorated (`?f@@YAHH@Z`). x64 and ELF objects keep their names. Done before anything ranks aliases or
+/// names a row, so the rows, their callee keys and the choice among aliases all see one spelling.
+fn undecorate_x86_coff(binary: &mut Binary) {
+    if binary.format != rampage_loaders::Format::Pe
+        || binary.arch != rampage_arch::Arch::X86
+        || binary.relocated().is_none()
+    {
+        return;
+    }
+    for symbol in &mut binary.symbols {
+        let plain = rampage_loaders::pdb::undecorated_linkage_name(&symbol.name, true);
+        if plain.len() != symbol.name.len() {
+            symbol.name = plain.to_owned();
+        }
+    }
+}
+
 /// Relocation-exact pattern records for the named functions of `binary`, a relocatable object: each function's
 /// bytes with the relocated fields left out, over its symbol size and over the extent discovery found for it.
 fn object_patterns(binary: &Binary, extents: &BTreeMap<u64, u64>, lines: &mut Vec<String>) -> usize {
@@ -534,7 +553,7 @@ pub fn build_library_signatures(
             skip(reason);
             continue;
         }
-        let binary = match Binary::open_member(path, member.clone(), wanted) {
+        let mut binary = match Binary::open_member(path, member.clone(), wanted) {
             Ok(binary) => binary,
             Err(error) => {
                 skip("failed to load");
@@ -548,6 +567,7 @@ pub fn build_library_signatures(
             skip("not a relocatable object");
             continue;
         }
+        undecorate_x86_coff(&mut binary);
         if database.as_ref().is_some_and(|database| database.arch() != binary.arch) {
             skip("another architecture");
             continue;
@@ -629,4 +649,63 @@ pub fn build_library_signatures(
     report.callee_keys = database.callee_keys();
     report.pat_records = database.pat_records();
     Ok(LibrarySignatures { database, report })
+}
+
+#[cfg(test)]
+mod x86_coff_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    use rampage_loaders::Binary;
+    use rampage_loaders::pdb::{matched_function_records, undecorated_linkage_name};
+    use rampage_signatures::{MaskContext, PatternDb};
+
+    use super::{object_patterns, undecorate_x86_coff};
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flywheel/pe").join(name)
+    }
+
+    /// Rows built from the x86 program object name its functions as the PDB truth of the linked image does, and
+    /// match there: `pe_entry` and the static `prog_helper`, not `_pe_entry` and `_prog_helper`.
+    #[test]
+    fn rows_from_an_x86_object_are_spelled_and_found_as_the_pdb_truth() {
+        let mut object = Binary::open(fixture("peprog-x86.obj")).unwrap();
+        assert!(object.symbols.iter().any(|symbol| symbol.name == "_pe_entry"));
+        undecorate_x86_coff(&mut object);
+        let mut lines = Vec::new();
+        object_patterns(&object, &BTreeMap::new(), &mut lines);
+        let mut text = lines.join("\n");
+        text.push_str("\n---\n");
+        let patterns = PatternDb::parse(object.arch, text.as_bytes()).unwrap();
+        let rows: BTreeSet<&str> =
+            patterns.records().iter().flat_map(|record| record.names()).map(|name| name.name.as_str()).collect();
+        assert_eq!(rows, BTreeSet::from(["pe_entry", "prog_helper"]));
+
+        let image = Binary::open(fixture("pe-x86.exe")).unwrap();
+        let (records, _) = matched_function_records(&image, &fixture("pe-x86.pdb")).unwrap();
+        let truth: BTreeMap<&str, u64> = records
+            .iter()
+            .flat_map(|record| {
+                let publics = record.publics.iter().map(|name| undecorated_linkage_name(name, true));
+                record.procedures.iter().map(String::as_str).chain(publics).map(|name| (name, record.address))
+            })
+            .collect();
+        for row in &rows {
+            assert!(truth.contains_key(row), "{row} is no name the PDB gives");
+        }
+        let context = MaskContext::from_binary(&image);
+        let target = image.target();
+        let entry = records.iter().find(|record| record.address == truth["pe_entry"]).unwrap();
+        let body = image.read(entry.address, entry.size.unwrap()).unwrap();
+        assert_eq!(patterns.identify_in(&target, &context, body, entry.address), Some("pe_entry"));
+    }
+
+    #[test]
+    fn x64_objects_keep_their_names() {
+        let mut object = Binary::open(fixture("peprog-x64.obj")).unwrap();
+        let before: Vec<String> = object.symbols.iter().map(|symbol| symbol.name.clone()).collect();
+        undecorate_x86_coff(&mut object);
+        assert_eq!(object.symbols.iter().map(|symbol| symbol.name.clone()).collect::<Vec<_>>(), before);
+    }
 }

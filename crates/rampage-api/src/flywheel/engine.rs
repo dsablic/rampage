@@ -24,7 +24,7 @@ pub const RUNTIME: &str = "runtime";
 /// Bumped when the cached truth or baseline format or meaning changes, so old entries are not reused.
 const CACHE_FORMAT: &str = "flywheel-cache-v4";
 /// Bumped when the meaning of truth read from a PDB changes (names, aliases, origins), so old entries are not reused.
-const PDB_TRUTH_FORMAT: &str = "pdb-truth-v1";
+const PDB_TRUTH_FORMAT: &str = "pdb-truth-v2";
 /// Largest `library_names` file read.
 const MAX_LIBRARY_NAMES_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -672,9 +672,13 @@ fn derive_truth(
 ///   names as the compiler wrote them. Program and library names are read in the same spelling.
 /// - The canonical name is one of the address's public names in that spelling (a procedure name only when no public
 ///   names it), the one [`rampage_signatures::alias_rank`] prefers, as for ELF aliases.
-/// - An address any of whose names, or whose procedure's module, the program's object defines is the program's own;
-///   the origin of the rest is the first `library_names` origin that defines one of its names, else the first whose
-///   archives one of its procedures was linked from, else `runtime`.
+/// - The origin of an address is the first `library_names` origin whose archives one of its procedures was linked
+///   from, else the first that defines one of its names, else `runtime`.
+/// - An address any of whose names, or whose procedure's module, the program's object defines is the program's own
+///   and not scored, unless a library defines it too: an inline header function both the program's object and a
+///   runtime archive hold (the linker kept one copy), or a program function identical-code folding merged with a
+///   library one. Then it is `runtime` (scored, not gated) under its library-side public names, so a library name
+///   found there is no false positive.
 fn derive_pdb_truth(
     corpus: &Corpus,
     entry: &CorpusBinary,
@@ -709,29 +713,64 @@ fn derive_pdb_truth(
                 entry.id, record.address
             )));
         }
-        let aliases = pdb_aliases(record, x86);
-        let module_is_program = program_module
-            .as_deref()
-            .is_some_and(|program| record.modules.iter().any(|module| file_name(module) == Some(program)));
-        if module_is_program || aliases.iter().any(|alias| program.contains(alias)) {
-            continue;
+        let program = ProgramNames { names: &program, module: program_module.as_deref() };
+        if let Some(function) = pdb_truth_function(record, &program, &libraries, x86) {
+            truth.insert(record.address, function);
         }
-        let Some(name) = pdb_canonical_name(record, x86) else { continue };
-        // By name first; a function only a procedure record names (a static C++ function, whose archive symbol is
-        // decorated) by the archive its module was linked from.
-        let archives: BTreeSet<&str> = record.objects.iter().filter_map(|object| file_name(object)).collect();
-        let origin = libraries
-            .iter()
-            .find(|library| aliases.iter().any(|alias| library.names.contains(alias)))
-            .or_else(|| {
-                libraries
-                    .iter()
-                    .find(|library| library.archives.iter().any(|archive| archives.contains(archive.as_str())))
-            })
-            .map_or_else(|| RUNTIME.to_owned(), |library| library.origin.clone());
-        truth.insert(record.address, TruthFunction { name: canonical_name(&name).into_owned(), origin });
     }
     Ok(truth)
+}
+
+/// What the program's object defines: its function names, in truth's spelling, and its file name.
+struct ProgramNames<'a> {
+    names: &'a BTreeSet<String>,
+    module: Option<&'a str>,
+}
+
+/// The truth of one PDB function (see [`derive_pdb_truth`]), or `None` for the program's own code.
+fn pdb_truth_function(
+    record: &rampage_loaders::pdb::PdbFunctionRecord,
+    program: &ProgramNames<'_>,
+    libraries: &[LibraryNames],
+    x86: bool,
+) -> Option<TruthFunction> {
+    let aliases = pdb_aliases(record, x86);
+    // By the archive a procedure's module was linked from first, which also places a function only a procedure
+    // record names (a static C++ function, whose archive symbol is decorated); by name when no procedure says.
+    let archives: BTreeSet<&str> = record.objects.iter().filter_map(|object| file_name(object)).collect();
+    let library = libraries
+        .iter()
+        .find(|library| library.archives.iter().any(|archive| archives.contains(archive.as_str())))
+        .or_else(|| libraries.iter().find(|library| aliases.iter().any(|alias| library.names.contains(alias))));
+    let module_is_program =
+        program.module.is_some_and(|program| record.modules.iter().any(|module| file_name(module) == Some(program)));
+    let (name, origin) = if module_is_program || aliases.iter().any(|alias| program.names.contains(alias)) {
+        // The program's own code, unless a library defines it too: its library-side names are right there.
+        let library_side = library.and_then(|_| library_side(record, program.names, libraries, x86))?;
+        (pdb_canonical_name(&library_side, x86)?, RUNTIME.to_owned())
+    } else {
+        let origin = library.map_or_else(|| RUNTIME.to_owned(), |library| library.origin.clone());
+        (pdb_canonical_name(record, x86)?, origin)
+    };
+    Some(TruthFunction { name: canonical_name(&name).into_owned(), origin })
+}
+
+/// `record` with only its library-side public names: those a library defines (an inline function the program's
+/// object holds too) and those the program does not. `None` without one: a procedure name alone cannot say which
+/// side a function is from, since a C++ procedure name is in no object's symbol table.
+fn library_side(
+    record: &rampage_loaders::pdb::PdbFunctionRecord,
+    program: &BTreeSet<String>,
+    libraries: &[LibraryNames],
+    x86: bool,
+) -> Option<rampage_loaders::pdb::PdbFunctionRecord> {
+    let mut rest = record.clone();
+    rest.procedures.clear();
+    rest.publics.retain(|name| {
+        let name = rampage_loaders::pdb::undecorated_linkage_name(name, x86);
+        !program.contains(name) || libraries.iter().any(|library| library.names.contains(name))
+    });
+    (!rest.publics.is_empty()).then_some(rest)
 }
 
 /// Every name of one PDB function in the spelling truth compares in: procedure names as they are, public names
@@ -1186,6 +1225,7 @@ mod call_graph_selection_tests {
 mod pdb_truth_tests {
     use super::*;
     use crate::flywheel::{CorpusManifest, Role, SplitConfig};
+    use rampage_loaders::pdb::PdbFunctionRecord;
 
     fn root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flywheel/pe").canonicalize().unwrap()
@@ -1213,9 +1253,11 @@ mod pdb_truth_tests {
             program_object_sha256: None,
             library_object_sha256: None,
             twin_pdb: Some(pdb.to_owned()),
-            twin_pdb_sha256: None,
+            twin_pdb_sha256: Some(crate::flywheel::sha256_file(&root().join(pdb)).unwrap()),
             library_names: Some(format!("pelib-{arch}.names.json")),
-            library_names_sha256: None,
+            library_names_sha256: Some(
+                crate::flywheel::sha256_file(&root().join(format!("pelib-{arch}.names.json"))).unwrap(),
+            ),
         };
         let manifest = CorpusManifest {
             schema_version: super::super::corpus::SCHEMA_VERSION,
@@ -1292,5 +1334,129 @@ mod pdb_truth_tests {
         let hidden = records.iter().find(|record| record.procedures.contains("lib_hidden")).unwrap();
         assert!(hidden.publics.is_empty(), "a static function has no public record");
         assert!(hidden.modules.iter().any(|module| module.ends_with("pelib-x64.obj")), "{:?}", hidden.modules);
+    }
+
+    fn record(procedures: &[&str], publics: &[&str], modules: &[&str], objects: &[&str]) -> PdbFunctionRecord {
+        let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        PdbFunctionRecord {
+            address: 0x1000,
+            size: Some(16),
+            procedures: set(procedures),
+            publics: set(publics),
+            modules: set(modules),
+            objects: set(objects),
+        }
+    }
+
+    fn libraries() -> Vec<LibraryNames> {
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        vec![
+            LibraryNames {
+                origin: "msvc-crt".to_owned(),
+                names: names(&["memcpy", "strlen"]),
+                archives: vec!["libcmt.lib".to_owned()],
+            },
+            LibraryNames {
+                origin: "ucrt".to_owned(),
+                names: names(&["strlen", "wcslen"]),
+                archives: vec!["libucrt.lib".to_owned()],
+            },
+        ]
+    }
+
+    fn classify(record: &PdbFunctionRecord, program: &[&str]) -> Option<TruthFunction> {
+        let names: BTreeSet<String> = program.iter().map(|name| (*name).to_owned()).collect();
+        let program = ProgramNames { names: &names, module: Some("w1.obj") };
+        pdb_truth_function(record, &program, &libraries(), true)
+    }
+
+    fn function(name: &str, origin: &str) -> Option<TruthFunction> {
+        Some(TruthFunction { name: name.to_owned(), origin: origin.to_owned() })
+    }
+
+    /// The archive a procedure's module came from decides the origin before any name does; names decide only
+    /// without a procedure, and a function neither places is `runtime`.
+    #[test]
+    fn origins_come_from_the_archive_then_the_name_then_runtime() {
+        let in_ucrt = record(&["strlen"], &["_strlen"], &["strlen.obj"], &["d:\\os\\libucrt.lib"]);
+        assert_eq!(classify(&in_ucrt, &[]), function("strlen", "ucrt"), "msvc-crt also names strlen");
+        assert_eq!(classify(&record(&[], &["_wcslen"], &[], &[]), &[]), function("wcslen", "ucrt"));
+        assert_eq!(classify(&record(&[], &["_strlen"], &[], &[]), &[]), function("strlen", "msvc-crt"));
+        let unknown = record(&["thunk"], &["_thunk"], &["Import:KERNEL32.dll"], &["kernel32.lib"]);
+        assert_eq!(classify(&unknown, &[]), function("thunk", RUNTIME));
+    }
+
+    /// A procedure whose module is the driver's object is the program's, even when no program name says so.
+    #[test]
+    fn the_driver_module_alone_marks_program_code() {
+        let generated = record(&["driver_local"], &[], &["/flywheel/obj/w1.obj"], &["/flywheel/obj/w1.obj"]);
+        assert_eq!(classify(&generated, &[]), None);
+        assert_eq!(classify(&record(&[], &["_pe_entry"], &[], &[]), &["pe_entry"]), None);
+    }
+
+    /// A driver function identical-code folding merged with a CRT function, or an inline function both define, is
+    /// scored as `runtime` under the CRT's public names, so finding the CRT name there is no false positive.
+    #[test]
+    fn a_driver_function_folded_with_a_library_one_is_runtime_under_the_library_name() {
+        let folded = record(
+            &["copy_bytes", "memcpy"],
+            &["_copy_bytes", "_memcpy"],
+            &["/flywheel/obj/w1.obj", "memcpy.obj"],
+            &["/flywheel/obj/w1.obj", "libcmt.lib"],
+        );
+        assert_eq!(classify(&folded, &["copy_bytes"]), function("memcpy", RUNTIME));
+        // An inline function both the driver and the runtime define: the public names it, not the procedure.
+        let inline = record(
+            &["std::exception::what"],
+            &["?what@exception@std@@UBEPBDXZ"],
+            &["/flywheel/obj/w1.obj", "locale0.obj"],
+            &["/flywheel/obj/w1.obj", "libcmt.lib"],
+        );
+        let mut both = libraries();
+        both[0].names.insert("?what@exception@std@@UBEPBDXZ".to_owned());
+        let names = BTreeSet::from(["?what@exception@std@@UBEPBDXZ".to_owned()]);
+        let program = ProgramNames { names: &names, module: Some("w1.obj") };
+        assert_eq!(
+            pdb_truth_function(&inline, &program, &both, true),
+            function("?what@exception@std@@UBEPBDXZ", RUNTIME)
+        );
+        assert_eq!(classify(&inline, &["?what@exception@std@@UBEPBDXZ"]), None, "no library defines it");
+        let alone = record(&["copy_bytes"], &["_copy_bytes"], &["/flywheel/obj/w1.obj"], &["/flywheel/obj/w1.obj"]);
+        assert_eq!(classify(&alone, &["copy_bytes"]), None);
+    }
+
+    #[test]
+    fn library_names_files_that_do_not_parse_are_errors() {
+        struct Scratch(PathBuf);
+        impl Scratch {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Scratch(std::env::temp_dir().join(format!("rampage-library-names-{}", std::process::id())));
+        std::fs::create_dir_all(directory.path()).unwrap();
+        let spell = |name: &str| name.to_owned();
+        for (text, expected) in [
+            ("not json", "expected"),
+            (r#"[{"origin": "msvc-crt"}]"#, "missing field `names`"),
+            (r#"[{"origin": "x", "names": [], "extra": 1}]"#, "unknown field `extra`"),
+        ] {
+            let path = directory.path().join("names.json");
+            std::fs::write(&path, text).unwrap();
+            let error = read_library_names(&path, &spell).err().unwrap();
+            assert!(error.to_string().contains(expected), "{text}: {error}");
+        }
+        assert!(read_library_names(&directory.path().join("absent.json"), &spell).is_err());
+        let path = directory.path().join("x86.json");
+        std::fs::write(&path, r#"[{"origin": "msvc-crt", "names": ["_strlen", "?f@@YAXXZ"]}]"#).unwrap();
+        let x86 = |name: &str| rampage_loaders::pdb::undecorated_linkage_name(name, true).to_owned();
+        let read = read_library_names(&path, &x86).unwrap();
+        assert_eq!(read[0].names.iter().map(String::as_str).collect::<Vec<_>>(), ["?f@@YAXXZ", "strlen"]);
+        assert!(read[0].archives.is_empty());
     }
 }

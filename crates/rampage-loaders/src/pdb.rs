@@ -518,13 +518,20 @@ fn collect_records(
     Ok(())
 }
 
-/// The C name an MSVC x86 linkage name decorates: `_name` (cdecl), `_name@8` (stdcall) and `@name@8` (fastcall)
-/// read as `name`. Decorated C++ names (`?...`) and every name on other architectures, whose C names are not
-/// decorated, are returned unchanged. Rows and truth for 32-bit x86 PE binaries spell C names this way, as ELF
-/// and x64 binaries spell them.
+/// The C name an MSVC x86 linkage name decorates: `_name` (cdecl), `_name@8` (stdcall), `@name@8` (fastcall) and
+/// `name@@8` (vectorcall) read as `name`. Decorated C++ names (`?...`) and every name on other architectures,
+/// whose C names are not decorated (x64 keeps even vectorcall's `name@@16`), are returned unchanged. Rows and
+/// truth for 32-bit x86 PE binaries and COFF objects spell C names this way, as ELF and x64 binaries spell them.
 pub fn undecorated_linkage_name(name: &str, x86: bool) -> &str {
     if !x86 || name.starts_with('?') {
         return name;
+    }
+    if let Some((stem, bytes)) = name.rsplit_once("@@")
+        && !stem.is_empty()
+        && !bytes.is_empty()
+        && bytes.bytes().all(|b| b.is_ascii_digit())
+    {
+        return stem;
     }
     undecorated_c(name).filter(|name| !name.is_empty()).unwrap_or(name)
 }
@@ -1184,6 +1191,26 @@ mod tests {
     #[allow(dead_code)]
     mod fixture_support {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/pdb/support.rs"));
+    }
+
+    #[test]
+    fn x86_linkage_names_read_as_their_c_names() {
+        for (decorated, plain) in [
+            ("_pe_entry", "pe_entry"),
+            ("_lib_std@8", "lib_std"),
+            ("@lib_fast@12", "lib_fast"),
+            ("lib_vector@@16", "lib_vector"),
+            ("?scale@pe@@YAHH@Z", "?scale@pe@@YAHH@Z"),
+            ("_", "_"),
+            ("@", "@"),
+            ("plain", "plain"),
+            ("_name@", "name@"),
+        ] {
+            assert_eq!(undecorated_linkage_name(decorated, true), plain, "{decorated}");
+        }
+        for name in ["_pe_entry", "_lib_std@8", "@lib_fast@12", "lib_vector@@16", "?scale@pe@@YAHH@Z", "_"] {
+            assert_eq!(undecorated_linkage_name(name, false), name, "x64 keeps {name}");
+        }
     }
 
     #[test]

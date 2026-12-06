@@ -123,17 +123,19 @@ Built as designed, with these changes from the components above.
   held-out, 80 final and 80 negative. zlib 1.3.1 and LZ4 1.10.0 built with clang-cl without changes and are
   negatives, together with inih, tinyexpr and the owned programs. A rebuild in another directory gives the same
   images, PDBs and objects. That required running every compile and link on paths relative to the corpus root:
-  through `/Brepro`, the PDB's hash (with its module paths) is part of the image's identity.
+  through `/Brepro`, the PDB's hash (with its module paths) is part of the image's identity. A build whose
+  digests differ from `expected-digests-windows.json`, or whose sysroots came from another channel manifest,
+  fails without writing a manifest.
 - **Stripped and twin.** The stripped binary is the same image without a PDB beside it. The CodeView record is
   not cleared, and `rampage-eval strip` did not learn PE: rampage opens a PDB only when one is named to it.
 - **Truth.** It comes from the PDB through `rampage_loaders::pdb::matched_function_records`, after the GUID and
   age are checked. Every procedure and public name at an address is kept, folded aliases included. The name rule
   is in [the flywheel guide](../flywheel.md#windows-corpus): x86 C names undecorated, C++ names decorated, the
-  canonical alias chosen as for ELF. Origins are `msvc-crt` and `ucrt`. A static function that only a procedure
-  record names takes its origin from the archive its module was linked from. ELF truth, corpus identities and
-  cache keys are unchanged.
+  canonical alias chosen as for ELF. Origins are `msvc-crt` and `ucrt`, taken from the archive a procedure's
+  module was linked from, else from the archives' names. A function the driver and a runtime archive both define
+  (an inline header function, or one folded with a runtime function) is `runtime` under the runtime's names. ELF truth, corpus identities and cache keys are unchanged.
 
-**Measured** (`libid-dc33449c2892`; gated scope: the CRT and UCRT functions, every false name):
+**Measured** (`libid-f89080be2d47`, rebuilt after the review with the same 480 binaries; gated scope: the CRT and UCRT functions, every false name):
 
 | Split | State | TP | FP | FN | Precision | Recall |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -146,6 +148,12 @@ Built as designed, with these changes from the components above.
 | negative | both | 0 | 0 | 4,236 | – | – |
 
 - The bundled databases name nothing on these binaries: no correct names and no wrong ones.
+- The review's truth changes leave the gated figures as they were. Taking the origin from the archive first moves
+  184 functions per split from `msvc-crt` to `ucrt` (names both define, linked from `libucrt`). Functions the
+  drivers and the runtime both define, inline header functions (`??1exception@std@@UAE@XZ`,
+  `__local_stdio_printf_options`) and ICF folds, are now `runtime` truth instead of the program's: `runtime`
+  grows from 4,170 to 10,609 functions in training, 4,154 to 10,584 held out and 22,335 to 22,399 in the
+  negatives. None of them is gated.
 - The arm has 2,291 rows from 5,254 distinct training bodies. Bodies were dropped because they had no discovered
   function (7,867 truth functions) or were below the confidence gate (4,672), and 1,186 bodies collided.
 - **Held-out overlap: 48,013 of 49,557 held-out library bodies (96.9%) also occur in training.** This is above
@@ -164,6 +172,12 @@ Built as designed, with these changes from the components above.
   `zlib-1.3.1-z1` against `msvc-crt-14.42.17.12-w2_strings_math`, x64 and x86 `/MT` `/O2`.)
 
 What it means for slice 2 and the gate:
+
+- Rows built from x86 COFF objects are named through `undecorated_linkage_name(name, true)`, as truth is: an
+  object's symbol table decorates static C functions (`_lib_hidden`) as well as global ones. The signature builder
+  does this since the slice 1 review, before aliases are ranked (tested on the fixture's `peprog-x86.obj` against
+  its PDB truth). Static C++ functions are still open: their archive symbols are decorated, while truth names them
+  by procedure name, so the `.lib` arm has to map one to the other first.
 
 - Hold out programs as well as versions. One way is drivers that only the held-out and final splits link.
   Another is to score the negatives' CRT functions.
