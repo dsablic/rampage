@@ -35,6 +35,15 @@ It includes third-party components under their own terms:
   Each ported file names its origin and notes its modifications. See
   crates/rampage-swift-demangle/LICENSE-swift.txt.
 
+- MSVC runtime identification rows. The bundled signature databases
+  (crates/rampage-signatures/data/corpus-x86.json.gz and corpus-x86_64.json.gz)
+  hold SHA-256 hashes of masked function bodies and the public names of those
+  functions, derived from Microsoft's Visual C++ runtime libraries and the
+  Universal CRT (Windows SDK). No Microsoft code is included: no function bytes
+  or patterns, only the hashes, the names and, for disambiguation, hashes keyed
+  on the names of the functions a body calls. Provenance is recorded in
+  crates/rampage-signatures/data/flywheel/libid.json.
+
 Dependencies obtained through Cargo are distributed under their own licenses,
 retained in their respective packages; all are permissive (MIT, Apache-2.0,
 BSD, ISC, Zlib, Unicode, and similar).

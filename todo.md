@@ -646,12 +646,21 @@ fixture for each item. Start with 0.1 and 0.2.
    alone 0.4603 at 0.9994, bundled 0. Overlap against binaries and archives is 97.8%, so the recipe refuses only
    above 99%, with its reason recorded. Gains are recognition (263 novel bodies). Next: slice 3, the gate, the
    final read and the bundle; it bundles hashed rows only (arm rows hold Microsoft code bytes) or stops and asks.
-   - [ ] UCRT POSIX aliases (`write`/`_write`, one address) score as false names (32 held out): accept any public
-     name of the address, or rank the underscore name first.
+   Slice 3 done: the hashed arm (SHA-256 keys and names; archive bodies hashed with relocated fields zeroed, plus
+   the training binaries' bodies) is bundled as `hashes-44f447dedfe8`, 19,335 keys. Held out: recall 0.6111,
+   precision 1.0000 (PAT arm: 0.5310 at 0.9972); no name on the negatives' code; no change on the ELF corpus.
+   Final read #1: recall 0.5929, precision 0.9999 (2 false names in 20,328). PDB truth now scores any public name
+   of an address as right (the `write`/`_write` alias was a scoring bug). Next: slice 4, acceptance on
+   Microsoft-built binaries.
+   - [ ] The 2 final-split false names (x86 `msvc-crt`), unread by design: look for them on the acceptance set.
+   - [ ] `/MD` binaries: held-out recall 0.38 against 0.63 for `/MT`.
+   - [ ] Call-graph name relations for the MSVC runtime (allowed as data; not built).
    - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none);
      11,731 held-out CRT functions are not discovered.
-   - [ ] Call-graph propagation names `_handle_nan` `atan` (x64, 8 per split); the fast gate's
-     `train_fp_increase` fails on it.
+   - [ ] Call-graph propagation names `_handle_nan` `atan` (x64, 8 per split) when the PAT arm seeds it; the
+     hashed rows do not (no training false name), so it no longer blocks anything.
+   - [ ] Hashed rows from binaries alone give 58 held-out false names, not yet classified (that source is not
+     shipped).
    - [ ] Binary-derived rows name sibling template and wide/narrow instances (`string_output_adapter` methods as
      the `stream_output_adapter` ones, `_wopen` as `_open`); archive rows do not.
    - [ ] 920 held-out functions get no row because the schema refuses their lambda instances of

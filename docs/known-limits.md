@@ -262,6 +262,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 ## Library identification
 
 - Bundled signatures recognise the library builds they were made from, not every version of a library.
+- MSVC runtime (Visual C++ CRT and UCRT) names come from CRT 14.29 to 14.40 with the 10.0.19041 SDK. On clang-cl
+  builds against later CRTs they named 59% of the runtime functions (53% x86, 66% x64) with precision 0.9999 (`/MD`
+  builds, which link only the runtime's static startup code: 38%). Functions shorter than 32 bytes, x86
+  functions discovery misses, and bodies whose image-relative jump tables or extents differ from the archive's stay
+  unnamed. No ARM64, ATL, MFC or STL templates instantiated in user code. See the
+  [Windows corpus](flywheel.md#windows-corpus).
 - The bundled corpus's recall on matched library versions is below the 80% the project aims for; see the
   [signature corpus](signature-corpus.md).
 - On firmware built with a GCC release the embedded set was not trained on, identification names 64% (Cortex-M4F)

@@ -17,7 +17,8 @@ The flywheel is *experimental*. Results on a 360-binary corpus of zlib, LZ4 and 
   planned next, was checked before it was built and a one-feature miner already solves it. An agent proposing rows
   is therefore a measured null result for families a generator can enumerate, and no further row runs are planned.
 - What shipped from this work is deterministic and was written in agent sessions against the same gate: the arm
-  (exact rows and operand wildcarding) and call-graph propagation are in the bundled databases.
+  (exact rows and operand wildcarding), call-graph propagation and the MSVC runtime's hashed rows (from the
+  [Windows corpus](#windows-corpus)) are in the bundled databases.
 
 AI row proposals are infrastructure with a measured null result, not the mechanism. The tools on this page stay as
 the judge and the delivery path: the corpus, the gate, the ledgered final split, `.rpack` and `bundle`. [How to proceed](plans/2026-11-20-flywheel-next.md) describes the next steps: measure where
@@ -263,6 +264,28 @@ checked on the deployed state, the promoted rows plus the candidate's without th
 `deployed_train_fp_increase` and `deployed_negative_matches` in the fast stage, `heldout_deployed_fp_increase`
 (pass or fail only) in the held-out stage.
 
+### Hashed rows
+
+A pattern row holds the bytes of the code it was made from. Where that code may not be redistributed (the
+[Windows corpus](#windows-corpus)'s MSVC runtime), the arm's rows cannot ship, so `rampage-eval bundle --hash-arm`
+makes hashed rows instead: a scheme-2 database whose keys are SHA-256 values of masked bodies, with their names.
+
+- **From the training archives:** each member function, over its symbol size and over its discovered extent, hashed
+  as the object is loaded and again with every relocated field zero and an empty mask context. Scheme 2 zeroes the
+  fields it masks, so a linked copy hashes like the zeroed object wherever scheme 2 masks every relocated field. On
+  the Windows corpus that holds for 94% of the training binaries' x86 runtime functions and 91% of the x64 ones. The
+  rest (x64 image-relative jump-table displacements, extents that differ) never match: recall lost, not precision.
+- **From the training binaries:** each target-library truth function's discovered body, with a callee key from
+  the truth names of what it calls.
+- **Rules:** one database over every source and version, so a hash seen with two names is ambiguous and falls back
+  to callee keys. Then every answer it alone gives a training or negative function that is not one of its truth
+  names, or code outside the truth, is withheld, until none is left. Exact (scheme 1) answers are dropped, as no
+  bundled database ships them.
+
+`--hash-source binaries|archives|both` chooses the bodies (default: the corpus's arm source). The rows are added to
+the bundled databases' hash entries only where those hold no such key, so no existing answer changes. What ships is
+a hash and a name, a callee key and a name, or a hash that must not answer.
+
 ## Measure
 
 ```sh
@@ -397,8 +420,9 @@ way. A mismatch would silently score correct names as false positives. The rule:
 - **C++ names** stay decorated (`?what@exception@std@@UEBAPEBDXZ`). A decorated name tells overloads apart and is
   the same in every binary. The PDB's procedure name (`std::exception::what`) is neither.
 - **The canonical name** of an address is one of its public names in that spelling: the one `alias_rank`
-  prefers, as for ELF aliases. Like ELF, scoring accepts only the canonical name: an alias of a folded body
-  counts as wrong.
+  prefers, as for ELF aliases. Unlike ELF, scoring accepts any public name of the address (truth's `aliases`):
+  `_write` at the address whose canonical name is `write` is right, and so is any name of a folded body. Truth
+  read before this rule (`pdb-truth-v2`) is derived again.
 - **Folded aliases depend on the binary.** Which aliases `/OPT:REF` keeps varies with what each program
   references, so one body can have a different canonical name in different binaries. The arm drops a body that
   has more than one name across its training binaries, so such bodies give no row rather than a name that is
@@ -430,9 +454,28 @@ and the bundled databases' C names match the x86 spelling.
 - In the negatives the arm names 42–48% of the CRT functions (`origin:runtime`, not gated) and no negative code.
 - False names under `both`, by cause:
   - 64 sibling template and wide/narrow instances from binary rows;
-  - 32 UCRT POSIX aliases (`write` and `_write` are one address, truth's canonical name is `write`, and scoring
-    accepts only that);
+  - 32 UCRT POSIX aliases (`write` and `_write` are one address, truth's canonical name was `write`, and scoring
+    then accepted only that; it now accepts any public name of the address, below);
   - 8 from call-graph propagation (`_handle_nan` named `atan`, also in training).
+
+**What ships: hashed rows** ([plan, slice 3](plans/2026-12-06-windows-corpus.md)). The pattern rows above hold the
+CRT's bytes and are not bundled. The bundled databases hold the [hashed rows](#hashed-rows) of source `both`
+(`hashes-44f447dedfe8`, 10,448 x86 and 8,887 x64 keys):
+
+| Rows (same corpus) | Held-out precision | Held-out recall | Held-out false names | Negative false names |
+| --- | ---: | ---: | ---: | ---: |
+| hashed, archives | 1.0000 | 0.5515 | 0 | 0 |
+| hashed, binaries | 0.9987 | 0.6341 | 58 | 0 |
+| hashed, both (bundled) | 1.0000 | 0.6111 | 0 | 0 |
+| final read #1, hashed both | 0.9999 | 0.5929 | 2 | – |
+
+The same rows change nothing on the ELF corpus `libid-00da6363626a`. They name 56% of the runtime functions in the
+negatives and none of their own code.
+
+**PDB truth accepts every public name of an address.** A PDB can give one address several public names: a UCRT
+function and its oldnames alias (`_write`, `write`), or functions identical-code folding merged. Each is a name the
+image gives that address, so a name equal to any of them scores correct; the canonical name is still the one
+reported. ELF truth keeps only the canonical name, so there an alias of a folded body still counts as wrong.
 
 ## The gate
 
@@ -846,6 +889,8 @@ rampage-eval bundle --from /path/to/libid --corpus target/flywheel/corpus/<versi
 rampage-eval bundle --arm --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --arm --arm-library zstd,lua --arm-exclude NAME,... --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --call-graph --corpus target/flywheel/corpus/<version>
+rampage-eval bundle --hash-arm [--hash-source both] --corpus target/flywheel/corpus/<version>
+rampage-eval bundle --hashes-from target/flywheel/bundle/<label>/hash-entry.json --corpus target/flywheel/corpus/<other>
 rampage-eval bundle --remove rv-... --corpus target/flywheel/corpus/<version>
 ```
 
@@ -853,7 +898,8 @@ The bundled-database source for flywheel promotions is `crates/rampage-signature
 bundled entry with its provenance id (the revert id it was promoted under), the pack it came from, its corpus,
 what it was gated against, the deltas at promotion and at bundling, and its rows. The bundled assets
 (`data/corpus-<arch>.json.gz` and `.index.json`) hold those rows as their PAT namespace, with a
-`flywheel-libid-<arch>` provenance profile; their hash entries are never changed. In a bundled database a PAT row
+`flywheel-libid-<arch>` provenance profile; their hash entries change only through a hashed-arm entry (below).
+In a bundled database a PAT row
 names a function only when the hash entries have no answer for it, never against one. A body that a PAT row
 matches under another name than the hash entries give, or that several PAT rows match, or that the PAT gate
 rejects, gets no name from that database.
@@ -872,7 +918,19 @@ arm entry), with the licence of the code its rows come from, through the same ga
 ledger (with the bundled ids) and reports its deltas. It never decides the verdict: it is the claim check for what
 ships, and a failed attempt does not spend a read. A library-scoped arm records only its libraries' licences.
 
-The shipped databases carry two arms:
+`bundle --hash-arm` bundles the corpus's [hashed rows](#hashed-rows) as one entry (`hashes-<id>`, replacing an
+earlier hashed arm). Its rows are cut to the keys the bundled databases, without the earlier hashed arm, do not
+hold, and added to their hash entries under a `flywheel-hashes-<arch>` profile; `libid.json` records the keys and
+names and where they come from (target libraries, training versions, toolchains). The uncut entry is written to
+`hash-entry.json` in the bundle's directory, and `--hashes-from` gates the same rows on another corpus (an ELF
+corpus, to check that they change nothing there). The summary carries every split's per-slice metrics (overall,
+architecture, compiler, origin, program group, novelty), the final read's included.
+
+The shipped databases carry two arms and one hashed arm:
+- **`hashes-44f447dedfe8`**: the MSVC runtime's hashed rows (10,448 x86 and 8,887 x64 keys) from the Windows corpus
+  `libid-132d1366522a`, source `both`. Gate: held out +41,970 names (novel +276) for no false name; training
+  +41,648 for none; nothing on the negatives' own code. Final read #1: +20,326 for +2 (precision 0.9999, recall
+  0.5929). No change on the ELF corpus `libid-00da6363626a`.
 - **`arm-e77075a92a73`**: 3218 rows for zlib, LZ4 and cJSON from corpus `libid-ed988c9a220e`. Against the bundled
   baseline it gained 7713 held-out names (783 novel) for 4 false positives, and none on training or the negatives.
 - **`arm-fe9ae8b57e9e`**: 13664 rows for zstd and Lua from corpus `libid-00da6363626a`, without

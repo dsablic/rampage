@@ -221,7 +221,8 @@ Areas marked *experimental* may change in any release; see the [stability policy
   and files added, removed or changed, and per changed program the functions (matched, with confidence), strings,
   versions, endpoints, lock mechanisms and integrity checks that differ, with moved code not reported as change.
   See [firmware version diffing](docs/firmware-diffing.md).
-- **Library identification and detection:** FLIRT/FunctionID-style signatures with bundled databases, user PAT
+- **Library identification and detection:** FLIRT/FunctionID-style signatures with bundled databases (which
+  also name the MSVC runtime, Visual C++ CRT and UCRT, in stripped x86 and x64 PE binaries), user PAT
   and Ghidra FID input, fuzzy candidates, packer/compiler detection (including signatures converted from Detect It
   Easy), databases built from static libraries with patterns that leave out exactly the bytes relocations patch,
   encrypted or packed code detection that keeps discovery out of it, YARA, a capa subset, capability tags
@@ -273,7 +274,9 @@ targets debugged through an RSP stub, from a macOS or Linux host.
 - rampage itself uploads nothing, but an AI client sends tool results (strings, disassembly, decompiled code) to
   its model provider. Make sure you may disclose that material; see
   [data disclosure](docs/mcp.md#authorization-and-data-disclosure).
-- Bundled library signatures match the library builds they were made from, not every version.
+- Bundled library signatures match the library builds they were made from, not every version. For the MSVC
+  runtime they name about 60% of the runtime functions in a statically linked binary of a CRT version they were not
+  built from, with precision 0.9999 on the measured corpus.
 - Encrypted or packed code is detected, not unpacked: discovery and decompilation stay out of it unless asked.
 - Android DEX code is listed as Dalvik bytecode and structured pseudocode, not decompiled to Java; JVM class files
   are not read.

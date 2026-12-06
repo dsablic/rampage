@@ -437,6 +437,122 @@ Open:
 
 The final split was not read.
 
+## Slice 3: hashed rows, final read, bundle (done 2026-12-06)
+
+**Hashed rows.** The decision stands: bundled rows are SHA-256 keys and names. The pattern arm's rows hold the
+CRT's bytes, so none of them ship. A new hashed arm (`rampage_api::flywheel::hash_arm`) builds one scheme-2 database
+per arch instead:
+- **Archives.** Each training archive member function, over its symbol size and over its discovered extent, hashed
+  twice: as the object is loaded (what `function build-signatures` records), and with every relocated field zero
+  and an empty mask context. Scheme 2 zeroes the fields it masks, so a linked copy hashes like the zeroed object
+  exactly where scheme 2 masks every relocated field.
+- **Binaries.** Each training binary's CRT and UCRT truth function, with a callee key from the truth names of
+  what it calls.
+- **Rules.** One database over every source and version, so a hash seen with two names is ambiguous and falls back
+  to callee keys, as `build-signatures` does for colliding bodies. Then every answer the database alone gives a
+  training or negative function that is not one of its truth names (or the program's or a negative's own code) is
+  withheld, until none is left (two rounds). Exact (scheme 1) answers are dropped: no bundled database ships them.
+
+What ships per key is a hash and a name, a callee key and a name, or a bare hash that must not answer. Nothing
+else in the bundled formats changed: the call graph, the fuzzy data and the PAT namespace are as they were.
+
+**Does an object body hash like its linked copy?** For the training binaries' discovered CRT and UCRT functions
+that pass the confidence gate (each occurrence counted):
+
+| Arch | Functions | Same hash, same name: as loaded | zeroed | either | Only another name | Absent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| x86 | 24,873 | 23,010 | 23,434 | 23,434 (94.2%) | 200 | 1,239 |
+| x64 | 24,726 | 22,373 | 22,397 | 22,397 (90.6%) | 8 | 2,321 |
+
+The rest never match: x64 image-relative jump-table displacements, extents that differ, x86 jump tables inside a
+body. That costs recall, never precision.
+
+**Choosing the source** (train, held-out and negatives only; `rampage-eval bundle --hash-arm --hash-source S
+--patch-only`). Bundled alone names nothing on these binaries, so each "after" figure is the rows' own. The PAT
+arm's figures are slice 2's, under slice 2's scoring.
+
+| Rows | Keys | Train TP / FP | Held-out precision | Held-out recall | Held-out false names | Negative false names | Negative CRT recall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PAT arm, archives | 8,230 rows | 30,336 / 8 | 0.9994 | 0.4603 | 20 | 0 | 0.4198 |
+| PAT arm, both | 9,007 rows | 36,064 / 8 | 0.9972 | 0.5310 | 104 | 0 | 0.4821 |
+| hashed, archives | 17,992 | 35,989 / 0 | 1.0000 | 0.5515 | 0 | 0 | 0.5098 |
+| hashed, binaries | 3,690 | 43,942 / 0 | 0.9987 | 0.6341 | 58 | 0 | 0.5860 |
+| **hashed, both** | **19,335** | **41,648 / 0** | **1.0000** | **0.6111** | **0** | **0** | **0.5640** |
+
+Held-out recall of the hashed rows by slice:
+
+| Slice | archives | binaries | both |
+| --- | ---: | ---: | ---: |
+| x86 | 0.4965 | 0.5676 (22 false) | 0.5435 |
+| x64 | 0.6160 | 0.7120 (36 false) | 0.6902 |
+| `msvc-crt` | 0.4670 | 0.5684 (2 false) | 0.5353 |
+| `ucrt` | 0.5807 | 0.6568 (56 false) | 0.6372 |
+| owned `h1`–`h3` | 0.5707 | 0.6647 (46 false) | 0.6351 |
+| zlib `z1` | 0.5314 | 0.6070 (8 false) | 0.5876 |
+| LZ4 `l1` | 0.5251 | 0.5941 (4 false) | 0.5785 |
+| inih `inih1` | 0.5344 | 0.6081 | 0.5899 |
+| tinyexpr `expr1` | 0.5354 | 0.6003 | 0.5887 |
+| novel bodies | 0 | 276 names | 276 names |
+
+**Chosen: `both`.** It meets the criteria: no name on the negatives, held-out precision 1.0000, and no false name
+anywhere in train, held-out or negatives. The binary source alone reaches 1,580 more held-out names, but for 58
+false names, and its 3,690 keys cover only what the five training drivers link. The archives add the runtime no
+driver links. `both` loses some of the binary rows' names to ambiguity between the sources (an archive name and a
+truth alias for one body), and no false name comes with them. The hashed rows beat the PAT arm on every figure:
+hashing the zeroed object matches the linked copy wherever scheme 2 masks its relocations, while a PAT row from the
+archive kept every byte the relocations did not patch.
+
+**The alias artefact was a scoring bug, fixed.** `write` and `_write` are two public names of one address in the
+PDB (the UCRT defines `_write`; `write` is its oldnames alias). A row naming `_write` named the function correctly.
+PDB truth now keeps the address's other public names (`TruthFunction::aliases`), and a name equal to any of them
+scores correct; ELF truth has none, so ELF scoring is unchanged (`pdb-truth-v3`). The other side of it: names
+identical-code folding put at one address count too (`__acrt_initialize` and `__vcrt_initialize`, stubs folded
+into one). Under slice 2's canonical-only rule at most 150 of the 41,970 held-out names of `both` would have
+scored wrong (96 of them that folded stub; `close`, `write`, `open`, `read` 48), so held-out precision would still
+be at least 0.9964.
+
+**`atan`.** No hashed row seeds it: training false names are 0 for every source, so the bundle gate's
+`train_fp_increase` passes. The call-graph naming stays a follow-up for the PAT arm.
+
+**Final read** (#1 in the corpus's ledger, through `rampage-eval bundle --hashes-from ... --final-reason`, after
+the gate passed; read once, nothing tuned after it):
+
+| Slice | TP | FP | FN | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| all | 20,326 | 2 | 13,956 | 0.9999 | 0.5929 |
+| x86 | 9,841 | 2 | 8,627 | 0.9998 | 0.5329 |
+| x64 | 10,485 | 0 | 5,329 | 1.0000 | 0.6630 |
+| `msvc-crt` | 4,069 | 2 | 4,689 | 0.9995 | 0.4646 |
+| `ucrt` | 16,257 | 0 | 9,267 | 1.0000 | 0.6369 |
+| owned `h1`–`h3` | 10,662 | 2 | 6,726 | 0.9998 | 0.6132 |
+| zlib, LZ4, inih, tinyexpr | 2,372–2,488 each | 0 | | 1.0000 | 0.5645–0.5750 |
+| novel bodies | 119 | 0 | 9,602 | 1.0000 | 0.0122 |
+
+Bundled alone names none of these functions (slice 0's figure on 14.44 was 6 of 2,702 on x64 drivers; here 0).
+The criteria hold: precision 0.9999 on the final split, 1.0000 held out, no name on the negatives. The 2 false names
+are not identified: a final read reports no cases.
+
+**Bundled** as `hashes-44f447dedfe8` (`rampage-eval bundle --hashes-from`, the same rows the source comparison
+measured): 10,448 x86 and 8,887 x64 keys, none of which the bundled databases held. On the ELF corpus
+`libid-00da6363626a` the same rows change nothing on any split (train, negative and held-out: +0 names, +0 false
+names). Sizes: `corpus-x86.json.gz` 132,968 to 663,776 bytes, `corpus-x86_64.json.gz` 1,731,221 to 2,218,864
+(+1.0 MB compiled in); `libid.json` (not compiled in) grows by 2.5 MB.
+
+**Spot check outside the corpus.** An owned C++ x64 program (containers, strings, iostreams, `std::sort`,
+`printf`/`fopen`), built with flags no corpus build uses (`clang-cl /O1 /GS- /MT`, `lld-link /opt:ref /opt:icf`)
+against the held-out CRT 14.42.17.12 with SDK 10.0.22621, then stripped. Truth is every function of the PDB outside the
+program's object: publics whose name a runtime archive defines, and procedure records of runtime modules (static
+functions have no public). Of 773 runtime functions the bundled databases name 546, all correct: precision 1.0000,
+recall 0.7063. The binary and its PDB are not kept.
+
+Open:
+- the 2 final-split false names (x86 `msvc-crt`, owned programs), unread by design;
+- x86 discovery and the 40% of held-out runtime functions no row names (slice 2's residue classes);
+- the binary source's 58 held-out false names, unclassified (that source is not shipped);
+- `/MD` binaries: held-out recall 0.38, against 0.63 for `/MT`;
+- call-graph name relations for the MSVC runtime (allowed by the decision, not built);
+- the PAT arm's `atan` call-graph name, sibling instances and lambda rows (the PAT arm does not ship).
+
 ## Success criteria
 
 - No name on negative binaries; precision of at least 99% on the held-out and final splits.

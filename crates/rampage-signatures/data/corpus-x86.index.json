@@ -3,11 +3,11 @@
   "arch": "x86",
   "scheme": 2,
   "asset": "corpus-x86.json.gz",
-  "gzip_sha256": "444f5ca5d48ad2cb9b932d01a4469479c32232cc727ff4f9975e68c31e6eaea0",
-  "compressed_bytes": 132968,
-  "json_bytes": 255788,
-  "signatures": 2123,
-  "callee_keys": 90,
+  "gzip_sha256": "a95f0cdffc4f4389c9a0dfbab0d53f5bfadf5960d367e48a45e1a17807a2a14e",
+  "compressed_bytes": 663776,
+  "json_bytes": 1454642,
+  "signatures": 8418,
+  "callee_keys": 1885,
   "recognition": "same_build",
   "profiles": [
     {
@@ -204,6 +204,19 @@
       "source_recipe": "case hardened-sdk-compiler-runtime-x86-linux-musl-O2-first; archive_sha256 is the generated native archive, not a published upstream source archive; exact installed source/header bytes inventoried, upstream source revision not independently identified; Zig compiler_rt.zig runtime is distinct from the separately shipped LLVM generic-eight-C-unit profile; owned native archive SHA-256 e3a5ac362bc0178cf7c12597739ac6b2a41bab4482e46565a80db8f6972a1ca7; runtime-provenance SHA-256 8c6964f53352ba72cdb46f0639e6d03480862504d749b059b258cf6688ad316f; result SHA-256 4550980a2abd1a627ce96c306b73f1c6a1ca1733f914cff6da22d0e7a81b6a7c; commands SHA-256 11ba825c3a0598ba09f2ea13d5f66d915094788cfba86a18f708f34b3086f958; archive-member receipt SHA-256 0eda533f3a6c8db2d4ab3df2756d1040f92e544370d546a1ca70807a2eac4a60; source/header inventory canonical compact sorted JSON SHA-256 3e9b14e0c78a3c50f9f9e29ebecee608f022f49db85bc53e23fb22897139d4fc; harness SHA-256 {\"reference\": \"960b2218cc6a0643eff7024d897a4e231a1e329304399b322c2eb961f29a99c0\", \"target\": \"661eb52a22c49e4cb1bfe38a9bbaf0d14a9769505b867338533239691e5efe6e\"}; aggregate witness SHA-256 2e55b2f51573c4d45c2e91de23830374d14a3010e47e412afbb27113cbf65fae; selected/available native members 1/1; clean recorded runtime environment and frozen native input snapshots; GC and ICF disabled; source-callee-context-v3 conflict rejection; raw exact fallback answers withheld; dependencies are not owned signature inputs; Rust metadata excluded from native code without renumbering archive ordinals; target not executed; source hashes are not source-to-binary reproduction or language-version authentication",
       "archive_sha256": "e3a5ac362bc0178cf7c12597739ac6b2a41bab4482e46565a80db8f6972a1ca7",
       "archive_identity_unavailable": null
+    },
+    {
+      "id": "flywheel-hashes-x86",
+      "library": "msvc-crt 14.29.16.11, 14.32.17.2, 14.36.17.6, 14.40.17.10; ucrt 10.0.19041 (training versions; from the corpus libid-132d1366522a)",
+      "version": "6295 hash answers, 1795 callee-key answers and 2358 withheld hashes from entries hashes-44f447dedfe8",
+      "target": "x86, x86_64 pc-windows-msvc",
+      "compiler": "clang-cl: Homebrew clang version 23.1.6; lld-link: Homebrew LLD 23.1.6; llvm-nm: Homebrew LLVM version 23.1.6; xwin: 0.10.0",
+      "optimization": "O2, Od",
+      "license": "LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK",
+      "source": "SHA-256 hashes of masked function bodies and public function names only, no code; provenance in crates/rampage-signatures/data/flywheel/libid.json",
+      "source_recipe": "entries hashes-44f447dedfe8; corpora libid-132d1366522a; gated held out against the bundled baseline by rampage-eval bundle",
+      "archive_sha256": null,
+      "archive_identity_unavailable": "hashed rows gated on a flywheel corpus, not a build of one source archive"
     }
   ]
 }
