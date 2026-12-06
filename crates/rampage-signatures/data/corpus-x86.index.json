@@ -3,11 +3,11 @@
   "arch": "x86",
   "scheme": 2,
   "asset": "corpus-x86.json.gz",
-  "gzip_sha256": "fdf99848fba119292c616d1f7f03ecfb256cc87734eb8fc7ba769a33959f2959",
-  "compressed_bytes": 798215,
-  "json_bytes": 1745939,
+  "gzip_sha256": "f896512a42aaded6606f95e94c105788a6965d628e23f5bf6dc201110578723f",
+  "compressed_bytes": 798189,
+  "json_bytes": 1745903,
   "signatures": 7317,
-  "callee_keys": 2797,
+  "callee_keys": 2795,
   "recognition": "same_build",
   "profiles": [
     {
@@ -208,13 +208,13 @@
     {
       "id": "flywheel-hashes-x86",
       "library": "msvc-crt 14.29.16.11, 14.32.17.2, 14.36.17.6, 14.40.17.10; ucrt 10.0.19041 (training versions; from the corpus libid-132d1366522a)",
-      "version": "5194 hash answers, 2707 callee-key answers and 3230 withheld hashes from entries hashes-fb6d805febaa",
+      "version": "5194 hash answers, 2705 callee-key answers and 3233 withheld hashes from entries hashes-4396add61bde",
       "target": "x86-pc-windows-msvc",
       "compiler": "clang-cl: Homebrew clang version 23.1.6; lld-link: Homebrew LLD 23.1.6; llvm-nm: Homebrew LLVM version 23.1.6; xwin: 0.10.0",
       "optimization": "O2, Od",
       "license": "LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK",
       "source": "SHA-256 hashes of masked function bodies and function names only, no code; provenance in crates/rampage-signatures/data/flywheel/libid.json",
-      "source_recipe": "entries hashes-fb6d805febaa; corpora libid-132d1366522a; gated held out against the bundled baseline by rampage-eval bundle",
+      "source_recipe": "entries hashes-4396add61bde; corpora libid-132d1366522a; gated held out against the bundled baseline by rampage-eval bundle",
       "archive_sha256": null,
       "archive_identity_unavailable": "hashed rows gated on a flywheel corpus, not a build of one source archive"
     }
