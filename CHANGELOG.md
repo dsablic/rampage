@@ -4,6 +4,14 @@ All notable changes to rampage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org);
 see the [stability policy](docs/stability.md) for what the version promises.
 
+## Unreleased
+
+### Changes
+
+- `function build-signatures` on a 32-bit x86 COFF object or `.lib` names its rows without the x86 decoration
+  (`_strlen`, `_f@4`, `@f@8` and `f@@8` give `strlen` and `f`), as x64, ELF and the bundled databases spell
+  them. C++ names stay decorated.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes
