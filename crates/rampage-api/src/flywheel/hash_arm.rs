@@ -17,16 +17,24 @@
 //! The arm's rules apply to the database as a whole:
 //! - a masked hash seen with two names, across every source and version, is ambiguous and never answers (its bodies
 //!   fall back to callee keys);
+//! - with [`HashNames::External`], an answer whose name no training archive of its architecture defines as an
+//!   external symbol (a static function's symbol, or a procedure name only a debug record carries) is dropped,
+//!   after ambiguity is decided over every name;
 //! - every answer it gives a training or negative binary's function that is not one of that function's truth names
 //!   (or code outside the truth, or a negative's own code) is withheld, until identification of those binaries with
-//!   this database alone names nothing wrongly.
+//!   this database alone names nothing wrongly;
+//! - every key of a body that a given PAT namespace (the bundled databases' rows) names is left out: a bundled
+//!   database consults its PAT rows only where its hash namespaces know nothing, so such a key would hide the PAT
+//!   row's answer.
 //!
 //! Exact (scheme 1) answers are dropped: no bundled database ships them. The arm reads training and negative binaries
 //! and training archives only.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rampage_signatures::{BodyHashes, CURRENT_SCHEME, HashRows, SignatureDb, identify_program_sources};
+use rampage_signatures::{
+    BodyHashes, CURRENT_SCHEME, HashRows, PatternDb, PatternMatch, SignatureDb, identify_program_sources,
+};
 use serde::Serialize;
 
 use super::FlywheelError;
@@ -36,6 +44,48 @@ use super::engine::{Engine, RUNTIME};
 
 /// Most rounds of withholding answers that name other code; each round identifies every training and negative binary.
 const MAX_WITHHOLD_ROUNDS: usize = 16;
+
+/// Which names the hashed arm's answers may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashNames {
+    /// Every name its sources give: the archives' external and static symbols, the procedure names of their debug
+    /// records, and the training binaries' truth names.
+    #[default]
+    All,
+    /// Only names some training archive of the same architecture defines as an external symbol.
+    External,
+}
+
+impl HashNames {
+    pub fn name(self) -> &'static str {
+        match self {
+            HashNames::All => "all",
+            HashNames::External => "external",
+        }
+    }
+}
+
+impl std::str::FromStr for HashNames {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "all" => Ok(HashNames::All),
+            "external" => Ok(HashNames::External),
+            other => Err(format!("unknown hashed-arm names `{other}` (all or external)")),
+        }
+    }
+}
+
+/// How to generate a hashed arm.
+#[derive(Debug, Clone)]
+pub struct HashArmOptions {
+    pub source: ArmSource,
+    pub names: HashNames,
+    /// Per architecture (as the corpus spells it), the PAT rows whose bodies get no key.
+    pub patterns: BTreeMap<String, PatternDb>,
+}
 
 /// How the training binaries' linked target-library functions compare with the archives' hashes (one architecture):
 /// whether hashing the archive's object body gives the linked body's scheme-2 hash.
@@ -59,6 +109,7 @@ pub struct LinkedMatch {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HashArmStats {
     pub source: String,
+    pub names_kept: String,
     /// Archive function bodies read (each over its symbol size and its discovered extent).
     pub archive_bodies: usize,
     /// Of those, bodies the confidence gate rejects either way.
@@ -67,6 +118,13 @@ pub struct HashArmStats {
     pub binary_bodies: usize,
     /// Per architecture: archive hashes against linked ones.
     pub linked: BTreeMap<String, LinkedMatch>,
+    /// With [`HashNames::External`], answers dropped because no training archive defines their name as an external
+    /// symbol, per architecture.
+    pub not_external: BTreeMap<String, usize>,
+    /// Bodies a given PAT row names, per architecture.
+    pub pattern_named: BTreeMap<String, usize>,
+    /// Keys left out because a body a given PAT row names has them, per architecture.
+    pub pattern_keys: BTreeMap<String, usize>,
     /// Answers withheld because they named other code in a training or negative binary, per architecture.
     pub withheld: BTreeMap<String, usize>,
     /// Rounds the withholding took.
@@ -84,6 +142,7 @@ pub struct HashArmStats {
 pub struct HashArm {
     pub corpus_version: String,
     pub source: ArmSource,
+    pub names: HashNames,
     pub stats: HashArmStats,
     pub rows: BTreeMap<String, HashRows>,
 }
@@ -93,12 +152,22 @@ struct Hashed {
     arch: String,
     name: String,
     hashes: BodyHashes,
+    /// A given PAT row names the body.
+    pattern_named: bool,
 }
 
-/// Generates the hashed arm of `engine`'s corpus from `source` (see the module documentation).
-pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, FlywheelError> {
+/// Generates the hashed arm of `engine`'s corpus as `options` say (see the module documentation).
+pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<HashArm, FlywheelError> {
     let started = std::time::Instant::now();
-    let mut stats = HashArmStats { source: source.name().to_owned(), ..HashArmStats::default() };
+    let source = options.source;
+    let mut stats = HashArmStats {
+        source: source.name().to_owned(),
+        names_kept: options.names.name().to_owned(),
+        ..HashArmStats::default()
+    };
+    if options.names == HashNames::External && engine.corpus.manifest.arm_archives.is_empty() {
+        return Err(FlywheelError::Corpus("keeping only external names needs the corpus's archives".to_owned()));
+    }
     let train = engine.corpus.indices(Split::Train);
     let negative = engine.corpus.indices(Split::Negative);
 
@@ -113,10 +182,14 @@ pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, 
             }
             let Some(body) = loaded.body(*address) else { continue };
             let callee = |at: u64| loaded.truth.get(&at).map(|truth| truth.name.as_str());
+            let arch = &engine.binary(index).arch;
             if let Some(hashes) =
                 rampage_signatures::body_hashes(CURRENT_SCHEME, &target, &loaded.image, body, *address, callee)
             {
-                out.push(Hashed { arch: engine.binary(index).arch.clone(), name: truth.name.clone(), hashes });
+                let pattern_named = options.patterns.get(arch).is_some_and(|patterns| {
+                    matches!(patterns.match_in(&target, &loaded.image, body, *address), PatternMatch::Unique { .. })
+                });
+                out.push(Hashed { arch: arch.clone(), name: truth.name.clone(), hashes, pattern_named });
             }
         }
         Ok(out)
@@ -126,8 +199,10 @@ pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, 
     // The training archives' bodies, both ways.
     let mut loaded_hashes = Vec::new();
     let mut zeroed_hashes = Vec::new();
+    let mut external: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if !engine.corpus.manifest.arm_archives.is_empty() {
-        for (archive, bodies) in archive_hashes(engine)? {
+        for (archive, bodies, names) in archive_hashes(engine, &options.patterns)? {
+            external.entry(archive.arch.clone()).or_default().extend(names);
             for body in bodies {
                 stats.archive_bodies += 1;
                 if body.loaded.is_none() && body.zeroed.is_none() {
@@ -135,11 +210,12 @@ pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, 
                 }
                 let name = rampage_signatures::canonical_name(&body.name).into_owned();
                 let arch = archive.arch.clone();
+                let pattern_named = body.pattern_named;
                 if let Some(hashes) = body.loaded {
-                    loaded_hashes.push(Hashed { arch: arch.clone(), name: name.clone(), hashes });
+                    loaded_hashes.push(Hashed { arch: arch.clone(), name: name.clone(), hashes, pattern_named });
                 }
                 if let Some(hashes) = body.zeroed {
-                    zeroed_hashes.push(Hashed { arch, name, hashes });
+                    zeroed_hashes.push(Hashed { arch, name, hashes, pattern_named });
                 }
             }
         }
@@ -170,16 +246,54 @@ pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, 
             add(hashed)?;
         }
     }
-    for database in databases.values_mut() {
+    for (arch, database) in &mut databases {
         database.drop_exact();
+        if options.names == HashNames::External {
+            let names = external.get(arch);
+            let dropped = database.retain_answers(|name| names.is_some_and(|names| names.contains(name)));
+            stats.not_external.insert(arch.clone(), dropped);
+        }
     }
 
-    // Withhold every answer that names other code, until identification with the database alone names nothing
-    // wrongly in a training or negative binary.
     let checked: Vec<usize> = train.iter().chain(&negative).copied().collect();
-    for round in 0..MAX_WITHHOLD_ROUNDS {
-        stats.withhold_rounds = round + 1;
-        let wrong = engine.parallel(&checked, |index| {
+    withhold_until_clean(engine, &mut databases, &checked, &mut stats)?;
+
+    // The keys of every body a given PAT row names, whichever source it came from.
+    let mut shadowing: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for hashed in binaries.iter().chain(&loaded_hashes).chain(&zeroed_hashes).filter(|hashed| hashed.pattern_named) {
+        *stats.pattern_named.entry(hashed.arch.clone()).or_default() += 1;
+        let keys = shadowing.entry(hashed.arch.as_str()).or_default();
+        keys.insert(rampage_arch::hex::bytes(&hashed.hashes.masked));
+        keys.extend(hashed.hashes.callees.map(|key| rampage_arch::hex::bytes(&key)));
+    }
+    let mut rows: BTreeMap<String, HashRows> = BTreeMap::new();
+    for (arch, database) in &databases {
+        let all = database.hash_rows();
+        let kept = shadowing.get(arch.as_str()).map_or_else(|| all.clone(), |keys| all.without(keys));
+        stats.pattern_keys.insert(arch.clone(), all.len() - kept.len());
+        rows.insert(arch.clone(), kept);
+    }
+    for (arch, rows) in &rows {
+        stats.entries.insert(arch.clone(), rows.entries.len());
+        stats.calls.insert(arch.clone(), rows.calls.len());
+        stats.ambiguous.insert(arch.clone(), rows.ambiguous.len());
+        stats.names.insert(arch.clone(), rows.names().len());
+    }
+    stats.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(HashArm { corpus_version: engine.corpus.version().to_owned(), source, names: options.names, stats, rows })
+}
+
+/// Withholds every answer of `databases` that names other code in the binaries `checked`, round by round, until
+/// identification of those binaries with the database of their architecture alone names nothing wrongly: an error
+/// when [`MAX_WITHHOLD_ROUNDS`] rounds of withholding still leave a wrong name.
+fn withhold_until_clean(
+    engine: &Engine,
+    databases: &mut BTreeMap<String, SignatureDb>,
+    checked: &[usize],
+    stats: &mut HashArmStats,
+) -> Result<(), FlywheelError> {
+    for round in 0..=MAX_WITHHOLD_ROUNDS {
+        let wrong = engine.parallel(checked, |index| {
             let loaded = engine.get(index)?;
             let Some(database) = databases.get(&engine.binary(index).arch) else { return Ok(Vec::new()) };
             let target = loaded.binary.target();
@@ -199,6 +313,11 @@ pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, 
         })?;
         let wrong: Vec<_> = wrong.into_iter().flatten().collect();
         if wrong.is_empty() {
+            stats.withhold_rounds = round;
+            return Ok(());
+        }
+        // The check after the last round still runs: a run that converges in it is accepted.
+        if round == MAX_WITHHOLD_ROUNDS {
             break;
         }
         for (index, addresses, names) in wrong {
@@ -214,23 +333,10 @@ pub fn generate_hash_arm(engine: &Engine, source: ArmSource) -> Result<HashArm, 
                 }
             }
         }
-        if round + 1 == MAX_WITHHOLD_ROUNDS {
-            return Err(FlywheelError::Corpus(format!(
-                "the hashed arm still names other code after {MAX_WITHHOLD_ROUNDS} rounds of withholding"
-            )));
-        }
     }
-
-    let rows: BTreeMap<String, HashRows> =
-        databases.iter().map(|(arch, database)| (arch.clone(), database.hash_rows())).collect();
-    for (arch, rows) in &rows {
-        stats.entries.insert(arch.clone(), rows.entries.len());
-        stats.calls.insert(arch.clone(), rows.calls.len());
-        stats.ambiguous.insert(arch.clone(), rows.ambiguous.len());
-        stats.names.insert(arch.clone(), rows.names().len());
-    }
-    stats.elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(HashArm { corpus_version: engine.corpus.version().to_owned(), source, stats, rows })
+    Err(FlywheelError::Corpus(format!(
+        "the hashed arm still names other code after {MAX_WITHHOLD_ROUNDS} rounds of withholding"
+    )))
 }
 
 /// The names each (architecture, masked hash) of `hashed` carries.
@@ -265,4 +371,162 @@ fn linked_matches(binaries: &[Hashed], loaded: &[Hashed], zeroed: &[Hashed]) -> 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use rampage_signatures::canonical_name;
+
+    use super::super::arm::archive_source_tests::{engine, root, scratch};
+    use super::super::arm::generate_from;
+    use super::*;
+
+    fn options(source: ArmSource, names: HashNames) -> HashArmOptions {
+        HashArmOptions { source, names, patterns: BTreeMap::new() }
+    }
+
+    fn corpus_arch(arch: &str) -> &'static str {
+        if arch == "x64" { "x86_64" } else { "x86" }
+    }
+
+    /// A fixture library member hashed with its relocated fields zeroed and an empty mask context gives the scheme-2
+    /// hash of the same function linked into the PE: the property the archive source rests on.
+    #[test]
+    fn a_zeroed_member_hashes_as_its_linked_copy() {
+        for arch in ["x64", "x86"] {
+            let cache = scratch(&format!("hash-linked-{arch}"));
+            let engine = engine(arch, true, &cache);
+            let parsed: rampage_arch::Arch = corpus_arch(arch).parse().unwrap();
+            let library = root().join(format!("pelib-{arch}.lib"));
+            let (_, members) = crate::signatures::library_body_hashes(&library, Some(parsed), None, &|| false).unwrap();
+            let loaded = engine.get(0).unwrap();
+            let target = loaded.binary.target();
+            let mut checked = Vec::new();
+            for (address, truth) in &loaded.truth {
+                // The two byte-identical functions fold into one body under /OPT:ICF, which the PDB names either way.
+                if truth.origin == RUNTIME || ["lib_twice", "lib_double"].contains(&truth.name.as_str()) {
+                    continue;
+                }
+                let Some(body) = loaded.body(*address) else { continue };
+                // Bodies too small for the confidence gate have no hash either way.
+                let Some(linked) =
+                    rampage_signatures::body_hashes(CURRENT_SCHEME, &target, &loaded.image, body, *address, |_| None)
+                else {
+                    continue;
+                };
+                let zeroed: Vec<_> = members
+                    .iter()
+                    .filter(|member| canonical_name(&member.name) == truth.name)
+                    .filter_map(|member| member.zeroed)
+                    .map(|hashes| hashes.masked)
+                    .collect();
+                assert!(zeroed.contains(&linked.masked), "{arch}: {} hashes differently in the archive", truth.name);
+                checked.push(truth.name.clone());
+            }
+            assert!(checked.iter().any(|name| name == "lib_mix") && checked.len() >= 3, "{arch}: {checked:?}");
+            let arm = generate_hash_arm(&engine, &options(ArmSource::Archives, HashNames::All)).unwrap();
+            let linked = &arm.stats.linked[corpus_arch(arch)];
+            assert!(linked.zeroed >= 3 && linked.zeroed <= linked.functions, "{arch}: {linked:?}");
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+    }
+
+    /// One row added that names the program's own function: withholding takes out exactly that row, as a tombstone,
+    /// and leaves every other row as it was.
+    #[test]
+    fn withholding_takes_out_exactly_the_row_that_names_other_code() {
+        let cache = scratch("hash-withhold");
+        let engine = engine("x64", true, &cache);
+        let clean = generate_hash_arm(&engine, &options(ArmSource::Both, HashNames::All)).unwrap();
+        let rows = &clean.rows["x86_64"];
+        let loaded = engine.get(0).unwrap();
+        let target = loaded.binary.target();
+        // A body of the program's own code (no truth) that passes the gate and no row knows.
+        let (address, hashes) = loaded
+            .bodies()
+            .into_iter()
+            .filter(|(address, _)| !loaded.truth.contains_key(address))
+            .filter_map(|(address, body)| {
+                let hashes =
+                    rampage_signatures::body_hashes(CURRENT_SCHEME, &target, &loaded.image, body, address, |_| None)?;
+                let key = rampage_arch::hex::bytes(&hashes.masked);
+                (!rows.entries.contains_key(&key) && !rows.ambiguous.contains(&key)).then_some((address, hashes))
+            })
+            .next()
+            .expect("a program function the rows do not know");
+        let mut database = SignatureDb::empty_current(rampage_arch::Arch::X86_64);
+        database.insert_hash_rows(rows).unwrap();
+        database.add_hashes(&BodyHashes { callees: None, ..hashes }, "lib_mix");
+        database.drop_exact();
+        let mut databases = BTreeMap::from([("x86_64".to_owned(), database)]);
+        let mut stats = HashArmStats::default();
+        withhold_until_clean(&engine, &mut databases, &[0], &mut stats).unwrap();
+        assert_eq!(stats.withheld.get("x86_64"), Some(&1), "{address:#x}: {stats:?}");
+        assert_eq!(stats.withhold_rounds, 1);
+        let mut expected = rows.clone();
+        expected.ambiguous.insert(rampage_arch::hex::bytes(&hashes.masked));
+        assert_eq!(databases["x86_64"].hash_rows(), expected);
+    }
+
+    /// Keeping only external names drops the answer naming the archive's static C++ function (by the procedure name
+    /// of its debug record, its symbol being decorated and local) and keeps every external one.
+    #[test]
+    fn external_names_only_drops_static_and_procedure_names() {
+        for arch in ["x64", "x86"] {
+            let cache = scratch(&format!("hash-external-{arch}"));
+            let engine = engine(arch, true, &cache);
+            let all = generate_hash_arm(&engine, &options(ArmSource::Archives, HashNames::All)).unwrap();
+            let external = generate_hash_arm(&engine, &options(ArmSource::Archives, HashNames::External)).unwrap();
+            let all_names = all.rows[corpus_arch(arch)].names();
+            let external_names = external.rows[corpus_arch(arch)].names();
+            // `lib_hidden`, the static C function, is too small for the confidence gate, so it never has a row.
+            let statics = ["lib_hidden", "`anonymous_namespace'::hidden_scale"];
+            assert!(all_names.contains(statics[1]), "{arch}: {all_names:?}");
+            let kept: BTreeSet<&str> = all_names.iter().copied().filter(|name| !statics.contains(name)).collect();
+            assert!(kept.contains("lib_mix"), "{arch}: {kept:?}");
+            assert_eq!(external_names, kept, "{arch}");
+            assert!(external.stats.not_external[corpus_arch(arch)] >= 1, "{arch}: {:?}", external.stats);
+            assert_eq!(external.stats.names_kept, "external");
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+    }
+
+    /// A body a given PAT row names gets no key, so the row keeps answering for it in a bundled database.
+    #[test]
+    fn bodies_a_pat_row_names_get_no_key() {
+        let cache = scratch("hash-pattern");
+        let engine = engine("x64", true, &cache);
+        let plain = generate_hash_arm(&engine, &options(ArmSource::Both, HashNames::All)).unwrap();
+        assert!(plain.rows["x86_64"].names().contains("lib_mix"));
+        assert_eq!(plain.stats.pattern_keys.get("x86_64"), Some(&0));
+
+        let (arm, _) = generate_from(&engine, 1, &[], ArmSource::Archives).unwrap();
+        let mut text = String::new();
+        for row in arm.rows.iter().filter(|row| row.name == "lib_mix") {
+            text.push_str(&row.pat_line().unwrap());
+            text.push('\n');
+        }
+        assert!(!text.is_empty(), "the PAT arm has a lib_mix row");
+        text.push_str("---\n");
+        let patterns = PatternDb::parse(rampage_arch::Arch::X86_64, text.as_bytes()).unwrap();
+        let shadowed = HashArmOptions {
+            patterns: BTreeMap::from([("x86_64".to_owned(), patterns.clone())]),
+            ..options(ArmSource::Both, HashNames::All)
+        };
+        let arm = generate_hash_arm(&engine, &shadowed).unwrap();
+        let rows = &arm.rows["x86_64"];
+        assert!(!rows.names().contains("lib_mix"), "{:?}", rows.names());
+        assert!(arm.stats.pattern_keys["x86_64"] > 0, "{:?}", arm.stats);
+
+        // In a database holding both, the PAT row answers for the linked lib_mix.
+        let mut database = SignatureDb::empty_current(rampage_arch::Arch::X86_64);
+        database.insert_hash_rows(rows).unwrap();
+        database.set_patterns(Some(patterns)).unwrap();
+        let loaded = engine.get(0).unwrap();
+        let (address, _) = loaded.truth.iter().find(|(_, truth)| truth.name == "lib_mix").unwrap();
+        let body = loaded.body(*address).unwrap();
+        let target = loaded.binary.target();
+        assert_eq!(database.identify_in(&target, &loaded.image, body, *address), Some("lib_mix"));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 }

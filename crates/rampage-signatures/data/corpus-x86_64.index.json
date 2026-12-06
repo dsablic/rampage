@@ -539,7 +539,7 @@
       "optimization": "O0, O2, Os and the distribution's",
       "license": "BSD-2-Clause AND BSD-3-Clause AND MIT AND Zlib",
       "source": "rampage flywheel promotions; provenance in crates/rampage-signatures/data/flywheel/libid.json",
-      "source_recipe": "entries arm-e77075a92a73, arm-fe9ae8b57e9e; corpora libid-00da6363626a, libid-132d1366522a, libid-ed988c9a220e; gated held out against the bundled baseline by rampage-eval bundle",
+      "source_recipe": "entries arm-e77075a92a73, arm-fe9ae8b57e9e; corpora libid-00da6363626a, libid-ed988c9a220e; gated held out against the bundled baseline by rampage-eval bundle",
       "archive_sha256": null,
       "archive_identity_unavailable": "signature rows gated on a flywheel corpus, not a build of one source archive"
     },
@@ -547,11 +547,11 @@
       "id": "flywheel-hashes-x86_64",
       "library": "msvc-crt 14.29.16.11, 14.32.17.2, 14.36.17.6, 14.40.17.10; ucrt 10.0.19041 (training versions; from the corpus libid-132d1366522a)",
       "version": "5722 hash answers, 1077 callee-key answers and 2088 withheld hashes from entries hashes-44f447dedfe8",
-      "target": "x86, x86_64 pc-windows-msvc",
+      "target": "x86_64-pc-windows-msvc",
       "compiler": "clang-cl: Homebrew clang version 23.1.6; lld-link: Homebrew LLD 23.1.6; llvm-nm: Homebrew LLVM version 23.1.6; xwin: 0.10.0",
       "optimization": "O2, Od",
       "license": "LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK",
-      "source": "SHA-256 hashes of masked function bodies and public function names only, no code; provenance in crates/rampage-signatures/data/flywheel/libid.json",
+      "source": "SHA-256 hashes of masked function bodies and function names only, no code; provenance in crates/rampage-signatures/data/flywheel/libid.json",
       "source_recipe": "entries hashes-44f447dedfe8; corpora libid-132d1366522a; gated held out against the bundled baseline by rampage-eval bundle",
       "archive_sha256": null,
       "archive_identity_unavailable": "hashed rows gated on a flywheel corpus, not a build of one source archive"

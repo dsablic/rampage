@@ -19,8 +19,8 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use rampage_api::flywheel::{
-    ArmSource, Bundled, Corpus, Engine, FAMILY, GateConfig, NOVEL_SLICE, Paths, PromotedSet, Row, SliceDelta, Split,
-    SplitEvaluation, compare, generate_hash_arm,
+    ArmSource, Bundled, Corpus, Engine, FAMILY, GateConfig, HashArmOptions, HashNames, NOVEL_SLICE, Paths, PromotedSet,
+    Row, SliceDelta, Split, SplitEvaluation, compare, generate_hash_arm,
 };
 use rampage_signatures::{BundledMetadata, BundledProfile, CallGraph, FLYWHEEL_PROFILE_PREFIX, HashRows, PatternDb};
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,7 @@ pub struct BundleArgs {
     #[arg(
         long,
         conflicts_with_all = ["remove", "arm"],
-        required_unless_present_any = ["remove", "arm", "call_graph", "hash_arm", "hashes_from"]
+        required_unless_present_any = ["remove", "arm", "call_graph", "hash_arm", "hashes_from", "refresh_index"]
     )]
     from: Option<PathBuf>,
     /// Bundle the deterministic arm for the corpus (its training rows, default operand wildcards) as one entry,
@@ -68,10 +68,19 @@ pub struct BundleArgs {
     /// With `--hash-arm`: the bodies the rows come from (default: the corpus's default arm source).
     #[arg(long, requires = "hash_arm")]
     hash_source: Option<ArmSource>,
+    /// With `--hash-arm`: which names its answers may carry, `all` (every name the sources give: external and
+    /// static symbols and debug-record procedure names) or `external` (only names a training archive defines as an
+    /// external symbol).
+    #[arg(long, requires = "hash_arm", default_value = "all")]
+    hash_names: HashNames,
     /// Bundle the hashed-arm entry a previous `--hash-arm` wrote (`hash-entry.json`), gated on this corpus: the same
     /// rows measured on another corpus.
     #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph"])]
     hashes_from: Option<PathBuf>,
+    /// Rewrite the bundled indexes' flywheel provenance profiles from the source, changing no rows (nothing is named
+    /// differently, so there is no gate), and exit.
+    #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph", "hash_arm", "hashes_from"])]
+    refresh_index: bool,
     /// Bundle only these entries (revert ids, comma-separated or repeated); default: every entry of the pack.
     #[arg(long, value_delimiter = ',', requires = "from")]
     entries: Vec<String>,
@@ -79,8 +88,8 @@ pub struct BundleArgs {
     #[arg(long)]
     remove: Option<String>,
     /// The flywheel corpus the gate reruns on (target/flywheel/corpus/<version>).
-    #[arg(long)]
-    corpus: PathBuf,
+    #[arg(long, required_unless_present = "refresh_index")]
+    corpus: Option<PathBuf>,
     /// The repository whose bundled sources change (default: this build's).
     #[arg(long)]
     repository_root: Option<PathBuf>,
@@ -150,6 +159,8 @@ pub struct BundledEntry {
 pub struct HashProfile {
     /// The target libraries and their training versions.
     pub library: String,
+    /// The system the rows were built for, without the architecture (`pc-windows-msvc`): each architecture's profile
+    /// prefixes its own.
     pub target: String,
     pub compiler: String,
     pub optimization: String,
@@ -346,42 +357,7 @@ pub fn regenerate(repo: &Path, before: &BundledSource, after: &BundledSource) ->
         metadata.json_bytes = database.to_json().len();
         metadata.signatures = database.len();
         metadata.callee_keys = database.callee_keys();
-        let profile_id = format!("{FLYWHEEL_PROFILE_PREFIX}{FAMILY}-{arch}");
-        metadata.profiles.retain(|profile| profile.id != profile_id);
-        if !rows.is_empty() {
-            let ids: Vec<&str> = after
-                .entries
-                .iter()
-                .filter(|entry| entry.rows.iter().any(|row| row.arch == arch))
-                .map(|entry| entry.id.as_str())
-                .collect();
-            let corpora: std::collections::BTreeSet<&str> =
-                after.entries.iter().map(|entry| entry.corpus_version.as_str()).collect();
-            metadata.profiles.push(BundledProfile {
-                id: profile_id,
-                library: format!("flywheel {FAMILY} promotions"),
-                version: format!("{} rows from {} entries", rows.len(), ids.len()),
-                target: format!("{arch}-linux-musl"),
-                compiler: "zig cc, Homebrew clang and Alpine gcc (flywheel corpus builds)".to_owned(),
-                optimization: "O0, O2, Os and the distribution's".to_owned(),
-                license: after.license(),
-                source: format!("rampage flywheel promotions; provenance in {SOURCE}"),
-                source_recipe: format!(
-                    "entries {}; corpora {}; gated held out against the bundled baseline by rampage-eval bundle",
-                    ids.join(", "),
-                    corpora.into_iter().collect::<Vec<_>>().join(", ")
-                ),
-                archive_sha256: None,
-                archive_identity_unavailable: Some(
-                    "signature rows gated on a flywheel corpus, not a build of one source archive".to_owned(),
-                ),
-            });
-        }
-        let hash_id = hash_profile_id(arch);
-        metadata.profiles.retain(|profile| profile.id != hash_id);
-        if !hashes_after.is_empty() {
-            metadata.profiles.push(hash_profile(after, arch, &hashes_after));
-        }
+        set_flywheel_profiles(&mut metadata, after, arch, rows.len(), &hashes_after);
         let new_index = format!("{}\n", serde_json::to_string_pretty(&metadata).map_err(|error| error.to_string())?);
         let reloaded = BundledMetadata::parse(&new_index)
             .and_then(|metadata| metadata.load(&new_gz))
@@ -410,6 +386,80 @@ pub fn regenerate(repo: &Path, before: &BundledSource, after: &BundledSource) ->
     })
 }
 
+/// The bundled indexes of `repo` with their flywheel provenance profiles as `source` gives them, rows unchanged:
+/// each index whose text changes, as a [`Change`].
+pub fn refreshed_indexes(repo: &Path, source: &BundledSource) -> Result<Vec<Change>, String> {
+    let mut changes = Vec::new();
+    for arch in ARCHES {
+        let index_path = repo.join(DATA).join(format!("corpus-{arch}.index.json"));
+        if !index_path.is_file() {
+            continue;
+        }
+        let index = String::from_utf8(read_bytes(&index_path)?).map_err(|error| error.to_string())?;
+        let mut metadata = BundledMetadata::parse(&index).map_err(|error| format!("{arch} index: {error}"))?;
+        set_flywheel_profiles(&mut metadata, source, arch, source.rows(arch).len(), &source.hashes(arch)?);
+        let new_index = format!("{}\n", serde_json::to_string_pretty(&metadata).map_err(|error| error.to_string())?);
+        if new_index != index {
+            changes.push(Change {
+                path: format!("{DATA}/corpus-{arch}.index.json"),
+                before: index.into_bytes(),
+                after: new_index.into_bytes(),
+            });
+        }
+    }
+    Ok(changes)
+}
+
+/// Sets the flywheel provenance profiles of `metadata`, the index of `arch`, for `source`'s entries: one for its
+/// `rows` PAT rows and one for its hash rows `hashes`, each only when there are any. A profile that stays keeps its
+/// place.
+fn set_flywheel_profiles(
+    metadata: &mut BundledMetadata,
+    source: &BundledSource,
+    arch: &str,
+    rows: usize,
+    hashes: &HashRows,
+) {
+    let pat_profile = (rows > 0).then(|| {
+        let entries: Vec<&BundledEntry> =
+            source.entries.iter().filter(|entry| entry.rows.iter().any(|row| row.arch == arch)).collect();
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        let corpora: std::collections::BTreeSet<&str> =
+            entries.iter().map(|entry| entry.corpus_version.as_str()).collect();
+        BundledProfile {
+            id: format!("{FLYWHEEL_PROFILE_PREFIX}{FAMILY}-{arch}"),
+            library: format!("flywheel {FAMILY} promotions"),
+            version: format!("{rows} rows from {} entries", ids.len()),
+            target: format!("{arch}-linux-musl"),
+            compiler: "zig cc, Homebrew clang and Alpine gcc (flywheel corpus builds)".to_owned(),
+            optimization: "O0, O2, Os and the distribution's".to_owned(),
+            license: source.license(),
+            source: format!("rampage flywheel promotions; provenance in {SOURCE}"),
+            source_recipe: format!(
+                "entries {}; corpora {}; gated held out against the bundled baseline by rampage-eval bundle",
+                ids.join(", "),
+                corpora.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+            archive_sha256: None,
+            archive_identity_unavailable: Some(
+                "signature rows gated on a flywheel corpus, not a build of one source archive".to_owned(),
+            ),
+        }
+    });
+    put_profile(&mut metadata.profiles, &format!("{FLYWHEEL_PROFILE_PREFIX}{FAMILY}-{arch}"), pat_profile);
+    let hash_profile = (!hashes.is_empty()).then(|| hash_profile(source, arch, hashes));
+    put_profile(&mut metadata.profiles, &hash_profile_id(arch), hash_profile);
+}
+
+/// Puts `profile` in place of the profile `id` of `profiles` (at the end when there is none), or removes that one.
+fn put_profile(profiles: &mut Vec<BundledProfile>, id: &str, profile: Option<BundledProfile>) {
+    match (profiles.iter().position(|existing| existing.id == id), profile) {
+        (Some(at), Some(profile)) => profiles[at] = profile,
+        (None, Some(profile)) => profiles.push(profile),
+        (_, None) => profiles.retain(|existing| existing.id != id),
+    }
+}
+
 /// The bundled index profile of the hashed rows `rows` of `arch` that `source`'s hashed-arm entries hold.
 fn hash_profile(source: &BundledSource, arch: &str, rows: &HashRows) -> BundledProfile {
     let entries: Vec<&BundledEntry> = source.entries.iter().filter(|entry| entry.hashes.contains_key(arch)).collect();
@@ -430,12 +480,12 @@ fn hash_profile(source: &BundledSource, arch: &str, rows: &HashRows) -> BundledP
             rows.ambiguous.len() + rows.ambiguous_calls.len(),
             ids.join(", ")
         ),
-        target: join(&|profile| profile.target.as_str()),
+        target: format!("{arch}-{}", join(&|profile| profile.target.as_str())),
         compiler: join(&|profile| profile.compiler.as_str()),
         optimization: join(&|profile| profile.optimization.as_str()),
         license: source.hash_license(),
         source: format!(
-            "SHA-256 hashes of masked function bodies and public function names only, no code; provenance in {SOURCE}"
+            "SHA-256 hashes of masked function bodies and function names only, no code; provenance in {SOURCE}"
         ),
         source_recipe: format!(
             "entries {}; corpora {}; gated held out against the bundled baseline by rampage-eval bundle",
@@ -676,10 +726,10 @@ pub fn with_hash_entry(source: &BundledSource, repo: &Path, mut entry: BundledEn
     Ok(out)
 }
 
-/// The hashed arm of `engine`'s corpus from `hash_source` as a bundled entry (its rows not yet cut to the bundled
+/// The hashed arm of `engine`'s corpus as `options` say, as a bundled entry (its rows not yet cut to the bundled
 /// databases: [`with_hash_entry`] does that), with the arm's statistics.
-pub fn hash_arm_entry(engine: &Engine, hash_source: ArmSource) -> Result<(BundledEntry, Value), String> {
-    let arm = generate_hash_arm(engine, hash_source).map_err(|error| error.to_string())?;
+pub fn hash_arm_entry(engine: &Engine, options: &HashArmOptions) -> Result<(BundledEntry, Value), String> {
+    let arm = generate_hash_arm(engine, options).map_err(|error| error.to_string())?;
     let manifest = &engine.corpus.manifest;
     let targets: Vec<String> = manifest
         .libraries
@@ -711,7 +761,7 @@ pub fn hash_arm_entry(engine: &Engine, hash_source: ArmSource) -> Result<(Bundle
         .map(|(tool, version)| format!("{tool}: {}", version.as_str().unwrap_or("?")));
     let profile = HashProfile {
         library: format!("{} (training versions; from the corpus {})", targets.join("; "), engine.corpus.version()),
-        target: format!("{} {}", set(&|binary| binary.arch.as_str()), if pe { "pc-windows-msvc" } else { "linux" }),
+        target: (if pe { "pc-windows-msvc" } else { "linux" }).to_owned(),
         compiler: toolchains.collect::<Vec<_>>().join("; "),
         optimization: set(&|binary| binary.opt.as_str()),
     };
@@ -719,7 +769,12 @@ pub fn hash_arm_entry(engine: &Engine, hash_source: ArmSource) -> Result<(Bundle
         id: String::new(),
         family: FAMILY.to_owned(),
         candidate_hash: String::new(),
-        source_pack: format!("flywheel hashed arm (source: {})", hash_source.name()),
+        source_pack: match options.names {
+            HashNames::All => format!("flywheel hashed arm (source: {})", options.source.name()),
+            HashNames::External => {
+                format!("flywheel hashed arm (source: {}, external names only)", options.source.name())
+            }
+        },
         corpus_version: arm.corpus_version.clone(),
         promoted_baseline: Some("bundled".to_owned()),
         proposer_run: None,
@@ -772,7 +827,20 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
     let started = Instant::now();
     let repo = args.repository_root.clone().unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let repo = std::fs::canonicalize(&repo).map_err(|error| format!("{}: {error}", repo.display()))?;
-    let corpus = Corpus::open(&args.corpus).map_err(|error| error.to_string())?;
+    if args.refresh_index {
+        let changes = refreshed_indexes(&repo, &load_source(&repo)?)?;
+        for change in &changes {
+            let path = repo.join(&change.path);
+            std::fs::write(&path, &change.after).map_err(|error| format!("{}: {error}", path.display()))?;
+            eprintln!("bundle: refreshed {}", change.path);
+        }
+        if changes.is_empty() {
+            eprintln!("bundle: every bundled index's flywheel profiles are current");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let corpus = args.corpus.as_ref().ok_or("--corpus is required")?;
+    let corpus = Corpus::open(corpus).map_err(|error| error.to_string())?;
     let paths = match &args.flywheel_dir {
         Some(directory) => Paths::new(directory.clone()),
         None => Paths::for_corpus(&corpus.root).ok_or_else(|| {
@@ -798,8 +866,17 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
                 Some(path) => serde_json::from_str::<BundledEntry>(&super::read(path)?)
                     .map_err(|error| format!("{}: {error}", path.display()))?,
                 None => {
-                    let source = args.hash_source.unwrap_or_else(|| ArmSource::default_for(&engine.corpus));
-                    let (entry, stats) = hash_arm_entry(&engine, source)?;
+                    // The bundled databases' PAT rows: a hashed key for a body one of them names would hide it.
+                    let patterns = base_databases(&repo, &before)?
+                        .into_iter()
+                        .filter_map(|(arch, database)| database.patterns().cloned().map(|patterns| (arch, patterns)))
+                        .collect();
+                    let options = HashArmOptions {
+                        source: args.hash_source.unwrap_or_else(|| ArmSource::default_for(&engine.corpus)),
+                        names: args.hash_names,
+                        patterns,
+                    };
+                    let (entry, stats) = hash_arm_entry(&engine, &options)?;
                     eprintln!("bundle: hashed arm: {}", serde_json::to_string(&stats).unwrap_or_default());
                     hash_stats = Some(stats);
                     entry
@@ -1156,6 +1233,37 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
+    /// The repository's bundled indexes carry the flywheel profiles its source gives (`bundle --refresh-index`
+    /// rewrites them): each profile lists only the entries and corpora of its own architecture and kind.
+    #[test]
+    fn the_bundled_indexes_carry_the_profiles_the_source_gives() {
+        let repo = workspace();
+        let source = load_source(&repo).unwrap();
+        let stale: Vec<String> =
+            refreshed_indexes(&repo, &source).unwrap().into_iter().map(|change| change.path).collect();
+        assert!(stale.is_empty(), "run `rampage-eval bundle --refresh-index`: {stale:?}");
+        let index = std::fs::read_to_string(repo.join(DATA).join("corpus-x86_64.index.json")).unwrap();
+        let metadata = BundledMetadata::parse(&index).unwrap();
+        for profile in metadata.profiles.iter().filter(|profile| profile.id.starts_with(FLYWHEEL_PROFILE_PREFIX)) {
+            let kind: Vec<&BundledEntry> = source
+                .entries
+                .iter()
+                .filter(|entry| {
+                    if profile.id.contains("-hashes-") {
+                        entry.hashes.contains_key("x86_64")
+                    } else {
+                        entry.rows.iter().any(|row| row.arch == "x86_64")
+                    }
+                })
+                .collect();
+            for entry in &source.entries {
+                let listed = profile.source_recipe.contains(&entry.corpus_version);
+                let own = kind.iter().any(|kept| kept.corpus_version == entry.corpus_version);
+                assert_eq!(listed, own, "{}: corpus {}", profile.id, entry.corpus_version);
+            }
+        }
+    }
+
     #[test]
     fn arm_rows_are_selected_by_library_then_name_and_typos_are_refused() {
         let row = |name: &str, library: &str| Row {
@@ -1416,14 +1524,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rampage-bundle-hashes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = scratch_repo(&root);
-        let empty = load_source(&repo).unwrap();
+        let shipped = load_source(&repo).unwrap();
         let gz = repo.join(DATA).join("corpus-x86.json.gz");
         let index = repo.join(DATA).join("corpus-x86.index.json");
         let (original_json, original_index) = (decoded(&gz), std::fs::read_to_string(&index).unwrap());
-        let shipped = rampage_signatures::SignatureDb::from_gzip(&std::fs::read(&gz).unwrap()).unwrap();
+        let asset = rampage_signatures::SignatureDb::from_gzip(&std::fs::read(&gz).unwrap()).unwrap();
         // A key the shipped database holds of its own, not through a hashed arm already bundled.
-        let bundled = empty.hashes("x86").unwrap();
-        let held = shipped.hash_rows().entries.into_iter().find(|(key, _)| !bundled.entries.contains_key(key)).unwrap();
+        let bundled = shipped.hashes("x86").unwrap();
+        let held = asset.hash_rows().entries.into_iter().find(|(key, _)| !bundled.entries.contains_key(key)).unwrap();
 
         let fresh = format!("{:064x}", 0xabcdef_u64);
         let mut rows = HashRows::default();
@@ -1447,18 +1555,18 @@ mod tests {
             hashes: BTreeMap::from([("x86".to_owned(), rows)]),
             hash_profile: Some(HashProfile {
                 library: "test runtime".to_owned(),
-                target: "x86 pc-windows-msvc".to_owned(),
+                target: "pc-windows-msvc".to_owned(),
                 compiler: "clang-cl".to_owned(),
                 optimization: "O2".to_owned(),
             }),
         };
-        let added = with_hash_entry(&empty, &repo, entry).unwrap();
+        let added = with_hash_entry(&shipped, &repo, entry).unwrap();
         let kept = &added.entries.last().unwrap().hashes["x86"];
         assert!(added.entries.last().unwrap().id.starts_with(HASH_ARM_PREFIX));
         assert_eq!(kept.entries.len(), 1, "the key the shipped database holds is left out");
         assert_eq!(kept.ambiguous.len(), 1);
 
-        let regenerated = regenerate(&repo, &empty, &added).unwrap();
+        let regenerated = regenerate(&repo, &shipped, &added).unwrap();
         assert!(regenerated.changed.contains("x86"));
         for change in &regenerated.changes {
             std::fs::write(repo.join(&change.path), &change.after).unwrap();
@@ -1467,12 +1575,13 @@ mod tests {
         let database = metadata.load(&std::fs::read(&gz).unwrap()).unwrap();
         assert_eq!(database.hash_rows().entries.get(&fresh).map(String::as_str), Some("msvc_test_function"));
         assert_eq!(database.hash_rows().entries.get(&held.0), Some(&held.1), "a shipped answer never changes");
-        assert_eq!(database.pat_records(), shipped.pat_records());
+        assert_eq!(database.pat_records(), asset.pat_records());
         let profile = metadata.profiles.iter().find(|profile| profile.id == "flywheel-hashes-x86").unwrap();
         assert_eq!(profile.license, "LicenseRef-Test");
         assert!(profile.source.contains("no code"));
+        assert_eq!(profile.target, "x86-pc-windows-msvc", "the architecture's own target");
 
-        let removed = regenerate(&repo, &added, &empty).unwrap();
+        let removed = regenerate(&repo, &added, &shipped).unwrap();
         for change in &removed.changes {
             std::fs::write(repo.join(&change.path), &change.after).unwrap();
         }
@@ -1520,10 +1629,12 @@ mod tests {
             call_graph: false,
             hash_arm: false,
             hash_source: None,
+            hash_names: HashNames::All,
             hashes_from: None,
+            refresh_index: false,
             entries: vec![],
             remove,
-            corpus: corpus.clone(),
+            corpus: Some(corpus.clone()),
             repository_root: Some(repo.clone()),
             flywheel_dir: Some(flywheel.clone()),
             gate: None,

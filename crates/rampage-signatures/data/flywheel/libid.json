@@ -205124,7 +205124,7 @@
       },
       "hash_profile": {
         "library": "msvc-crt 14.29.16.11, 14.32.17.2, 14.36.17.6, 14.40.17.10; ucrt 10.0.19041 (training versions; from the corpus libid-132d1366522a)",
-        "target": "x86, x86_64 pc-windows-msvc",
+        "target": "pc-windows-msvc",
         "compiler": "clang-cl: Homebrew clang version 23.1.6; lld-link: Homebrew LLD 23.1.6; llvm-nm: Homebrew LLVM version 23.1.6; xwin: 0.10.0",
         "optimization": "O2, Od"
       }

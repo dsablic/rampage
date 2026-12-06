@@ -45,7 +45,7 @@ pub use evaluation::{
     compare, evaluate_dev_with_cases, evaluate_split,
 };
 pub use failures::{FailureGroup, FailureSet};
-pub use hash_arm::{HashArm, HashArmStats, LinkedMatch, generate_hash_arm};
+pub use hash_arm::{HashArm, HashArmOptions, HashArmStats, HashNames, LinkedMatch, generate_hash_arm};
 pub use improve::{Baseline, FAMILY, Improve, ImproveOptions, ImproveTool, improve_tools};
 pub use observations::{OBSERVATIONS_VARIABLE, ObservationStore, ObservationTool, observation_tool};
 pub use promote::{ENTRIES_FILE, PromotedEntry, PromotedSet, pack_layer, promoted_layer, revert};

@@ -767,17 +767,17 @@ fn pdb_truth_function(
     libraries: &[LibraryNames],
     x86: bool,
 ) -> Option<TruthFunction> {
-    let aliases = pdb_aliases(record, x86);
+    let record_names = pdb_aliases(record, x86);
     // By the archive a procedure's module was linked from first, which also places a function only a procedure
     // record names (a static C++ function, whose archive symbol is decorated); by name when no procedure says.
     let archives: BTreeSet<&str> = record.objects.iter().filter_map(|object| file_name(object)).collect();
     let library = libraries
         .iter()
         .find(|library| library.archives.iter().any(|archive| archives.contains(archive.as_str())))
-        .or_else(|| libraries.iter().find(|library| aliases.iter().any(|alias| library.names.contains(alias))));
+        .or_else(|| libraries.iter().find(|library| record_names.iter().any(|name| library.names.contains(name))));
     let module_is_program =
         program.module.is_some_and(|program| record.modules.iter().any(|module| file_name(module) == Some(program)));
-    let (named, origin) = if module_is_program || aliases.iter().any(|alias| program.names.contains(alias)) {
+    let (named, origin) = if module_is_program || record_names.iter().any(|name| program.names.contains(name)) {
         // The program's own code, unless a library defines it too: its library-side names are right there.
         let library_side = library.and_then(|_| library_side(record, program.names, libraries, x86))?;
         (library_side, RUNTIME.to_owned())

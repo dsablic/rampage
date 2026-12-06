@@ -444,6 +444,10 @@ impl RowMaker<'_> {
 /// The name a discovered function of a training or negative binary has in the collision check: its truth name,
 /// except in a negative binary, where only runtime functions (the training CRT a negative links) keep theirs and its
 /// own library's or program's code has none, so every row matching it collides.
+///
+/// Only the canonical name, not the truth's aliases (the address's other public names, which scoring accepts): a row
+/// for a body folded under several names answers with one of them wherever the body links, and which names fold
+/// together differs between images, so the arm keeps treating such a row as colliding.
 fn collision_name(negative: bool, truth: Option<&TruthFunction>) -> Option<String> {
     truth.filter(|truth| !negative || truth.origin == RUNTIME).map(|truth| truth.name.clone())
 }
@@ -475,22 +479,28 @@ pub(super) fn archive_bodies(
 }
 
 /// Every function body of the corpus's training archives, hashed as the hashed arm takes them
-/// ([`crate::signatures::library_body_hashes`]), with the archive it came from: read in parallel, in manifest order.
-pub(super) fn archive_hashes(
-    engine: &Engine,
-) -> Result<Vec<(&ArmArchive, Vec<crate::signatures::LibraryBodyHashes>)>, FlywheelError> {
+/// ([`crate::signatures::library_body_hashes`], each matched against `patterns` of its architecture), with the
+/// archive it came from and the external symbols it defines: read in parallel, in manifest order.
+#[allow(clippy::type_complexity)]
+pub(super) fn archive_hashes<'e>(
+    engine: &'e Engine,
+    patterns: &BTreeMap<String, rampage_signatures::PatternDb>,
+) -> Result<Vec<(&'e ArmArchive, Vec<crate::signatures::LibraryBodyHashes>, BTreeSet<String>)>, FlywheelError> {
     let archives = &engine.corpus.manifest.arm_archives;
     let indices: Vec<usize> = (0..archives.len()).collect();
     engine.parallel(&indices, |index| {
         let archive = &archives[index];
         let arch: rampage_arch::Arch = archive.arch.parse().map_err(FlywheelError::Corpus)?;
         let path = engine.corpus.path(&archive.path);
-        let (read, bodies) = crate::signatures::library_body_hashes(&path, Some(arch), &|| false)
-            .map_err(|error| FlywheelError::Corpus(format!("{}: {error}", path.display())))?;
+        let failed = |error: crate::ApiError| FlywheelError::Corpus(format!("{}: {error}", path.display()));
+        let (read, bodies) =
+            crate::signatures::library_body_hashes(&path, Some(arch), patterns.get(&archive.arch), &|| false)
+                .map_err(failed)?;
         if read.is_some_and(|read| read != arch) {
             return Err(FlywheelError::Corpus(format!("{}: the archive is {read:?}, not {arch}", archive.path)));
         }
-        Ok((archive, bodies))
+        let external = crate::signatures::library_external_names(&path, Some(arch)).map_err(failed)?;
+        Ok((archive, bodies, external))
     })
 }
 
@@ -882,17 +892,17 @@ mod tests {
 }
 
 #[cfg(test)]
-mod archive_source_tests {
+pub(super) mod archive_source_tests {
     use super::*;
     use crate::flywheel::{CorpusManifest, Paths};
 
-    fn root() -> PathBuf {
+    pub(in crate::flywheel) fn root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flywheel/pe").canonicalize().unwrap()
     }
 
     /// The owned PE fixture as a one-binary training corpus whose arm archive is the fixture library's `.lib`
     /// (tests/fixtures/flywheel/pe/build.sh), or none.
-    fn engine(arch: &str, with_archive: bool, cache: &std::path::Path) -> Engine {
+    pub(in crate::flywheel) fn engine(arch: &str, with_archive: bool, cache: &std::path::Path) -> Engine {
         engine_in(arch, "train", "1", with_archive, cache)
     }
 
@@ -925,7 +935,7 @@ mod archive_source_tests {
         Engine::new(corpus, Paths::new(cache.to_owned()), 1)
     }
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(in crate::flywheel) fn scratch(name: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!("rampage-arm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         directory

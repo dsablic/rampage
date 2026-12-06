@@ -91,6 +91,20 @@ impl HashRows {
     pub fn names(&self) -> BTreeSet<&str> {
         self.entries.values().chain(self.calls.values()).map(String::as_str).collect()
     }
+
+    /// `self` without the keys in `keys`, answers and tombstones alike.
+    pub fn without(&self, keys: &BTreeSet<String>) -> HashRows {
+        let answers = |map: &BTreeMap<String, String>| {
+            map.iter().filter(|(key, _)| !keys.contains(*key)).map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let tombstones = |set: &BTreeSet<String>| set.difference(keys).cloned().collect();
+        HashRows {
+            entries: answers(&self.entries),
+            calls: answers(&self.calls),
+            ambiguous: tombstones(&self.ambiguous),
+            ambiguous_calls: tombstones(&self.ambiguous_calls),
+        }
+    }
 }
 
 impl SignatureDb {
@@ -111,6 +125,18 @@ impl SignatureDb {
         self.exact.clear();
         self.ambiguous_exact.clear();
         self.entry_exact.clear();
+    }
+
+    /// Drops every masked-hash and callee-key answer whose name `keep` refuses, leaving no tombstone: a body it named
+    /// is then unknown to this database. Returns how many answers went.
+    pub fn retain_answers(&mut self, keep: impl Fn(&str) -> bool) -> usize {
+        let before = self.entries.len() + self.calls.len();
+        self.entries.retain(|_, name| keep(name));
+        self.calls.retain(|_, name| keep(name));
+        let entries = &self.entries;
+        self.entry_calls.retain(|hash, _| entries.contains_key(hash));
+        self.entry_exact.retain(|hash, _| entries.contains_key(hash));
+        before - self.entries.len() - self.calls.len()
     }
 
     /// Stops the answer this database gives the body `bytes` at `address` (with `callee` naming its branch targets,
@@ -159,7 +185,10 @@ impl SignatureDb {
     }
 
     /// The rows of `rows` this database holds no key of, in neither the answers nor the tombstones of the same
-    /// kind, so adding them never changes an answer it gives now ([`SignatureDb::insert_hash_rows`]).
+    /// kind, so adding them changes no answer its masked-hash and callee-key namespaces give now
+    /// ([`SignatureDb::insert_hash_rows`]). Its PAT namespace answers only where those namespaces know nothing, so a
+    /// new key for a body a PAT row names would hide that answer: the hashed arm leaves out the bodies the bundled
+    /// PAT rows name for that reason (docs/flywheel.md, "Hashed rows").
     pub fn absent_hash_rows(&self, rows: &HashRows) -> HashRows {
         let masked = |key: &String| !self.entries.contains_key(key) && !self.ambiguous.contains(key);
         let calls = |key: &String| !self.calls.contains_key(key) && !self.ambiguous_calls.contains(key);

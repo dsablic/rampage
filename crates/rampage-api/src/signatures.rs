@@ -819,13 +819,39 @@ pub struct LibraryBodyHashes {
     /// hashes the same exactly where scheme 2 masks (zeroes) every field a relocation patched, and its other bytes
     /// are the object's.
     pub zeroed: Option<rampage_signatures::BodyHashes>,
+    /// A row of the given PAT namespace names the body, as loaded or zeroed (each with the mask context it is hashed
+    /// with).
+    pub pattern_named: bool,
+}
+
+/// The external symbols the static library at `path` defines (its archive symbol index), spelled as its members'
+/// functions are named: x86 COFF names undecorated ([`undecorate_x86_coff`]), and canonical.
+pub fn library_external_names(
+    path: &std::path::Path,
+    arch: Option<rampage_arch::Arch>,
+) -> Result<std::collections::BTreeSet<String>, ApiError> {
+    let load = |source| ApiError::Load { path: path.to_owned(), source };
+    let data = rampage_loaders::ar::map(path).map_err(load)?;
+    let library = rampage_loaders::ar::read_library(&data, arch).map_err(load)?;
+    let x86 = arch.or(library.arch) == Some(rampage_arch::Arch::X86);
+    Ok(library
+        .archive
+        .symbols
+        .iter()
+        .map(|(name, _)| {
+            let name = if x86 { rampage_loaders::pdb::undecorated_linkage_name(name, true) } else { name.as_str() };
+            rampage_signatures::canonical_name(name).into_owned()
+        })
+        .collect())
 }
 
 /// Every function body of the static library at `path`, hashed both ways [`LibraryBodyHashes`] describes, in archive
-/// order; with the library's architecture.
+/// order; with the library's architecture. `patterns`, when given, is matched against each body
+/// ([`LibraryBodyHashes::pattern_named`]).
 pub fn library_body_hashes(
     path: &std::path::Path,
     arch: Option<rampage_arch::Arch>,
+    patterns: Option<&rampage_signatures::PatternDb>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Option<rampage_arch::Arch>, Vec<LibraryBodyHashes>), ApiError> {
     let mut report = library_report(0);
@@ -840,10 +866,20 @@ pub fn library_body_hashes(
         let scheme = rampage_signatures::CURRENT_SCHEME;
         for body in bodies {
             let loaded = rampage_signatures::body_hashes(scheme, &target, &image, &body.bytes, body.address, callee);
-            let zeroed: Vec<u8> = body.pattern.iter().map(|byte| byte.unwrap_or(0)).collect();
+            let zeroed_bytes: Vec<u8> = body.pattern.iter().map(|byte| byte.unwrap_or(0)).collect();
             let empty = MaskContext::default();
-            let zeroed = rampage_signatures::body_hashes(scheme, &target, &empty, &zeroed, body.address, |_| None);
-            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed });
+            let zeroed =
+                rampage_signatures::body_hashes(scheme, &target, &empty, &zeroed_bytes, body.address, |_| None);
+            let named = |context: &MaskContext, bytes: &[u8]| {
+                patterns.is_some_and(|patterns| {
+                    matches!(
+                        patterns.match_in(&target, context, bytes, body.address),
+                        rampage_signatures::PatternMatch::Unique { .. }
+                    )
+                })
+            };
+            let pattern_named = named(&image, &body.bytes) || named(&empty, &zeroed_bytes);
+            out.push(LibraryBodyHashes { name: body.name, loaded, zeroed, pattern_named });
         }
         Ok(functions)
     })?;

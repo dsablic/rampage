@@ -833,6 +833,8 @@ impl Improve {
                     continue;
                 }
                 matches += 1;
+                // The canonical name only: the preview lists every other name a row hits, a folded body's aliases
+                // included, because whether those score as correct depends on each image's folding.
                 match loaded.truth.get(&address) {
                     Some(truth) if truth.name == row.name => same_name += 1,
                     Some(truth) => {
