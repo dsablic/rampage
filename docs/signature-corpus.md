@@ -27,7 +27,8 @@ rows under the same names are untouched. The rows (`hashes-4396add61bde`) name 5
 Windows corpus's held-out split with no wrong name, and 26% on 294 Microsoft-built Assemblage binaries at precision
 0.9945. That subset was the development set for the rules that keep program code from runtime names, so its figure
 is optimistic; the first VS 2022 acceptance run (Lua, SQLite, tinyxml2) scored the earlier rows at precision 0.9716
-and its wrong names have since been given rules, so it is no longer a clean check either. The UCRT rows come from
+and its wrong names have since been given rules, so it is no longer a clean check either. On a fresh VS 2022 set
+(miniz, pugixml, yyjson) the current rows score precision 0.9986 (2 wrong names in 1,465). The UCRT rows come from
 one UCRT build (SDK 10.0.10240) and name about a tenth of a newer UCRT; see the
 [known limits](known-limits.md#library-identification).
 The 15 i386 cases (the seven libraries at O1 and O2 through `tools/signature-corpus.py`, and the Zig compiler

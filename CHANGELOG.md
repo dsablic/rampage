@@ -16,7 +16,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   - That subset was used to develop the rules that took it from precision 0.93 (743 wrong names), so its figure
     is optimistic. On 24 builds of Lua, SQLite and tinyxml2 by VS 2022's compiler (14.44), which the rules had not
     seen, the first rows scored precision 0.9716 (50 wrong names); the three kinds of wrong name there now have
-    rules, so that figure after the fix is no longer a clean check. The rules cost 5.4 points of recall on the
+    rules, so that figure after the fix is no longer a clean check (a rerun gives 0 wrong names in 1,543). On a
+    fresh set the rules had not seen, 24 builds of miniz, pugixml and yyjson by the same compiler, the rows score
+    precision 0.9986 (2 wrong names in 1,465), above the 99% target. The rules cost 5.4 points of recall on the
     clang-cl held-out builds (61% to 56%), still with no wrong name.
   - The Universal CRT rows come from one UCRT build, that of SDK 10.0.10240. On programs built against a newer
     UCRT (VS 2019 and 2022 with recent SDKs) they name about a tenth of the UCRT functions.

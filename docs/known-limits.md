@@ -277,7 +277,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   in 7,807; `/MD` 0.997, `/MT` 0.993). That subset was used to develop the rules that brought it there from 0.93,
   so read it as an optimistic figure. On 24 VS 2022 builds of Lua, SQLite and tinyxml2 that the rules had not seen,
   the earlier rows scored precision 0.9716; their three kinds of wrong name now have rules, so a rerun of those
-  programs would no longer be a clean check. The wrong names left on the Assemblage subset are mostly runtime
+  programs (0 wrong names in 1,543) is no longer a clean check. On 24 VS 2022 builds of miniz, pugixml and yyjson,
+  which nothing had been tuned on, the current rows score precision 0.9986 (2 wrong names in 1,465), naming 15% of
+  the runtime functions (most UCRT functions there come from a newer UCRT than the rows'). The wrong names left on the Assemblage subset are mostly runtime
   functions under another CRT version's name (VS 2015's exception-handling helpers, `__scrt_is_managed_app` as
   `is_managed_app`), short program accessors under a C++ library local name, and Concurrency Runtime code. To keep
   program code from taking runtime names, some runtime functions are never named: exception funclets and handler

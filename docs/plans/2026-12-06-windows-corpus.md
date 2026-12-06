@@ -1255,10 +1255,37 @@ Source B's three classes have general rules, and none of them costs a false name
 newer than 10.0.10240, such as every v142 and v143 program in the Assemblage subset and all of source B, the rows
 name about a tenth of the UCRT. Open:
 - UCRT rows from the Windows SDKs' own UCRT (above);
-- source C's first run;
+- source C's first run (done 2026-12-07, below);
 - `??_Etype_info` on `/MD` images: the deleting destructor calls only `operator delete`, so it gives no answer
   (deleting destructors are named only where the destructor they call is);
 - the i386 signature-corpus cases were not rebuilt for these rows.
+
+### Source C, first run, and source B rerun (2026-12-07): passes
+
+Both runs used main at the merge of slice 6, with bundle `hashes-4396add61bde` and MSVC 14.44.35207. Each built 24
+binaries: x86 and x64, `/MT` and `/MD`, `/O1` and `/O2`. In both runs the binaries artifact was deleted; only the
+results and the scorer remain.
+
+Source C (run 47715118953) is the holdout:
+
+| Slice | Names | False | Precision | Runtime recall |
+| --- | ---: | ---: | ---: | ---: |
+| all | 1,465 | 2 | **0.9986** | 0.1516 |
+| x86 `/MT` | 734 | 1 | 0.9986 | 0.1515 |
+| x86 `/MD` | 80 | 1 | 0.9875 | 0.2607 |
+| x64 `/MT` | 556 | 0 | 1.0 | 0.1319 |
+| x64 `/MD` | 95 | 0 | 1.0 | 0.3220 |
+
+Recall by origin: `msvc-crt` 0.3264, `ucrt` 0.0764. The UCRT figure is the gap described above.
+
+The 2 false names are pugixml's x86 `xml_document` destructor (57 bytes), named as a boost `refcount_ptr`
+destructor. The cause is program code given a library name.
+
+Source B (run 47715130028) is only a regression check, because the rules were written from its first run. It
+gives 1,543 names with 0 false, so precision is 1.0. Runtime recall is 0.1372 (0.1519 before the rules).
+
+The criterion of at least 99% precision on the acceptance binaries is met on the holdout. Recall stays low, mostly
+because of the UCRT gap.
 
 ## Success criteria
 

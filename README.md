@@ -278,7 +278,8 @@ targets debugged through an RSP stub, from a macOS or Linux host.
   runtime they name about 55% of the runtime functions in a statically linked binary of a CRT version they were not
   built from, with no wrong name on held-out builds (any public name of an address counts), on clang-cl and
   lld-link builds. On binaries built with Microsoft's own compiler and linker (mostly dynamically linked C++
-  programs) they name about 26% at precision 0.99, a figure measured on the set the rules were tuned on. The
+  programs) they name about 26% at precision 0.99 on the set the rules were tuned on, and 15% at precision 0.998 on
+  a fresh set of VS 2022 builds the rules had not seen. The
   Universal CRT rows come from the UCRT of SDK 10.0.10240 and name only about a tenth of a newer UCRT, which recent
   VS 2019 and 2022 builds link ([known limits](docs/known-limits.md#library-identification)).
 - Encrypted or packed code is detected, not unpacked: discovery and decompilation stay out of it unless asked.

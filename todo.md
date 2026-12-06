@@ -669,11 +669,22 @@ fixture for each item. Start with 0.1 and 0.2.
      names are published; confirm before relying on it further.
    - [ ] ConcRT (`libconcrt`) rows, if VS 2015-era `<future>`/`<thread>` programs matter (2,004 functions, 32 false
      names in 2 binaries).
-   - [ ] Exception-handler stubs (`_ehhandler$…`, 39 false names): their bodies differ only in a table address.
-   - [ ] Short-body rows (under 32 bytes): require a callee key or drop them; re-measure on the Assemblage subset.
+   - [x] Slices 5 and 6 (2026-12-06/07, see the plan):
+     - rules against false runtime names: funclets and stubs, `std` template code, linkage, bodies under 32 bytes
+       and deleting destructors only through callee keys, no names with build-specific parts;
+     - bundle `hashes-4396add61bde`;
+     - Assemblage precision 0.9945 (development set);
+     - source B first run 0.9716 (failed, then fixed; rerun 1.0, regression check only);
+     - source C holdout (miniz, pugixml, yyjson; MSVC 14.44) 0.9986, so the acceptance criterion is met;
+     - corpus held-out recall 0.6111 to 0.5574, still 0 false names.
+   - [ ] UCRT rows from the Windows SDKs' own UCRT: xwin ships one 10.0.10240 `libucrt.lib` for every SDK, so UCRT
+     recall on newer programs is about 0.07 (source C 0.0764). Needs a fetch path beside xwin.
+   - [ ] Source C's 2 false names: pugixml's x86 `xml_document` destructor named as a boost `refcount_ptr`
+     destructor (57 bytes).
+   - [ ] `??_Etype_info` and other deleting destructors that call only `operator delete` are not named.
+   - [ ] The i386 signature-corpus cases were not rebuilt for the slice 5–6 rows.
    - [ ] Negatives with cl-built C++ program code (STL accessors, templates), kept local.
    - [ ] Names that changed between CRT versions (`__scrt_is_managed_app`, FH3 functions): aliases, if accepted.
-   - [ ] First run of the MSVC acceptance workflow; fix the build script if needed.
    - [ ] rampage's PDB reader refuses one Assemblage PDB ("empty or oversized function name").
    - [ ] The 2 final-split false names (x86 `msvc-crt`), unread by design: look for them on the acceptance set.
    - [ ] `/MD` binaries: held-out recall 0.38 against 0.63 for `/MT`.
