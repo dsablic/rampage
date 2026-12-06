@@ -45,7 +45,9 @@ Everything the loop writes lives under `target/flywheel/`:
 
 Nothing under `target/` is committed. The repository holds the recipe (`tools/flywheel/corpus.json`), the driver
 programs (`tools/flywheel/drivers/`), the build script and a reference build's digests
-(`tools/flywheel/expected-digests.json`).
+(`tools/flywheel/expected-digests.json`), and the same for [the Windows corpus](#windows-corpus)
+(`corpus-windows.json`, `windows-packages.json`, `build-windows.sh`, `expected-digests-windows.json`). The xwin
+sysroots it builds against live in `target/flywheel/xwin/`.
 
 ## Build the corpus
 
@@ -253,6 +255,111 @@ against the baseline. Each slice shows TP, FP and FN, precision, recall and F1.
 The training and held-out runs also print the overlap check. Changed cases are listed except for the held-out and
 final splits. `--dev-cases` lists the held-out split's cases too, for the operator designing arms and rules on the
 development split. A proposer never sees them, and the final split has no such view.
+
+## Windows corpus
+
+A second libid corpus measures naming of the MSVC runtime in stripped PE binaries
+([plan](plans/2026-12-06-windows-corpus.md)). The flywheel commands read it as they read the ELF corpus.
+
+```sh
+tools/flywheel/fetch-windows.sh          # xwin: CRT and SDK sysroots into target/flywheel/xwin/<crt>-<sdk>/
+tools/flywheel/build-windows.sh --jobs 2 # target/flywheel/corpus/<version>/, about two minutes
+rampage-eval flywheel-baseline --family libid --corpus target/flywheel/corpus/<version>
+```
+
+**Inputs.** The CRT and the Windows SDK come from `xwin` under Microsoft's licence, which whoever fetches must
+accept. They are never committed, and neither is any binary linked against them.
+
+- `corpus-windows.json` pins the xwin version and the SHA-256 of the VS channel manifest, which is passed to xwin
+  with `--manifest`.
+- `windows-packages.json` pins every downloaded package by its id (the file name) and SHA-256.
+- A digest that differs, an unpinned download or a missing one stops the fetch before anything is splatted.
+- One download cache per SDK (`target/flywheel/xwin/cache/<sdk>/`) is shared by the CRT versions paired with it.
+- Microsoft replaces the channel manifest over time. A new pin then changes the corpus version.
+- A sysroot without the `.complete` marker that `fetch-windows.sh` writes stops the build, with the command to run.
+
+**Versions and splits.** The target library is the MSVC runtime: one CRT version per binary, with the UCRT of
+the SDK paired with it. The SDK changes with the split too, so the UCRT is held out with the CRT.
+
+| Split | CRT versions | SDK |
+| --- | --- | --- |
+| train | 14.29.16.11, 14.32.17.2, 14.36.17.6, 14.40.17.10 | 10.0.19041 |
+| heldout | 14.30.17.0, 14.34.17.4, 14.38.17.8, 14.42.17.12 | 10.0.22621 |
+| final | 14.43.17.13, 14.44.17.14 | 10.0.26100 |
+
+**Configurations.**
+
+- The five owned drivers in `tools/flywheel/drivers/windows/` are compiled with Homebrew LLVM's `clang-cl`, for x86
+  and x64, `/MT` and `/MD`, `/Od` and `/O2`.
+- They are linked with `lld-link /DEBUG /OPT:REF /OPT:ICF /Brepro /timestamp:0 /incremental:no`. `/DEBUG` alone
+  implies `/OPT:NOREF`, which keeps unreachable runtime code in the image.
+- The runtime is part of the compiler slice (`compiler:clang-cl-MT`, `compiler:clang-cl-MD`).
+- Every compile and link runs in the corpus root on relative paths (inputs are reached through links in `.work/`),
+  so no local directory reaches an object or a PDB. Through `/Brepro`, the PDB's hash is part of the image's
+  identity, so this is what makes a rebuild elsewhere give the same images.
+- Negatives are inih, tinyexpr, zlib, LZ4 and the two owned programs, linked against CRT 14.40 (training). The CRT
+  functions in them are `runtime`, so no CRT name may land on their own code.
+
+The result (`libid-…`, 480 binaries: 160 training, 160 held-out, 80 final, 80 negative) is byte-reproducible and
+checked against `expected-digests-windows.json`.
+
+**Layout.** Each link gives one image:
+
+- `twin/<id>.exe` with `twin/<id>.pdb` beside it: the twin, where truth comes from.
+- `bin/<id>.exe`: the same image with no PDB beside it, which is what is evaluated. Rampage never opens a PDB
+  that was not named to it.
+- `obj/<id>.obj`: the driver's object.
+- `lib/<crt>-<sdk>-<arch>-<runtime>.names.json`: per origin (`msvc-crt`, `ucrt`), the functions the runtime
+  archives define (`llvm-nm`, with import-library members left out) and the archives' file names.
+
+The manifest adds `twin_pdb` and `library_names` (with their SHA-256) to the ELF schema. Both are part of the
+corpus identity and of the truth cache key. An ELF corpus keeps the identity and the cache keys it had before.
+
+**Origins.**
+
+- `msvc-crt` covers what `libcmt`, `libvcruntime` and `libcpmt` define (`/MT`), or `msvcrt`, `msvcprt` and
+  `vcruntime` (`/MD`).
+- `ucrt` covers `libucrt` (`/MT` only: under `/MD` the UCRT is a DLL).
+- Both are gated. The UCRT keeps its own tag so the `origin:` slices report it apart.
+- Import thunks, linker-generated code and the SDK's import libraries are `runtime`.
+
+**Truth from the PDB.** A twin with a `twin_pdb` gets its truth from that PDB, never from the image's symbol
+table. The PDB's GUID and age are checked against the twin first, and a mismatch is refused.
+
+- Every address that a procedure record or a function public names is a function. A function's bytes must be
+  identical in the stripped binary over its procedure length.
+- Identical-code folding names one address several times. All of those names are aliases of one function.
+
+**Comparing names.** Truth and identification compare names as plain strings, so the two must be spelled the same
+way. A mismatch would silently score correct names as false positives. The rule:
+
+- **C names** are the public (linkage) names without 32-bit x86's decoration: `_strlen`, `_f@4` and `@f@8` read as
+  `strlen` and `f`. That is how x64, ELF and the bundled databases spell them.
+  `rampage_loaders::pdb::undecorated_linkage_name` applies it on x86 only, where x64 names may begin with `_`.
+- **C++ names** stay decorated (`?what@exception@std@@UEBAPEBDXZ`). A decorated name tells overloads apart and is
+  the same in every binary. The PDB's procedure name (`std::exception::what`) is neither.
+- **The canonical name** of an address is one of its public names in that spelling: the one `alias_rank`
+  prefers, as for ELF aliases. Like ELF, scoring accepts only the canonical name: an alias of a folded body
+  counts as wrong.
+- **A function only a procedure record names** (static functions) takes its procedure name, with whitespace
+  written `_` (`` `anonymous_namespace'::f ``). Its origin comes from the archive its module was linked from when no
+  archive name matches. A static C++ function's archive symbol is decorated, so rows built from archives (slice 2)
+  must name such functions with this spelling.
+- **Program and origin checks** compare in the same spelling: the driver object's function names, the archives'
+  names, and every alias of the address. A procedure whose module is the driver's object is the program's.
+
+The deterministic arm takes its row names from this truth. Arm rows and truth therefore agree by construction,
+and the bundled databases' C names match the x86 spelling.
+
+**Measured** (the plan's slice 1 has the numbers):
+
+- The bundled databases name nothing.
+- The arm reaches held-out recall 0.2455 at precision 0.9992.
+- 96.9% of held-out bodies also occur in training, above the 95% at which a corpus server refuses a corpus.
+- The arm's rows name no CRT function in the negatives, which link a training CRT. Their fixed bytes carry the
+  drivers' layout, which training and held-out share.
+
+The corpus is therefore not yet a gate for proposals. Slice 2 changes the masking and the split.
 
 ## The gate
 

@@ -2222,6 +2222,10 @@ mod tests {
             twin_sha256: "11".repeat(32),
             program_object_sha256: None,
             library_object_sha256: None,
+            twin_pdb: None,
+            twin_pdb_sha256: None,
+            library_names: None,
+            library_names_sha256: None,
         };
         let manifest = CorpusManifest {
             schema_version: 2,

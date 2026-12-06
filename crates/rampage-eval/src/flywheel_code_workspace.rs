@@ -612,10 +612,16 @@ pub fn make_view(
     for binary in corpus.manifest.binaries.iter().filter(|binary| roles.contains(&binary.split)) {
         let mut entry = binary.clone();
         if truth {
-            for path in
-                [Some(&entry.stripped), Some(&entry.twin), entry.program_object.as_ref(), entry.library_object.as_ref()]
-                    .into_iter()
-                    .flatten()
+            for path in [
+                Some(&entry.stripped),
+                Some(&entry.twin),
+                entry.program_object.as_ref(),
+                entry.library_object.as_ref(),
+                entry.twin_pdb.as_ref(),
+                entry.library_names.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 files.push((path.clone(), path.clone()));
             }
@@ -635,6 +641,10 @@ pub fn make_view(
             entry.program_object_sha256 = None;
             entry.library_object = None;
             entry.library_object_sha256 = None;
+            entry.twin_pdb = None;
+            entry.twin_pdb_sha256 = None;
+            entry.library_names = None;
+            entry.library_names_sha256 = None;
             entry.program_names = Vec::new();
         }
         binaries.push(entry);

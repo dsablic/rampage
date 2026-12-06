@@ -2,7 +2,7 @@
 //! binary's discovered functions under a candidate's layers, re-run only where a layer could change an answer.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -23,6 +23,10 @@ pub const RUNTIME: &str = "runtime";
 
 /// Bumped when the cached truth or baseline format or meaning changes, so old entries are not reused.
 const CACHE_FORMAT: &str = "flywheel-cache-v4";
+/// Bumped when the meaning of truth read from a PDB changes (names, aliases, origins), so old entries are not reused.
+const PDB_TRUTH_FORMAT: &str = "pdb-truth-v1";
+/// Largest `library_names` file read.
+const MAX_LIBRARY_NAMES_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One truth function: its name in the symbolized twin and where it comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +469,12 @@ impl Engine {
             hasher.update(part.as_bytes());
             hasher.update([0]);
         }
+        // Only PE twins have these: ELF truth keeps the cache key it had before they existed.
+        for part in [&entry.twin_pdb_sha256, &entry.library_names_sha256].into_iter().flatten() {
+            hasher.update(PDB_TRUTH_FORMAT.as_bytes());
+            hasher.update(part.as_bytes());
+            hasher.update([0]);
+        }
         self.paths.cache().join("truth").join(format!("{}.json", hex(&hasher.finalize())))
     }
 
@@ -609,6 +619,9 @@ fn derive_truth(
         Binary::open(&path).map_err(|error| FlywheelError::io_text(&path, error))
     };
     let twin = open(&entry.twin)?;
+    if let Some(pdb) = &entry.twin_pdb {
+        return derive_pdb_truth(corpus, entry, stripped, &twin, pdb);
+    }
     for symbol in named_functions(&twin) {
         let ours = twin.read(symbol.address, symbol.size);
         if ours.is_none() || ours != stripped.read(symbol.address, symbol.size) {
@@ -647,6 +660,125 @@ fn derive_truth(
         truth.insert(address, TruthFunction { name: canonical_name(&symbol.name).into_owned(), origin });
     }
     Ok(truth)
+}
+
+/// The truth of a PE twin from its PDB (GUID and age checked against the twin), the PE counterpart of
+/// [`derive_truth`]'s symbol-table truth (docs/flywheel.md, "Windows corpus"):
+///
+/// - Every address a procedure or function public names is a function; identical-code folding leaves several
+///   names at one address, all aliases of one function.
+/// - Names compare in one spelling, [`pdb_aliases`]: public (linkage) names with 32-bit x86's C decoration removed
+///   (`_strlen`, `_f@4` and `@f@8` read as `strlen` and `f`), decorated C++ names (`?...`) as they are, and procedure
+///   names as the compiler wrote them. Program and library names are read in the same spelling.
+/// - The canonical name is one of the address's public names in that spelling (a procedure name only when no public
+///   names it), the one [`rampage_signatures::alias_rank`] prefers, as for ELF aliases.
+/// - An address any of whose names, or whose procedure's module, the program's object defines is the program's own;
+///   the origin of the rest is the first `library_names` origin that defines one of its names, else the first whose
+///   archives one of its procedures was linked from, else `runtime`.
+fn derive_pdb_truth(
+    corpus: &Corpus,
+    entry: &CorpusBinary,
+    stripped: &Binary,
+    twin: &Binary,
+    pdb: &str,
+) -> Result<BTreeMap<u64, TruthFunction>, FlywheelError> {
+    let pdb_path = corpus.path(pdb);
+    let (records, _) = rampage_loaders::pdb::matched_function_records(twin, &pdb_path)
+        .map_err(|error| FlywheelError::io_text(&pdb_path, error))?;
+    let x86 = twin.arch == Arch::X86;
+    let spell = |name: &str| rampage_loaders::pdb::undecorated_linkage_name(name, x86).to_owned();
+    let mut program: BTreeSet<String> = entry.program_names.iter().map(|name| spell(name)).collect();
+    let mut program_module = None;
+    if let Some(object) = &entry.program_object {
+        let path = corpus.path(object);
+        let binary = Binary::open(&path).map_err(|error| FlywheelError::io_text(&path, error))?;
+        program.extend(named_functions(&binary).map(|symbol| spell(&symbol.name)));
+        program_module = Path::new(object).file_name().map(|name| name.to_string_lossy().into_owned());
+    }
+    let libraries = match &entry.library_names {
+        Some(file) => read_library_names(&corpus.path(file), &spell)?,
+        None => Vec::new(),
+    };
+    let mut truth = BTreeMap::new();
+    for record in &records {
+        let size = record.size.unwrap_or(1);
+        let ours = twin.read(record.address, size);
+        if ours.is_none() || ours != stripped.read(record.address, size) {
+            return Err(FlywheelError::Corpus(format!(
+                "{}: the stripped binary is not a twin: the function at {:#x} differs",
+                entry.id, record.address
+            )));
+        }
+        let aliases = pdb_aliases(record, x86);
+        let module_is_program = program_module
+            .as_deref()
+            .is_some_and(|program| record.modules.iter().any(|module| file_name(module) == Some(program)));
+        if module_is_program || aliases.iter().any(|alias| program.contains(alias)) {
+            continue;
+        }
+        let Some(name) = pdb_canonical_name(record, x86) else { continue };
+        // By name first; a function only a procedure record names (a static C++ function, whose archive symbol is
+        // decorated) by the archive its module was linked from.
+        let archives: BTreeSet<&str> = record.objects.iter().filter_map(|object| file_name(object)).collect();
+        let origin = libraries
+            .iter()
+            .find(|library| aliases.iter().any(|alias| library.names.contains(alias)))
+            .or_else(|| {
+                libraries
+                    .iter()
+                    .find(|library| library.archives.iter().any(|archive| archives.contains(archive.as_str())))
+            })
+            .map_or_else(|| RUNTIME.to_owned(), |library| library.origin.clone());
+        truth.insert(record.address, TruthFunction { name: canonical_name(&name).into_owned(), origin });
+    }
+    Ok(truth)
+}
+
+/// Every name of one PDB function in the spelling truth compares in: procedure names as they are, public names
+/// without x86 C decoration.
+fn pdb_aliases(record: &rampage_loaders::pdb::PdbFunctionRecord, x86: bool) -> BTreeSet<String> {
+    let publics =
+        record.publics.iter().map(|name| rampage_loaders::pdb::undecorated_linkage_name(name, x86).to_owned());
+    record.procedures.iter().cloned().chain(publics).collect()
+}
+
+/// The canonical name of one PDB function: of its public names (procedure names when it has none), in truth's
+/// spelling, the one [`rampage_signatures::alias_rank`] prefers, each run of whitespace written `_`.
+fn pdb_canonical_name(record: &rampage_loaders::pdb::PdbFunctionRecord, x86: bool) -> Option<String> {
+    let names: Vec<&str> = if record.publics.is_empty() {
+        record.procedures.iter().map(String::as_str).collect()
+    } else {
+        record.publics.iter().map(|name| rampage_loaders::pdb::undecorated_linkage_name(name, x86)).collect()
+    };
+    let name = names.into_iter().min_by_key(|name| rampage_signatures::alias_rank(name))?;
+    // Procedure names may hold spaces (`` `anonymous namespace'::f ``, `operator new`), which no row name may.
+    Some(name.split_whitespace().collect::<Vec<_>>().join("_"))
+}
+
+/// The last component of a path written with either separator, as PDB module and object names are.
+fn file_name(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
+}
+
+/// One origin of a `library_names` file: the functions it defines and the archives (file names) they come from.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryNames {
+    origin: String,
+    names: BTreeSet<String>,
+    #[serde(default)]
+    archives: Vec<String>,
+}
+
+/// A `library_names` file: each origin with the names it defines (spelled by `spell`), in the file's order.
+fn read_library_names(path: &Path, spell: &dyn Fn(&str) -> String) -> Result<Vec<LibraryNames>, FlywheelError> {
+    let text = super::read_bounded(path, MAX_LIBRARY_NAMES_BYTES)?;
+    let entries: Vec<LibraryNames> =
+        serde_json::from_str(&text).map_err(|error| FlywheelError::Corpus(format!("{}: {error}", path.display())))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| LibraryNames { names: entry.names.iter().map(|name| spell(name)).collect(), ..entry })
+        .collect())
 }
 
 /// Per-slice true/false positives and negatives.
@@ -1047,5 +1179,118 @@ mod call_graph_selection_tests {
         let bundled = address(rampage_signatures::bundled_call_graph());
         assert_eq!(address(identification_call_graph(&host, None)), bundled);
         assert_eq!(address(identification_call_graph(&host, Some(&candidate))), address(candidate.call_graph.as_ref()));
+    }
+}
+
+#[cfg(test)]
+mod pdb_truth_tests {
+    use super::*;
+    use crate::flywheel::{CorpusManifest, Role, SplitConfig};
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flywheel/pe").canonicalize().unwrap()
+    }
+
+    /// The owned PE+PDB fixture (tests/fixtures/flywheel/pe/build.sh) as a one-binary corpus whose twin's PDB is
+    /// `pdb`.
+    fn corpus(arch: &str, pdb: &str) -> Corpus {
+        let binary = CorpusBinary {
+            id: format!("pe-{arch}"),
+            program: "pelib/peprog".to_owned(),
+            library: "pelib".to_owned(),
+            library_version: "1".to_owned(),
+            split: Role::Train,
+            arch: if arch == "x64" { "x86_64" } else { "x86" }.to_owned(),
+            compiler: "clang-cl".to_owned(),
+            opt: "O2".to_owned(),
+            stripped: format!("pe-{arch}.exe"),
+            twin: format!("pe-{arch}.exe"),
+            program_object: Some(format!("peprog-{arch}.obj")),
+            library_object: None,
+            program_names: Vec::new(),
+            stripped_sha256: String::new(),
+            twin_sha256: String::new(),
+            program_object_sha256: None,
+            library_object_sha256: None,
+            twin_pdb: Some(pdb.to_owned()),
+            twin_pdb_sha256: None,
+            library_names: Some(format!("pelib-{arch}.names.json")),
+            library_names_sha256: None,
+        };
+        let manifest = CorpusManifest {
+            schema_version: super::super::corpus::SCHEMA_VERSION,
+            family: "libid".to_owned(),
+            name: "pe".to_owned(),
+            version: "pe-1".to_owned(),
+            toolchains: serde_json::Value::Null,
+            libraries: Vec::new(),
+            split: SplitConfig {
+                rule: "version".to_owned(),
+                unit: String::new(),
+                fast_programs_per_library: 1,
+                max_heldout_overlap: 0.5,
+                refuse_heldout_overlap: 0.95,
+                final_split: String::new(),
+            },
+            binaries: vec![binary],
+        };
+        Corpus::from_manifest(root(), manifest).unwrap()
+    }
+
+    fn truth(arch: &str, pdb: &str) -> Result<BTreeMap<u64, TruthFunction>, FlywheelError> {
+        let corpus = corpus(arch, pdb);
+        let entry = &corpus.manifest.binaries[0];
+        let stripped = Binary::open(corpus.path(&entry.stripped)).unwrap();
+        derive_truth(&corpus, entry, &stripped)
+    }
+
+    /// Truth from a PE twin's PDB: every library function by the name a row spells it with (x86 C decoration
+    /// removed, C++ names decorated), the identical-code-folded pair as one function under the alias `alias_rank`
+    /// prefers, the program's own functions (public and static) left out, and every origin the library's.
+    #[test]
+    fn a_pe_twin_has_its_pdb_truth_in_one_spelling_on_both_architectures() {
+        let expected = [
+            "?scale@pe@@YAHH@Z",
+            "?scale@pe@@YAHHH@Z",
+            // Static C++: only a procedure record names it, its origin from the archive its module came from.
+            "`anonymous_namespace'::hidden_scale",
+            "lib_fast",
+            "lib_hidden",
+            "lib_mix",
+            "lib_std",
+            "lib_twice",
+            "pe_scale_one",
+            "pe_scale_two",
+        ];
+        for arch in ["x64", "x86"] {
+            let truth = truth(arch, &format!("pe-{arch}.pdb")).unwrap();
+            let names: Vec<&str> =
+                truth.values().map(|function| function.name.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
+            assert_eq!(names, expected, "{arch}");
+            // lib_double folded into lib_twice: one address, so one function.
+            assert_eq!(truth.len(), expected.len(), "{arch}");
+            assert!(truth.values().all(|function| function.origin == "pelib"), "{arch}: {truth:?}");
+        }
+    }
+
+    /// A PDB another link wrote (its GUID and age differ) is refused, never read as truth.
+    #[test]
+    fn a_pdb_that_does_not_match_the_twin_is_refused() {
+        let error = truth("x64", "pe-x86.pdb").unwrap_err();
+        assert!(error.to_string().contains("GUID/age does not match"), "{error}");
+    }
+
+    /// The records keep every alias of a folded body, its procedure size, and each procedure's module.
+    #[test]
+    fn records_keep_every_alias_and_the_procedure_size() {
+        let binary = Binary::open(root().join("pe-x64.exe")).unwrap();
+        let (records, _) = rampage_loaders::pdb::matched_function_records(&binary, &root().join("pe-x64.pdb")).unwrap();
+        let folded = records.iter().find(|record| record.publics.contains("lib_twice")).unwrap();
+        assert_eq!(folded.publics.iter().map(String::as_str).collect::<Vec<_>>(), ["lib_double", "lib_twice"]);
+        assert_eq!(folded.procedures.len(), 2, "{folded:?}");
+        assert!(folded.size.is_some_and(|size| size > 0));
+        let hidden = records.iter().find(|record| record.procedures.contains("lib_hidden")).unwrap();
+        assert!(hidden.publics.is_empty(), "a static function has no public record");
+        assert!(hidden.modules.iter().any(|module| module.ends_with("pelib-x64.obj")), "{:?}", hidden.modules);
     }
 }

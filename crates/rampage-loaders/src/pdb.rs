@@ -346,6 +346,189 @@ pub fn matched_procedures_reported(
     Ok((procedures, warnings, input.provenance))
 }
 
+/// Every name a PDB gives one function address, nothing chosen or omitted: the ground truth a PE+PDB twin gives
+/// (the flywheel's Windows corpus). Identical-code folding (`/OPT:ICF`) leaves several procedure and public names
+/// at one address; all of them are kept here, and the caller decides which spelling is canonical.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdbFunctionRecord {
+    /// Virtual address.
+    pub address: u64,
+    /// The longest procedure record's length at this address; `None` when only public records name it (code
+    /// without debug records, such as assembly or import thunks).
+    pub size: Option<u64>,
+    /// Procedure (`S_GPROC32`/`S_LPROC32`) names, as the compiler spelled them: undecorated, C++ names qualified.
+    pub procedures: std::collections::BTreeSet<String>,
+    /// Public (`S_PUB32`, function flag) names: linkage names, decorated as the linker saw them.
+    pub publics: std::collections::BTreeSet<String>,
+    /// The module (object file path, as the linker recorded it) of each procedure record.
+    pub modules: std::collections::BTreeSet<String>,
+    /// The file each procedure record's module was linked from: the module's object itself, or the archive
+    /// (`.lib`) it is a member of.
+    pub objects: std::collections::BTreeSet<String>,
+}
+
+/// Reads every function record of an explicitly selected PDB after matching its GUID and age to `binary`'s RSDS
+/// identity, grouped by virtual address (see [`PdbFunctionRecord`]). A procedure range must lie in executable,
+/// file-backed code, or the whole read is refused; a public outside executable code is skipped.
+pub fn matched_function_records(
+    binary: &Binary,
+    path: &Path,
+) -> Result<(Vec<PdbFunctionRecord>, PdbProvenance), LoadError> {
+    binary.validate_backing_source()?;
+    let input = read_pdb_input(path, open_pdb_file)?;
+    input.provenance.require_identity()?;
+    let records = with_backing_source(binary, || {
+        let mut budget = Budget { bytes: MAX_SOURCE_BYTES, work: MAX_STRUCTURAL_WORK };
+        let msf = preflight_msf(&input.bytes, &mut budget)?;
+        preflight_symbols(&msf, &mut budget)?;
+        let (identity, mut records) = read_function_records(&input.bytes, budget)?;
+        match_report(binary, || {
+            Ok(PdbReport { functions: Vec::new(), warnings: Vec::new(), identity: Some(identity) })
+        })?;
+        let parsed = object::File::parse(binary.image_bytes())?;
+        let base = parsed.relative_address_base();
+        let mut out = Vec::with_capacity(records.len());
+        for (rva, mut record) in std::mem::take(&mut records) {
+            record.address = rva.checked_add(base).ok_or_else(|| malformed("function VA overflows"))?;
+            let section =
+                binary.segment_containing(record.address).filter(|section| section.perms.execute && section.perms.read);
+            let Some(section) = section else {
+                if record.procedures.is_empty() {
+                    continue;
+                }
+                return Err(malformed("procedure is not in executable code"));
+            };
+            if let Some(size) = record.size {
+                let end = record.address.checked_add(size).ok_or_else(|| malformed("procedure extent overflows"))?;
+                if binary.segment_containing(end - 1) != Some(section) || binary.read(record.address, size).is_none() {
+                    return Err(malformed("procedure range is not executable file-backed code"));
+                }
+            } else if binary.read(record.address, 1).is_none() {
+                continue;
+            }
+            out.push(record);
+        }
+        Ok(out)
+    })?;
+    Ok((records, input.provenance))
+}
+
+/// The PDB's identity and its function records by RVA (addresses not yet based).
+fn read_function_records(
+    bytes: &[u8],
+    budget: Budget,
+) -> Result<(PdbIdentity, BTreeMap<u64, PdbFunctionRecord>), LoadError> {
+    let source = BoundedSource { bytes, remaining: budget.bytes, remaining_work: budget.work };
+    let mut pdb = PDB::open(source).map_err(malformed)?;
+    let info = pdb.pdb_information().map_err(malformed)?;
+    let identity = PdbIdentity { guid: info.guid.to_bytes_le(), age: info.age };
+    let sections = pdb.sections().map_err(malformed)?.ok_or_else(|| malformed("missing section table"))?;
+    let debug = pdb.debug_information().map_err(malformed)?;
+    if identity.age == 0 || debug.age() != Some(identity.age) {
+        return Err(malformed("missing or conflicting PDB age"));
+    }
+    let mut records = BTreeMap::new();
+    let mut names_bytes = 0usize;
+    let mut modules = debug.modules().map_err(malformed)?;
+    let mut count = 0usize;
+    while let Some(module) = modules.next().map_err(malformed)? {
+        count += 1;
+        if count > MAX_MODULES {
+            return Err(malformed("module count exceeds limit"));
+        }
+        let names = (module.module_name().into_owned(), module.object_file_name().into_owned());
+        if let Some(info) = pdb.module_info(&module).map_err(malformed)? {
+            collect_records(
+                info.symbols().map_err(malformed)?,
+                &sections,
+                Some(&names),
+                &mut records,
+                &mut names_bytes,
+            )?;
+        }
+    }
+    let globals = pdb.global_symbols().map_err(malformed)?;
+    collect_records(globals.iter(), &sections, None, &mut records, &mut names_bytes)?;
+    Ok((identity, records))
+}
+
+fn collect_records(
+    mut symbols: ::pdb::SymbolIter<'_>,
+    sections: &[::pdb::ImageSectionHeader],
+    module: Option<&(String, String)>,
+    records: &mut BTreeMap<u64, PdbFunctionRecord>,
+    names_bytes: &mut usize,
+) -> Result<(), LoadError> {
+    while let Some(symbol) = symbols.next().map_err(malformed)? {
+        validate_numeric_symbol(symbol.raw_bytes())?;
+        let (offset, name, length) = match symbol.parse() {
+            Ok(SymbolData::Procedure(procedure)) => (procedure.offset, procedure.name, Some(procedure.len)),
+            Ok(SymbolData::Public(public)) if public.function => (public.offset, public.name, None),
+            Ok(_) | Err(::pdb::Error::UnimplementedSymbolKind(_)) => continue,
+            Err(error) => return Err(malformed(error)),
+        };
+        let index = usize::from(offset.section).checked_sub(1).ok_or_else(|| malformed("null function section"))?;
+        let section = sections.get(index).ok_or_else(|| malformed("unknown function section"))?;
+        let extent = section.virtual_size.max(section.size_of_raw_data);
+        if offset.offset >= extent {
+            return Err(malformed("function offset is outside its section"));
+        }
+        let rva = u64::from(
+            section
+                .virtual_address
+                .checked_add(offset.offset)
+                .ok_or_else(|| malformed("function section RVA plus offset overflows"))?,
+        );
+        let name = std::str::from_utf8(name.as_bytes()).map_err(malformed)?;
+        if name.is_empty() || name.len() > MAX_NAME_BYTES {
+            return Err(malformed("empty or oversized function name"));
+        }
+        if !records.contains_key(&rva) && records.len() >= MAX_FUNCTIONS {
+            return Err(malformed("function names exceed limit"));
+        }
+        let record = records.entry(rva).or_default();
+        let fresh = match length {
+            Some(length) => {
+                if length == 0 {
+                    return Err(malformed("producer procedure has no concrete length"));
+                }
+                if offset.offset.checked_add(length).is_none_or(|end| end > extent) {
+                    return Err(malformed("producer procedure exceeds its section"));
+                }
+                record.size = Some(record.size.unwrap_or(0).max(u64::from(length)));
+                if let Some((module, object)) = module {
+                    if record.modules.insert(module.clone()) {
+                        *names_bytes += module.len();
+                    }
+                    if record.objects.insert(object.clone()) {
+                        *names_bytes += object.len();
+                    }
+                }
+                record.procedures.insert(name.to_owned())
+            }
+            None => record.publics.insert(name.to_owned()),
+        };
+        if fresh {
+            *names_bytes += name.len();
+        }
+        if *names_bytes > MAX_NAMES_BYTES {
+            return Err(malformed("function names exceed limit"));
+        }
+    }
+    Ok(())
+}
+
+/// The C name an MSVC x86 linkage name decorates: `_name` (cdecl), `_name@8` (stdcall) and `@name@8` (fastcall)
+/// read as `name`. Decorated C++ names (`?...`) and every name on other architectures, whose C names are not
+/// decorated, are returned unchanged. Rows and truth for 32-bit x86 PE binaries spell C names this way, as ELF
+/// and x64 binaries spell them.
+pub fn undecorated_linkage_name(name: &str, x86: bool) -> &str {
+    if !x86 || name.starts_with('?') {
+        return name;
+    }
+    undecorated_c(name).filter(|name| !name.is_empty()).unwrap_or(name)
+}
+
 fn with_backing_source<T>(binary: &Binary, work: impl FnOnce() -> Result<T, LoadError>) -> Result<T, LoadError> {
     binary.validate_backing_source()?;
     let result = work();

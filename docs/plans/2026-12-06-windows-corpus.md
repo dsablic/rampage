@@ -109,6 +109,71 @@ What it says:
 - **x86 discovery misses 20% of the static runtime** (647 of 3,249), none on x64, which has unwind data. A
   follow-up for discovery, recorded and not scheduled.
 
+## Slice 1: corpus build (done 2026-12-06)
+
+Built as designed, with these changes from the components above.
+
+- **Fetching.** `tools/flywheel/fetch-windows.sh` runs `xwin download`, checks every download against
+  `tools/flywheel/windows-packages.json` (164 files: package ids and SHA-256 values), then runs `xwin splat` into
+  `target/flywheel/xwin/<crt>-<sdk>/`. The VS channel manifest is pinned by SHA-256 and passed with
+  `--manifest`. There is one download cache per SDK: `ucrt.msi` has the same name in every SDK, so a single
+  shared cache would mix the SDKs. 14.29 works with manifest 17. The fetch takes a few minutes and about 12 GB
+  (sysroots and caches).
+- **Build.** `tools/flywheel/build-windows.sh` produces 480 binaries in about 2 minutes: 160 training, 160
+  held-out, 80 final and 80 negative. zlib 1.3.1 and LZ4 1.10.0 built with clang-cl without changes and are
+  negatives, together with inih, tinyexpr and the owned programs. A rebuild in another directory gives the same
+  images, PDBs and objects. That required running every compile and link on paths relative to the corpus root:
+  through `/Brepro`, the PDB's hash (with its module paths) is part of the image's identity.
+- **Stripped and twin.** The stripped binary is the same image without a PDB beside it. The CodeView record is
+  not cleared, and `rampage-eval strip` did not learn PE: rampage opens a PDB only when one is named to it.
+- **Truth.** It comes from the PDB through `rampage_loaders::pdb::matched_function_records`, after the GUID and
+  age are checked. Every procedure and public name at an address is kept, folded aliases included. The name rule
+  is in [the flywheel guide](../flywheel.md#windows-corpus): x86 C names undecorated, C++ names decorated, the
+  canonical alias chosen as for ELF. Origins are `msvc-crt` and `ucrt`. A static function that only a procedure
+  record names takes its origin from the archive its module was linked from. ELF truth, corpus identities and
+  cache keys are unchanged.
+
+**Measured** (`libid-dc33449c2892`; gated scope: the CRT and UCRT functions, every false name):
+
+| Split | State | TP | FP | FN | Precision | Recall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| train | bundled | 0 | 0 | 62,138 | – | 0.0000 |
+| train | bundled + arm | 16,086 | 9 | 46,052 | 0.9994 | 0.2589 |
+| heldout | bundled | 0 | 0 | 62,072 | – | 0.0000 |
+| heldout | bundled + arm | 15,241 | 12 | 46,831 | 0.9992 | 0.2455 |
+| heldout, novel | bundled + arm | 448 | 0 | 13,611 | 1.0000 | 0.0319 |
+| heldout, recognised | bundled + arm | 14,793 | 11 | 33,220 | 0.9993 | 0.3081 |
+| negative | both | 0 | 0 | 4,236 | – | – |
+
+- The bundled databases name nothing on these binaries: no correct names and no wrong ones.
+- The arm has 2,291 rows from 5,254 distinct training bodies. Bodies were dropped because they had no discovered
+  function (7,867 truth functions) or were below the confidence gate (4,672), and 1,186 bodies collided.
+- **Held-out overlap: 48,013 of 49,557 held-out library bodies (96.9%) also occur in training.** This is above
+  `refuse_heldout_overlap` (95%), so a corpus server refuses this corpus. Most CRT and UCRT functions are
+  byte-identical between these versions once masked.
+- **The arm names no CRT function in the negative binaries,** although they link training CRT 14.40, whose bodies
+  are identical up to relocations: 0 correct names among their 22,335 `runtime` functions. The rows' fixed bytes
+  encode layout that the training and held-out programs share, since they are the same drivers:
+  - x64 jump tables and other `__ImageBase`-relative operands carry an RVA as a 32-bit displacement
+    (`mov r9d, [r10+r8*4+0x2e000]`), which scheme 2 does not mask;
+  - relocated fields whose bytes happen to be zero stay fixed in exact-tier rows (`e8 .. .. 00 00`);
+  - x86 jump tables inside a function body are data, so their absolute addresses are not masked either.
+
+  Held-out binaries are the same five drivers, so their layouts often match training's byte for byte. The
+  held-out recall of 24.6% therefore overstates how the rows transfer to other programs. (Checked on
+  `zlib-1.3.1-z1` against `msvc-crt-14.42.17.12-w2_strings_math`, x64 and x86 `/MT` `/O2`.)
+
+What it means for slice 2 and the gate:
+
+- Hold out programs as well as versions. One way is drivers that only the held-out and final splits link.
+  Another is to score the negatives' CRT functions.
+- Mask PE x64 image-base-relative displacements, and wildcard whole relocated fields in exact rows. Both are
+  masking changes that the arm and the bundled builds would share.
+- The overlap refusal has to be resolved before a corpus server can serve this corpus. Either raise the
+  threshold for this recipe on the record, or score novelty as well as recognition.
+
+The final split was not read.
+
 ## Success criteria
 
 - No name on negative binaries; precision of at least 99% on the held-out and final splits.

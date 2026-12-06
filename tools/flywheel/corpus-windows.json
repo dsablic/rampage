@@ -1,0 +1,147 @@
+{
+  "schema_version": 2,
+  "family": "libid",
+  "name": "libid-windows",
+  "description": "Library-identification corpus of Windows PE binaries for the flywheel (docs/flywheel.md, 'Windows corpus'; docs/plans/2026-12-06-windows-corpus.md). The target library is the MSVC runtime: owned driver programs are linked against one CRT version (and the UCRT of the Windows SDK paired with it) per binary, per architecture, runtime and optimisation. CRT versions split into train, held-out and final; the SDK changes with the split too. Unrelated libraries and owned programs, linked against a training CRT, are negatives: no CRT name may land on their own code. The CRT and SDK come from xwin under Microsoft's licence and are never committed, nor is any binary linked against them.",
+  "xwin": {
+    "version": "0.10.0",
+    "manifest_version": "17",
+    "channel": "release",
+    "manifest_url": "https://aka.ms/vs/17/release/channel",
+    "manifest_sha256": "44a3e7dc44486c945abdc1fae97e7e22de4d05e80f03b00e9302ba4b72c3e0e3",
+    "arch": "x86,x86_64",
+    "variant": "desktop",
+    "packages_file": "windows-packages.json"
+  },
+  "libraries": [
+    {
+      "name": "msvc-crt",
+      "license": "LicenseRef-Microsoft-Visual-Studio",
+      "role": "target",
+      "archives": {
+        "MT": ["crt/lib/{lib}/libcmt.lib", "crt/lib/{lib}/libvcruntime.lib", "crt/lib/{lib}/libcpmt.lib"],
+        "MD": ["crt/lib/{lib}/msvcrt.lib", "crt/lib/{lib}/msvcprt.lib", "crt/lib/{lib}/vcruntime.lib"]
+      },
+      "versions": [
+        {"version": "14.29.16.11", "sdk": "10.0.19041", "split": "train"},
+        {"version": "14.32.17.2", "sdk": "10.0.19041", "split": "train"},
+        {"version": "14.36.17.6", "sdk": "10.0.19041", "split": "train"},
+        {"version": "14.40.17.10", "sdk": "10.0.19041", "split": "train"},
+        {"version": "14.30.17.0", "sdk": "10.0.22621", "split": "heldout"},
+        {"version": "14.34.17.4", "sdk": "10.0.22621", "split": "heldout"},
+        {"version": "14.38.17.8", "sdk": "10.0.22621", "split": "heldout"},
+        {"version": "14.42.17.12", "sdk": "10.0.22621", "split": "heldout"},
+        {"version": "14.43.17.13", "sdk": "10.0.26100", "split": "final"},
+        {"version": "14.44.17.14", "sdk": "10.0.26100", "split": "final"}
+      ],
+      "drivers": [
+        "windows/w1_stdio.c", "windows/w2_strings_math.c", "windows/w3_time_env.c", "windows/w4_containers.cpp",
+        "windows/w5_threads.cpp"
+      ]
+    },
+    {
+      "name": "ucrt",
+      "license": "LicenseRef-Microsoft-Windows-SDK",
+      "role": "target",
+      "note": "The Universal CRT of the Windows SDK paired with each CRT version: its own origin tag, held out with the SDK. Under /MD the UCRT is a DLL and only its import thunks are linked; import libraries never tag a function.",
+      "archives": {
+        "MT": ["sdk/lib/ucrt/{lib}/libucrt.lib"],
+        "MD": []
+      },
+      "versions": [
+        {"version": "10.0.19041", "split": "train"},
+        {"version": "10.0.22621", "split": "heldout"},
+        {"version": "10.0.26100", "split": "final"}
+      ]
+    },
+    {
+      "name": "inih",
+      "license": "BSD-3-Clause",
+      "role": "negative",
+      "include": ["."],
+      "defines": ["_CRT_SECURE_NO_WARNINGS"],
+      "sources": ["ini.c"],
+      "drivers": ["negative/inih1.c", "negative/inih2.c"],
+      "versions": [
+        {"version": "r58", "split": "negative", "root": "inih-r58",
+         "url": "https://github.com/benhoyt/inih/archive/refs/tags/r58.tar.gz",
+         "sha256": "e79216260d5dffe809bda840be48ab0eec7737b2bb9f02d2275c1b46344ea7b7"}
+      ]
+    },
+    {
+      "name": "tinyexpr",
+      "license": "Zlib",
+      "role": "negative",
+      "include": ["."],
+      "defines": ["_CRT_SECURE_NO_WARNINGS"],
+      "sources": ["tinyexpr.c"],
+      "drivers": ["negative/expr1.c", "negative/expr2.c"],
+      "versions": [
+        {"version": "1.1.1", "split": "negative", "root": "tinyexpr-1.1.1",
+         "url": "https://github.com/codeplea/tinyexpr/archive/refs/tags/v1.1.1.tar.gz",
+         "sha256": "0eca2972395bfd49910f72993a990640540838776cc9bbcdbfc130d81a87c7d5"}
+      ]
+    },
+    {
+      "name": "zlib",
+      "license": "Zlib",
+      "role": "negative",
+      "include": ["."],
+      "defines": ["_CRT_SECURE_NO_WARNINGS", "_CRT_NONSTDC_NO_DEPRECATE"],
+      "sources": [
+        "adler32.c", "compress.c", "crc32.c", "deflate.c", "gzclose.c", "gzlib.c", "gzread.c", "gzwrite.c",
+        "infback.c", "inffast.c", "inflate.c", "inftrees.c", "trees.c", "uncompr.c", "zutil.c"
+      ],
+      "drivers": ["zlib/z1.c", "zlib/z2.c"],
+      "versions": [
+        {"version": "1.3.1", "split": "negative", "root": "zlib-1.3.1",
+         "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+         "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"}
+      ]
+    },
+    {
+      "name": "lz4",
+      "license": "BSD-2-Clause",
+      "role": "negative",
+      "include": ["lib"],
+      "defines": [],
+      "sources": ["lib/lz4.c", "lib/lz4hc.c", "lib/lz4frame.c", "lib/xxhash.c"],
+      "drivers": ["lz4/l1.c", "lz4/l2.c"],
+      "versions": [
+        {"version": "1.10.0", "split": "negative", "root": "lz4-1.10.0",
+         "url": "https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz",
+         "sha256": "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"}
+      ]
+    },
+    {
+      "name": "owned",
+      "license": "Apache-2.0",
+      "role": "negative",
+      "include": [],
+      "defines": [],
+      "sources": [],
+      "drivers": ["negative/owned1.c", "negative/owned2.c"],
+      "versions": [{"version": "1", "split": "negative"}]
+    }
+  ],
+  "negative_crt": "14.40.17.10",
+  "arches": [
+    {"name": "x86", "target": "i686-pc-windows-msvc", "machine": "x86", "lib": "x86"},
+    {"name": "x86_64", "target": "x86_64-pc-windows-msvc", "machine": "x64", "lib": "x86_64"}
+  ],
+  "compilers": [
+    {"name": "clang-cl", "description": "Homebrew LLVM's clang-cl against the xwin sysroot of the binary's CRT and SDK; lld-link links"}
+  ],
+  "runtimes": ["MT", "MD"],
+  "optimizations": ["Od", "O2"],
+  "compile": "clang-cl /c /{opt} /{runtime} /EHsc /Brepro /Z7 /std:c11 or /std:c++17",
+  "link": "lld-link /DEBUG /OPT:REF /OPT:ICF /Brepro /timestamp:0 /incremental:no /pdbaltpath:%_PDB% /subsystem:console (/DEBUG alone implies /OPT:NOREF, which keeps unreachable runtime code)",
+  "strip": "the stripped binary is the linked image itself in bin/, with no PDB beside it; the twin is the same image in twin/ with its PDB, which the truth reads after checking its GUID and age",
+  "split": {
+    "rule": "version",
+    "unit": "CRT version (with its SDK's UCRT): every training binary links a training CRT, every held-out binary a held-out one; negatives link a training CRT and no CRT name may land on their own code",
+    "fast_programs_per_library": 1,
+    "max_heldout_overlap": 0.5,
+    "final": "CRT versions 14.43 and 14.44 with SDK 10.0.26100, which no other split holds; read only by `flywheel-eval --split final --final-reason TEXT`, which records every read"
+  }
+}

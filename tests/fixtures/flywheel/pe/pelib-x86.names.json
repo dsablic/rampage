@@ -1,0 +1,21 @@
+[
+{
+"origin": "pelib",
+"archives": [
+"pelib-x86.lib"
+],
+"names": [
+"?hidden_scale@?A0xDFD471FE@@YAHH@Z",
+"?scale@pe@@YAHH@Z",
+"?scale@pe@@YAHHH@Z",
+"@lib_fast@8",
+"_lib_double",
+"_lib_hidden",
+"_lib_mix",
+"_lib_std@4",
+"_lib_twice",
+"_pe_scale_one",
+"_pe_scale_two"
+]
+}
+]

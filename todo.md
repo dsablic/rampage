@@ -633,7 +633,11 @@ fixture for each item. Start with 0.1 and 0.2.
    ([plan](docs/plans/2026-12-06-windows-corpus.md)): MSVC runtime rows built from the CRT archives (hashes and
    names, bundled; inputs local through `xwin`), gated on clang-cl PEs per CRT version. Slice 0 done: on x64 `/MT`
    drivers the bundled databases name 6 of 2,702 runtime functions; rows from another CRT version's archives 1,433,
-   from the same version's 1,727. Next: slice 1, the corpus build.
+   from the same version's 1,727. Slice 1 done: `fetch-windows.sh` and `build-windows.sh` (480 reproducible PEs,
+   truth from the PDB); held-out recall of the arm 0.2455 at precision 0.9992, bundled 0. Findings: held-out
+   overlap 96.9% (a server refuses the corpus), and the arm names no CRT function in the negatives (rows carry the
+   shared drivers' layout). Next: slice 2, the arm from `.lib`, with PE masking and a split that holds out
+   programs.
    - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none).
 
 Between tracks: the UI assessment tab, `mine-transcripts`, demoting rarely used core tools.

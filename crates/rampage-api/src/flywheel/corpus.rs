@@ -118,6 +118,19 @@ pub struct CorpusBinary {
     pub program_object_sha256: Option<String>,
     #[serde(default)]
     pub library_object_sha256: Option<String>,
+    /// The twin's PDB (a PE twin): when set, the truth is read from it, GUID and age checked against the twin,
+    /// instead of from the twin's symbol table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin_pdb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin_pdb_sha256: Option<String>,
+    /// A JSON file naming, per origin, the functions the libraries linked into the binary define (`[{"origin":
+    /// "...", "names": [...]}]`, the first origin listing a name wins): the PE counterpart of `library_object`,
+    /// for libraries given as archives rather than built here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_names: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_names_sha256: Option<String>,
 }
 
 impl CorpusBinary {
@@ -204,6 +217,8 @@ impl Corpus {
                 (Some(&binary.twin), Some(&binary.twin_sha256)),
                 (binary.program_object.as_ref(), binary.program_object_sha256.as_ref()),
                 (binary.library_object.as_ref(), binary.library_object_sha256.as_ref()),
+                (binary.twin_pdb.as_ref(), binary.twin_pdb_sha256.as_ref()),
+                (binary.library_names.as_ref(), binary.library_names_sha256.as_ref()),
             ];
             for (path, digest) in files {
                 let (Some(path), Some(digest)) = (path, digest) else { continue };
@@ -266,6 +281,8 @@ impl Corpus {
                 Some(&binary.twin),
                 binary.program_object.as_ref(),
                 binary.library_object.as_ref(),
+                binary.twin_pdb.as_ref(),
+                binary.library_names.as_ref(),
             ];
             for path in paths.into_iter().flatten() {
                 if Path::new(path).is_absolute() || Path::new(path).components().any(|part| part.as_os_str() == "..") {
@@ -415,7 +432,7 @@ fn identity(manifest: &CorpusManifest) -> String {
         .binaries
         .iter()
         .map(|binary| {
-            format!(
+            let mut line = format!(
                 "{}|{:?}|{}|{}|{}|{}",
                 binary.id,
                 binary.split,
@@ -423,7 +440,13 @@ fn identity(manifest: &CorpusManifest) -> String {
                 binary.twin_sha256,
                 binary.program_object_sha256.as_deref().unwrap_or(""),
                 binary.library_object_sha256.as_deref().unwrap_or("")
-            )
+            );
+            // Only PE twins have these: an ELF corpus keeps the identity it had before they existed.
+            for digest in [&binary.twin_pdb_sha256, &binary.library_names_sha256].into_iter().flatten() {
+                line.push('|');
+                line.push_str(digest);
+            }
+            line
         })
         .collect();
     binaries.sort();
@@ -461,6 +484,10 @@ mod tests {
                         twin_sha256: String::new(),
                         program_object_sha256: None,
                         library_object_sha256: None,
+                        twin_pdb: None,
+                        twin_pdb_sha256: None,
+                        library_names: None,
+                        library_names_sha256: None,
                     });
                 }
             }

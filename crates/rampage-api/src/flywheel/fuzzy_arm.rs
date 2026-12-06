@@ -120,7 +120,11 @@ pub struct FuzzyMeasurement {
 /// The build a corpus binary's library code comes from: binaries sharing it share the library's bodies.
 pub fn build_key(engine: &Engine, index: usize) -> String {
     let entry = engine.binary(index);
-    entry.library_object_sha256.clone().unwrap_or_else(|| entry.id.clone())
+    entry
+        .library_object_sha256
+        .clone()
+        .or_else(|| entry.library_names_sha256.clone())
+        .unwrap_or_else(|| entry.id.clone())
 }
 
 fn database(
