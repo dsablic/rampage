@@ -649,11 +649,13 @@ fixture for each item. Start with 0.1 and 0.2.
    Slice 3 done: the hashed arm (SHA-256 keys and names; archive bodies hashed with relocated fields zeroed, plus
    the training binaries' bodies) is bundled as `hashes-44f447dedfe8`, 19,335 keys. Held out: recall 0.6111,
    precision 1.0000 (PAT arm: 0.5310 at 0.9972); no name on the negatives' code; no change on the x86_64 ELF
-   corpus or the 15 i386 signature-corpus cases. Final read #1: recall 0.5929, precision 0.9999 (2 false names in 20,328). PDB truth now scores any public name
-   of an address as right (the `write`/`_write` alias was a scoring bug). Next: slice 4, acceptance on
-   Microsoft-built binaries.
-   - [ ] Maintainer decision: ship internal names (static symbols, debug-record procedure names; reword the decision
-     and NOTICE) or external names only (held-out recall 0.4822, needs final read #2). Plan, slice 3 review.
+   corpus or the 15 i386 signature-corpus cases. Final read #1: recall 0.5929, precision 0.9999 (2 false names in
+   20,328). PDB truth now scores any public name of an address as right (the `write`/`_write` alias was a scoring
+   bug). Names: every name the libraries' symbol tables and debug records give ship (maintainer, 2026-12-06,
+   option (a)); external names only (`--hash-names external`, held-out recall 0.4822) was not taken.
+   Next: slice 4, acceptance on Microsoft-built binaries. Sources (agreed): a subset of the Assemblage dataset
+   (real cl.exe and link.exe builds with PDBs; its terms still to check), and a GitHub Actions job that builds
+   pinned open-source programs with real MSVC and scores them on the runner, publishing only numbers.
    - [ ] The 2 final-split false names (x86 `msvc-crt`), unread by design: look for them on the acceptance set.
    - [ ] `/MD` binaries: held-out recall 0.38 against 0.63 for `/MT`.
    - [ ] Call-graph name relations for the MSVC runtime (allowed as data; not built).

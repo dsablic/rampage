@@ -10,10 +10,11 @@ Today's bundled databases come from ELF libraries; slice 0 measures how little t
 
 ## Decisions
 
-- **Rows ship in the bundled databases.** A row is a SHA-256 of a masked function body and a public function
-  name; no Microsoft code bytes are stored. Ghidra ships the same kind of data in its Visual Studio FID
-  databases. NOTICE says the rows are derived from Microsoft's libraries. (Maintainer, 2026-12-06.) Open: the
-  bundled names include non-public ones; see the slice 3 review for the two options.
+- **Rows ship in the bundled databases.** A row is a SHA-256 of a masked function body and a function name from
+  the libraries' symbol tables and debug records (external and static symbols, and procedure names); no Microsoft
+  code bytes are stored. Ghidra ships the same kind of data in its Visual Studio FID databases. NOTICE says the
+  rows are derived from Microsoft's libraries as distributed by Microsoft. (Maintainer, 2026-12-06; the names
+  wording settled after the slice 3 review, option (a).)
 - **Inputs stay local.** The CRT and SDK come from `xwin` under Microsoft's licence, which the maintainer has
   accepted. Nothing from them is committed, and neither is any binary linked against them. The recipe pins
   package ids and download digests only.
@@ -548,9 +549,15 @@ recall 0.7063. The binary and its PDB are not kept.
 
 ### Review (2026-12-06)
 
-**Open decision: which names ship.** The decision above says "a public function name", and NOTICE says "the public
-names". About a quarter of the names the bundled rows carry are not public: the review counted, of 5,560 x86 names,
-3,965 external symbols, 229 static or local only and 1,366 with no symbol at all (procedure names from CodeView
+**Decided: every name the libraries give, option (a)** (maintainer, 2026-12-06). The bundled rows
+(`hashes-44f447dedfe8`) stay as they are, and the decision above and both notices now say "function names from the
+libraries' symbol tables and debug records". Why: like the external names, these names are data, not Microsoft code,
+so the decision's constraint (no code bytes) holds either way; option (b) would give up a fifth of the held-out
+names (recall 0.6111 to 0.4822) for no gain in precision, and would spend a second final read. Option (b) is not
+taken; its numbers and the `--hash-names external` switch stay documented below.
+
+The decision said "a public function name", and NOTICE said "the public names". About a quarter of the names the
+bundled rows carry are not public: the review counted, of 5,560 x86 names, 3,965 external symbols, 229 static or local only and 1,366 with no symbol at all (procedure names from CodeView
 records or the training PDBs); of 5,025 x64 names, 3,819, 145 and 1,061. The hashed arm now has a switch,
 `--hash-names all|external`: `external` keeps only answers whose name some training archive of the same
 architecture defines in its archive symbol index (x86 names undecorated), dropping the others after ambiguity is
@@ -579,7 +586,7 @@ lambdas). Precision is unchanged. The x64 external count matches the review's; o
 against the review's 3,965, which suggests the two count x86 decorated names (`_f`, `_f@4`) differently; not
 resolved here.
 
-- **(a) Accept internal names.** Static symbols and debug-record procedure names ship as they do now. Reword the
+- **(a) Accept internal names. Taken.** Static symbols and debug-record procedure names ship as they do now. Reword the
   decision ("a SHA-256 of a masked function body and a function name from the libraries' symbol tables and debug
   records") and both notices. Nothing else changes; read #1 stands. NOTICE draft:
 
@@ -592,8 +599,9 @@ resolved here.
   > disambiguation, hashes keyed on the names of the functions a body calls. Provenance is recorded in
   > crates/rampage-signatures/data/flywheel/libid.json.
 
-- **(b) External names only.** Keep the decision's wording; ship only names the archives export. Rebuild and make a
-  second ledgered final read, recorded as read #2 of this corpus for this change:
+- **(b) External names only. Not taken**; the switch stays for a later corpus. Keep the decision's wording;
+  ship only names the archives export. Rebuild and make a second ledgered final read, recorded as read #2 of this
+  corpus for this change:
 
   ```sh
   rampage-eval bundle --remove hashes-44f447dedfe8 --corpus target/flywheel/corpus/libid-132d1366522a
@@ -635,7 +643,6 @@ row that names other code, external names drop the static C++ function, PAT-name
 indexes' profiles are current.
 
 Open:
-- the names decision (review, above): accept internal names, or ship external names only after read #2;
 - the 2 final-split false names (x86 `msvc-crt`, owned programs), unread by design;
 - x86 discovery and the 40% of held-out runtime functions no row names (slice 2's residue classes);
 - the binary source's 58 held-out false names, unclassified (that source is not shipped);

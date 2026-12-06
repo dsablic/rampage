@@ -121,7 +121,8 @@ VENDORED = [
         "LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK",
         "https://visualstudio.microsoft.com/ (Visual C++ runtime libraries; Windows SDK Universal CRT)",
         "The bundled signature databases crates/rampage-signatures/data/corpus-x86.json.gz and corpus-x86_64.json.gz\n"
-        "hold SHA-256 hashes of masked function bodies and the public names of those functions, derived from\n"
+        "hold SHA-256 hashes of masked function bodies and the names of those functions as the libraries' symbol\n"
+        "tables and debug records give them (external and static symbols, and procedure names), derived from\n"
         "Microsoft's Visual C++ runtime libraries (CRT 14.29 to 14.40) and the Universal CRT (Windows SDK 10.0.19041)\n"
         "as distributed by Microsoft, which include some third-party code (for example Boost.Math and Intel's math\n"
         "library). No Microsoft code is included: no function bytes or patterns, only hashes, names, and hashes keyed on the\n"

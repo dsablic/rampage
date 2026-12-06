@@ -484,10 +484,11 @@ i386 cases of the [signature corpus](signature-corpus.md) rebuilt and identified
 names either way, no wrong or spurious one). They name 56% of the runtime functions in the negatives and none of
 their own code. Precision on this corpus counts a name as correct when it is any public name of the address (below).
 
-**Which names ship is a maintainer decision.** The decision records the rows as hashes and public function names,
-but about a quarter of the names the bundled rows carry are not public: static symbols and procedure names only the
-archives' debug records carry. The plan's slice 3 sets out both options (accept those names, or rebuild with
-`--hash-names external`) with their measurements.
+**Names: every name the libraries give** (maintainer, 2026-12-06). About a quarter of the names the bundled rows
+carry are not external symbols: static symbols, and procedure names only the archives' debug records carry. They
+ship, as function names from the libraries' symbol tables and debug records (NOTICE). Keeping only external names
+(`--hash-names external`) was measured and not taken: held-out recall 0.4822 against 0.6111, at the same precision
+([plan, slice 3 review](plans/2026-12-06-windows-corpus.md#review-2026-12-06)).
 
 **PDB truth accepts every public name of an address.** A PDB can give one address several public names: a UCRT
 function and its oldnames alias (`_write`, `write`), or functions identical-code folding merged. Each is a name the
