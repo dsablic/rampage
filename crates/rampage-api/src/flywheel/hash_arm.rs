@@ -20,6 +20,10 @@
 //! - with [`HashNames::External`], an answer whose name no training archive of its architecture defines as an
 //!   external symbol (a static function's symbol, or a procedure name only a debug record carries) is dropped,
 //!   after ambiguity is decided over every name;
+//! - a body under [`SHORT_BODY`] bytes that branches out, and a deleting destructor, answer only through their callee
+//!   keys; funclet names, names with a part made up for one build ([`has_build_specific_part`]) and header code in
+//!   `std` are never given; answers only a runtime DLL's static library holds are listed per DLL (docs/flywheel.md,
+//!   "Hashed rows");
 //! - every answer it gives a training or negative binary's function that is not one of that function's truth names
 //!   (or code outside the truth, or a negative's own code) is withheld, until identification of those binaries with
 //!   this database alone names nothing wrongly;
@@ -48,9 +52,12 @@ const MAX_WITHHOLD_ROUNDS: usize = 16;
 /// Bodies shorter than this many bytes that branch to another function answer only through their callee keys. Such
 /// a body is a call and a few instructions around it: a program's STL accessor built by cl
 /// (`sub rsp,28h; call getter; add rax,8; add rsp,28h; ret`, 18 bytes) masks to the same bytes as the UCRT's
-/// `__fpecode`, which calls `__acrt_getptd`, and only what it calls tells them apart. Short bodies that call nothing
-/// keep answering by their masked hash.
-const SHORT_BODY: usize = 20;
+/// `__fpecode`, which calls `__acrt_getptd`, and only what it calls tells them apart. A check-and-abort wrapper is
+/// another: the VC runtime's `__vcrt_getptd` (`sub rsp,28h; call __vcrt_getptd_noexit; test rax,rax; je; add
+/// rsp,28h; ret; call abort`, 25 bytes) masks to the same bytes as a newer UCRT's `__acrt_getptd`, which calls the
+/// UCRT's own getter. The bound is the PAT arm's minimum row length (`min_pattern_bytes`), under which no pattern row
+/// is made for the same reason. Short bodies that call nothing keep answering by their masked hash.
+const SHORT_BODY: usize = 32;
 
 /// Archives whose code a program linking the runtime dynamically reaches through a DLL instead, with the DLLs'
 /// name prefixes: the UCRT, the VC runtime and the C++ library.
@@ -87,6 +94,30 @@ pub fn is_funclet(name: &str) -> bool {
         && ["dtor", "catch", "filt", "fin", "except"]
             .iter()
             .any(|kind| head.strip_suffix(kind).is_some_and(|rest| rest.ends_with("::") || rest.ends_with('$')))
+}
+
+/// Whether `name` carries a part the compiler makes up anew for each build of its source: a lambda's closure type,
+/// `<lambda_` and 32 hex digits (decorated and procedure names alike), or an anonymous namespace's scope, `?A0x` and
+/// 8 hex digits. Such a name is one build's spelling of the function, so on code from any other build it is wrong
+/// even where the body is the same: another version of the library names the same lambda with other digits.
+pub fn has_build_specific_part(name: &str) -> bool {
+    let hex_run = |text: &str, digits: usize, end: char| {
+        text.len() > digits
+            && text.as_bytes()[..digits].iter().all(u8::is_ascii_hexdigit)
+            && text[digits..].starts_with(end)
+    };
+    name.match_indices("<lambda_").any(|(at, prefix)| hex_run(&name[at + prefix.len()..], 32, '>'))
+        || name.match_indices("?A0x").any(|(at, prefix)| hex_run(&name[at + prefix.len()..], 8, '@'))
+}
+
+/// Whether `name` is a C++ deleting destructor's (`??_G` scalar, `??_E` vector, or their procedure names): a
+/// compiler-generated wrapper that calls its class's destructor and then `operator delete` with the object's size.
+/// Its body says nothing of the class but through those calls, so two classes of one size give the same masked body.
+pub fn is_deleting_destructor(name: &str) -> bool {
+    name.starts_with("??_G")
+        || name.starts_with("??_E")
+        || name.ends_with("`scalar deleting destructor'")
+        || name.ends_with("`vector deleting destructor'")
 }
 
 /// Whether `name` mentions the C++ library's namespace `std`: a decorated name with a `std` scope anywhere (its own
@@ -222,8 +253,14 @@ pub struct HashArmStats {
     /// Masked-hash answers of bodies under [`SHORT_BODY`] bytes that branch out, turned into tombstones (their callee
     /// keys answer in their place), per architecture.
     pub short: BTreeMap<String, usize>,
+    /// Masked-hash answers of deleting destructors that branch out (not counted in `short`), turned into tombstones,
+    /// per architecture.
+    pub deleting_destructors: BTreeMap<String, usize>,
     /// Answers dropped because they name an exception funclet, per architecture.
     pub funclets: BTreeMap<String, usize>,
+    /// Answers dropped because their name has a part made up for one build ([`has_build_specific_part`]), per
+    /// architecture.
+    pub build_specific: BTreeMap<String, usize>,
     /// Answers dropped because they name header code of the C++ library, per architecture.
     pub header: BTreeMap<String, usize>,
     /// Per architecture, how many names only each runtime DLL's static library holds, and how many keys of the
@@ -386,17 +423,25 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
             add(hashed)?;
         }
     }
-    // A short body that branches to another function answers only through its callee key.
+    // A short body that branches to another function, and a deleting destructor, answer only through their callee
+    // keys.
     let used: Vec<&Hashed> = match source {
         ArmSource::Binaries => binaries.iter().collect(),
         ArmSource::Archives => loaded_hashes.iter().chain(&zeroed_hashes).collect(),
         ArmSource::Both => binaries.iter().chain(&loaded_hashes).chain(&zeroed_hashes).collect(),
     };
-    for hashed in used.iter().filter(|hashed| hashed.hashes.len < SHORT_BODY && hashed.hashes.external_branches > 0) {
+    for hashed in used.iter().filter(|hashed| hashed.hashes.external_branches > 0) {
+        let counter = if hashed.hashes.len < SHORT_BODY {
+            &mut stats.short
+        } else if is_deleting_destructor(&hashed.name) {
+            &mut stats.deleting_destructors
+        } else {
+            continue;
+        };
         if let Some(database) = databases.get_mut(&hashed.arch)
             && database.require_callees(&hashed.hashes.masked)
         {
-            *stats.short.entry(hashed.arch.clone()).or_default() += 1;
+            *counter.entry(hashed.arch.clone()).or_default() += 1;
         }
     }
     // Names of header code in the C++ library's namespace, which programs instantiate too.
@@ -409,6 +454,8 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
         database.drop_exact();
         let funclets = database.retain_answers(|name| !is_funclet(name));
         stats.funclets.insert(arch.clone(), funclets);
+        let build_specific = database.retain_answers(|name| !has_build_specific_part(name));
+        stats.build_specific.insert(arch.clone(), build_specific);
         let names = header.get(arch);
         let dropped = database.retain_answers(|name| !names.is_some_and(|names| names.contains(name)));
         stats.header.insert(arch.clone(), dropped);
@@ -724,6 +771,49 @@ mod tests {
             "?ctor$0@?0??f@@YAXXZ@4HA",
         ] {
             assert!(!is_funclet(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn build_specific_names_are_recognised() {
+        for name in [
+            "??$?RV<lambda_5d4c3fee44080f75d5d9762853974fe0>@@AEAV<lambda_532e024f4337e6fc7ad266c2bef9f4ed>@@V<lambda_\
+             c87bdc10097eb2402edb8ba9bdf0697b>@@@?$__crt_seh_guarded_call@_K@@QEAA_K$$QEAV<lambda_5d4c3fee44080f75d5d\
+             9762853974fe0>@@AEAV<lambda_532e024f4337e6fc7ad266c2bef9f4ed>@@$$QEAV<lambda_c87bdc10097eb2402edb8ba9bdf0\
+             697b>@@@Z",
+            "__crt_seh_guarded_call<void>::operator()<<lambda_d80eeec6fff315bfe5c115232f3240e3>,<lambda_6e4b09c48022b\
+             2350581041d5f6b0c4c>_&,<lambda_2358e3775559c9d000000000000000ff>_>",
+            "<lambda_0123456789abcdef0123456789ABCDEF>::operator()",
+            "?hidden_scale@?A0x1b2c3d4e@@YAHH@Z",
+        ] {
+            assert!(has_build_specific_part(name), "{name}");
+        }
+        for name in [
+            "__acrt_getptd",
+            "<lambda_invoker_cdecl>",
+            "<lambda_0123>::operator()",
+            "<lambda_0123456789abcdef0123456789abcdeg>",
+            "<lambda_0123456789abcdef0123456789abcdef",
+            "`anonymous_namespace'::hidden_scale",
+            "?f@?A0x1b2c@@YAXXZ",
+            "?A0x",
+        ] {
+            assert!(!has_build_specific_part(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn deleting_destructors_are_recognised() {
+        for name in [
+            "??_GXMLElement@tinyxml2@@EEAAPEAXI@Z",
+            "??_E?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@UEAAPEAXI@Z",
+            "std::bad_alloc::`scalar deleting destructor'",
+            "type_info::`vector deleting destructor'",
+        ] {
+            assert!(is_deleting_destructor(name), "{name}");
+        }
+        for name in ["??1XMLElement@tinyxml2@@UEAA@XZ", "??_7type_info@@6B@", "??3@YAXPEAX_K@Z", "_free_base"] {
+            assert!(!is_deleting_destructor(name), "{name}");
         }
     }
 
