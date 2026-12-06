@@ -629,7 +629,12 @@ fixture for each item. Start with 0.1 and 0.2.
      against symbol truth.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
-7. **Windows:** the flywheel's Windows corpus, then a Windows host build.
+7. **Windows:** the flywheel's Windows corpus, then a Windows host build. Started 2026-12-06
+   ([plan](docs/plans/2026-12-06-windows-corpus.md)): MSVC runtime rows built from the CRT archives (hashes and
+   names, bundled; inputs local through `xwin`), gated on clang-cl PEs per CRT version. Slice 0 done: on x64 `/MT`
+   drivers the bundled databases name 6 of 2,702 runtime functions; rows from another CRT version's archives 1,433,
+   from the same version's 1,727. Next: slice 1, the corpus build.
+   - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none).
 
 Between tracks: the UI assessment tab, `mine-transcripts`, demoting rarely used core tools.
 
