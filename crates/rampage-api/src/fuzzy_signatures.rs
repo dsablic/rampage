@@ -596,6 +596,27 @@ mod tests {
         drop(guard);
     }
 
+    /// An exact answer of a runtime library the target reaches through its DLL is no exact evidence there (and no
+    /// callee name): the fuzzy matcher sees the function as unnamed, as identification does.
+    #[test]
+    fn fuzzy_exact_evidence_leaves_out_answers_of_a_library_the_target_imports() {
+        let mut exact = source().build_signatures();
+        let dlls = BTreeSet::from(["ucrtbase".to_owned()]);
+        assert_eq!(exact.mark_dynamic(&dlls, &BTreeSet::from(["owned_library_function".to_owned()])), 1);
+        let evidence = |imports: &[&str]| {
+            let mut binary = binary(false, 0x4000, "unnamed target");
+            binary.imports.extend(
+                imports.iter().map(|dll| rampage_loaders::Import { library: Some((*dll).into()), name: "f".into() }),
+            );
+            let target = Project::new(binary);
+            let program = &target.analysis().unwrap().program;
+            let (names, _) = exact_evidence(&target, program, Some(&exact)).unwrap();
+            names.get(&0x4000).map(|evidence| evidence.name.clone())
+        };
+        assert_eq!(evidence(&["KERNEL32.dll"]).as_deref(), Some("owned_library_function"));
+        assert_eq!(evidence(&["UCRTBASE.dll", "KERNEL32.dll"]), None);
+    }
+
     #[test]
     fn fuzzy_refuses_user_and_pack_fid_before_returning_candidates_or_writing_annotations() {
         use rampage_signatures::fid::FidDb;

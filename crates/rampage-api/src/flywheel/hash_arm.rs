@@ -67,6 +67,16 @@ const STATIC_UNDER_DYNAMIC: [&str; 3] = ["msvcrt.lib", "msvcprt.lib", "vcruntime
 /// `_catch$f$0`) or an x64 funclet (`` `f'::`1'::dtor$0 ``, `f$fin$0`). A funclet's body is set by its parent's
 /// frame layout, so it says which function it belongs to no more than a frame offset does.
 pub fn is_funclet(name: &str) -> bool {
+    // Decorated x64 funclets: `?dtor$0@?0??f@@YAXXZ@4HA`, `?catch$1@?0??f@@YAXXZ@4HA`.
+    if let Some(rest) = name.strip_prefix('?')
+        && let Some((kind, rest)) = rest.split_once('$')
+        && ["dtor", "catch", "fin", "filt"].contains(&kind)
+        && let Some((index, _)) = rest.split_once('@')
+        && !index.is_empty()
+        && index.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
     let name = name.trim_start_matches('_');
     if ["ehhandler$", "unwindfunclet$", "catch$", "filt$", "fin$"].iter().any(|prefix| name.starts_with(prefix)) {
         return true;
@@ -79,21 +89,33 @@ pub fn is_funclet(name: &str) -> bool {
             .any(|kind| head.strip_suffix(kind).is_some_and(|rest| rest.ends_with("::") || rest.ends_with('$')))
 }
 
-/// Whether `name` (decorated, or a procedure name) is in the C++ library's namespace `std`.
+/// Whether `name` mentions the C++ library's namespace `std`: a decorated name with a `std` scope anywhere (its own
+/// scope or one of its template arguments' or parameters'), or a procedure name in `std`. Applied to header code
+/// only, where both mean code a program's own instances of the library's templates share.
 fn in_std(name: &str) -> bool {
     name.contains("@std@@") || name.starts_with("std::") || name.starts_with("`std::")
 }
 
-/// Per architecture, the names each of [`DYNAMIC_LIBRARIES`] defines that none of [`STATIC_UNDER_DYNAMIC`] does.
-fn dll_names<'h>(archives: impl Iterator<Item = &'h Hashed>) -> BTreeMap<String, Vec<rampage_signatures::DllNames>> {
+/// The DLL prefixes of one of [`DYNAMIC_LIBRARIES`] and the names only its static form holds.
+type DynamicNames = (BTreeSet<String>, BTreeSet<String>);
+
+/// Per architecture, the names of the bodies each of [`DYNAMIC_LIBRARIES`] holds that none of
+/// [`STATIC_UNDER_DYNAMIC`] does. Header code (inline functions such as the UCRT's `printf`) is left out: a program
+/// compiles it into itself whichever way it links the runtime, so no name a header body carries is listed.
+fn dynamic_names<'h>(archives: impl Iterator<Item = &'h Hashed> + Clone) -> BTreeMap<String, Vec<DynamicNames>> {
+    let header: BTreeSet<(&str, &str)> = archives
+        .clone()
+        .filter(|hashed| hashed.header)
+        .map(|hashed| (hashed.arch.as_str(), hashed.name.as_str()))
+        .collect();
     let mut by_library: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-    for hashed in archives {
+    for hashed in archives.filter(|hashed| !header.contains(&(hashed.arch.as_str(), hashed.name.as_str()))) {
         if let Some(library) = &hashed.library {
             by_library.entry((hashed.arch.as_str(), library.as_str())).or_default().insert(hashed.name.as_str());
         }
     }
     let arches: BTreeSet<&str> = by_library.keys().map(|(arch, _)| *arch).collect();
-    let mut out: BTreeMap<String, Vec<rampage_signatures::DllNames>> = BTreeMap::new();
+    let mut out: BTreeMap<String, Vec<DynamicNames>> = BTreeMap::new();
     for arch in arches {
         let statics: BTreeSet<&str> = STATIC_UNDER_DYNAMIC
             .iter()
@@ -107,7 +129,7 @@ fn dll_names<'h>(archives: impl Iterator<Item = &'h Hashed>) -> BTreeMap<String,
                 names.iter().filter(|name| !statics.contains(*name)).map(|name| (*name).to_owned()).collect();
             if !names.is_empty() {
                 let dlls = dlls.iter().map(|dll| (*dll).to_owned()).collect();
-                out.entry(arch.to_owned()).or_default().push(rampage_signatures::DllNames { dlls, names });
+                out.entry(arch.to_owned()).or_default().push((dlls, names));
             }
         }
     }
@@ -204,8 +226,10 @@ pub struct HashArmStats {
     pub funclets: BTreeMap<String, usize>,
     /// Answers dropped because they name header code of the C++ library, per architecture.
     pub header: BTreeMap<String, usize>,
-    /// Per architecture, how many names each [`rampage_signatures::DllNames`] list holds.
+    /// Per architecture, how many names only each runtime DLL's static library holds, and how many keys of the
+    /// shipped rows answer under them ([`rampage_signatures::DllKeys`]).
     pub dll_names: BTreeMap<String, Vec<usize>>,
+    pub dll_keys: BTreeMap<String, Vec<usize>>,
     /// Answers withheld because they named other code in a training or negative binary, per architecture.
     pub withheld: BTreeMap<String, usize>,
     /// Rounds the withholding took.
@@ -380,7 +404,7 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
     for hashed in loaded_hashes.iter().chain(&zeroed_hashes).filter(|hashed| hashed.header && in_std(&hashed.name)) {
         header.entry(hashed.arch.clone()).or_default().insert(hashed.name.clone());
     }
-    let dll_names = dll_names(loaded_hashes.iter().chain(&zeroed_hashes));
+    let dynamic = dynamic_names(loaded_hashes.iter().chain(&zeroed_hashes));
     for (arch, database) in &mut databases {
         database.drop_exact();
         let funclets = database.retain_answers(|name| !is_funclet(name));
@@ -388,19 +412,18 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
         let names = header.get(arch);
         let dropped = database.retain_answers(|name| !names.is_some_and(|names| names.contains(name)));
         stats.header.insert(arch.clone(), dropped);
-        for names in dll_names.get(arch).into_iter().flatten() {
-            stats.dll_names.entry(arch.clone()).or_default().push(names.names.len());
-            database.add_dll_names(names);
-        }
         if options.names == HashNames::External {
             let names = external.get(arch);
             let dropped = database.retain_answers(|name| names.is_some_and(|names| names.contains(name)));
             stats.not_external.insert(arch.clone(), dropped);
         }
+        for (_, names) in dynamic.get(arch).into_iter().flatten() {
+            stats.dll_names.entry(arch.clone()).or_default().push(names.len());
+        }
     }
 
     let checked: Vec<usize> = train.iter().chain(&negative).copied().collect();
-    withhold_until_clean(engine, &mut databases, &checked, &mut stats)?;
+    withhold_until_clean(engine, &mut databases, &dynamic, &checked, &mut stats)?;
 
     // The keys of every body a given PAT row names, whichever source it came from.
     let mut shadowing: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
@@ -418,6 +441,7 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
         rows.insert(arch.clone(), kept);
     }
     for (arch, rows) in &rows {
+        stats.dll_keys.insert(arch.clone(), rows.dll_keys.iter().map(|list| list.keys.len()).collect());
         stats.entries.insert(arch.clone(), rows.entries.len());
         stats.calls.insert(arch.clone(), rows.calls.len());
         stats.ambiguous.insert(arch.clone(), rows.ambiguous.len());
@@ -429,25 +453,27 @@ pub fn generate_hash_arm(engine: &Engine, options: &HashArmOptions) -> Result<Ha
 
 /// Withholds every answer of `databases` that names other code in the binaries `checked`, round by round, until
 /// identification of those binaries with the database of their architecture alone names nothing wrongly: an error
-/// when [`MAX_WITHHOLD_ROUNDS`] rounds of withholding still leave a wrong name.
+/// when [`MAX_WITHHOLD_ROUNDS`] rounds of withholding still leave a wrong name. Each round first lists the answers
+/// under `dynamic`'s names as not given where their DLL is imported, so the check sees what identification gives
+/// (withholding a masked hash promotes its callee keys, which the round after lists too).
 fn withhold_until_clean(
     engine: &Engine,
     databases: &mut BTreeMap<String, SignatureDb>,
+    dynamic: &BTreeMap<String, Vec<DynamicNames>>,
     checked: &[usize],
     stats: &mut HashArmStats,
 ) -> Result<(), FlywheelError> {
     for round in 0..=MAX_WITHHOLD_ROUNDS {
+        for (arch, database) in databases.iter_mut() {
+            for (dlls, names) in dynamic.get(arch).into_iter().flatten() {
+                database.mark_dynamic(dlls, names);
+            }
+        }
         let wrong = engine.parallel(checked, |index| {
             let loaded = engine.get(index)?;
             let Some(database) = databases.get(&engine.binary(index).arch) else { return Ok(Vec::new()) };
             let target = loaded.binary.target();
-            let mut names = identify_program_sources(&[database], &target, &loaded.image, &loaded.bodies());
-            // As identification does: no name of a library the image links dynamically.
-            rampage_signatures::drop_dynamically_linked(
-                &[database],
-                &crate::signatures::imported_dlls(&loaded.binary),
-                &mut names,
-            );
+            let names = identify_program_sources(&[database], &target, &loaded.image, &loaded.bodies());
             let negative = engine.binary(index).split == Role::Negative;
             let names: BTreeMap<u64, String> =
                 names.into_iter().map(|(address, (_, name))| (address, name.into_owned())).collect();
@@ -637,7 +663,7 @@ mod tests {
         database.drop_exact();
         let mut databases = BTreeMap::from([("x86_64".to_owned(), database)]);
         let mut stats = HashArmStats::default();
-        withhold_until_clean(&engine, &mut databases, &[0], &mut stats).unwrap();
+        withhold_until_clean(&engine, &mut databases, &BTreeMap::new(), &[0], &mut stats).unwrap();
         assert_eq!(stats.withheld.get("x86_64"), Some(&1), "{address:#x}: {stats:?}");
         assert_eq!(stats.withhold_rounds, 1);
         let mut expected = rows.clone();
@@ -679,10 +705,24 @@ mod tests {
             "`dllmain_crt_process_attach'::`1'::fin$0",
             "_dup$fin$0",
             "`notify_debugger'::`1'::filt$0",
+            "?dtor$0@?0??f@@YAXXZ@4HA",
+            "?catch$1@?0??main@@YAHXZ@4HA",
+            "?fin$0@?0??g@@YAXXZ@4HA",
+            "?filt$2@?0??g@@YAXXZ@4HA",
         ] {
             assert!(is_funclet(name), "{name}");
         }
-        for name in ["_ehhandler", "f$0", "printf", "?dtor@x@@QAEXXZ", "lambda$1", "__fpecode"] {
+        for name in [
+            "_ehhandler",
+            "f$0",
+            "printf",
+            "?dtor@x@@QAEXXZ",
+            "lambda$1",
+            "__fpecode",
+            "?dtor$x@f",
+            "?dtor$@f",
+            "?ctor$0@?0??f@@YAXXZ@4HA",
+        ] {
             assert!(!is_funclet(name), "{name}");
         }
     }

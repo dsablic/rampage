@@ -75,7 +75,7 @@ impl SignatureDb {
         db.ambiguous_calls = strict.ambiguous_calls;
         db.pat = strict.pat;
         db.fid = strict.fid;
-        db.dll_names = strict.dll_names;
+        db.dll_keys = strict.dll_keys;
         db.validate_compressed()?;
         Ok(db)
     }
@@ -168,8 +168,8 @@ impl SignatureDb {
         }
         self.pat = patterns;
         self.fid = fid;
-        for names in &other.dll_names {
-            crate::hash_rows::merge_dll_names(&mut self.dll_names, names);
+        for keys in &other.dll_keys {
+            crate::hash_rows::merge_dll_keys(&mut self.dll_keys, keys);
         }
         Ok(())
     }
@@ -316,10 +316,10 @@ impl SignatureDb {
             + self.ambiguous_calls.len()
             + self.pat_records()
             + self.fid_records();
-        if total + self.dll_names.iter().map(|names| names.names.len()).sum::<usize>() > MAX_ENTRIES {
+        if total + self.dll_keys.iter().map(|list| list.keys.len()).sum::<usize>() > MAX_ENTRIES {
             return Err(SignatureDbError::LimitExceeded("entries"));
         }
-        crate::validate_dll_names(&self.dll_names).map_err(SignatureDbError::InvalidDatabase)?;
+        crate::validate_dll_keys(&self.dll_keys).map_err(SignatureDbError::InvalidDatabase)?;
         for (map, ambiguous) in [
             (&self.entries, &self.ambiguous),
             (&self.exact, &self.ambiguous_exact),
@@ -507,7 +507,7 @@ fn preflight_json_bounded(bytes: &[u8], entry_limit: usize) -> Result<(), Signat
     Ok(())
 }
 
-fn valid_hash(key: &str) -> bool {
+pub(crate) fn valid_hash(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
@@ -538,7 +538,7 @@ struct StrictDb {
     #[serde(default, deserialize_with = "crate::fid::deserialize_namespace")]
     fid: Option<crate::fid::FidNamespace>,
     #[serde(default)]
-    dll_names: Vec<crate::DllNames>,
+    dll_keys: Vec<crate::DllKeys>,
 }
 
 fn hash_map<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {

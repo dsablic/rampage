@@ -19,8 +19,8 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use rampage_api::flywheel::{
-    ArmSource, Bundled, Corpus, Engine, FAMILY, GateConfig, HashArmOptions, HashNames, NOVEL_SLICE, Paths, PromotedSet,
-    Row, SliceDelta, Split, SplitEvaluation, compare, generate_hash_arm,
+    ArmSource, Bundled, Corpus, Engine, FAMILY, GateCheck, GateConfig, HashArmOptions, HashNames, NOVEL_SLICE, Paths,
+    PromotedSet, Row, SliceDelta, Split, SplitEvaluation, compare, generate_hash_arm,
 };
 use rampage_signatures::{BundledMetadata, BundledProfile, CallGraph, FLYWHEEL_PROFILE_PREFIX, HashRows, PatternDb};
 use serde::{Deserialize, Serialize};
@@ -61,8 +61,9 @@ pub struct BundleArgs {
     #[arg(long, conflicts_with_all = ["remove", "from", "arm"])]
     call_graph: bool,
     /// Bundle the corpus's hashed arm (docs/flywheel.md, "Hashed rows"): SHA-256 keys of masked training bodies and
-    /// their names, never the bodies, added to the bundled databases' hash entries where they hold no such key. It
-    /// replaces an earlier hashed arm. The entry is also written to `hash-entry.json` in the bundle's directory.
+    /// their names, never the bodies, added to the bundled databases' hash entries where they hold no such key. A
+    /// hashed arm already bundled must be named with `--replace`. The entry is also written to `hash-entry.json` in
+    /// the bundle's directory.
     #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph", "hashes_from"])]
     hash_arm: bool,
     /// With `--hash-arm`: the bodies the rows come from (default: the corpus's default arm source).
@@ -92,6 +93,15 @@ pub struct BundleArgs {
     /// Remove the bundled entry with this provenance (revert) id.
     #[arg(long)]
     remove: Option<String>,
+    /// With `--hash-arm` or `--hashes-from`: the bundled hashed arm the new one replaces, by its id. Removal and
+    /// addition are one change, gated against the bundle that still holds the old entry, so a name the new rows
+    /// give up counts as lost.
+    #[arg(long, conflicts_with_all = ["remove", "from", "arm", "call_graph"])]
+    replace: Option<String>,
+    /// With `--replace`: bundle the replacement even though it fails gate rules that measure lost names (never a
+    /// false-positive rule), recording this reason and the failed rules in the entry's provenance.
+    #[arg(long, requires = "replace")]
+    accept_loss: Option<String>,
     /// The flywheel corpus the gate reruns on (target/flywheel/corpus/<version>).
     #[arg(long, required_unless_present = "refresh_index")]
     corpus: Option<PathBuf>,
@@ -156,7 +166,31 @@ pub struct BundledEntry {
     /// Where a hashed arm's rows come from, for the bundled index's provenance profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash_profile: Option<HashProfile>,
+    /// The bundled entry this one replaced in the same change (`bundle --replace`), gated against the bundle that
+    /// still held it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<String>,
+    /// A loss the gate measured against the replaced entry, accepted with a reason (`bundle --accept-loss`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_loss: Option<AcceptedLoss>,
 }
+
+/// A loss a replacement was bundled with: the operator's reason and the gate rules it failed. Only rules that
+/// measure lost names can be accepted; a false-positive rule never can.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedLoss {
+    pub reason: String,
+    pub rules: Vec<String>,
+    /// The held-out change against the bundle with the replaced entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_delta: Option<SliceDelta>,
+}
+
+/// Gate rules that measure names lost (or F1 not gained), which `--accept-loss` may accept for a replacement. The
+/// false-positive rules (`train_fp_increase`, `negative_matches`, `heldout_fp_increase`) must always pass.
+const LOSS_RULES: [&str; 4] =
+    ["train_slice_regression", "heldout_f1_gain", "heldout_slice_regression", "heldout_novel_f1_gain"];
 
 /// A hashed arm's provenance, as the bundled index's profile records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -569,6 +603,8 @@ pub fn merged(source: &BundledSource, pack: &Path, ids: &[String]) -> Result<(Bu
             rows: entry.rows.clone(),
             hashes: BTreeMap::new(),
             hash_profile: None,
+            replaced: None,
+            accepted_loss: None,
         });
         added.push(entry.revert_id.clone());
     }
@@ -666,6 +702,8 @@ pub fn with_arm(
         rows: arm.rows,
         hashes: BTreeMap::new(),
         hash_profile: None,
+        replaced: None,
+        accepted_loss: None,
     });
     Ok((out, id))
 }
@@ -791,8 +829,39 @@ pub fn hash_arm_entry(engine: &Engine, options: &HashArmOptions) -> Result<(Bund
         rows: Vec::new(),
         hashes: arm.rows,
         hash_profile: Some(profile),
+        replaced: None,
+        accepted_loss: None,
     };
     Ok((entry, json!(arm.stats)))
+}
+
+/// Checks that a new hashed arm names the bundled one it replaces: replacing is explicit, so the change is gated
+/// against the bundle that still holds the old rows (and a loss is seen as one).
+fn check_replacement(source: &BundledSource, replace: Option<&str>) -> Result<(), String> {
+    let bundled: Vec<&str> = source
+        .entries
+        .iter()
+        .filter(|existing| existing.id.starts_with(HASH_ARM_PREFIX))
+        .map(|existing| existing.id.as_str())
+        .collect();
+    match (replace, bundled.as_slice()) {
+        (None, []) => Ok(()),
+        (None, ids) => Err(format!("a hashed arm is bundled ({}); name it with --replace", ids.join(", "))),
+        (Some(id), ids) if !ids.contains(&id) => Err(format!("--replace {id}: no bundled hashed arm has that id")),
+        (Some(_), _) => Ok(()),
+    }
+}
+
+/// Passes the failed loss rules of `checks` ([`LOSS_RULES`]) with `reason` in their detail, and returns them; a
+/// failed false-positive rule stays failed.
+fn accept_losses(checks: &mut [GateCheck], reason: &str) -> Vec<String> {
+    let mut accepted = Vec::new();
+    for check in checks.iter_mut().filter(|check| !check.passed && LOSS_RULES.contains(&check.rule.as_str())) {
+        check.passed = true;
+        check.detail = format!("{} (loss accepted: {reason})", check.detail);
+        accepted.push(check.rule.clone());
+    }
+    accepted
 }
 
 fn now_ms() -> u64 {
@@ -862,6 +931,9 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
     if args.final_reason.as_deref().is_some_and(|reason| reason.trim().is_empty()) {
         return Err("--final-reason needs a reason".to_owned());
     }
+    if args.accept_loss.as_deref().is_some_and(|reason| reason.trim().is_empty()) {
+        return Err("--accept-loss needs a reason".to_owned());
+    }
     let before = load_source(&repo)?;
     let mut hash_stats = None;
     let mut hash_entry = None;
@@ -892,9 +964,15 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
                 return Err("a hashed-arm entry holds hash rows and no pattern rows".to_owned());
             }
             hash_entry = Some(entry.clone());
+            check_replacement(&before, args.replace.as_deref())?;
+            let mut entry = entry;
+            entry.replaced = args.replace.clone();
             let after = with_hash_entry(&before, &repo, entry)?;
             let id = after.entries.last().map(|entry| entry.id.clone()).unwrap_or_default();
             (after, "add", vec![id])
+        }
+        (None, None) if args.replace.is_some() => {
+            return Err("--replace goes with --hash-arm or --hashes-from".to_owned());
         }
         (None, None) if args.arm => {
             let (after, id) = with_arm(&before, &engine, &gate, &args.arm_exclude, &args.arm_library)?;
@@ -966,10 +1044,15 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
     let evaluations = evaluate(&engine, &regenerated, &[Split::Fast, Split::Train, Split::Negative, Split::Heldout])?;
     let fast = gate.fast(&evaluations[&Split::Fast], &evaluations[&Split::Train], &evaluations[&Split::Negative]);
     let heldout_eval = &evaluations[&Split::Heldout];
+    let mut accepted = Vec::new();
     let (verdict, checks): (bool, Vec<Value>) = if action == "add" {
         let heldout = gate.heldout(heldout_eval, require_novel);
-        let checks = fast.checks.iter().chain(&heldout.checks).map(|check| json!(check)).collect();
-        (fast.passed && heldout.passed, checks)
+        let mut checks: Vec<GateCheck> = fast.checks.iter().chain(&heldout.checks).cloned().collect();
+        if let Some(reason) = &args.accept_loss {
+            accepted = accept_losses(&mut checks, reason);
+        }
+        let passed = checks.iter().all(|check| check.passed);
+        (passed, checks.iter().map(|check| json!(check)).collect())
     } else {
         // A removal takes rows out: it may lose names, but must not add a false one anywhere.
         let rise = |evaluation: &SplitEvaluation| {
@@ -1029,7 +1112,19 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
     for entry in &mut after.entries {
         if ids.contains(&entry.id) {
             entry.bundled_heldout_delta = heldout_all.clone();
+            if let Some(reason) = &args.accept_loss
+                && !accepted.is_empty()
+            {
+                entry.accepted_loss = Some(AcceptedLoss {
+                    reason: reason.clone(),
+                    rules: accepted.clone(),
+                    heldout_delta: heldout_all.clone(),
+                });
+            }
         }
+    }
+    if args.accept_loss.is_some() && accepted.is_empty() {
+        eprintln!("bundle: --accept-loss given, but no loss rule failed; nothing recorded");
     }
     // The source now records the bundle's delta; the assets are unchanged by it.
     if let Some(change) = regenerated.changes.iter_mut().find(|change| change.path == SOURCE) {
@@ -1078,6 +1173,8 @@ pub fn run(args: BundleArgs) -> Result<ExitCode, String> {
         "schema_version": 1,
         "action": action,
         "entries": ids,
+        "replaced": args.replace,
+        "accepted_loss": if accepted.is_empty() { None } else { Some(json!({"reason": args.accept_loss, "rules": accepted})) },
         "passed": verdict,
         "checks": checks,
         "require_novel_gain": require_novel,
@@ -1155,6 +1252,9 @@ fn summary_markdown(summary: &Value, after: &BundledSource, ids: &[String]) -> S
         summary["corpus_version"].as_str().unwrap_or("?"),
         if summary["passed"] == true { "passed" } else { "failed; nothing was changed" }
     );
+    if let Some(replaced) = summary["replaced"].as_str() {
+        text.push_str(&format!("Replaces `{replaced}` in the same change; the gate's baseline still holds it.\n\n"));
+    }
     for check in summary["checks"].as_array().into_iter().flatten() {
         text.push_str(&format!(
             "- {} {}: {}\n",
@@ -1233,7 +1333,7 @@ fn summary_markdown(summary: &Value, after: &BundledSource, ids: &[String]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rampage_api::flywheel::{GateCheck, GateResult, PromotedEntry, sha256_file};
+    use rampage_api::flywheel::{GateResult, PromotedEntry, sha256_file};
 
     fn workspace() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -1430,6 +1530,8 @@ mod tests {
             rows: vec![],
             hashes: BTreeMap::new(),
             hash_profile: None,
+            replaced: None,
+            accepted_loss: None,
         };
         let source = |licenses: &[Option<&str>]| BundledSource {
             schema_version: 1,
@@ -1479,6 +1581,8 @@ mod tests {
             rows: vec![row],
             hashes: BTreeMap::new(),
             hash_profile: None,
+            replaced: None,
+            accepted_loss: None,
         });
         let gz = repo.join(DATA).join("corpus-x86_64.json.gz");
         let index = repo.join(DATA).join("corpus-x86_64.index.json");
@@ -1526,6 +1630,37 @@ mod tests {
     /// A hashed-arm entry is cut to the keys the bundled database lacks, lands in its hash entries with its own
     /// provenance profile, and comes out again exactly; the PAT namespace is untouched.
     #[test]
+    fn a_hashed_arm_replaces_only_by_name_and_accepts_only_losses() {
+        let mut source = BundledSource { schema_version: 1, family: FAMILY.to_owned(), entries: Vec::new() };
+        assert!(check_replacement(&source, None).is_ok());
+        assert!(check_replacement(&source, Some("hashes-old")).is_err());
+        let mut old = serde_json::from_value::<BundledEntry>(json!({
+            "id": "hashes-old", "family": FAMILY, "candidate_hash": "x", "source_pack": "p", "corpus_version": "c",
+            "promoted_unix_ms": 0, "bundled_unix_ms": 0, "rows": []
+        }))
+        .unwrap();
+        source.entries.push(old.clone());
+        let error = check_replacement(&source, None).unwrap_err();
+        assert!(error.contains("--replace") && error.contains("hashes-old"), "{error}");
+        assert!(check_replacement(&source, Some("hashes-other")).is_err());
+        assert!(check_replacement(&source, Some("hashes-old")).is_ok());
+        old.id = "arm-x".to_owned();
+        source.entries = vec![old];
+        assert!(check_replacement(&source, None).is_ok(), "only hashed arms need naming");
+
+        let check = |rule: &str, passed: bool| GateCheck { rule: rule.to_owned(), passed, detail: "d".to_owned() };
+        let mut checks = vec![
+            check("train_fp_increase", false),
+            check("train_slice_regression", false),
+            check("heldout_f1_gain", false),
+            check("heldout_fp_increase", true),
+        ];
+        assert_eq!(accept_losses(&mut checks, "why"), ["train_slice_regression", "heldout_f1_gain"]);
+        assert!(!checks[0].passed, "a false-positive rule is never accepted");
+        assert!(checks[1].passed && checks[1].detail.contains("loss accepted: why"));
+    }
+
+    #[test]
     fn hashed_rows_join_the_hash_entries_only_where_no_key_is_held_and_come_out_again() {
         let root = std::env::temp_dir().join(format!("rampage-bundle-hashes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1559,6 +1694,8 @@ mod tests {
             license: Some("LicenseRef-Test".to_owned()),
             rows: Vec::new(),
             hashes: BTreeMap::from([("x86".to_owned(), rows)]),
+            replaced: None,
+            accepted_loss: None,
             hash_profile: Some(HashProfile {
                 library: "test runtime".to_owned(),
                 target: "pc-windows-msvc".to_owned(),
@@ -1650,6 +1787,8 @@ mod tests {
             patch_only,
             final_reason: None,
             label: Some(label.to_owned()),
+            replace: None,
+            accept_loss: None,
         };
         let gz = repo.join(DATA).join("corpus-x86_64.json.gz");
         let original = decoded(&gz);

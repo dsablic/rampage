@@ -7,7 +7,6 @@
 //! names, never the bytes they were computed from. Exact (scheme 1) answers are not part of it, as no bundled
 //! database ships them.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_arch::Target;
@@ -48,56 +47,66 @@ pub fn body_hashes<'n>(
     Some(BodyHashes { masked, exact, callees, len: bytes.len(), external_branches })
 }
 
-/// Names of a library that a program can also reach through a DLL (the MSVC runtime's UCRT, VC runtime and C++
-/// library as `ucrtbase.dll`, `vcruntime140.dll` and `msvcp140.dll`): only the library's static form defines them,
-/// so in an image that imports one of `dlls` they name code the image does not hold. Identification gives none of
-/// them there ([`drop_dynamically_linked`]).
+/// Answers of a library that a program can also reach through a DLL (the MSVC runtime's UCRT, VC runtime and C++
+/// library as `ucrtbase.dll`, `vcruntime140.dll` and `msvcp140.dll`): masked-hash and callee-key answers (`keys`)
+/// whose names only the library's static form defines, so in an image that imports one of `dlls` they would name
+/// code the image does not hold. Such a key does not answer there: identification treats it as a collision
+/// ([`MaskContext::imports`]). The list holds the keys of the rows that carry it, so it never touches another
+/// source's answers, even of the same name (a statically linked musl or MinGW `printf` in an image that also
+/// imports the UCRT).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DllNames {
+pub struct DllKeys {
     /// Lowercase prefixes of DLL names (`ucrtbase`, `api-ms-win-crt-`).
     pub dlls: BTreeSet<String>,
-    pub names: BTreeSet<String>,
+    /// Masked hashes and callee keys, lowercase hex SHA-256.
+    pub keys: BTreeSet<String>,
 }
 
-/// Checks a database's [`DllNames`]: every list names at least one DLL prefix, lowercase and non-empty, and its
-/// names are valid function names.
-pub fn validate_dll_names(lists: &[DllNames]) -> Result<(), &'static str> {
+impl DllKeys {
+    /// Whether an image importing `imports` (lowercase DLL names) links this list's library dynamically.
+    fn imported_by(&self, imports: &[String]) -> bool {
+        imports.iter().any(|dll| self.dlls.iter().any(|prefix| dll.starts_with(prefix.as_str())))
+    }
+}
+
+/// Checks a database's [`DllKeys`]: every list names at least one DLL prefix, lowercase and non-empty, and its keys
+/// are canonical hashes.
+pub fn validate_dll_keys(lists: &[DllKeys]) -> Result<(), &'static str> {
     for list in lists {
         if list.dlls.is_empty()
             || list.dlls.iter().any(|dll| dll.is_empty() || dll.len() > 255 || *dll != dll.to_ascii_lowercase())
         {
             return Err("invalid DLL name prefix");
         }
-        if list.names.iter().any(|name| name.is_empty() || name.len() > 4096 || name.contains('\0')) {
-            return Err("invalid function name");
+        if !list.keys.iter().all(|key| crate::compressed::valid_hash(key)) {
+            return Err("noncanonical hash");
         }
     }
     Ok(())
 }
 
-/// Adds `names` to `lists`: into the list of the same DLLs, or as a new one.
-pub(crate) fn merge_dll_names(lists: &mut Vec<DllNames>, names: &DllNames) {
-    match lists.iter_mut().find(|list| list.dlls == names.dlls) {
-        Some(list) => list.names.extend(names.names.iter().cloned()),
-        None => lists.push(names.clone()),
+/// Adds `keys` to `lists`: into the list of the same DLLs, or as a new one.
+pub(crate) fn merge_dll_keys(lists: &mut Vec<DllKeys>, keys: &DllKeys) {
+    if keys.keys.is_empty() {
+        return;
+    }
+    match lists.iter_mut().find(|list| list.dlls == keys.dlls) {
+        Some(list) => list.keys.extend(keys.keys.iter().cloned()),
+        None => lists.push(keys.clone()),
     }
 }
 
-/// Removes from `names` every name that `databases[index]` (the database that gave it) says the image cannot hold:
-/// one of its [`DllNames`] whose DLLs the image imports (`imports`: the imported DLLs' names, any case). Names other
-/// databases gave are kept. Returns how many went.
-pub fn drop_dynamically_linked<'d>(
-    databases: &[&SignatureDb],
-    imports: &[String],
-    names: &mut BTreeMap<u64, (usize, Cow<'d, str>)>,
-) -> usize {
-    let imports: Vec<String> = imports.iter().map(|dll| dll.to_ascii_lowercase()).collect();
-    let before = names.len();
-    names.retain(|_, (index, name)| {
-        !databases.get(*index).is_some_and(|database| database.linked_dynamically(&imports, name))
-    });
-    before - names.len()
+/// `lists` cut to the keys `keep` accepts, without lists left empty.
+fn retain_dll_keys(lists: &[DllKeys], keep: impl Fn(&String) -> bool) -> Vec<DllKeys> {
+    lists
+        .iter()
+        .map(|list| DllKeys {
+            dlls: list.dlls.clone(),
+            keys: list.keys.iter().filter(|key| keep(key)).cloned().collect(),
+        })
+        .filter(|list| !list.keys.is_empty())
+        .collect()
 }
 
 /// A database's hash namespaces without its exact answers: what a bundled database may hold of a body, keys and
@@ -117,9 +126,9 @@ pub struct HashRows {
     /// Callee keys that never answer.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ambiguous_calls: BTreeSet<String>,
-    /// Names never given in an image that imports their library's DLL.
+    /// Answers not given in an image that imports their library's DLL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dll_names: Vec<DllNames>,
+    pub dll_keys: Vec<DllKeys>,
 }
 
 impl HashRows {
@@ -128,7 +137,7 @@ impl HashRows {
             && self.calls.is_empty()
             && self.ambiguous.is_empty()
             && self.ambiguous_calls.is_empty()
-            && self.dll_names.iter().all(|list| list.names.is_empty())
+            && self.dll_keys.iter().all(|list| list.keys.is_empty())
     }
 
     /// How many keys it holds in all.
@@ -149,8 +158,8 @@ impl HashRows {
         }
         out.ambiguous.extend(other.ambiguous.iter().cloned());
         out.ambiguous_calls.extend(other.ambiguous_calls.iter().cloned());
-        for names in &other.dll_names {
-            merge_dll_names(&mut out.dll_names, names);
+        for keys in &other.dll_keys {
+            merge_dll_keys(&mut out.dll_keys, keys);
         }
         Ok(out)
     }
@@ -171,7 +180,7 @@ impl HashRows {
             calls: answers(&self.calls),
             ambiguous: tombstones(&self.ambiguous),
             ambiguous_calls: tombstones(&self.ambiguous_calls),
-            dll_names: self.dll_names.clone(),
+            dll_keys: retain_dll_keys(&self.dll_keys, |key| !keys.contains(key)),
         }
     }
 }
@@ -201,17 +210,39 @@ impl SignatureDb {
         true
     }
 
-    /// Records that `names.names` are never given in an image importing any of `names.dlls` ([`DllNames`]).
-    pub fn add_dll_names(&mut self, names: &DllNames) {
-        merge_dll_names(&mut self.dll_names, names);
+    /// Lists every masked-hash and callee-key answer this database now gives under one of `names` as not given in
+    /// an image importing any of `dlls` ([`DllKeys`]). Answers added later are not listed: call it again after
+    /// anything that adds answers (withholding a masked hash promotes its callee keys). Returns how many keys the
+    /// lists gained.
+    pub fn mark_dynamic(&mut self, dlls: &BTreeSet<String>, names: &BTreeSet<String>) -> usize {
+        let keys: BTreeSet<String> = self
+            .entries
+            .iter()
+            .chain(&self.calls)
+            .filter(|(_, name)| names.contains(*name))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let before: usize = self.dll_keys.iter().map(|list| list.keys.len()).sum();
+        merge_dll_keys(&mut self.dll_keys, &DllKeys { dlls: dlls.clone(), keys });
+        self.dll_keys.iter().map(|list| list.keys.len()).sum::<usize>() - before
     }
 
-    /// Whether `name` is one this database never gives in an image importing `imports` (lowercase DLL names).
-    pub fn linked_dynamically(&self, imports: &[String], name: &str) -> bool {
-        self.dll_names.iter().any(|list| {
-            list.names.contains(name)
-                && imports.iter().any(|dll| list.dlls.iter().any(|prefix| dll.starts_with(prefix.as_str())))
-        })
+    /// Whether the answer under `key` is one not given in `image`, as it imports the DLL of a list holding `key`.
+    pub(crate) fn linked_dynamically(&self, image: &MaskContext, key: &str) -> bool {
+        !image.imports().is_empty()
+            && self.dll_keys.iter().any(|list| list.keys.contains(key) && list.imported_by(image.imports()))
+    }
+
+    /// The names of the answers this database does not give in `image` ([`DllKeys`]): code the image reaches
+    /// through a DLL, so other evidence (the call graph) must not name it either.
+    pub fn dynamically_linked_names(&self, image: &MaskContext) -> BTreeSet<&str> {
+        self.dll_keys
+            .iter()
+            .filter(|list| list.imported_by(image.imports()))
+            .flat_map(|list| &list.keys)
+            .filter_map(|key| self.entries.get(key).or_else(|| self.calls.get(key)))
+            .map(String::as_str)
+            .collect()
     }
 
     /// Drops every exact (scheme 1) answer and tombstone: no bundled database ships them.
@@ -275,7 +306,10 @@ impl SignatureDb {
             calls: self.calls.clone(),
             ambiguous: self.ambiguous.clone(),
             ambiguous_calls: self.ambiguous_calls.clone(),
-            dll_names: self.dll_names.clone(),
+            // Only keys that still answer: a withheld answer's key has nothing left to hold back.
+            dll_keys: retain_dll_keys(&self.dll_keys, |key| {
+                self.entries.contains_key(key) || self.calls.contains_key(key)
+            }),
         }
     }
 
@@ -287,13 +321,18 @@ impl SignatureDb {
     pub fn absent_hash_rows(&self, rows: &HashRows) -> HashRows {
         let masked = |key: &String| !self.entries.contains_key(key) && !self.ambiguous.contains(key);
         let calls = |key: &String| !self.calls.contains_key(key) && !self.ambiguous_calls.contains(key);
+        let entries: BTreeMap<String, String> =
+            rows.entries.iter().filter(|(key, _)| masked(key)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let calls_kept: BTreeMap<String, String> =
+            rows.calls.iter().filter(|(key, _)| calls(key)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        // A list covers only the answers that come along: never a key this database answers already.
+        let dll_keys = retain_dll_keys(&rows.dll_keys, |key| entries.contains_key(key) || calls_kept.contains_key(key));
         HashRows {
-            entries: rows.entries.iter().filter(|(key, _)| masked(key)).map(|(k, v)| (k.clone(), v.clone())).collect(),
-            calls: rows.calls.iter().filter(|(key, _)| calls(key)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            entries,
+            calls: calls_kept,
             ambiguous: rows.ambiguous.iter().filter(|key| masked(key)).cloned().collect(),
             ambiguous_calls: rows.ambiguous_calls.iter().filter(|key| calls(key)).cloned().collect(),
-            // Not keys: adding them only stops names from answering in images importing their DLLs.
-            dll_names: rows.dll_names.clone(),
+            dll_keys,
         }
     }
 
@@ -313,8 +352,8 @@ impl SignatureDb {
         self.calls.extend(rows.calls.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.ambiguous.extend(rows.ambiguous.iter().cloned());
         self.ambiguous_calls.extend(rows.ambiguous_calls.iter().cloned());
-        for names in &rows.dll_names {
-            merge_dll_names(&mut self.dll_names, names);
+        for keys in &rows.dll_keys {
+            merge_dll_keys(&mut self.dll_keys, keys);
         }
         Ok(())
     }
@@ -325,8 +364,8 @@ impl SignatureDb {
             && rows.calls.iter().all(|(key, name)| self.calls.get(key) == Some(name))
             && rows.ambiguous.iter().all(|key| self.ambiguous.contains(key))
             && rows.ambiguous_calls.iter().all(|key| self.ambiguous_calls.contains(key))
-            && rows.dll_names.iter().all(|names| {
-                self.dll_names.iter().any(|list| list.dlls == names.dlls && list.names.is_superset(&names.names))
+            && rows.dll_keys.iter().all(|keys| {
+                self.dll_keys.iter().any(|list| list.dlls == keys.dlls && list.keys.is_superset(&keys.keys))
             });
         if !present {
             return Err(format!("the {} database does not hold every hash row to remove", self.arch));
@@ -343,12 +382,13 @@ impl SignatureDb {
         for key in &rows.ambiguous_calls {
             self.ambiguous_calls.remove(key);
         }
-        for names in &rows.dll_names {
-            for list in self.dll_names.iter_mut().filter(|list| list.dlls == names.dlls) {
-                list.names.retain(|name| !names.names.contains(name));
+        // The keys are the removed rows' own, so this takes out only what they brought.
+        for keys in &rows.dll_keys {
+            for list in self.dll_keys.iter_mut().filter(|list| list.dlls == keys.dlls) {
+                list.keys.retain(|key| !keys.keys.contains(key));
             }
         }
-        self.dll_names.retain(|list| !list.names.is_empty());
+        self.dll_keys.retain(|list| !list.keys.is_empty());
         Ok(())
     }
 }
@@ -429,49 +469,61 @@ mod tests {
         hashes(bytes)
     }
 
-    /// Names a library's DLL holds are dropped only in an image importing that DLL, only from the database that
-    /// lists them, and survive saving, loading and the hash-row round trip.
+    /// A listed answer is not given in an image importing its DLL, and only there; another database's answer of the
+    /// same name, and an answer under the same name by another key, still are. The lists survive saving, loading
+    /// and the hash-row round trip, and removing the rows takes out only their own keys.
     #[test]
-    fn dll_names_drop_names_only_where_the_dll_is_imported() {
-        let list = DllNames {
-            dlls: BTreeSet::from(["ucrtbase".to_owned(), "api-ms-win-crt-".to_owned()]),
-            names: BTreeSet::from(["__fpecode".to_owned()]),
-        };
+    fn dll_keys_hold_back_only_their_own_answers_where_the_dll_is_imported() {
+        let dlls = BTreeSet::from(["ucrtbase".to_owned(), "api-ms-win-crt-".to_owned()]);
         let mut db = SignatureDb::empty_current(Arch::X86_64);
-        db.add_hashes(&hashes(&body(1)), "one");
-        db.add_dll_names(&list);
-        let other = SignatureDb::empty_current(Arch::X86_64);
-        let found = || {
-            BTreeMap::from([
-                (0x10, (0, Cow::Borrowed("__fpecode"))),
-                (0x20, (0, Cow::Borrowed("one"))),
-                (0x30, (1, Cow::Borrowed("__fpecode"))),
-            ])
+        db.add_hashes(&hashes(&body(1)), "printf");
+        db.add_hashes(&hashes(&body(2)), "kept");
+        assert_eq!(db.mark_dynamic(&dlls, &BTreeSet::from(["printf".to_owned()])), 1);
+        // Another source's `printf`, under its own key, as a musl or MinGW build links it statically.
+        let mut other = SignatureDb::empty_current(Arch::X86_64);
+        other.add_hashes(&hashes(&body(3)), "printf");
+        let dynamic = MaskContext::default().with_imports(["API-MS-WIN-CRT-STDIO-L1-1-0.DLL", "KERNEL32.dll"]);
+        let ordinary = MaskContext::default().with_imports(["kernel32.dll"]);
+        let functions: [(u64, &[u8]); 3] = [(0x1000, &body(1)), (0x2000, &body(2)), (0x3000, &body(3))];
+        let named = |image: &MaskContext| {
+            crate::identify_program(&[&db, &other], &target(), image, &functions)
+                .into_iter()
+                .map(|(address, name)| (address, name.into_owned()))
+                .collect::<Vec<_>>()
         };
-        let databases = [&db, &other];
-        let mut names = found();
-        assert_eq!(
-            drop_dynamically_linked(&databases, &["API-MS-WIN-CRT-RUNTIME-L1-1-0.DLL".to_owned()], &mut names),
-            1
-        );
-        assert_eq!(names.keys().copied().collect::<Vec<_>>(), [0x20, 0x30]);
-        let mut names = found();
-        assert_eq!(drop_dynamically_linked(&databases, &["kernel32.dll".to_owned()], &mut names), 0);
+        assert_eq!(named(&dynamic), [(0x2000, "kept".to_owned()), (0x3000, "printf".to_owned())]);
+        assert_eq!(named(&ordinary).len(), 3);
+        assert_eq!(named(&MaskContext::default()).len(), 3);
+        assert_eq!(db.dynamically_linked_names(&dynamic), BTreeSet::from(["printf"]));
+        assert!(db.dynamically_linked_names(&ordinary).is_empty());
 
-        let loaded = SignatureDb::from_gzip(&db.to_gzip().unwrap()).unwrap();
-        assert!(loaded.linked_dynamically(&["ucrtbase.dll".to_owned()], "__fpecode"));
-        let loaded = SignatureDb::from_json(&db.to_json()).unwrap();
-        assert!(loaded.linked_dynamically(&["ucrtbase.dll".to_owned()], "__fpecode"));
+        for loaded in
+            [SignatureDb::from_gzip(&db.to_gzip().unwrap()).unwrap(), SignatureDb::from_json(&db.to_json()).unwrap()]
+        {
+            assert_eq!(loaded.identify_in(&target(), &dynamic, &body(1), 0x1000), None);
+            assert_eq!(loaded.identify_in(&target(), &ordinary, &body(1), 0x1000), Some("printf"));
+        }
 
         let rows = db.hash_rows();
+        assert_eq!(rows.dll_keys.len(), 1);
         let mut base = SignatureDb::empty_current(Arch::X86_64);
+        base.add_hashes(&hashes(&body(4)), "printf");
         let before = base.to_json();
         base.insert_hash_rows(&base.absent_hash_rows(&rows)).unwrap();
-        assert!(base.linked_dynamically(&["ucrtbase.dll".to_owned()], "__fpecode"));
+        assert_eq!(base.identify_in(&target(), &dynamic, &body(1), 0x1000), None);
+        assert_eq!(base.identify_in(&target(), &dynamic, &body(4), 0x1000), Some("printf"));
         base.remove_hash_rows(&rows).unwrap();
         assert_eq!(base.to_json(), before);
-        let upper = DllNames { dlls: BTreeSet::from(["UCRT".to_owned()]), ..list };
-        assert_eq!(validate_dll_names(&[upper]), Err("invalid DLL name prefix"));
+
+        // A withheld answer's key leaves the lists.
+        db.withhold(&target(), &MaskContext::default(), &body(1), 0x1000, |_| None);
+        db.drop_exact();
+        assert!(db.hash_rows().dll_keys.is_empty());
+
+        let upper = DllKeys { dlls: BTreeSet::from(["UCRT".to_owned()]), keys: BTreeSet::new() };
+        assert_eq!(validate_dll_keys(&[upper]), Err("invalid DLL name prefix"));
+        let short = DllKeys { dlls, keys: BTreeSet::from(["abc".to_owned()]) };
+        assert_eq!(validate_dll_keys(&[short]), Err("noncanonical hash"));
     }
 
     #[test]

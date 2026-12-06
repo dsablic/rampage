@@ -68,7 +68,7 @@ pub use diagnostics::{
     CalleeNameInput, CalleeNameSource, FingerprintStatus, GateDiagnostics, KeyDiagnostics, LookupState,
     MatchDiagnostics, MatchVia,
 };
-pub use hash_rows::{BodyHashes, DllNames, HashRows, body_hashes, drop_dynamically_linked, validate_dll_names};
+pub use hash_rows::{BodyHashes, DllKeys, HashRows, body_hashes, validate_dll_keys};
 use iced_x86::{ConstantOffsets, Decoder, DecoderOptions, Instruction, OpKind, Register};
 pub use operands::{OperandClass, operand_classes};
 pub use pat::{
@@ -150,19 +150,36 @@ pub struct MaskContext {
     ranges: Vec<Range<u64>>,
     /// The executable part of `ranges`, normalized the same way.
     code: Vec<Range<u64>>,
+    /// The DLLs the image imports, lowercase, sorted and deduplicated: answers of a library the image reaches
+    /// through one of them are not given ([`DllKeys`]).
+    imports: Vec<String>,
 }
 
 impl MaskContext {
     /// A context over `ranges`, normalized (sorted, empty ranges dropped, overlaps merged).
     pub fn new(ranges: impl IntoIterator<Item = Range<u64>>) -> MaskContext {
         let ranges = normalize(ranges);
-        MaskContext { code: ranges.clone(), ranges }
+        MaskContext { code: ranges.clone(), ranges, imports: Vec::new() }
+    }
+
+    /// The same context for an image importing the DLLs `imports` (any case).
+    pub fn with_imports(mut self, imports: impl IntoIterator<Item = impl AsRef<str>>) -> MaskContext {
+        self.imports = imports.into_iter().map(|dll| dll.as_ref().to_ascii_lowercase()).collect();
+        self.imports.sort();
+        self.imports.dedup();
+        self
+    }
+
+    /// The DLLs the image imports, lowercase.
+    pub fn imports(&self) -> &[String] {
+        &self.imports
     }
 
     /// The mapped, non-empty segments of `binary` (its sections when it has no segments, as for an object file).
     /// Inaccessible segments such as Mach-O's `__PAGEZERO` are guard regions, not image contents. An image based
     /// below [`MIN_IMAGE_BASE`] is position-independent and gets an empty context. The executable segments (code
-    /// sections) are its code: a Raw project's code region, or an ELF's text segment, alike.
+    /// sections) are its code: a Raw project's code region, or an ELF's text segment, alike. The context also
+    /// records the libraries the image imports from ([`MaskContext::imports`]).
     pub fn from_binary(binary: &Binary) -> MaskContext {
         let range = |address: u64, size: u64| address..address.saturating_add(size);
         let (ranges, code) = if binary.segments.is_empty() {
@@ -183,10 +200,11 @@ impl MaskContext {
                 normalize(code.map(|segment| range(segment.address, segment.size))),
             )
         };
-        match ranges.first() {
-            Some(lowest) if lowest.start >= MIN_IMAGE_BASE => MaskContext { ranges, code },
+        let context = match ranges.first() {
+            Some(lowest) if lowest.start >= MIN_IMAGE_BASE => MaskContext { ranges, code, imports: Vec::new() },
             _ => MaskContext::default(),
-        }
+        };
+        context.with_imports(binary.imports.iter().filter_map(|import| import.library.as_deref()))
     }
 
     /// The normalized address ranges.
@@ -1222,9 +1240,9 @@ pub struct SignatureDb {
     /// requires an explicit trusted semantic adapter; v1 rejects mixed native/PAT/FID databases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fid: Option<fid::FidNamespace>,
-    /// Names that are never given in an image linking their library dynamically (see [`DllNames`]).
+    /// Answers not given in an image linking their library dynamically (see [`DllKeys`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    dll_names: Vec<DllNames>,
+    dll_keys: Vec<DllKeys>,
     /// The exact hashes behind each entry, known for databases built in this process: when a later binary makes the
     /// masked hash ambiguous, the earlier function still gets its exact fallback. Not saved, as it would double
     /// the file for what only building needs; a loaded entry that becomes ambiguous simply stops answering.
@@ -1260,7 +1278,7 @@ struct JsonDb {
     #[serde(default, deserialize_with = "fid::deserialize_namespace")]
     fid: Option<fid::FidNamespace>,
     #[serde(default)]
-    dll_names: Vec<DllNames>,
+    dll_keys: Vec<DllKeys>,
 }
 
 /// Maximum direct signature-database JSON input, checked before parsing or allocating decoded data.
@@ -1347,7 +1365,7 @@ impl SignatureDb {
             ambiguous_calls: BTreeSet::new(),
             pat: None,
             fid: None,
-            dll_names: Vec::new(),
+            dll_keys: Vec::new(),
             entry_exact: BTreeMap::new(),
             entry_calls: BTreeMap::new(),
         }
@@ -1750,6 +1768,11 @@ impl SignatureDb {
         let keyable = !self.calls.is_empty() && print.callee_key(body, |_| Some("")).is_some();
         let Some(hash) = print.finish().map(|hash| hex(&hash)) else { return NativeLookup::Unknown };
         if let Some(name) = self.entries.get(&hash) {
+            // A listed answer of a library this image reaches through a DLL is a collision here: the body is not
+            // the library's.
+            if self.linked_dynamically(image, &hash) {
+                return NativeLookup::Ambiguous;
+            }
             return NativeLookup::Named(name);
         }
         let exact = (!self.exact.is_empty() || !self.ambiguous_exact.is_empty())
@@ -1766,7 +1789,13 @@ impl SignatureDb {
             return if ambiguous { NativeLookup::Ambiguous } else { NativeLookup::Unknown };
         }
         match key {
-            Some(key) => self.calls.get(&hex(&key)).map_or(NativeLookup::Ambiguous, |name| NativeLookup::Named(name)),
+            Some(key) => {
+                let key = hex(&key);
+                match self.calls.get(&key) {
+                    Some(name) if !self.linked_dynamically(image, &key) => NativeLookup::Named(name),
+                    _ => NativeLookup::Ambiguous,
+                }
+            }
             None if keyable => NativeLookup::AwaitsCallees,
             None => NativeLookup::Ambiguous,
         }
@@ -1813,9 +1842,9 @@ impl SignatureDb {
         db.ambiguous_calls = wire.ambiguous_calls;
         db.pat = wire.pat;
         db.fid = wire.fid;
-        db.dll_names = wire.dll_names;
+        db.dll_keys = wire.dll_keys;
         db.validate_fid_namespace().map_err(serde::de::Error::custom)?;
-        if let Err(problem) = validate_dll_names(&db.dll_names) {
+        if let Err(problem) = validate_dll_keys(&db.dll_keys) {
             return Err(serde::de::Error::custom(problem));
         }
         if !KNOWN_SCHEMES.contains(&db.scheme) {

@@ -118,6 +118,19 @@ impl CallGraph {
         names: &BTreeMap<u64, String>,
         exclude: Option<&str>,
     ) -> BTreeMap<u64, String> {
+        self.propagate_refusing(arch, calls, names, exclude, &BTreeSet::new())
+    }
+
+    /// [`CallGraph::propagate`], never offering a name in `refuse`: names the binary cannot hold, such as a
+    /// runtime library's that it reaches through a DLL ([`crate::SignatureDb::dynamically_linked_names`]).
+    pub fn propagate_refusing(
+        &self,
+        arch: &str,
+        calls: &BTreeMap<u64, Vec<u64>>,
+        names: &BTreeMap<u64, String>,
+        exclude: Option<&str>,
+        refuse: &BTreeSet<&str>,
+    ) -> BTreeMap<u64, String> {
         let Some(callers) = self.arches.get(arch) else { return BTreeMap::new() };
         let usable = |sequence: &CallSequence| {
             sequence.builds.is_empty() || sequence.builds.iter().any(|build| Some(build.as_str()) != exclude)
@@ -144,7 +157,7 @@ impl CallGraph {
         let mut added = BTreeMap::new();
         let mut refused: BTreeSet<u64> = BTreeSet::new();
         // Names two callees were offered at once: ambiguous for good, not only for that round.
-        let mut refused_names: BTreeSet<String> = BTreeSet::new();
+        let mut refused_names: BTreeSet<String> = refuse.iter().map(|name| (*name).to_owned()).collect();
         loop {
             let used: BTreeSet<&String> = names.values().collect();
             let mut offers: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
@@ -259,6 +272,9 @@ mod tests {
         // Another architecture, or the only build left out, gives nothing.
         assert!(graph().propagate("aarch64", &calls, &names(&[(0x10, "outer")]), None).is_empty());
         assert!(graph().propagate("x86_64", &calls, &names(&[(0x10, "outer")]), Some("a")).is_empty());
+        // A refused name is never offered; helper then has an unnamed call and is not anchored.
+        let refuse = BTreeSet::from(["leaf"]);
+        assert!(graph().propagate_refusing("x86_64", &calls, &names(&[(0x10, "outer")]), None, &refuse).is_empty());
     }
 
     #[test]

@@ -132,12 +132,11 @@ impl Project {
             .iter()
             .filter_map(|function| Some((function.address, function.body(&self.binary)?)))
             .collect();
+        // The context carries the image's imports, so no database answers with a runtime library's name for code
+        // the image reaches through that library's DLL.
         let image = MaskContext::from_binary(&self.binary);
         let only: Vec<&SignatureDb> = databases.iter().map(|&(_, database)| database).collect();
-        let mut names = identify_program_sources(&only, &self.binary.target(), &image, &bodies);
-        // A database's names of a library this image links dynamically name code it does not hold.
-        let imports = imported_dlls(&self.binary);
-        rampage_signatures::drop_dynamically_linked(&only, &imports, &mut names);
+        let names = identify_program_sources(&only, &self.binary.target(), &image, &bodies);
         let mut found: BTreeMap<u64, (String, String)> = names
             .into_iter()
             .map(|(address, (index, name))| (address, (name.into_owned(), databases[index].0.to_owned())))
@@ -148,7 +147,8 @@ impl Project {
             let existing = self.existing_names(&analysis.program);
             let calls = call_sequences(&self.binary, &analysis.program);
             let arch = self.binary.arch.to_string();
-            for (address, name) in call_graph_names(graph, &arch, &calls, &named, &existing) {
+            let refuse = dynamically_linked_names(&only, &image);
+            for (address, name) in call_graph_names_excluding(graph, &arch, &calls, &named, &existing, None, &refuse) {
                 found.entry(address).or_insert((name, CALL_GRAPH.to_owned()));
             }
         }
@@ -279,12 +279,13 @@ impl Project {
     }
 }
 
-/// The DLLs `binary` imports from.
-pub(crate) fn imported_dlls(binary: &rampage_loaders::Binary) -> Vec<String> {
-    let mut dlls: Vec<String> = binary.imports.iter().filter_map(|import| import.library.clone()).collect();
-    dlls.sort();
-    dlls.dedup();
-    dlls
+/// The names none of `databases` gives in `image`, as it reaches their code through a DLL
+/// ([`SignatureDb::dynamically_linked_names`]): no other evidence, such as the call graph, may give them either.
+pub(crate) fn dynamically_linked_names<'d>(
+    databases: &[&'d SignatureDb],
+    image: &MaskContext,
+) -> std::collections::BTreeSet<&'d str> {
+    databases.iter().flat_map(|database| database.dynamically_linked_names(image)).collect()
 }
 
 /// The names the call graph gives one binary, as identification reports them: new names, seeded with the signature
@@ -298,11 +299,12 @@ pub fn call_graph_names(
     signatures: &BTreeMap<u64, String>,
     existing: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, String> {
-    call_graph_names_excluding(graph, arch, calls, signatures, existing, None)
+    call_graph_names_excluding(graph, arch, calls, signatures, existing, None, &std::collections::BTreeSet::new())
 }
 
-/// [`call_graph_names`] without the sequences seen only in the build `exclude`: a training binary measured leaving
-/// its own build out of a graph made from the training split.
+/// [`call_graph_names`] without the sequences seen only in the build `exclude` (a training binary measured leaving
+/// its own build out of a graph made from the training split), never giving a name in `refuse` (names the binary
+/// cannot hold, [`dynamically_linked_names`]).
 pub fn call_graph_names_excluding(
     graph: &CallGraph,
     arch: &str,
@@ -310,11 +312,12 @@ pub fn call_graph_names_excluding(
     signatures: &BTreeMap<u64, String>,
     existing: &BTreeMap<u64, String>,
     exclude: Option<&str>,
+    refuse: &std::collections::BTreeSet<&str>,
 ) -> BTreeMap<u64, String> {
     let mut seeds = signatures.clone();
     seeds.extend(existing.iter().map(|(address, name)| (*address, name.clone())));
-    let mut names = graph.propagate(arch, calls, &seeds, exclude);
-    for (address, name) in graph.propagate(arch, calls, signatures, exclude) {
+    let mut names = graph.propagate_refusing(arch, calls, &seeds, exclude, refuse);
+    for (address, name) in graph.propagate_refusing(arch, calls, signatures, exclude, refuse) {
         if existing.get(&address) == Some(&name) {
             names.entry(address).or_insert(name);
         }
