@@ -276,7 +276,8 @@ targets debugged through an RSP stub, from a macOS or Linux host.
   [data disclosure](docs/mcp.md#authorization-and-data-disclosure).
 - Bundled library signatures match the library builds they were made from, not every version. For the MSVC
   runtime they name about 60% of the runtime functions in a statically linked binary of a CRT version they were not
-  built from, with precision 0.9999 on the measured corpus.
+  built from, with precision 0.9999 (any public name of an address counts). That was measured on clang-cl and
+  lld-link builds; acceptance on binaries built with Microsoft's compiler and linker is still to come.
 - Encrypted or packed code is detected, not unpacked: discovery and decompilation stay out of it unless asked.
 - Android DEX code is listed as Dalvik bytecode and structured pseudocode, not decompiled to Java; JVM class files
   are not read.

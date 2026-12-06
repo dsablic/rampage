@@ -1,7 +1,8 @@
 # Signature corpus reference
 
-The built-in function databases contain hash/name data from declared public-library builds. They recognize
-compatible builds; a match does not identify a library version, authenticate source, or establish complete SDK coverage.
+The built-in function databases contain hash/name data from declared open-source library builds and, on x86 and
+x86-64, hashed rows of the MSVC runtime (below). They recognize compatible builds; a match does not identify a
+library version, authenticate source, or establish complete SDK coverage.
 
 ## Shipped artifacts
 
@@ -11,10 +12,19 @@ database is not rerun.
 
 | Architecture | Masked signature entries | Flywheel PAT rows | Callee keys | Recorded build profiles |
 | --- | ---: | ---: | ---: | ---: |
-| x86-64 | 11,369 | 7,694 | 822 | 41 |
+| x86-64 | 17,091 | 7,694 | 1,899 | 42 |
 | AArch64 | 7,037 | 9,188 | 402 | 29 |
-| i386 | 2,123 | 0 | 90 | 15 |
+| i386 | 8,418 | 0 | 1,885 | 16 |
 | ARM/Thumb | 2,117 | 0 | 0 | 14 |
+
+The x86-64 and i386 counts include the MSVC runtime's hashed rows (Visual C++ CRT and Universal CRT), bundled by
+`rampage-eval bundle --hash-arm` under one `flywheel-hashes-<arch>` profile each. Those profiles carry the licence
+refs `LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK`: the rows are SHA-256 hashes of
+masked function bodies and function names, with no Microsoft code ([NOTICE](../NOTICE);
+[flywheel.md](flywheel.md#hashed-rows)). The 15 i386 cases (the seven libraries at O1 and O2 through
+`tools/signature-corpus.py`, and the Zig compiler runtime) were rebuilt and scored with `rampage-eval run --family
+libid` against full twin truth, with the i386 database before and after those rows: 4,845 correct names either
+way, and no wrong or spurious one.
 
 Thumb also gets the separately built [embedded firmware set](#embedded-firmware-set) for microcontroller
 libraries. Counts describe index keys, not unique recognized functions. An index's `signatures` count is the masked entries

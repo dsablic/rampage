@@ -10,8 +10,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 - Stripped x86 and x64 MSVC binaries get their runtime's function names: the bundled signature databases now hold
   the Visual C++ CRT and Universal CRT (CRT 14.29 to 14.40, SDK 10.0.19041). On clang-cl builds against CRT 14.43
-  and 14.44, which they were not built from, they named 59% of the runtime functions with 2 wrong names in 20,328.
-  The rows are SHA-256 hashes of masked function bodies and public names; no Microsoft code is included (see
+  and 14.44, which they were not built from, they named 59% of the runtime functions with 2 wrong names in 20,328
+  (any public name of an address counts). Binaries built with Microsoft's compiler and linker are not measured yet.
+  The rows are SHA-256 hashes of masked function bodies and function names; no Microsoft code is included (see
   NOTICE). The x86 and x64 databases grow by about 1 MB.
 
 - `function build-signatures` and the MCP `build_signatures` tool, given a 32-bit x86 COFF object (`.obj`) or a

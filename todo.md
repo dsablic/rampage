@@ -648,10 +648,12 @@ fixture for each item. Start with 0.1 and 0.2.
    final read and the bundle; it bundles hashed rows only (arm rows hold Microsoft code bytes) or stops and asks.
    Slice 3 done: the hashed arm (SHA-256 keys and names; archive bodies hashed with relocated fields zeroed, plus
    the training binaries' bodies) is bundled as `hashes-44f447dedfe8`, 19,335 keys. Held out: recall 0.6111,
-   precision 1.0000 (PAT arm: 0.5310 at 0.9972); no name on the negatives' code; no change on the ELF corpus.
-   Final read #1: recall 0.5929, precision 0.9999 (2 false names in 20,328). PDB truth now scores any public name
+   precision 1.0000 (PAT arm: 0.5310 at 0.9972); no name on the negatives' code; no change on the x86_64 ELF
+   corpus or the 15 i386 signature-corpus cases. Final read #1: recall 0.5929, precision 0.9999 (2 false names in 20,328). PDB truth now scores any public name
    of an address as right (the `write`/`_write` alias was a scoring bug). Next: slice 4, acceptance on
    Microsoft-built binaries.
+   - [ ] Maintainer decision: ship internal names (static symbols, debug-record procedure names; reword the decision
+     and NOTICE) or external names only (held-out recall 0.4822, needs final read #2). Plan, slice 3 review.
    - [ ] The 2 final-split false names (x86 `msvc-crt`), unread by design: look for them on the acceptance set.
    - [ ] `/MD` binaries: held-out recall 0.38 against 0.63 for `/MT`.
    - [ ] Call-graph name relations for the MSVC runtime (allowed as data; not built).

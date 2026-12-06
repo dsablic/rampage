@@ -12,7 +12,8 @@ Today's bundled databases come from ELF libraries; slice 0 measures how little t
 
 - **Rows ship in the bundled databases.** A row is a SHA-256 of a masked function body and a public function
   name; no Microsoft code bytes are stored. Ghidra ships the same kind of data in its Visual Studio FID
-  databases. NOTICE says the rows are derived from Microsoft's libraries. (Maintainer, 2026-12-06.)
+  databases. NOTICE says the rows are derived from Microsoft's libraries. (Maintainer, 2026-12-06.) Open: the
+  bundled names include non-public ones; see the slice 3 review for the two options.
 - **Inputs stay local.** The CRT and SDK come from `xwin` under Microsoft's licence, which the maintainer has
   accepted. Nothing from them is committed, and neither is any binary linked against them. The recipe pins
   package ids and download digests only.
@@ -451,7 +452,7 @@ per arch instead:
 - **Rules.** One database over every source and version, so a hash seen with two names is ambiguous and falls back
   to callee keys, as `build-signatures` does for colliding bodies. Then every answer the database alone gives a
   training or negative function that is not one of its truth names (or the program's or a negative's own code) is
-  withheld, until none is left (two rounds). Exact (scheme 1) answers are dropped: no bundled database ships them.
+  withheld, until none is left (one round, then a clean check). Exact (scheme 1) answers are dropped: no bundled database ships them.
 
 What ships per key is a hash and a name, a callee key and a name, or a bare hash that must not answer. Nothing
 else in the bundled formats changed: the call graph, the fuzzy data and the PAT namespace are as they were.
@@ -533,7 +534,7 @@ The criteria hold: precision 0.9999 on the final split, 1.0000 held out, no name
 are not identified: a final read reports no cases.
 
 **Bundled** as `hashes-44f447dedfe8` (`rampage-eval bundle --hashes-from`, the same rows the source comparison
-measured): 10,448 x86 and 8,887 x64 keys, none of which the bundled databases held. On the ELF corpus
+measured): 10,448 x86 and 8,887 x64 keys, none of which the bundled databases held. On the x86_64 ELF corpus
 `libid-00da6363626a` the same rows change nothing on any split (train, negative and held-out: +0 names, +0 false
 names). Sizes: `corpus-x86.json.gz` 132,968 to 663,776 bytes, `corpus-x86_64.json.gz` 1,731,221 to 2,218,864
 (+1.0 MB compiled in); `libid.json` (not compiled in) grows by 2.5 MB.
@@ -545,7 +546,96 @@ program's object: publics whose name a runtime archive defines, and procedure re
 functions have no public). Of 773 runtime functions the bundled databases name 546, all correct: precision 1.0000,
 recall 0.7063. The binary and its PDB are not kept.
 
+### Review (2026-12-06)
+
+**Open decision: which names ship.** The decision above says "a public function name", and NOTICE says "the public
+names". About a quarter of the names the bundled rows carry are not public: the review counted, of 5,560 x86 names,
+3,965 external symbols, 229 static or local only and 1,366 with no symbol at all (procedure names from CodeView
+records or the training PDBs); of 5,025 x64 names, 3,819, 145 and 1,061. The hashed arm now has a switch,
+`--hash-names all|external`: `external` keeps only answers whose name some training archive of the same
+architecture defines in its archive symbol index (x86 names undecorated), dropping the others after ambiguity is
+decided over every name and before withholding. The bundled data is unchanged (all names). The two options, measured
+on train, held-out and negatives only (`bundle --hash-arm --hash-source both --hash-names external --patch-only`,
+label `s3r-hash-external`; the final split was not read):
+
+| | (a) all names: bundled now | (b) external names only |
+| --- | ---: | ---: |
+| Keys (x86 / x64) | 19,335 (10,448 / 8,887) | 16,081 (8,932 / 7,149) |
+| Names carried (x86 / x64) | 5,560 / 5,025 | 4,373 / 3,819 |
+| Answers dropped as not external (x86 / x64) | – | 1,512 / 1,723 |
+| Train TP / FP | 41,648 / 0 | 33,354 / 0 |
+| Held-out precision / recall / false names | 1.0000 / 0.6111 / 0 | 1.0000 / 0.4822 / 0 |
+| Held-out recall x86 / x64 | 0.5435 / 0.6902 | 0.4285 / 0.5452 |
+| Held-out recall `msvc-crt` / `ucrt` | 0.5353 / 0.6372 | 0.5234 / 0.4680 |
+| Held-out recall `/MT` / `/MD` | 0.6297 / 0.3836 | 0.4923 / 0.3589 |
+| Held-out recall owned / zlib / LZ4 / inih / tinyexpr | 0.6351 / 0.5876 / 0.5785 / 0.5899 / 0.5887 | 0.4944 / 0.4693 / 0.4625 / 0.4719 / 0.4748 |
+| Held-out novel bodies named | 276 | 180 |
+| Negatives: false names / runtime recall | 0 / 0.5640 | 0 / 0.4615 |
+| Final split | read #1: precision 0.9999, recall 0.5929 | not read; needs read #2 |
+
+Truth is the same for both (every runtime function, static ones included), so (b) loses the static functions it can
+no longer name: 21% of the held-out names, mostly UCRT internals (`common_fsopen<char>`, `translate_text_mode_nolock`,
+lambdas). Precision is unchanged. The x64 external count matches the review's; on x86 the switch keeps 4,373 names
+against the review's 3,965, which suggests the two count x86 decorated names (`_f`, `_f@4`) differently; not
+resolved here.
+
+- **(a) Accept internal names.** Static symbols and debug-record procedure names ship as they do now. Reword the
+  decision ("a SHA-256 of a masked function body and a function name from the libraries' symbol tables and debug
+  records") and both notices. Nothing else changes; read #1 stands. NOTICE draft:
+
+  > MSVC runtime identification rows. The bundled signature databases (crates/rampage-signatures/data/
+  > corpus-x86.json.gz and corpus-x86_64.json.gz) hold SHA-256 hashes of masked function bodies and the names of
+  > those functions as the libraries' symbol tables and debug records give them (external and static symbols, and
+  > procedure names), derived from Microsoft's Visual C++ runtime libraries and the Universal CRT (Windows SDK) as
+  > distributed by Microsoft, which include some third-party code (for example Boost.Math and Intel's math
+  > library). No Microsoft code is included: no function bytes or patterns, only the hashes, the names and, for
+  > disambiguation, hashes keyed on the names of the functions a body calls. Provenance is recorded in
+  > crates/rampage-signatures/data/flywheel/libid.json.
+
+- **(b) External names only.** Keep the decision's wording; ship only names the archives export. Rebuild and make a
+  second ledgered final read, recorded as read #2 of this corpus for this change:
+
+  ```sh
+  rampage-eval bundle --remove hashes-44f447dedfe8 --corpus target/flywheel/corpus/libid-132d1366522a
+  # commit the removal, then:
+  rampage-eval bundle --hashes-from target/flywheel/bundle/s3r-hash-external/hash-entry.json \
+      --corpus target/flywheel/corpus/libid-132d1366522a \
+      --final-reason "Windows corpus slice 3: hashed MSVC runtime rows, external names only (read #2)"
+  ```
+
+  The removal first: replacing the bundled entry directly is gated against the all-names rows and fails on the
+  names it gives up. (`--hash-arm --hash-names external` in place of `--hashes-from` regenerates the same rows.)
+  NOTICE draft:
+
+  > MSVC runtime identification rows. The bundled signature databases (crates/rampage-signatures/data/
+  > corpus-x86.json.gz and corpus-x86_64.json.gz) hold SHA-256 hashes of masked function bodies and the public
+  > names of those functions (the external symbols the libraries define), derived from Microsoft's Visual C++
+  > runtime libraries and the Universal CRT (Windows SDK) as distributed by Microsoft, which include some
+  > third-party code (for example Boost.Math and Intel's math library). No Microsoft code is included: no function
+  > bytes or patterns, only the hashes, the names and, for disambiguation, hashes keyed on the names of the
+  > functions a body calls. Provenance is recorded in crates/rampage-signatures/data/flywheel/libid.json.
+
+**i386 ELF.** The x86 database grew five-fold and the ELF corpus has no x86 binaries, so the 15 i386 cases of the
+signature corpus were rebuilt (`tools/signature-corpus.py` for zlib, LZ4, Lua, SQLite, zstd, libpng and mbedTLS at
+O1 and O2 with Zig 0.17.0, and `tools/signature_runtime.py` for the Zig compiler runtime) and scored with
+`rampage-eval run --family libid` against full twin truth, with the i386 database before and after the hashed rows:
+4,845 correct names both times, no wrong or spurious name, and no name lost or gained in any case.
+
+**PAT answers.** A bundled database gives a PAT row's name only when its hash namespaces know nothing of the body,
+so a new key for a body a PAT row names would hide that answer: "no existing answer changes" held for the hash
+namespaces only. The hashed arm now leaves out every key of a body a bundled PAT row names (`--hash-arm` passes the
+bundled databases' PAT rows). On this corpus no body is: regenerating the arm with the check gives the bundled rows
+exactly (the same id, `hashes-44f447dedfe8`).
+
+**Other fixes.** The PAT profile `flywheel-libid-x86_64` listed the Windows corpus; each profile now lists only the
+corpora of its own entries, each hash profile names its own target (`x86-pc-windows-msvc`), and `bundle
+--refresh-index` rewrote both indexes (no row changed). The withholding check runs once more after the last round.
+New tests: a fixture member's zeroed hash equals the linked function's, withholding takes out exactly a planted
+row that names other code, external names drop the static C++ function, PAT-named bodies get no key, and the
+indexes' profiles are current.
+
 Open:
+- the names decision (review, above): accept internal names, or ship external names only after read #2;
 - the 2 final-split false names (x86 `msvc-crt`, owned programs), unread by design;
 - x86 discovery and the 40% of held-out runtime functions no row names (slice 2's residue classes);
 - the binary source's 58 held-out false names, unclassified (that source is not shipped);

@@ -39,7 +39,9 @@ It includes third-party components under their own terms:
   (crates/rampage-signatures/data/corpus-x86.json.gz and corpus-x86_64.json.gz)
   hold SHA-256 hashes of masked function bodies and the public names of those
   functions, derived from Microsoft's Visual C++ runtime libraries and the
-  Universal CRT (Windows SDK). No Microsoft code is included: no function bytes
+  Universal CRT (Windows SDK) as distributed by Microsoft, which include some
+  third-party code (for example Boost.Math and Intel's math library). No
+  Microsoft code is included: no function bytes
   or patterns, only the hashes, the names and, for disambiguation, hashes keyed
   on the names of the functions a body calls. Provenance is recorded in
   crates/rampage-signatures/data/flywheel/libid.json.

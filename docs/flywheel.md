@@ -278,13 +278,23 @@ makes hashed rows instead: a scheme-2 database whose keys are SHA-256 values of 
 - **From the training binaries:** each target-library truth function's discovered body, with a callee key from
   the truth names of what it calls.
 - **Rules:** one database over every source and version, so a hash seen with two names is ambiguous and falls back
-  to callee keys. Then every answer it alone gives a training or negative function that is not one of its truth
-  names, or code outside the truth, is withheld, until none is left. Exact (scheme 1) answers are dropped, as no
-  bundled database ships them.
+  to callee keys. With `--hash-names external`, every answer whose name no training archive of its architecture
+  defines as an external symbol is then dropped. Then every answer it alone gives a training or negative function
+  that is not one of its truth names, or code outside the truth, is withheld, until none is left. Exact (scheme 1)
+  answers are dropped, as no bundled database ships them.
+- **PAT rows keep their answers:** a bundled database consults its PAT rows only for a body its hash namespaces know
+  nothing about, so a new key (an answer or a tombstone) for a body a bundled PAT row names would hide that row's
+  answer. Every key of a body a bundled PAT row names is left out. On the Windows corpus no body is.
 
-`--hash-source binaries|archives|both` chooses the bodies (default: the corpus's arm source). The rows are added to
-the bundled databases' hash entries only where those hold no such key, so no existing answer changes. What ships is
-a hash and a name, a callee key and a name, or a hash that must not answer.
+`--hash-source binaries|archives|both` chooses the bodies (default: the corpus's arm source). `--hash-names
+all|external` chooses the names (default `all`): every name the sources give (the archives' external and static
+symbols, the procedure names of their debug records, and the training binaries' truth names), or only the external
+ones. The rows are added to the bundled databases' hash entries only where those hold no key of the same kind, so
+no answer of the hash namespaces changes, and with the rule above no PAT answer is hidden. What ships is a hash and
+a name, a callee key and a name, or a hash that must not answer.
+
+`rampage-eval bundle --refresh-index` rewrites the bundled indexes' flywheel provenance profiles from
+`data/flywheel/libid.json` without touching a row (a test checks they are current).
 
 ## Measure
 
@@ -469,8 +479,15 @@ CRT's bytes and are not bundled. The bundled databases hold the [hashed rows](#h
 | hashed, both (bundled) | 1.0000 | 0.6111 | 0 | 0 |
 | final read #1, hashed both | 0.9999 | 0.5929 | 2 | – |
 
-The same rows change nothing on the ELF corpus `libid-00da6363626a`. They name 56% of the runtime functions in the
-negatives and none of their own code.
+The same rows change nothing on the x86_64 ELF corpus `libid-00da6363626a` (it has no x86 binaries), nor on the 15
+i386 cases of the [signature corpus](signature-corpus.md) rebuilt and identified before and after (4,845 correct
+names either way, no wrong or spurious one). They name 56% of the runtime functions in the negatives and none of
+their own code. Precision on this corpus counts a name as correct when it is any public name of the address (below).
+
+**Which names ship is a maintainer decision.** The decision records the rows as hashes and public function names,
+but about a quarter of the names the bundled rows carry are not public: static symbols and procedure names only the
+archives' debug records carry. The plan's slice 3 sets out both options (accept those names, or rebuild with
+`--hash-names external`) with their measurements.
 
 **PDB truth accepts every public name of an address.** A PDB can give one address several public names: a UCRT
 function and its oldnames alias (`_write`, `write`), or functions identical-code folding merged. Each is a name the
@@ -889,9 +906,10 @@ rampage-eval bundle --from /path/to/libid --corpus target/flywheel/corpus/<versi
 rampage-eval bundle --arm --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --arm --arm-library zstd,lua --arm-exclude NAME,... --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --call-graph --corpus target/flywheel/corpus/<version>
-rampage-eval bundle --hash-arm [--hash-source both] --corpus target/flywheel/corpus/<version>
+rampage-eval bundle --hash-arm [--hash-source both] [--hash-names all|external] --corpus target/flywheel/corpus/<version>
 rampage-eval bundle --hashes-from target/flywheel/bundle/<label>/hash-entry.json --corpus target/flywheel/corpus/<other>
 rampage-eval bundle --remove rv-... --corpus target/flywheel/corpus/<version>
+rampage-eval bundle --refresh-index
 ```
 
 The bundled-database source for flywheel promotions is `crates/rampage-signatures/data/flywheel/libid.json`: every
@@ -930,7 +948,7 @@ The shipped databases carry two arms and one hashed arm:
 - **`hashes-44f447dedfe8`**: the MSVC runtime's hashed rows (10,448 x86 and 8,887 x64 keys) from the Windows corpus
   `libid-132d1366522a`, source `both`. Gate: held out +41,970 names (novel +276) for no false name; training
   +41,648 for none; nothing on the negatives' own code. Final read #1: +20,326 for +2 (precision 0.9999, recall
-  0.5929). No change on the ELF corpus `libid-00da6363626a`.
+  0.5929). No change on the x86_64 ELF corpus `libid-00da6363626a` or on the signature corpus's 15 i386 cases.
 - **`arm-e77075a92a73`**: 3218 rows for zlib, LZ4 and cJSON from corpus `libid-ed988c9a220e`. Against the bundled
   baseline it gained 7713 held-out names (783 novel) for 4 false positives, and none on training or the negatives.
 - **`arm-fe9ae8b57e9e`**: 13664 rows for zstd and Lua from corpus `libid-00da6363626a`, without

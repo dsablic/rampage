@@ -263,8 +263,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 
 - Bundled signatures recognise the library builds they were made from, not every version of a library.
 - MSVC runtime (Visual C++ CRT and UCRT) names come from CRT 14.29 to 14.40 with the 10.0.19041 SDK. On clang-cl
-  builds against later CRTs they named 59% of the runtime functions (53% x86, 66% x64) with precision 0.9999 (`/MD`
-  builds, which link only the runtime's static startup code: 38%). Functions shorter than 32 bytes, x86
+  and lld-link builds against later CRTs they named 59% of the runtime functions (53% x86, 66% x64; `/MD` and `/MT`
+  together) with precision 0.9999, counting a name correct when it is any public name of the address. By runtime
+  linkage: `/MT` 61% (final split); `/MD` builds, which link only the runtime's static startup code, 33% (final) and
+  38% (held out). Binaries built with Microsoft's compiler and linker are not measured yet. Functions shorter than
+  32 bytes, x86
   functions discovery misses, and bodies whose image-relative jump tables or extents differ from the archive's stay
   unnamed. No ARM64, ATL, MFC or STL templates instantiated in user code. See the
   [Windows corpus](flywheel.md#windows-corpus).
