@@ -1,7 +1,8 @@
 {
- "description": "Programs the MSVC acceptance builds with cl.exe and link.exe (docs/plans/2026-12-06-windows-corpus.md, slice 4, source B). None of them is in the Windows corpus. Sources are downloaded and checked against these digests; nothing built from them is published.",
+ "description": "Programs the MSVC acceptance builds with cl.exe and link.exe (docs/plans/2026-12-06-windows-corpus.md, slices 4 and 6), in sets the workflow chooses between. Set B (slice 4) ran once, in run 47698988867, and has been seen; set C (slice 6) is the fresh holdout. No program of either set is in the Windows corpus, in the Assemblage subset or in the other set. Sources are downloaded and checked against these digests; a `repo:` source is an owned driver in this repository. Nothing built from them is published.",
  "sources": [
   {
+   "set": "B",
    "name": "sqlite",
    "version": "3.47.2",
    "license": "blessing (public domain)",
@@ -10,6 +11,7 @@
    "sha256": "aa73d8748095808471deaa8e6f34aa700e37f2f787f4425744f53fdd15a89c40"
   },
   {
+   "set": "B",
    "name": "lua",
    "version": "5.4.7",
    "license": "MIT",
@@ -18,6 +20,7 @@
    "sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30"
   },
   {
+   "set": "B",
    "name": "tinyxml2",
    "version": "10.0.0",
    "license": "Zlib",
@@ -25,15 +28,47 @@
    "note": "The 10.0.0 release has no assets; GitHub's tag archive is used and checked against this digest.",
    "url": "https://github.com/leethomason/tinyxml2/archive/refs/tags/10.0.0.tar.gz",
    "sha256": "3bdf15128ba16686e69bce256cc468e76c7b94ff2c7f391cc5ec09e40bff3839"
+  },
+  {
+   "set": "C",
+   "name": "miniz",
+   "version": "3.0.2",
+   "license": "MIT",
+   "file": "miniz-3.0.2.zip",
+   "into": "miniz-3.0.2",
+   "note": "The release zip has no top-level directory, so it is unpacked into one.",
+   "url": "https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip",
+   "sha256": "ada38db0b703a56d3dd6d57bf84a9c5d664921d870d8fea4db153979fb5332c5"
+  },
+  {
+   "set": "C",
+   "name": "pugixml",
+   "version": "1.14",
+   "license": "MIT",
+   "file": "pugixml-1.14.tar.gz",
+   "url": "https://github.com/zeux/pugixml/releases/download/v1.14/pugixml-1.14.tar.gz",
+   "sha256": "2f10e276870c64b1db6809050a75e11a897a8d7456c4be5c6b2e35a11168a015"
+  },
+  {
+   "set": "C",
+   "name": "yyjson",
+   "version": "0.10.0",
+   "license": "MIT",
+   "file": "yyjson-0.10.0.tar.gz",
+   "note": "The 0.10.0 release has no source assets; GitHub's tag archive is used and checked against this digest.",
+   "url": "https://github.com/ibireme/yyjson/archive/refs/tags/0.10.0.tar.gz",
+   "sha256": "0d901cb2c45c5586e3f3a4245e58c2252d6b24bf4b402723f6179523d389b165"
   }
  ],
  "programs": [
   {
+   "set": "B",
    "name": "sqlite3",
    "cflags": [],
    "sources": ["sqlite-amalgamation-3470200/shell.c", "sqlite-amalgamation-3470200/sqlite3.c"]
   },
   {
+   "set": "B",
    "name": "lua",
    "cflags": [],
    "sources": [
@@ -49,9 +84,31 @@
    ]
   },
   {
+   "set": "B",
    "name": "xmltest",
    "cflags": ["/EHsc"],
    "sources": ["tinyxml2-10.0.0/tinyxml2.cpp", "tinyxml2-10.0.0/xmltest.cpp"]
+  },
+  {
+   "set": "C",
+   "name": "miniz_zip",
+   "cflags": [],
+   "includes": ["miniz-3.0.2"],
+   "sources": ["miniz-3.0.2/examples/example2.c", "miniz-3.0.2/miniz.c"]
+  },
+  {
+   "set": "C",
+   "name": "pugixml_driver",
+   "cflags": ["/EHsc", "/std:c++17"],
+   "includes": ["pugixml-1.14/src"],
+   "sources": ["repo:tools/flywheel/msvc-acceptance/pugixml_driver.cpp", "pugixml-1.14/src/pugixml.cpp"]
+  },
+  {
+   "set": "C",
+   "name": "yyjson_driver",
+   "cflags": [],
+   "includes": ["yyjson-0.10.0/src"],
+   "sources": ["repo:tools/flywheel/msvc-acceptance/yyjson_driver.c", "yyjson-0.10.0/src/yyjson.c"]
   }
  ]
 }

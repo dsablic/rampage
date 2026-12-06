@@ -49,7 +49,7 @@ DEBUG_ARCHIVES = {
 CONCRT_ARCHIVES = {"libconcrt.lib", "concrt.lib"}
 DYNAMIC = ("vcruntime140", "msvcp140", "ucrtbase", "api-ms-win-crt-")
 DEBUG_DLLS = ("vcruntime140d.dll", "vcruntime140_1d.dll", "msvcp140d.dll", "ucrtbased.dll")
-SLICES = ["arch", "runtime", "toolset", "opt", "mode", "program"]
+SLICES = ["arch", "runtime", "toolset", "ucrt", "opt", "mode", "program", "set"]
 SHORT = 32
 
 

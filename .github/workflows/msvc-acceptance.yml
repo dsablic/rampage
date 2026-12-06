@@ -1,10 +1,13 @@
 name: MSVC acceptance
 
-# Windows corpus slice 4, source B (docs/plans/2026-12-06-windows-corpus.md): builds a few pinned open-source
+# Windows corpus slices 4 and 6 (docs/plans/2026-12-06-windows-corpus.md): builds one set of pinned open-source
 # programs with Microsoft's own cl.exe and link.exe (none of them in the Windows corpus) and scores the MSVC runtime
-# names rampage's bundled databases give them against their PDBs.
+# names rampage's bundled databases give them against their PDBs. Set C (slice 6) is the default and the untouched
+# holdout; set B (slice 4) ran once, in run 47698988867, and the rules were fixed after reading it, so its figures
+# are no longer a holdout.
 #
-# Manual only (Actions > MSVC acceptance > Run workflow, or `gh workflow run msvc-acceptance.yml --ref main`).
+# Manual only (Actions > MSVC acceptance > Run workflow, or
+# `gh workflow run msvc-acceptance.yml --ref main -f set=C`).
 #
 # Why the binaries never leave this run: they statically link (/MT) or carry startup code from (/MD) Microsoft's
 # Visual C++ runtime and the Universal CRT. This repository is public, and its policy is to commit or publish
@@ -16,6 +19,13 @@ name: MSVC acceptance
 # and a small JSON artifact.
 on:
   workflow_dispatch:
+    inputs:
+      set:
+        description: "Program set from tools/flywheel/msvc-acceptance.json (C: the holdout; B: seen in run 47698988867)"
+        type: choice
+        options: [C, B]
+        default: C
+        required: true
 
 permissions:
   contents: read
@@ -46,7 +56,10 @@ jobs:
           arch: ${{ matrix.arch }}
       - name: Build the pinned programs with cl.exe and link.exe
         shell: pwsh
-        run: pwsh -NoProfile -File tools/flywheel/msvc-acceptance-build.ps1 -Arch ${{ matrix.arch }} -Out msvc-out
+        env:
+          ARCH: ${{ matrix.arch }}
+          SET: ${{ inputs.set }}
+        run: pwsh -NoProfile -File tools/flywheel/msvc-acceptance-build.ps1 -Arch $env:ARCH -Set $env:SET -Out msvc-out
       - name: Hand the binaries to the scoring job (deleted at the end of this run)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -101,10 +114,11 @@ jobs:
         timeout-minutes: 15
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          SET: ${{ inputs.set }}
         run: |
           chmod +x scorer/rampage-eval
           cat msvc-out/meta-*.jsonl > msvc-out/meta.jsonl
-          echo "## MSVC acceptance: bundled databases on cl.exe/link.exe builds" >> "$GITHUB_STEP_SUMMARY"
+          echo "## MSVC acceptance, set $SET: bundled databases on cl.exe/link.exe builds" >> "$GITHUB_STEP_SUMMARY"
           python3 -I tools/flywheel/msvc_acceptance.py scorer/rampage-eval msvc-out \
             --meta msvc-out/meta.jsonl --jobs 4 --out msvc-acceptance.json --markdown "$GITHUB_STEP_SUMMARY"
       - name: Publish the figures (no binaries)
