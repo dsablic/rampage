@@ -1064,6 +1064,33 @@ B is the clean check, and the only one that can confirm the short-body threshold
 - Delay-loaded runtime DLLs are not seen.
 - The Zig runtime i386 case was not rebuilt.
 
+### Source B, first run (2026-12-06): fails
+
+The first run of `msvc-acceptance.yml` (run 47698988867, main at 8247442a, bundle `hashes-1a62258774fa`) built
+lua, sqlite3 and tinyxml2's xmltest with MSVC 14.44.35207, for x86 and x64, `/MT` and `/MD`, at `/O1` and `/O2`.
+That is 24 binaries. The binaries artifact was deleted; only the results artifact and the scorer remain.
+
+| Slice | Names | False | Precision | Runtime recall |
+| --- | ---: | ---: | ---: | ---: |
+| all | 1,759 | 50 | **0.9716** | 0.1519 |
+| x86 `/MT` | 822 | 0 | 1.0 | 0.1444 |
+| x86 `/MD` | 112 | 0 | 1.0 | 0.3137 |
+| x64 `/MT` | 716 | 49 | 0.9316 | 0.1364 |
+| x64 `/MD` | 109 | 1 | 0.9908 | 0.3506 |
+
+Recall by origin: `msvc-crt` 0.416, `ucrt` 0.0717.
+
+False names, by kind:
+- 42 are `__crt_seh_guarded_call<…>::operator()` lambdas on x64 `/MT`: 7 distinct instances, 6 binaries each. The
+  name carries per-build lambda hashes, so a row's name is a different instance's name. This class was already
+  listed as open in the slice 5 verdict (14 of the 71 on Assemblage). It was not fixed before this run.
+- 6 are UCRT `__acrt_getptd` named `__vcrt_getptd` (25 bytes, x64 `/MT`).
+- 2 are tinyxml2's `XMLElement` vector deleting destructor named `basic_stringbuf`'s (52 bytes).
+
+The criterion of 99% on the acceptance binaries fails on source B as on source A before slice 5. With the run done,
+source B is no longer an untouched holdout for these programs. A fix made after it must be checked on programs
+outside both sources.
+
 ## Success criteria
 
 - No name on negative binaries; precision of at least 99% on the held-out and final splits.
