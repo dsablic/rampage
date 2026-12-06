@@ -503,7 +503,8 @@ and `/MT` or `/MD` is read from the imports. Two sources feed it:
 - the manual workflow `.github/workflows/msvc-acceptance.yml`, which builds pinned programs with VS 2022 and
   publishes only the figures.
 
-On 294 Assemblage binaries precision was 0.9270 and runtime recall 0.31, below the corpus' figures. The causes are
+On 294 Assemblage binaries precision was 0.9280 and runtime recall 0.31, below the 99% acceptance target and the
+corpus' figures. ConcRT, which no row covers, is reported apart. The causes are
 in the [plan, slice 4](plans/2026-12-06-windows-corpus.md#slice-4-acceptance-on-microsoft-built-binaries-2026-12-06).
 
 ## The gate

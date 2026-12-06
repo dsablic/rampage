@@ -654,12 +654,22 @@ fixture for each item. Start with 0.1 and 0.2.
    bug). Names: every name the libraries' symbol tables and debug records give ship (maintainer, 2026-12-06,
    option (a)); external names only (`--hash-names external`, held-out recall 0.4822) was not taken.
    Slice 4 (acceptance) measured 2026-12-06 on 294 Assemblage cl.exe/link.exe builds, scored against their own
-   PDBs (`rampage-eval pe-names`, `tools/flywheel/msvc_acceptance.py`). **Precision 0.9270, under the 99%
-   criterion**, and runtime recall 0.31 (`/MT` 0.30, `/MD` 0.32). 516 of the 753 false names are bodies under 32
-   bytes: 18-byte STL accessors that call a getter they did not inline equal the UCRT's `__fpecode` and
-   `__pxcptinfoptrs`. 101 are runtime functions under another CRT version's name (`is_managed_app`). The rows were
-   not tuned. Source B, `.github/workflows/msvc-acceptance.yml` (VS 2022 builds of SQLite, Lua and tinyxml2), is
-   added; it runs after merge with `gh workflow run msvc-acceptance.yml --ref main`.
+   PDBs (`rampage-eval pe-names`, `tools/flywheel/msvc_acceptance.py`); recounted after review.
+   - **Precision is 0.9280, under the 99% criterion.** Runtime recall is 0.31: `/MT` 0.30 (0.41 without
+     `RayTracer.exe`, whose x86 runtime discovery mostly misses) and `/MD` 0.32. ConcRT, with no rows, is at 0.0005.
+   - 450 of the 743 false names are bodies under 32 bytes: 18-byte STL accessors that call a getter they did not
+     inline equal the UCRT's `__fpecode` and `__pxcptinfoptrs`.
+   - 94 are runtime functions under another CRT version's name (`is_managed_app`), and 59 are STL version
+     aliases.
+   - The rows were not tuned.
+   - Source B, `.github/workflows/msvc-acceptance.yml` (VS 2022 builds of SQLite, Lua and tinyxml2), is added. It
+     runs after merge with `gh workflow run msvc-acceptance.yml --ref main`.
+   - [ ] Assemblage terms to confirm: the dataset card's licence is `other`, and each binary carries its source
+     repository's licence. Nothing is stated on research use or redistribution of the dataset. Only counts and
+     names are published; confirm before relying on it further.
+   - [ ] ConcRT (`libconcrt`) rows, if VS 2015-era `<future>`/`<thread>` programs matter (2,004 functions, 32 false
+     names in 2 binaries).
+   - [ ] Exception-handler stubs (`_ehhandler$…`, 39 false names): their bodies differ only in a table address.
    - [ ] Short-body rows (under 32 bytes): require a callee key or drop them; re-measure on the Assemblage subset.
    - [ ] Negatives with cl-built C++ program code (STL accessors, templates), kept local.
    - [ ] Names that changed between CRT versions (`__scrt_is_managed_app`, FH3 functions): aliases, if accepted.

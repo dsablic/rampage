@@ -9,20 +9,21 @@ DIR holds PE files (`.exe`, `.dll`), each with its PDB beside it under the same 
 (no packs), and prints the PDB's functions (GUID and age checked) beside those names. This script classifies and
 counts them:
 
-- **Names compare as the flywheel's PDB truth does** (`rampage_api::flywheel::pdb_record_truth`): a name is correct
-  when it equals the function's canonical name or any other public name at its address (x86 C names undecorated,
-  C++ names decorated). Not `windows_headroom.py`'s demangled comparison.
+- **Names compare as the flywheel's PDB truth does** (`rampage_api::flywheel::pdb_record_truth` and
+  `TruthFunction::is_named`): a name is correct when it equals the function's canonical name or any other public
+  name at its address (x86 C names undecorated, C++ names decorated). Not `windows_headroom.py`'s demangled
+  comparison. A name where the PDB has no function is correct only when it equals a code label (`S_LABEL32`) there.
 - **Runtime functions** are those the PDB says were linked from a runtime archive: `libcmt`, `libvcruntime`,
-  `libcpmt`, `msvcrt`, `vcruntime`, `msvcprt` (origin `msvc-crt`) and `libucrt`, `ucrt` (origin `ucrt`), with
-  their debug (`d`) forms, which are counted separately as `debug-crt`. Placement is by the procedure records'
-  modules, or by the linker's section contribution for a function only public records name. Import thunks (a
-  public in a module named after a DLL) are reported apart and are not runtime functions.
+  `libcpmt`, `msvcrt`, `vcruntime`, `msvcprt` (origin `msvc-crt`) and `libucrt`, `ucrt` (origin `ucrt`).
+  Placement is by the procedure records' modules, or by the linker's section contribution for a function only
+  public records name. Counted apart: the debug archives (`debug-crt`), the Concurrency Runtime (`libconcrt`,
+  `concrt`; no row was built from it), and import thunks (a public in a module named after a DLL).
 - **Precision** counts every name identification gives: correct names anywhere (the bundled databases also name
   open-source library code a program links), against wrong names at PDB functions and names where the PDB has no
-  function. **Recall** is over runtime functions (release CRT; debug CRT apart).
-- **Runtime** per binary from its imports: `vcruntime140*.dll`, `msvcp140*.dll`, `ucrtbase*.dll` or
-  `api-ms-win-crt-*` mean `/MD` (`/MDd` when a debug runtime DLL is imported), otherwise `/MT` (`/MTd` when the
-  runtime functions came from debug archives).
+  function. **Recall** is over runtime functions (release CRT; the other origins apart).
+- **Runtime** per binary: `clr` for a .NET image; `/MD` (`/MDd` with a debug runtime DLL) when it imports
+  `vcruntime140*.dll`, `msvcp140*.dll`, `ucrtbase*.dll` or `api-ms-win-crt-*`; otherwise `/MT` (`/MTd` when most
+  runtime functions came from debug archives), or `none` when the PDB places no function in any runtime archive.
 
 `--meta` gives slice fields per PE (JSON lines with `pe`, the path relative to DIR, and fields such as `toolset`,
 `opt`, `mode`); `arch` and `runtime` are always derived. Stdlib only; run with `python3 -I`.
@@ -30,6 +31,7 @@ counts them:
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -42,29 +44,37 @@ RELEASE_ARCHIVES = {
 }
 DEBUG_ARCHIVES = {
     "libcmtd.lib", "libvcruntimed.lib", "libcpmtd.lib", "msvcrtd.lib", "vcruntimed.lib", "msvcprtd.lib",
-    "libucrtd.lib", "ucrtd.lib",
+    "libucrtd.lib", "ucrtd.lib", "libconcrtd.lib", "concrtd.lib",
 }
+CONCRT_ARCHIVES = {"libconcrt.lib", "concrt.lib"}
 DYNAMIC = ("vcruntime140", "msvcp140", "ucrtbase", "api-ms-win-crt-")
 DEBUG_DLLS = ("vcruntime140d.dll", "vcruntime140_1d.dll", "msvcp140d.dll", "ucrtbased.dll")
 SLICES = ["arch", "runtime", "toolset", "opt", "mode", "program"]
+SHORT = 32
 
 
 def classify(function):
-    """`runtime`, `debug-crt`, `import` or `other` for one PDB function, with its runtime origin."""
+    """`runtime`, `concrt`, `debug-crt`, `import` or `other` for one PDB function, with its runtime origin."""
     objects = set(function["objects"])
     if not function["procedure"] and any(module.lower().endswith(".dll") for module in function["modules"]):
         return "import", None
     release = sorted(RELEASE_ARCHIVES[name] for name in objects if name in RELEASE_ARCHIVES)
     if release:
         return "runtime", release[0]
+    if objects & CONCRT_ARCHIVES:
+        return "concrt", None
     if objects & DEBUG_ARCHIVES:
         return "debug-crt", None
     return "other", None
 
 
-def runtime_of(dlls, kinds):
+def runtime_of(dlls, kinds, clr=False):
+    if clr:
+        return "clr"
     if any(dll.startswith(DYNAMIC) for dll in dlls):
         return "/MDd" if any(dll in DEBUG_DLLS for dll in dlls) else "/MD"
+    if kinds["runtime"] + kinds["debug-crt"] + kinds["concrt"] == 0:
+        return "none"
     return "/MTd" if kinds["debug-crt"] > kinds["runtime"] else "/MT"
 
 
@@ -79,12 +89,38 @@ def score(rampage_eval, pe, pdb, timeout):
     return json.loads(done.stdout), None
 
 
+def version_spelling(name):
+    """A decorated C++ name with the spellings that changed between STL versions made equal: `_Narrow_char_traits`
+    and `char_traits`, `wchar_t` (`_W`) and `unsigned short` (`G`) as a character type, `const` pointer parameters
+    (`Q`) and plain ones (`P`), and the `&` ref-qualifier (`G` after the access code)."""
+    name = name.replace("?$_Narrow_char_traits@DH@", "?$char_traits@D@").replace("?$_WChar_traits@_W@", "?$char_traits@_W@")
+    name = re.sub(r"Q(E?)G(B?A)", r"Q\1\2", name)
+    name = re.sub(r"(?<=[@A-Z0-9])Q(E?[ABCD])", r"P\1", name)
+    return name.replace("_W", "G")
+
+
+def version_alias(truth, got):
+    """Whether `got` is `truth` under another STL version's spelling (see `version_spelling`)."""
+    return bool(truth and got and truth.startswith("?") and got.startswith("?") and truth != got
+                and version_spelling(truth) == version_spelling(got))
+
+
 def cause(row):
     """A first label for one false name; the plan's slice 4 section reads them."""
-    runtime_code = any(name in RELEASE_ARCHIVES or name in DEBUG_ARCHIVES for name in row["objects"])
+    objects = set(row["objects"])
+    runtime_code = bool(objects & (set(RELEASE_ARCHIVES) | DEBUG_ARCHIVES | CONCRT_ARCHIVES))
     if row["kind"] == "no function":
-        return "no PDB function there: runtime code (funclet)" if runtime_code else "no PDB function there: other code"
-    if row["size"] is not None and row["size"] < 32:
+        if row.get("labels"):
+            return "no PDB function there: a label names it otherwise"
+        if (row.get("module") or "").lower() == "* linker *":
+            return "no PDB function there: linker / incremental thunk"
+        return "no PDB function there: runtime code" if runtime_code else "no PDB function there: other code"
+    if version_alias(row["truth"], row["got"]):
+        return "version alias: the same body under another STL version's name"
+    if row["kind"] == "concrt":
+        return "ConcRT code (no rows built from it), another name"
+    size = row["size"] if row["size"] is not None else row.get("discovered_size")
+    if size is not None and size < SHORT:
         return "body under 32 bytes (below the rows' minimum)"
     if row["kind"] == "runtime":
         return "runtime function, another runtime name"
@@ -102,7 +138,7 @@ def summarise(name, report, meta):
         kind, origin = classify(function)
         kinds[kind] += 1
         got = function["got"]
-        if kind in ("runtime", "debug-crt"):
+        if kind in ("runtime", "debug-crt", "concrt"):
             counts[f"{kind} functions"] += 1
             counts[f"{kind} correct"] += function["correct"]
             if not function["discovered"]:
@@ -123,15 +159,20 @@ def summarise(name, report, meta):
             counts[f"wrong on {kind}"] += 1
             row = {"binary": name, "address": function["address"], "truth": function["name"],
                    "aliases": function["aliases"], "got": got, "kind": kind, "size": function["size"],
-                   "objects": function["objects"]}
+                   "discovered_size": function.get("discovered_size"), "objects": function["objects"]}
             false_names.append({**row, "cause": cause(row)})
     for row in report["spurious"]:
+        if row.get("correct"):
+            counts["correct"] += 1
+            counts["correct at labels"] += 1
+            continue
         counts["spurious"] += 1
         objects = [row["object"]] if row.get("object") else []
         false = {"binary": name, "address": row["address"], "truth": None, "got": row["name"],
-                 "kind": "no function", "size": None, "objects": objects}
+                 "kind": "no function", "size": None, "objects": objects, "module": row.get("module"),
+                 "labels": row.get("labels", [])}
         false_names.append({**false, "cause": cause(false)})
-    fields = {"arch": report["arch"], "runtime": runtime_of(report["dlls"], kinds)}
+    fields = {"arch": report["arch"], "runtime": runtime_of(report["dlls"], kinds, report.get("clr", False))}
     fields.update({key: value for key, value in meta.items() if key in SLICES and key not in fields})
     return {"binary": name, **fields, "counts": dict(counts), "discovered": report["discovered"],
             "warnings": report["warnings"]}, false_names
@@ -155,10 +196,14 @@ def metrics(counts):
         "msvc-crt recall": ratio(counts["msvc-crt correct"], counts["msvc-crt functions"]),
         "ucrt recall": ratio(counts["ucrt correct"], counts["ucrt functions"]),
         "runtime not discovered": counts["runtime not discovered"],
+        "concrt functions": counts["concrt functions"],
+        "concrt recall": ratio(counts["concrt correct"], counts["concrt functions"]),
         "debug-crt functions": counts["debug-crt functions"],
         "debug-crt correct": counts["debug-crt correct"],
-        "correct elsewhere": counts["correct on other"] + counts["correct on import"],
+        "correct elsewhere": counts["correct on other"] + counts["correct on import"] + counts["correct at labels"],
+        "correct at labels": counts["correct at labels"],
         "wrong on runtime": counts["wrong on runtime"],
+        "wrong on concrt": counts["wrong on concrt"],
         "wrong on other": counts["wrong on other"] + counts["wrong on import"] + counts["wrong on debug-crt"],
         "spurious": counts["spurious"],
     }
@@ -178,11 +223,13 @@ def aggregate(rows):
 
 
 def markdown(summary, false_names, failures):
-    lines = ["| Slice | Binaries | Names | False | Precision | Runtime functions | Runtime recall | msvc-crt | ucrt |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["| Slice | Binaries | Names | False | Precision | Runtime functions | Runtime recall | msvc-crt | ucrt "
+             "| ConcRT functions | ConcRT recall |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for key, row in summary.items():
         cells = [key, row["binaries"], row["names"], row["false"], row["precision"], row["runtime functions"],
-                 row["runtime recall"], row["msvc-crt recall"], row["ucrt recall"]]
+                 row["runtime recall"], row["msvc-crt recall"], row["ucrt recall"], row["concrt functions"],
+                 row["concrt recall"]]
         lines.append("| " + " | ".join("–" if cell is None else str(cell) for cell in cells) + " |")
     if false_names:
         lines += ["", "| False names by cause | Count |", "| --- | ---: |"]

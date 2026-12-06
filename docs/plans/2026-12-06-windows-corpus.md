@@ -667,14 +667,25 @@ but has not run (a dispatch needs the workflow on the default branch).
   of the engine for this).
 - Runtime functions are those the PDB places in a runtime archive: `libcmt`, `libvcruntime`, `libcpmt`, `msvcrt`,
   `vcruntime`, `msvcprt` and `libucrt`, `ucrt`. Placement comes from the procedure records' modules, or for a
-  function only publics name, from the linker's section contribution, which the PDB reader now also returns
-  (`PdbFunctionRecord::contributor`; the engine's truth does not use it).
-- The `d` archives are counted apart as debug CRT, and import thunks (a public in a module named after a DLL) are
-  left out.
-- `/MT` or `/MD` is read from the imports: `vcruntime140*`, `msvcp140*`, `ucrtbase*` and `api-ms-win-crt-*` mean
-  `/MD`.
+  function only publics name, from the linker's section contribution.
+- Contributions, module names and code labels come from a separate reader,
+  `rampage_loaders::pdb::matched_function_records_and_placement`. Only `pe-names` calls it, so the corpus' and the
+  engine's truth never read them. It is best effort: a damaged or unknown contribution substream gives no
+  contributions and never fails the records. Entries and names are capped (400,000 contributions, 512-byte names),
+  and contributions are sorted once and looked up by binary search.
+- The Concurrency Runtime (`libconcrt`, `concrt`) is counted apart as `concrt`: no rows were built from it. The `d`
+  archives are counted apart as debug CRT, and import thunks (a public in a module named after a DLL) are left
+  out.
+- The runtime is read from the image:
+  - a CLR header means `clr`;
+  - `vcruntime140*`, `msvcp140*`, `ucrtbase*` or `api-ms-win-crt-*` among the imports mean `/MD`, and their `d`
+    forms `/MDd`;
+  - no runtime, ConcRT or debug CRT function means `none`;
+  - anything else is `/MT`, or `/MTd` when debug CRT functions outnumber release ones.
 - Precision counts every name identification gives: correct names anywhere, against wrong names at PDB functions
-  and names where the PDB has no function.
+  and names where the PDB has no function. A name where the PDB has no function counts as correct when an
+  `S_LABEL32` code label there gives it. Exception funclets (`_ehhandler$…`, `_unwindfunclet$…`) are labels,
+  not functions. The comparison drops the label's `$N` funclet index and, on x86, the C leading underscore.
 
 ### A: Assemblage (Hugging Face `changliu8541/Assemblage_PE`)
 
@@ -687,6 +698,13 @@ name. The SQLite unpacks to 102.7 GB, more than this disk could hold, so only it
   `vctools\crt\vcstartup\src\startup\exe_common.inl`).
 
 So its truth does cover CRT functions, at least those with line records.
+
+**Licence and terms.** The dataset card gives the licence as `other`. Its README says the Assemblage code is MIT,
+and that each binary carries the licence of the repository it was built from ("please obey the original
+repository's license"); the project's documentation says only binaries from licensed repositories are released. The
+card says nothing about research use of the dataset as a whole or about redistribution. So this slice keeps every
+byte local, publishes only counts and function names, and leaves the terms as an open item in `todo.md` for the
+maintainer to confirm. Read at revision `19a8f947f5a04d03edea78e61790226b55f92ac2`.
 
 **The PDBs ship in `binaries.tar.xz` itself**, named `<build>_<arch>_<mode>_<toolset>_<opt>_<project>.pdb`, beside
 the compiler's own `vc14x.pdb`. A PE names no build, so a PE is paired with its PDB by the CodeView GUID and age.
@@ -707,63 +725,87 @@ The subset: 295 pairs, 271 Release and 24 Debug, 201 x64 and 94 x86. Nothing was
 through rampage, llvm tools and `python3 -I`. The data lives under `target/acceptance/assemblage/` and is not
 committed.
 
-**Linkage.** Assemblage built with the projects' defaults, so `/MD` dominates. Of the 294 binaries scored, 254 are
-`/MD`, 25 `/MDd` and only 15 `/MT`. One PDB is refused by rampage's PDB reader ("empty or oversized function name";
+**Linkage.** Assemblage built with the projects' defaults, so `/MD` dominates. Of the 294 binaries scored:
+- 254 are `/MD` and 13 `/MT`.
+- 25 are `/MDd`, against 24 Debug builds: one build labelled Release (`x64_Release_v141_Od/.../8BitAssembler`)
+  links the debug runtime DLLs.
+- One is a .NET image (`CodePack.exe`, `clr`). The index predates the selector's CLR check, which now skips such
+  images.
+- One links no runtime at all (`CrFileVerInfoW3_x64.dll`, `none`).
+
+One PDB is refused by rampage's PDB reader ("empty or oversized function name";
 `x64_Release_v143_O1/.../Unlock`) and not scored.
 
-**Measured** (bundled databases at `hashes-44f447dedfe8`; recall over release-CRT runtime functions; `–` where
-there are none):
+**Measured** (bundled databases at `hashes-44f447dedfe8`). Recall is over release-CRT runtime functions; ConcRT has
+its own columns; `–` means there are none. The figures were recounted after the review (ConcRT, funclet labels,
+version aliases).
 
-| Slice | Binaries | Names | False | Precision | Runtime functions | Runtime recall | `msvc-crt` | `ucrt` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| all | 294 | 10,321 | 753 | **0.9270** | 29,222 | **0.3081** | 0.2849 | 0.3601 |
-| x86 `/MT` | 8 | 2,603 | 131 | 0.9497 | 9,999 | 0.2386 | 0.1515 | 0.2915 |
-| x64 `/MT` | 7 | 2,083 | 80 | 0.9616 | 4,557 | 0.4213 | 0.2756 | 0.5121 |
-| x86 `/MD` | 82 | 1,110 | 90 | 0.9189 | 4,838 | 0.1953 | 0.1953 | – |
-| x64 `/MD` | 172 | 4,407 | 445 | 0.8990 | 9,828 | 0.3819 | 0.3819 | – |
-| `/MDd` (x86 4, x64 21) | 25 | 118 | 7 | 0.9407 | 0 | – | – | – |
-| `/MT` | 15 | 4,686 | 211 | 0.9550 | 14,556 | 0.2958 | 0.1908 | 0.3601 |
-| `/MD` | 254 | 5,517 | 535 | 0.9030 | 14,666 | 0.3203 | 0.3203 | – |
-| v140 (VS 2015) | 50 | 2,676 | 163 | 0.9391 | 7,250 | 0.3327 | 0.1305 | 0.6546 |
-| v141 (VS 2017) | 98 | 2,952 | 346 | 0.8828 | 7,859 | 0.3179 | 0.2204 | 0.6770 |
-| v142 (VS 2019) | 79 | 2,419 | 117 | 0.9516 | 4,941 | 0.4242 | 0.4619 | 0.1411 |
-| v143 (VS 2022) | 67 | 2,274 | 127 | 0.9442 | 9,172 | 0.2178 | 0.3455 | 0.0511 |
-| Od | 54 | 1,242 | 20 | 0.9839 | 3,155 | 0.3597 | 0.3094 | 0.7282 |
-| O1 | 67 | 3,492 | 438 | 0.8746 | 7,433 | 0.3776 | 0.2940 | 0.5421 |
-| O2 | 95 | 3,061 | 179 | 0.9415 | 7,851 | 0.3459 | 0.2699 | 0.6208 |
-| "O3" | 44 | 1,163 | 12 | 0.9897 | 3,138 | 0.3668 | 0.4074 | 0.1244 |
-| Ox | 34 | 1,363 | 104 | 0.9237 | 7,645 | 0.1563 | 0.1889 | 0.1266 |
-| Release | 270 | 10,208 | 748 | 0.9267 | 29,222 | 0.3081 | 0.2849 | 0.3601 |
-| Debug | 24 | 113 | 5 | 0.9558 | 0 | – | – | – |
+| Slice | Binaries | Names | False | Precision | Runtime functions | Runtime recall | `msvc-crt` | `ucrt` | ConcRT functions | ConcRT recall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| all | 294 | 10,321 | 743 | **0.9280** | 29,222 | **0.3081** | 0.2849 | 0.3601 | 2,004 | 0.0005 |
+| x86 `/MT` | 7 | 2,603 | 121 | 0.9535 | 9,999 | 0.2386 | 0.1515 | 0.2915 | 2,004 | 0.0005 |
+| x64 `/MT` | 6 | 2,083 | 80 | 0.9616 | 4,557 | 0.4213 | 0.2756 | 0.5121 | 0 | – |
+| x86 `/MD` | 82 | 1,110 | 90 | 0.9189 | 4,838 | 0.1953 | 0.1953 | – | 0 | – |
+| x64 `/MD` | 172 | 4,407 | 445 | 0.8990 | 9,828 | 0.3819 | 0.3819 | – | 0 | – |
+| `/MDd` (x86 4, x64 21) | 25 | 118 | 7 | 0.9407 | 0 | – | – | – | 0 | – |
+| `clr`, `none` | 2 | 0 | 0 | – | 0 | – | – | – | 0 | – |
+| `/MT` | 13 | 4,686 | 201 | 0.9571 | 14,556 | 0.2958 | 0.1908 | 0.3601 | 2,004 | 0.0005 |
+| `/MD` | 254 | 5,517 | 535 | 0.9030 | 14,666 | 0.3203 | 0.3203 | – | 0 | – |
+| v140 (VS 2015) | 50 | 2,676 | 161 | 0.9398 | 7,250 | 0.3327 | 0.1305 | 0.6546 | 2,004 | 0.0005 |
+| v141 (VS 2017) | 98 | 2,952 | 346 | 0.8828 | 7,859 | 0.3179 | 0.2204 | 0.6770 | 0 | – |
+| v142 (VS 2019) | 79 | 2,419 | 117 | 0.9516 | 4,941 | 0.4242 | 0.4619 | 0.1411 | 0 | – |
+| v143 (VS 2022) | 67 | 2,274 | 119 | 0.9477 | 9,172 | 0.2178 | 0.3455 | 0.0511 | 0 | – |
+| Od | 54 | 1,242 | 20 | 0.9839 | 3,155 | 0.3597 | 0.3094 | 0.7282 | 0 | – |
+| O1 | 67 | 3,492 | 438 | 0.8746 | 7,433 | 0.3776 | 0.2940 | 0.5421 | 1,015 | 0.0010 |
+| O2 | 95 | 3,061 | 177 | 0.9422 | 7,851 | 0.3459 | 0.2699 | 0.6208 | 989 | 0 |
+| "O3" | 44 | 1,163 | 12 | 0.9897 | 3,138 | 0.3668 | 0.4074 | 0.1244 | 0 | – |
+| Ox | 34 | 1,363 | 96 | 0.9296 | 7,645 | 0.1563 | 0.1889 | 0.1266 | 0 | – |
+| Release | 270 | 10,208 | 738 | 0.9277 | 29,222 | 0.3081 | 0.2849 | 0.3601 | 2,004 | 0.0005 |
+| Debug | 24 | 113 | 5 | 0.9558 | 0 | – | – | – | 0 | – |
 
 - Of the 29,222 runtime functions, 7,054 (24%) are not discovered.
 - The debug CRT has 2,985 functions, of which 110 were named correctly; no rows were built from it.
-- 454 correct names fall outside the runtime: the bundled databases' open-source libraries, and STL code the
-  programs instantiate.
+- **ConcRT** (`libconcrt`, the Concurrency Runtime the STL's `<future>` and `<thread>` pull in at VS 2015) is in two
+  x86 v140 `/MT` binaries, `asynCmd` and `Decypher`: 2,004 functions, 1 named correctly. The rows do not cover
+  it: none were built from `libconcrt`.
+- 463 correct names fall outside the runtime:
+  - the bundled databases' open-source libraries;
+  - STL code the programs instantiate;
+  - 10 exception funclets that a PDB code label names.
 - At runtime functions alone, precision is 9,004 / (9,004 + 125) = 0.9863.
-- With the 15 `/MT` binaries, the per-toolset `ucrt` figures rest on one or two binaries each, so read them as
+- With 13 `/MT` binaries, the per-toolset `ucrt` figures rest on one or two binaries each, so read them as
   anecdotes.
+- **`/MT` recall is set by one binary.** `RayTracer.exe` (x86, v143, Ox) holds 4,790 of the 14,556 `/MT` runtime
+  functions. Discovery finds only 1,359 of them, so its recall is 0.063. The other 12 `/MT` binaries have 9,766
+  runtime functions at recall 0.41.
 
-**False names by cause** (753 in 134 of the 294 binaries; labels from `msvc_acceptance.py`, checked by hand on
-examples):
+**False names by cause** (743 in 134 of the 294 binaries). The labels come from `msvc_acceptance.py`, tested in this
+order, and were checked by hand on examples:
 
 | Cause | Count | What it is |
 | --- | ---: | --- |
-| Body under 32 bytes | 516 | 282 are 18-byte `sub rsp,28h; call X; add rax,N; add rsp,28h; ret` bodies: STL accessors (`_Vector_alloc::_Myend`, `_Mylast`, `deque::_Map`) built at `/O1`, `/O2` or `/Ox` that call a getter they did not inline. Masked, they equal the UCRT's per-thread accessors `__fpecode`, `__pxcptinfoptrs` and `__current_exception` (`call __acrt_getptd; add rax,N`). The rest are other short template bodies named as another instance (`_Narrow_char_traits::eq_int_type`, `std::min<unsigned __int64>`, `bad_function_call` constructors). 492 of the 516 are program code. |
-| A runtime function under another runtime name | 101 | 43 are `__scrt_is_managed_app` named `is_managed_app`: VS 2015's startup code names it differently from 14.29+, so the body is right and the name is another version's. Others: `__CxxCallCatchBlock` and the `_GetEstablisherFrame` family against 14.29's `__FrameHandler3::` members; wide/narrow and `string`/`stream` `output_processor` instances; `__crt_seh_guarded_call` lambdas (per-build hashes in the names); `_msize_base` → `_msize`. |
-| STL code in the program under another STL name | 47 | identical template bodies across STL versions, such as `chrono::time_point::time_since_epoch` named as a `_Tree_iterator` method |
-| No PDB function at the address, outside runtime archives | 39 | names of exception funclets (`_ehhandler$…`, `_unwindfunclet$…`, `dtor$0`) where the PDB lists no function |
-| Program code under a runtime or library name | 34 | `destroy_fls` on Dear ImGui's `IM_DELETE<T>` instances (14), `_Query_perf_counter` on GLFW's timer, `longjmp` on stb_truetype |
-| No PDB function at the address, in runtime code | 16 | funclet names inside runtime contributions, probably right but not checkable against the PDB |
+| Body under 32 bytes | 450 | 281 are 18-byte `sub rsp,28h; call X; add rax,N; add rsp,28h; ret` bodies: STL accessors (`_Vector_alloc::_Myend`, `_Mylast`, `deque::_Map`) built at `/O1`, `/O2` or `/Ox` that call a getter they did not inline. Masked, they equal the UCRT's per-thread accessors `__fpecode`, `__pxcptinfoptrs` and `__current_exception` (`call __acrt_getptd; add rax,N`). The rest are other short template bodies named as another instance (`std::min<unsigned __int64>`, `_Tree_iterator` members). 431 of the 450 are program code. A PDB without a size falls back to the discovered extent (9 cases). |
+| A runtime function under another runtime name | 94 | 43 are `__scrt_is_managed_app` named `is_managed_app`: VS 2015's startup code names it differently from 14.29+, so the body is right and the name is another version's. Others: `__CxxCallCatchBlock` and the `TypeMatchHelper`/`_GetEstablisherFrame` family against 14.29's `__FrameHandler3::` members; wide/narrow `output_processor` instances; `__crt_seh_guarded_call` lambdas (per-build hashes in the names); `_msize_base` → `_msize`. |
+| Version alias | 59 | The same STL body under another STL version's spelling of the same function, such as `_Narrow_char_traits<char,int>::eq_int_type` for `char_traits<char>::eq_int_type`, or `const` and `__ptr64` qualifier changes. 47 are program code and 12 runtime. Arguably right, but counted as false. |
+| No PDB function; a code label names another function | 39 | `_ehhandler$…` and `_unwindfunclet$…` names on exception-handler stubs (`mov eax, table; jmp __CxxFrameHandler3`) where the PDB's label names another function's handler, such as `_ehhandler$?getDecoratedName@UnDecorator@@…` on `__ehhandler$_wmain`. |
+| STL code in the program under another STL name | 35 | Identical template bodies across STL instances, such as `_Tree_val::_Rrotate` named as another `_Tree_val` member, or `basic_filebuf<wchar_t>` as `basic_filebuf<char>`. |
+| ConcRT code under another name | 32 | 20 are `bad_function_call`'s constructor, and the rest `GetNextAsyncId`, `_freea_crt` and `regex_error` members, on ConcRT functions in the two v140 binaries. No rows cover ConcRT. |
+| Program code under a runtime or library name | 28 | `destroy_fls` on Dear ImGui's `IM_DELETE<T>` instances (14), STL scalar deleting destructors, and `longjmp` on stb_truetype. |
+| No PDB function there, in runtime code | 4 | `notify_debugger` and its filter funclet ``notify_debugger'::`1'::filt$0`` in `msvcrtd` code where the PDB lists no function. They are probably right but cannot be checked. |
+| No PDB function there, in other code | 2 | `basic_stringbuf` dtor funclets in program code with no label. |
+
+No false name fell in a `* Linker *` contribution (incremental-link thunks); the scorer labels those apart if any
+appear.
 
 **What it says.**
-- **Precision is 0.9270, below the 99% criterion.** Most false names are on program code, not the runtime.
+- **Precision is 0.9280, below the 99% criterion.** Most false names are on program code, not the runtime.
 - The corpus never saw code like that. Its held-out programs are C and owned C++ built by clang-cl. Assemblage's
   programs are C++ built by cl, with STL accessors that `/O1`/`/O2` leave as calls.
 - The rows hash bodies under the PAT arm's 32-byte minimum, and an 18-byte accessor body is not unique.
 - Runtime recall is 0.31, against the corpus' final read of 0.59 (`/MT` 0.61, `/MD` 0.33). `/MD` (0.32) is about
-  what the corpus measured. `/MT` (0.30) is half: the 15 `/MT` binaries are mostly VS 2015 to 2019 builds (CRT 14.0
-  to 14.2x, older than the rows' 14.29+), and on x86 discovery misses a quarter of the runtime.
+  what the corpus measured. `/MT` (0.30) is lower because of one binary: x86 discovery misses 72% of
+  `RayTracer.exe`'s runtime. Without it, `/MT` recall is 0.41, still below the corpus. Those binaries are VS 2015 to
+  2019 builds (CRT 14.0 to 14.2x, older than the rows' 14.29+), and ConcRT, which no row covers, sits in two of them.
 
 ### B: the GitHub Actions job
 
@@ -773,12 +815,18 @@ examples):
   `tools/flywheel/msvc-acceptance-build.ps1`, which builds the programs `tools/flywheel/msvc-acceptance.json` pins
   (URL and SHA-256), compiled with cl.exe and linked with link.exe at `/MT` and `/MD`, `/O2` and `/O1`, with
   `/Zi /DEBUG:FULL /OPT:REF /OPT:ICF`. The programs are the SQLite 3.47.2 amalgamation shell, Lua 5.4.7, and
-  tinyxml2 10.0.0's `xmltest` for C++. None of them is in the Windows corpus.
-- The binaries go to an `ubuntu-24.04` job as one artifact with `retention-days: 1`. That job builds
-  `rampage-eval` (release) and runs `msvc_acceptance.py`. It writes the table and the false names to the job
-  summary, and the JSON report as the `msvc-acceptance-results` artifact (numbers and names only).
-- A last job (`if: always()`, `actions: write`) deletes every `msvc-binaries-*` artifact of the run through the
-  API.
+  tinyxml2 10.0.0's `xmltest` for C++. None of them is in the Windows corpus. tinyxml2's 10.0.0 release has no
+  assets, so its tag archive is pinned by digest.
+- An `ubuntu-24.04` job with no `needs` builds `rampage-eval` (release) in parallel with the Windows builds and
+  uploads it as an artifact.
+- The binaries go to an `ubuntu-24.04` scoring job as artifacts with `retention-days: 1`. That job only downloads
+  the scorer and the binaries and runs `msvc_acceptance.py`, so the binaries are deleted minutes after upload rather
+  than after a 40-minute cargo build. It writes the table and the false names to the job summary, and the JSON
+  report as the `msvc-acceptance-results` artifact (numbers and names only).
+- A last job (`if: always()`, `actions: write`) tries to delete every `msvc-binaries-*` artifact of the run through
+  the API, lists them again, and fails if any remain.
+- While the binaries exist, anyone who can read the repository's Actions artifacts can download them. Encrypting
+  them would need a secret, which is the maintainer's call; none was added.
 - The workflow file says why: the repository is public, and nothing built against Microsoft's runtime is
   published.
 
@@ -796,11 +844,13 @@ python3 -I tools/flywheel/msvc_acceptance.py target/release/rampage-eval DIR [--
 ### Verdict
 
 The corpus half of track 7 meets its corpus criteria: held-out and final precision of at least 99%, no name on the
-negatives. It does **not** meet the acceptance criterion. On 294 Microsoft-built binaries precision is 0.9270
+negatives. It does **not** meet the acceptance criterion. On 294 Microsoft-built binaries precision is 0.9280
 (0.9863 at runtime functions), and runtime recall is 0.31. As agreed, the rows were not tuned in this slice. What
 would address the causes, for a later slice:
 - Bodies under 32 bytes need a callee key, or no row. The 18-byte accessors differ only in what they call
-  (`__acrt_getptd` against a program's getter).
+  (`__acrt_getptd` against a program's getter). The exception-handler stubs differ only in their table address.
+- STL version aliases (59) could count as right if the maintainer accepts another STL version's spelling.
+- ConcRT rows, if VS 2015-era `<future>`/`<thread>` programs matter.
 - Program-side STL code built by cl in the negatives, so collisions with it are withheld, such as Assemblage-like
   C++ built with real cl, kept local.
 - Names that changed between CRT versions (`__scrt_is_managed_app`, the FH3 functions), as aliases if the

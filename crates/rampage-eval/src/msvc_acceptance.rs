@@ -8,10 +8,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use rampage_api::flywheel::{TruthFunction, pdb_record_truth};
+use rampage_api::flywheel::pdb_record_truth;
 use rampage_api::{FunctionsQuery, Packs, Project};
 use rampage_arch::Arch;
 use rampage_loaders::Binary;
+use rampage_loaders::pdb::PdbPlacement;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -19,6 +20,8 @@ struct Report {
     arch: String,
     /// Imported DLLs, lower case: the runtime the PE links (`/MD` imports `vcruntime140.dll` and the UCRT).
     dlls: Vec<String>,
+    /// Whether the PE has a CLR (.NET) header: managed code, which these rows never cover.
+    clr: bool,
     /// Every function the PDB names, with what rampage named it.
     functions: Vec<Function>,
     /// Names identification gave where the PDB has no function.
@@ -32,14 +35,18 @@ struct Report {
 struct Function {
     #[serde(serialize_with = "rampage_arch::hex::address")]
     address: u64,
+    /// The longest procedure record's length; `None` when only public records name the function.
     size: Option<u64>,
+    /// The length of the function discovery found here, if any.
+    discovered_size: Option<u64>,
     /// Truth's canonical name and its other public names (any of them is correct), as the flywheel's PDB truth
     /// spells them.
     name: String,
     aliases: Vec<String>,
     /// Whether procedure (debug) records name it; public-only functions are assembly or linker thunks.
     procedure: bool,
-    /// File names (lower case) the function's modules were linked from: an object, or the archive it is a member of.
+    /// File names (lower case) the function's modules were linked from: an object, or the archive it is a member
+    /// of; for a function only publics name, the file of the section contribution holding it.
     objects: Vec<String>,
     /// Module names of the function's procedure records, or of its section contribution.
     modules: Vec<String>,
@@ -54,23 +61,57 @@ struct Named {
     #[serde(serialize_with = "rampage_arch::hex::address")]
     address: u64,
     name: String,
-    /// The module and file (lower case) of the section contribution holding the address, if any: a runtime
-    /// archive for an exception-handling funclet of runtime code, which the PDB lists as no function.
+    /// The module and file (lower case) of the section contribution holding the address, if any.
     module: Option<String>,
     object: Option<String>,
+    /// Code labels (`S_LABEL32`) the PDB gives the address, such as an exception funclet's name.
+    labels: Vec<String>,
+    /// Whether the name is one of `labels` (see `label_names`).
+    correct: bool,
 }
 
 fn file_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase()
 }
 
+fn has_clr_header(binary: &Binary) -> bool {
+    use object::read::pe::{ImageNtHeaders, PeFile32, PeFile64};
+    fn clr<H: ImageNtHeaders>(file: &object::read::pe::PeFile<'_, H>) -> bool {
+        file.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+            .is_some_and(|directory| directory.virtual_address.get(object::LittleEndian) != 0)
+    }
+    let bytes = binary.image_bytes();
+    PeFile64::parse(bytes)
+        .map(|file| clr(&file))
+        .or_else(|_| PeFile32::parse(bytes).map(|file| clr(&file)))
+        .unwrap_or(false)
+}
+
+/// Whether a code label is `name`: a funclet label ends in its index (`$0`), which identification's names lack, and
+/// x86 labels carry the C leading underscore (`__ehhandler$f` for `_ehhandler$f`).
+fn label_names(label: &str, name: &str, x86: bool) -> bool {
+    fn without_index(text: &str) -> &str {
+        match text.rsplit_once('$') {
+            Some((head, index)) if !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()) => head,
+            _ => text,
+        }
+    }
+    let (label, name) = (without_index(label), without_index(name));
+    label == name || (x86 && label.strip_prefix('_') == Some(name))
+}
+
+/// The module and file the placement gives `address`, file name lower case.
+fn placed(placement: &PdbPlacement, address: u64) -> Option<(String, String)> {
+    placement.module_at(address).map(|(module, object)| (module.clone(), file_name(object)))
+}
+
 pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
     let binary = Binary::open(pe).map_err(|error| format!("{}: {error}", pe.display()))?;
-    let (records, mut contributions, _) =
-        rampage_loaders::pdb::matched_function_records_and_contributions(&binary, pdb)
-            .map_err(|error| format!("{}: {error}", pdb.display()))?;
+    let (records, placement, _) = rampage_loaders::pdb::matched_function_records_and_placement(&binary, pdb)
+        .map_err(|error| format!("{}: {error}", pdb.display()))?;
     let x86 = binary.arch == Arch::X86;
     let arch = binary.arch.to_string();
+    let clr = has_clr_header(&binary);
     let mut dlls: Vec<String> =
         binary.imports.iter().filter_map(|import| import.library.as_deref()).map(str::to_ascii_lowercase).collect();
     dlls.sort();
@@ -78,76 +119,88 @@ pub fn run(pe: &Path, pdb: &Path) -> Result<ExitCode, String> {
     let project = Project::new(binary);
     // Only the bundled databases: never a pack from the environment.
     project.set_packs(Arc::new(Packs::default()));
-    let mut starts: Vec<u64> = Vec::new();
+    let mut extents: BTreeMap<u64, u64> = BTreeMap::new();
     loop {
-        let query = FunctionsQuery { name_contains: None, offset: Some(starts.len()), limit: Some(10_000) };
+        let query = FunctionsQuery { name_contains: None, offset: Some(extents.len()), limit: Some(10_000) };
         let page = project.functions(&query).map_err(|error| format!("{}: {error}", pe.display()))?;
-        let done = page.items.is_empty() || starts.len() + page.items.len() >= page.total;
-        starts.extend(page.items.iter().map(|row| row.address));
+        let done = page.items.is_empty() || extents.len() + page.items.len() >= page.total;
+        extents.extend(page.items.iter().map(|row| (row.address, row.size)));
         if done {
             break;
         }
     }
-    starts.sort_unstable();
-    starts.dedup();
     let application =
         project.identify_functions(None, true, false).map_err(|error| format!("{}: {error}", pe.display()))?;
     let mut names: BTreeMap<u64, String> =
         application.matches.into_iter().map(|matched| (matched.address, matched.name)).collect();
-    contributions.sort_by_key(|contribution| contribution.address);
     let mut functions = Vec::new();
     for record in &records {
-        let Some(TruthFunction { name, aliases, .. }) = pdb_record_truth(record, String::new(), x86) else {
+        let Some(truth) = pdb_record_truth(record, String::new(), x86) else {
             continue;
         };
         let got = names.remove(&record.address);
-        let correct = got.as_deref().is_some_and(|got| got == name || aliases.iter().any(|alias| alias == got));
+        let correct = got.as_deref().is_some_and(|got| truth.is_named(got));
         let mut objects: Vec<String> = record.objects.iter().map(|object| file_name(object)).collect();
         let mut modules: Vec<String> = record.modules.iter().cloned().collect();
-        if let Some((module, object)) = &record.contributor
-            && record.procedures.is_empty()
+        if record.procedures.is_empty()
+            && let Some((module, object)) = placed(&placement, record.address)
         {
-            objects.push(file_name(object));
-            modules.push(module.clone());
+            objects.push(object);
+            modules.push(module);
         }
         objects.sort();
         objects.dedup();
         functions.push(Function {
             address: record.address,
             size: record.size,
-            name,
-            aliases,
+            discovered_size: extents.get(&record.address).copied(),
+            name: truth.name,
+            aliases: truth.aliases,
             procedure: !record.procedures.is_empty(),
             objects,
             modules,
-            discovered: starts.binary_search(&record.address).is_ok(),
+            discovered: extents.contains_key(&record.address),
             got,
             correct,
         });
     }
-    let report = Report {
-        arch,
-        dlls,
-        functions,
-        spurious: names
-            .into_iter()
-            .map(|(address, name)| {
-                let holder = contributions
-                    .partition_point(|contribution| contribution.address <= address)
-                    .checked_sub(1)
-                    .map(|index| &contributions[index])
-                    .filter(|contribution| address < contribution.address + contribution.size);
-                Named {
-                    address,
-                    name,
-                    module: holder.map(|contribution| contribution.module.clone()),
-                    object: holder.map(|contribution| file_name(&contribution.object)),
-                }
-            })
-            .collect(),
-        discovered: starts.len(),
-        warnings: application.warnings,
-    };
+    let spurious = names
+        .into_iter()
+        .map(|(address, name)| {
+            let holder = placed(&placement, address);
+            let labels: Vec<String> =
+                placement.labels.get(&address).map(|labels| labels.iter().cloned().collect()).unwrap_or_default();
+            let correct = labels.iter().any(|label| label_names(label, &name, x86));
+            Named {
+                address,
+                name,
+                module: holder.as_ref().map(|(module, _)| module.clone()),
+                object: holder.map(|(_, object)| object),
+                labels,
+                correct,
+            }
+        })
+        .collect();
+    let report =
+        Report { arch, dlls, clr, functions, spurious, discovered: extents.len(), warnings: application.warnings };
     println!("{}", serde_json::to_string(&report).map_err(|error| error.to_string())?);
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label_names;
+
+    #[test]
+    fn funclet_labels_match_without_index_or_x86_underscore() {
+        assert!(label_names("__unwindfunclet$?f@@YAXXZ$0", "_unwindfunclet$?f@@YAXXZ", true));
+        assert!(label_names("__ehhandler$_wmain", "_ehhandler$_wmain", true));
+        assert!(label_names("_ehhandler$f", "_ehhandler$f", false));
+        // Only x86 decorates C names with an underscore.
+        assert!(!label_names("__ehhandler$f", "_ehhandler$f", false));
+        // Another function's handler is wrong.
+        assert!(!label_names("__ehhandler$_wmain", "_ehhandler$?getDecoratedName@UnDecorator@@CA?AVDName@@XZ", true));
+        // A `$` that ends no index stays.
+        assert!(!label_names("f$a", "f", true));
+    }
 }

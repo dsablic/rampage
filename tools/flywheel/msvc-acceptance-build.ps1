@@ -54,7 +54,9 @@ foreach ($runtime in @("MT", "MD")) {
             New-Item -ItemType Directory -Force -Path $objects | Out-Null
             $sources = $program.sources | ForEach-Object { Join-Path $work $_ }
             $compile = @("/nologo", "/c", "/$runtime", "/$opt", "/Zi", "/GS", "/W0", "/DNDEBUG",
-                "/Fd$objects\", "/Fo$objects\") + $program.cflags + $sources
+                "/Fd:$(Join-Path $objects "compile.pdb")",
+                # /Fo names a directory for several sources, which only its trailing backslash says.
+                "/Fo:$objects\") + $program.cflags + $sources
             & cl.exe @compile
             $objs = Get-ChildItem -Path $objects -Filter *.obj | ForEach-Object { $_.FullName }
             $image = Join-Path $bin "$($program.name).exe"

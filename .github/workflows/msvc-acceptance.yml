@@ -9,9 +9,11 @@ name: MSVC acceptance
 # Why the binaries never leave this run: they statically link (/MT) or carry startup code from (/MD) Microsoft's
 # Visual C++ runtime and the Universal CRT. This repository is public, and its policy is to commit or publish
 # nothing built against Microsoft's runtime (docs/flywheel.md, "Windows corpus"). So the binaries and PDBs pass from
-# the Windows job to the scoring job as one artifact kept for a day at most, which the last job deletes through the
-# API whatever the outcome. Only numbers and false-name lists are published: the job summary and a small JSON
-# artifact.
+# the Windows job to the scoring job as an artifact kept for a day at most, which the last job deletes through the
+# API whatever the outcome. The scorer is built in parallel with the Windows build, so the scoring job only downloads
+# and scores, and the binaries are deleted minutes after their upload. While they exist, anyone who can read this
+# repository's Actions artifacts can download them. Only numbers and false-name lists are published: the job summary
+# and a small JSON artifact.
 on:
   workflow_dispatch:
 
@@ -53,9 +55,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  score:
-    name: Score on Linux
-    needs: build
+  scorer:
+    name: Build the scorer (rampage-eval, release)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -69,8 +70,28 @@ jobs:
         timeout-minutes: 5
         run: bash tools/ci/apt-install.sh build-essential zlib1g-dev
       - name: Build rampage-eval (release)
-        timeout-minutes: 40
+        timeout-minutes: 50
         run: time cargo build --locked --release -p rampage-eval
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msvc-scorer
+          path: target/release/rampage-eval
+          retention-days: 1
+          if-no-files-found: error
+
+  score:
+    name: Score on Linux
+    needs: [build, scorer]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: msvc-scorer
+          path: scorer
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: msvc-binaries-*
@@ -81,9 +102,10 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          chmod +x scorer/rampage-eval
           cat msvc-out/meta-*.jsonl > msvc-out/meta.jsonl
           echo "## MSVC acceptance: bundled databases on cl.exe/link.exe builds" >> "$GITHUB_STEP_SUMMARY"
-          python3 -I tools/flywheel/msvc_acceptance.py target/release/rampage-eval msvc-out \
+          python3 -I tools/flywheel/msvc_acceptance.py scorer/rampage-eval msvc-out \
             --meta msvc-out/meta.jsonl --jobs 4 --out msvc-acceptance.json --markdown "$GITHUB_STEP_SUMMARY"
       - name: Publish the figures (no binaries)
         if: always()
@@ -102,15 +124,23 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Delete every msvc-binaries-* artifact of this run
+      - name: Delete every msvc-binaries-* artifact of this run, then check none is left
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          ids=$(gh api "repos/$REPO/actions/runs/$RUN/artifacts" --paginate \
-            --jq '.artifacts[] | select(.name | startswith("msvc-binaries-")) | .id')
-          for id in $ids; do
-            gh api -X DELETE "repos/$REPO/actions/artifacts/$id"
-            echo "deleted artifact $id"
+          list() {
+            gh api "repos/$REPO/actions/runs/$RUN/artifacts" --paginate \
+              --jq '.artifacts[] | select(.name | startswith("msvc-binaries-")) | .id'
+          }
+          for id in $(list); do
+            # Try every one: a failure here is caught by the check below.
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && echo "deleted artifact $id" \
+              || echo "::warning::could not delete artifact $id"
           done
+          left=$(list)
+          if [ -n "$left" ]; then
+            echo "::error::binaries artifacts still present: $left"
+            exit 1
+          fi

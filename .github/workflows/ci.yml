@@ -100,6 +100,11 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -I -m unittest discover -s tools/agent-bench -p 'test_*.py' -v
+      - name: MSVC acceptance scoring rules
+        timeout-minutes: 2
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -I -m unittest discover -s tools/flywheel -p 'test_*.py' -v
       - name: Installer publication regressions with owned fake roots
         timeout-minutes: 2
         run: bash tools/test_install.sh

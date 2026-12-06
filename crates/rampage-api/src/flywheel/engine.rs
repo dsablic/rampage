@@ -1479,10 +1479,25 @@ mod pdb_truth_tests {
         let hidden = records.iter().find(|record| record.procedures.contains("lib_hidden")).unwrap();
         assert!(hidden.publics.is_empty(), "a static function has no public record");
         assert!(hidden.modules.iter().any(|module| module.ends_with("pelib-x64.obj")), "{:?}", hidden.modules);
-        // The section contribution places every function, a procedure in the module its record names.
-        assert!(records.iter().all(|record| record.contributor.is_some()), "{records:?}");
-        let (module, _) = hidden.contributor.as_ref().unwrap();
-        assert!(hidden.modules.contains(module), "{module} not in {:?}", hidden.modules);
+    }
+
+    /// Placement (read only on request) puts every function in a section contribution, a procedure in the module its
+    /// record names, and leaves the records exactly as the plain read gives them.
+    #[test]
+    fn placement_puts_each_function_in_its_module() {
+        let binary = Binary::open(root().join("pe-x64.exe")).unwrap();
+        let pdb = root().join("pe-x64.pdb");
+        let (plain, _) = rampage_loaders::pdb::matched_function_records(&binary, &pdb).unwrap();
+        let (records, placement, _) =
+            rampage_loaders::pdb::matched_function_records_and_placement(&binary, &pdb).unwrap();
+        assert_eq!(records, plain);
+        assert!(!placement.contributions.is_empty());
+        assert!(placement.contributions.is_sorted_by_key(|contribution| contribution.address));
+        for record in &records {
+            let (module, _) = placement.module_at(record.address).unwrap_or_else(|| panic!("{record:?}"));
+            assert!(record.modules.is_empty() || record.modules.contains(module), "{module} for {record:?}");
+        }
+        assert_eq!(placement.module_at(0), None);
     }
 
     fn record(procedures: &[&str], publics: &[&str], modules: &[&str], objects: &[&str]) -> PdbFunctionRecord {
@@ -1494,7 +1509,6 @@ mod pdb_truth_tests {
             publics: set(publics),
             modules: set(modules),
             objects: set(objects),
-            contributor: None,
         }
     }
 

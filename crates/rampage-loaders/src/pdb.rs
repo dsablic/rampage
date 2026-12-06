@@ -365,9 +365,6 @@ pub struct PdbFunctionRecord {
     /// The file each procedure record's module was linked from: the module's object itself, or the archive
     /// (`.lib`) it is a member of.
     pub objects: std::collections::BTreeSet<String>,
-    /// The module and file the linker's section contribution at this address came from, as in `modules` and
-    /// `objects`: the only placement a function only public records name has (assembly, import thunks).
-    pub contributor: Option<(String, String)>,
 }
 
 /// Reads every function record of an explicitly selected PDB after matching its GUID and age to `binary`'s RSDS
@@ -377,33 +374,41 @@ pub fn matched_function_records(
     binary: &Binary,
     path: &Path,
 ) -> Result<(Vec<PdbFunctionRecord>, PdbProvenance), LoadError> {
-    let (records, _, provenance) = matched_function_records_and_contributions(binary, path)?;
+    let (records, _, provenance) = matched_records(binary, path, false)?;
     Ok((records, provenance))
 }
 
-/// [`matched_function_records`] with the PDB's section contributions (virtual addresses), which place code no
-/// function record names, such as exception-handling funclets.
-pub fn matched_function_records_and_contributions(
+/// [`matched_function_records`] with the PDB's [placement](PdbPlacement): the section contributions that say
+/// which module the linker took each range of code from, and the code labels (`S_LABEL32`) the modules name, such
+/// as exception-handling funclets. Placement is read best effort: a malformed or missing contribution substream or
+/// label leaves it empty or partial and never fails the read of the function records.
+pub fn matched_function_records_and_placement(
     binary: &Binary,
     path: &Path,
-) -> Result<(Vec<PdbFunctionRecord>, Vec<PdbContribution>, PdbProvenance), LoadError> {
+) -> Result<(Vec<PdbFunctionRecord>, PdbPlacement, PdbProvenance), LoadError> {
+    matched_records(binary, path, true)
+}
+
+fn matched_records(
+    binary: &Binary,
+    path: &Path,
+    placement: bool,
+) -> Result<(Vec<PdbFunctionRecord>, PdbPlacement, PdbProvenance), LoadError> {
     binary.validate_backing_source()?;
     let input = read_pdb_input(path, open_pdb_file)?;
     input.provenance.require_identity()?;
-    let (records, contributions) = with_backing_source(binary, || {
+    let (records, placed) = with_backing_source(binary, || {
         let mut budget = Budget { bytes: MAX_SOURCE_BYTES, work: MAX_STRUCTURAL_WORK };
         let msf = preflight_msf(&input.bytes, &mut budget)?;
         preflight_symbols(&msf, &mut budget)?;
-        let (identity, mut records, mut contributions) = read_function_records(&input.bytes, budget)?;
+        // Placement reads the same file again, within what the preflight left of the budget.
+        let left = Budget { bytes: budget.bytes, work: budget.work };
+        let (identity, mut records) = read_function_records(&input.bytes, budget)?;
         match_report(binary, || {
             Ok(PdbReport { functions: Vec::new(), warnings: Vec::new(), identity: Some(identity) })
         })?;
         let parsed = object::File::parse(binary.image_bytes())?;
         let base = parsed.relative_address_base();
-        for contribution in &mut contributions {
-            contribution.address =
-                contribution.address.checked_add(base).ok_or_else(|| malformed("contribution VA overflows"))?;
-        }
         let mut out = Vec::with_capacity(records.len());
         for (rva, mut record) in std::mem::take(&mut records) {
             record.address = rva.checked_add(base).ok_or_else(|| malformed("function VA overflows"))?;
@@ -425,16 +430,17 @@ pub fn matched_function_records_and_contributions(
             }
             out.push(record);
         }
-        Ok((out, contributions))
+        let placed = if placement { read_placement(&input.bytes, left, base) } else { PdbPlacement::default() };
+        Ok((out, placed))
     })?;
-    Ok((records, contributions, input.provenance))
+    Ok((records, placed, input.provenance))
 }
 
-/// A PDB's identity, its function records by RVA and its section contributions (addresses not yet based).
-type FunctionRecords = (PdbIdentity, BTreeMap<u64, PdbFunctionRecord>, Vec<PdbContribution>);
-
-/// The PDB's identity, its function records by RVA and its section contributions (addresses not yet based).
-fn read_function_records(bytes: &[u8], budget: Budget) -> Result<FunctionRecords, LoadError> {
+/// The PDB's identity and its function records by RVA (addresses not yet based).
+fn read_function_records(
+    bytes: &[u8],
+    budget: Budget,
+) -> Result<(PdbIdentity, BTreeMap<u64, PdbFunctionRecord>), LoadError> {
     let source = BoundedSource { bytes, remaining: budget.bytes, remaining_work: budget.work };
     let mut pdb = PDB::open(source).map_err(malformed)?;
     let info = pdb.pdb_information().map_err(malformed)?;
@@ -447,7 +453,6 @@ fn read_function_records(bytes: &[u8], budget: Budget) -> Result<FunctionRecords
     let mut records = BTreeMap::new();
     let mut names_bytes = 0usize;
     let mut modules = debug.modules().map_err(malformed)?;
-    let mut module_names = Vec::new();
     let mut count = 0usize;
     while let Some(module) = modules.next().map_err(malformed)? {
         count += 1;
@@ -464,61 +469,139 @@ fn read_function_records(bytes: &[u8], budget: Budget) -> Result<FunctionRecords
                 &mut names_bytes,
             )?;
         }
-        module_names.push(names);
     }
     let globals = pdb.global_symbols().map_err(malformed)?;
     collect_records(globals.iter(), &sections, None, &mut records, &mut names_bytes)?;
-    let contributions = attach_contributors(&debug, &sections, &module_names, &mut records)?;
-    Ok((identity, records, contributions))
+    Ok((identity, records))
 }
 
-/// One section contribution of a PDB: the bytes the linker placed from one module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Longest module, object or label name kept in a [`PdbPlacement`], in bytes; longer names are cut at a character
+/// boundary.
+const MAX_PLACEMENT_NAME_BYTES: usize = 512;
+/// Most section contributions, and most labels, kept in a [`PdbPlacement`].
+const MAX_PLACEMENTS: usize = 400_000;
+
+/// Where a PDB says code came from (see [`matched_function_records_and_placement`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdbPlacement {
+    /// Each module's name and the file it was linked from (an object, or the archive it is a member of), by module
+    /// index, as [`PdbFunctionRecord::modules`] and `objects` spell them, each cut to 512 bytes.
+    pub modules: Vec<(String, String)>,
+    /// Section contributions, sorted by address.
+    pub contributions: Vec<PdbContribution>,
+    /// Code labels (`S_LABEL32`) by virtual address: names the modules give code no procedure record covers.
+    pub labels: BTreeMap<u64, std::collections::BTreeSet<String>>,
+}
+
+/// One section contribution: `size` bytes at `address` (virtual) placed from the module at index `module`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PdbContribution {
-    /// Virtual address (an RVA until based).
     pub address: u64,
     pub size: u64,
-    /// The module's name and the file it was linked from, as in [`PdbFunctionRecord::modules`] and `objects`.
-    pub module: String,
-    pub object: String,
+    pub module: u32,
 }
 
-/// Sets each record's [`PdbFunctionRecord::contributor`]: the module of the section contribution holding its
-/// address, and returns the contributions. Contributions outside every section or naming no module are skipped;
-/// they place nothing.
-fn attach_contributors(
-    debug: &::pdb::DebugInformation<'_>,
-    sections: &[::pdb::ImageSectionHeader],
-    modules: &[(String, String)],
-    records: &mut BTreeMap<u64, PdbFunctionRecord>,
-) -> Result<Vec<PdbContribution>, LoadError> {
-    let mut placed = Vec::new();
-    let mut contributions = debug.section_contributions().map_err(malformed)?;
-    let mut count = 0usize;
-    while let Some(contribution) = contributions.next().map_err(malformed)? {
-        count += 1;
-        if count > MAX_FUNCTIONS * 4 {
-            return Err(malformed("section contributions exceed limit"));
-        }
-        let Some(section) =
-            usize::from(contribution.offset.section).checked_sub(1).and_then(|index| sections.get(index))
-        else {
-            continue;
-        };
-        let Some(module) = modules.get(contribution.module) else { continue };
-        let start = u64::from(section.virtual_address) + u64::from(contribution.offset.offset);
-        let end = start + u64::from(contribution.size);
-        for (_, record) in records.range_mut(start..end) {
-            record.contributor = Some(module.clone());
-        }
-        placed.push(PdbContribution {
-            address: start,
-            size: u64::from(contribution.size),
-            module: module.0.clone(),
-            object: module.1.clone(),
-        });
+impl PdbPlacement {
+    /// The module (name, file) of the contribution holding `address`: of the 16 contributions starting last at or
+    /// before it, the last that covers it. Overlapping contributions (a malformed PDB) give one of them.
+    pub fn module_at(&self, address: u64) -> Option<&(String, String)> {
+        let end = self.contributions.partition_point(|contribution| contribution.address <= address);
+        let holder = self.contributions[..end]
+            .iter()
+            .rev()
+            .take(16)
+            .find(|contribution| address - contribution.address < contribution.size)?;
+        self.modules.get(usize::try_from(holder.module).ok()?)
     }
-    Ok(placed)
+}
+
+fn capped(name: &str) -> String {
+    let mut end = name.len().min(MAX_PLACEMENT_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
+/// Reads a PDB's placement best effort, within the same byte and work budget as the records: whatever fails to read
+/// is left out.
+fn read_placement(bytes: &[u8], budget: Budget, base: u64) -> PdbPlacement {
+    let mut placement = PdbPlacement::default();
+    let source = BoundedSource { bytes, remaining: budget.bytes, remaining_work: budget.work };
+    let Ok(mut pdb) = PDB::open(source) else { return placement };
+    let Ok(Some(sections)) = pdb.sections() else { return placement };
+    let address = |section: u16, offset: u32| {
+        let header = usize::from(section).checked_sub(1).and_then(|index| sections.get(index))?;
+        u64::from(header.virtual_address).checked_add(u64::from(offset))?.checked_add(base)
+    };
+    if let Ok(debug) = pdb.debug_information()
+        && let Ok(mut modules) = debug.modules()
+    {
+        let mut labels = 0usize;
+        while let Ok(Some(module)) = modules.next() {
+            if placement.modules.len() >= MAX_MODULES {
+                break;
+            }
+            placement.modules.push((capped(&module.module_name()), capped(&module.object_file_name())));
+            let Ok(Some(info)) = pdb.module_info(&module) else { continue };
+            let Ok(mut symbols) = info.symbols() else { continue };
+            while labels < MAX_PLACEMENTS
+                && let Ok(Some(symbol)) = symbols.next()
+            {
+                if let Ok(SymbolData::Label(label)) = symbol.parse()
+                    && let Some(at) = address(label.offset.section, label.offset.offset)
+                {
+                    let name = capped(&label.name.to_string());
+                    if !name.is_empty() && placement.labels.entry(at).or_default().insert(name) {
+                        labels += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(Some(stream)) = pdb.raw_stream(::pdb::StreamIndex(3)) {
+        for (section, offset, size, module) in parse_contributions(stream.as_slice()) {
+            if let Some(at) = address(section, offset) {
+                placement.contributions.push(PdbContribution { address: at, size: u64::from(size), module });
+            }
+        }
+    }
+    placement.contributions.sort_by_key(|contribution| (contribution.address, contribution.size));
+    placement
+}
+
+/// The section contributions of a DBI stream as (section, offset, size, module index), read without trusting it: a
+/// missing, empty, truncated or unknown-version substream gives the whole entries before the damage, at most
+/// [`MAX_PLACEMENTS`].
+fn parse_contributions(dbi: &[u8]) -> Vec<(u16, u32, u32, u32)> {
+    const HEADER: usize = 64;
+    const V60: u32 = 0xeffe_0000 + 19_970_605;
+    const V2: u32 = 0xeffe_0000 + 20_140_516;
+    let word = |bytes: &[u8], at: usize| {
+        bytes.get(at..at + 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let (Some(modules), Some(size)) = (word(dbi, 24), word(dbi, 28)) else { return Vec::new() };
+    let Some(substream) = HEADER
+        .checked_add(modules as usize)
+        .and_then(|start| Some((start, start.checked_add(size as usize)?)))
+        .map(|(start, end)| &dbi[start.min(dbi.len())..end.min(dbi.len())])
+    else {
+        return Vec::new();
+    };
+    let entry = match word(substream, 0) {
+        Some(V60) => 28,
+        Some(V2) => 32,
+        _ => return Vec::new(),
+    };
+    substream[4..]
+        .chunks_exact(entry)
+        .take(MAX_PLACEMENTS)
+        .filter_map(|entry| {
+            let section = u16::from_le_bytes([entry[0], entry[1]]);
+            let module = u16::from_le_bytes([entry[16], entry[17]]);
+            Some((section, word(entry, 4)?, word(entry, 8)?, u32::from(module)))
+        })
+        .collect()
 }
 
 fn collect_records(
@@ -1635,5 +1718,106 @@ mod tests {
                 assert!(error.to_string().contains("requires a regular file"), "{error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod fixture_support {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/pdb/support.rs"));
+    }
+
+    const V60: u32 = 0xeffe_0000 + 19_970_605;
+
+    /// A DBI stream with no modules and the given contribution substream.
+    fn dbi(substream: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 64];
+        bytes[28..32].copy_from_slice(&u32::try_from(substream.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(substream);
+        bytes
+    }
+
+    fn entry(section: u16, offset: u32, size: u32, module: u16) -> Vec<u8> {
+        let mut entry = vec![0; 28];
+        entry[0..2].copy_from_slice(&section.to_le_bytes());
+        entry[4..8].copy_from_slice(&offset.to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
+        entry[16..18].copy_from_slice(&module.to_le_bytes());
+        entry
+    }
+
+    #[test]
+    fn hostile_contribution_substreams_give_what_precedes_the_damage() {
+        assert!(parse_contributions(&[]).is_empty());
+        assert!(parse_contributions(&dbi(&[])).is_empty(), "empty substream");
+        assert!(parse_contributions(&dbi(&[1, 2, 3, 4])).is_empty(), "unknown version");
+        let mut substream = V60.to_le_bytes().to_vec();
+        substream.extend(entry(1, 0x10, 0x20, 0));
+        substream.extend(entry(1, 0x18, 0x40, 1));
+        substream.extend([0xff; 27]); // a ragged tail: one byte short of an entry
+        assert_eq!(parse_contributions(&dbi(&substream)), [(1, 0x10, 0x20, 0), (1, 0x18, 0x40, 1)]);
+        // A size field past the stream's end reads what is there.
+        let mut truncated = dbi(&substream);
+        truncated[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_contributions(&truncated).len(), 2);
+        let mut huge = dbi(&substream);
+        huge[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_contributions(&huge).is_empty(), "module substream past the end");
+    }
+
+    #[test]
+    fn overlapping_contributions_and_unknown_modules_never_panic() {
+        let placement = PdbPlacement {
+            modules: vec![("a.obj".into(), "a.obj".into()), ("b.obj".into(), "libcmt.lib".into())],
+            contributions: vec![
+                PdbContribution { address: 0x1000, size: 0x100, module: 0 },
+                PdbContribution { address: 0x1010, size: 0x10, module: 1 },
+                PdbContribution { address: 0x1020, size: u64::MAX, module: 7 },
+            ],
+            labels: BTreeMap::new(),
+        };
+        assert_eq!(placement.module_at(0xfff), None);
+        assert_eq!(placement.module_at(0x1000).unwrap().0, "a.obj");
+        assert_eq!(placement.module_at(0x1015).unwrap().1, "libcmt.lib");
+        assert_eq!(placement.module_at(0x101f).unwrap().1, "libcmt.lib");
+        // The last contribution covers it but names no module.
+        assert_eq!(placement.module_at(0x1050), None);
+        assert_eq!(placement.module_at(u64::MAX), None);
+    }
+
+    #[test]
+    fn long_names_are_cut_at_a_character_boundary() {
+        assert_eq!(capped("short"), "short");
+        let long = "é".repeat(MAX_PLACEMENT_NAME_BYTES);
+        let cut = capped(&long);
+        assert!(cut.len() <= MAX_PLACEMENT_NAME_BYTES && cut.len() >= MAX_PLACEMENT_NAME_BYTES - 1);
+        assert!(long.starts_with(&cut));
+    }
+
+    /// A damaged contribution substream in a real PDB leaves placement without contributions and the records as the
+    /// plain read gives them.
+    #[test]
+    fn a_damaged_contribution_substream_never_fails_the_records() {
+        let binary = Binary::open(fixture_support::fixture("fixture.exe")).unwrap();
+        let original = std::fs::read(fixture_support::fixture("fixture.pdb")).unwrap();
+        let (expected, _) = matched_function_records(&binary, &fixture_support::fixture("fixture.pdb")).unwrap();
+        let (_, placement, _) =
+            matched_function_records_and_placement(&binary, &fixture_support::fixture("fixture.pdb")).unwrap();
+        assert!(!placement.contributions.is_empty());
+        assert!(!placement.modules.is_empty());
+        let modules = fixture_support::uint(&original, fixture_support::stream_offset(&original, 3, 24));
+        let version = fixture_support::stream_offset(&original, 3, 64 + modules);
+        assert_eq!(fixture_support::uint(&original, version) as u32, V60);
+        let mut bytes = original.clone();
+        bytes[version..version + 4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let files = fixture_support::TempFiles::new();
+        let path = files.write("damaged-contributions.pdb", &bytes);
+        let (records, placement, _) = matched_function_records_and_placement(&binary, &path).unwrap();
+        assert_eq!(records, expected);
+        assert!(placement.contributions.is_empty());
+        assert_eq!(matched_function_records(&binary, &path).unwrap().0, expected);
     }
 }

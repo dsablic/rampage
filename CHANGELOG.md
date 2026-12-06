@@ -12,8 +12,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the Visual C++ CRT and Universal CRT (CRT 14.29 to 14.40, SDK 10.0.19041). On clang-cl builds against CRT 14.43
   and 14.44, which they were not built from, they named 59% of the runtime functions with 2 wrong names in 20,328
   (any public name of an address counts). On 294 binaries built with Microsoft's compiler and linker (a subset of
-  the Assemblage dataset) they named 31% at precision 0.93; most wrong names are on short C++ library code in the
-  program (see the known limits).
+  the Assemblage dataset) they named 31% at precision 0.93, below the 99% acceptance target; most wrong names are
+  on short C++ library code in the program (see the known limits).
   The rows are SHA-256 hashes of masked function bodies and function names; no Microsoft code is included (see
   NOTICE). The x86 and x64 databases grow by about 1 MB.
 

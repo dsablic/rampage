@@ -8,7 +8,8 @@ about 91k PEs and, elsewhere in the archive, the PDBs link.exe wrote, named
 GUID of the PE's CodeView record and of the PDB's information stream. They are far apart in the archive, so the
 selection reads it twice:
 
-    URL=https://huggingface.co/datasets/changliu8541/Assemblage_PE/resolve/main/binaries.tar.xz
+    # The dataset revision slice 4 read (2024-10-23); `main` may move.
+    URL=https://huggingface.co/datasets/changliu8541/Assemblage_PE/resolve/19a8f947f5a04d03edea78e61790226b55f92ac2/binaries.tar.xz
     curl -sL $URL | zstd -dc | python3 -I assemblage_select.py index OUT/index.jsonl
     python3 -I assemblage_select.py select OUT/index.jsonl OUT/selection.jsonl [--release 10 --debug 2]
     curl -sL $URL | zstd -dc | python3 -I assemblage_select.py extract OUT/selection.jsonl OUT/pairs
@@ -33,6 +34,19 @@ from pathlib import Path
 PDB_NAME = re.compile(r"^([0-9a-f]{32})_(x64|x86|Win32)_(Debug|Release)_(v14[0-3])_(O[a-z0-9]+)_(.+)\.pdb$")
 MSF = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
 MACHINES = {0x14C: "x86", 0x8664: "x64"}
+
+
+def has_clr_header(data):
+    """Whether a PE has a CLR (.NET) header: data directory 14 is set."""
+    try:
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        optional = pe + 24
+        magic = struct.unpack_from("<H", data, optional)[0]
+        directories = optional + (112 if magic == 0x20B else 96)
+        rva, size = struct.unpack_from("<II", data, directories + 14 * 8)
+        return rva != 0 and size != 0
+    except struct.error:
+        return False
 
 
 def pe_identity(data):
@@ -100,6 +114,8 @@ def members(stream):
             for member in archive:
                 if member.isfile():
                     yield member, lambda member=member: archive.extractfile(member).read()
+                # A streamed archive still lists every member it has read: drop them to keep memory flat.
+                archive.members = []
     except (tarfile.ReadError, EOFError) as error:
         print(f"stream ended early: {error}", file=sys.stderr)
 
@@ -124,10 +140,11 @@ def index(args):
                                   "mode": found.group(3), "toolset": found.group(4), "opt": found.group(5),
                                   "project": found.group(6)}
             elif lower.endswith((".exe", ".dll")) and member.size <= args.max_pe:
-                identity = pe_identity(read())
+                data = read()
+                identity = pe_identity(data)
                 if identity:
                     record = {"kind": "pe", "guid": identity[0], "age": identity[1],
-                              "machine": MACHINES.get(identity[2], hex(identity[2]))}
+                              "machine": MACHINES.get(identity[2], hex(identity[2])), "clr": has_clr_header(data)}
             if record:
                 record.update(member=member.name, size=member.size)
                 out.write(json.dumps(record) + "\n")
@@ -156,6 +173,9 @@ def select(args):
         taken = 0
         for pe, pdb in sorted(buckets[key], key=lambda pair: pair[0]["guid"]):
             if taken >= quota or not args.min_pe <= pe["size"] <= args.max_pe or pdb["size"] > args.max_pdb:
+                continue
+            # Managed (.NET) images hold no native runtime; an index made before `clr` was recorded keeps them.
+            if pe.get("clr"):
                 continue
             # Spread over projects: one build of a project per selection.
             if pdb["project"] in projects:
@@ -186,13 +206,16 @@ def extract(args):
         directory = Path(record["bucket"]) / record["guid"]
         stem = safe_stem(record["pe_member"])
         suffix = Path(record["pe_member"]).suffix.lower()
-        wanted[record["pe_member"]] = directory / f"{stem}{suffix}"
-        wanted[record["pdb_member"]] = directory / f"{stem}.pdb"
+        wanted[record["pe_member"]] = (directory / f"{stem}{suffix}", record["pe_size"])
+        wanted[record["pdb_member"]] = (directory / f"{stem}.pdb", record["pdb_size"])
     written = 0
     digests = {}
     for member, read in members(sys.stdin.buffer):
-        target = wanted.get(member.name)
-        if target is None:
+        target, size = wanted.get(member.name, (None, None))
+        if target is None or str(target) in digests:
+            continue
+        if member.size != size:
+            print(f"{member.name}: {member.size} bytes, the index recorded {size}; skipped", file=sys.stderr)
             continue
         data = read()
         path = args.out / target
