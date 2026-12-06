@@ -9,19 +9,26 @@ see the [stability policy](docs/stability.md) for what the version promises.
 ### Changes
 
 - Stripped x86 and x64 MSVC binaries get their runtime's function names: the bundled signature databases now hold
-  the Visual C++ CRT and Universal CRT (CRT 14.29 to 14.40, SDK 10.0.19041). On clang-cl builds against CRT 14.43
-  and 14.44, which they were not built from, they name 59% of the runtime functions on the held-out builds with no wrong
+  the Visual C++ CRT and Universal CRT (CRT 14.29 to 14.40, and the UCRT of SDK 10.0.10240). On clang-cl builds against CRT 14.43
+  and 14.44, which they were not built from, they name 56% of the runtime functions on the held-out builds with no wrong
   name (any public name of an address counts). On 294 binaries built with Microsoft's compiler and linker (a subset of
-  the Assemblage dataset) they name 29% at precision 0.991: 75 wrong names in 8,722 (see the known limits).
-  - That subset was used to develop four rules that took it from precision 0.93 (743 wrong names), so its figure
-    is optimistic. The rules cost 2.1 points of recall on the clang-cl held-out builds (61% to 59%, still with no
-    wrong name).
+  the Assemblage dataset) they name 26% at precision 0.9945: 43 wrong names in 7,807 (see the known limits).
+  - That subset was used to develop the rules that took it from precision 0.93 (743 wrong names), so its figure
+    is optimistic. On 24 builds of Lua, SQLite and tinyxml2 by VS 2022's compiler (14.44), which the rules had not
+    seen, the first rows scored precision 0.9716 (50 wrong names); the three kinds of wrong name there now have
+    rules, so that figure after the fix is no longer a clean check. The rules cost 5.4 points of recall on the
+    clang-cl held-out builds (61% to 56%), still with no wrong name.
+  - The Universal CRT rows come from one UCRT build, that of SDK 10.0.10240. On programs built against a newer
+    UCRT (VS 2019 and 2022 with recent SDKs) they name about a tenth of the UCRT functions.
   - In an image that imports `ucrtbase`, `vcruntime140` or `msvcp140`, the runtime rows give no name only the
     matching static library defines, by any naming path (signature application, fuzzy matching, plugin triage).
     Other libraries' rows keep such names: a MinGW or Zig program's own `printf` is still named.
   - Exception funclets and handler stubs are never named.
   - STL template code in `std` is never named, since the program's own instances have the same bodies.
-  - A body under 20 bytes that calls another function is named only when what it calls matches.
+  - A body under 32 bytes that calls another function, and any deleting destructor, is named only when what it
+    calls matches.
+  - Names with a part the compiler makes up per build (lambdas, anonymous namespaces) are never given: they are
+    wrong on any other build of the runtime.
   The rows are SHA-256 hashes of masked function bodies and function names; no Microsoft code is included (see
   NOTICE). The x86 and x64 databases grow by about 1 MB.
 - `rampage-eval pe-names` gains `--explain` (which lookup gave each name, its key and body length) and

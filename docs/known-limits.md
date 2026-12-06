@@ -262,18 +262,28 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 ## Library identification
 
 - Bundled signatures recognise the library builds they were made from, not every version of a library.
-- MSVC runtime (Visual C++ CRT and UCRT) names come from CRT 14.29 to 14.40 with the 10.0.19041 SDK. On clang-cl
-  and lld-link builds against later CRTs they named 59% of the runtime functions on the held-out split (52% x86,
-  67% x64; `/MT` 61%, `/MD` 37%, since `/MD` builds link only the runtime's static startup code) with no wrong
-  name, counting a name correct when it is any public name of the address. On 294 binaries built with Microsoft's
-  compiler and linker (a subset of the Assemblage dataset, mostly `/MD` C++ programs built with VS 2015 to 2022),
-  they named 29% of the runtime functions at precision 0.991 (75 wrong names in 8,722; `/MD` 0.997, `/MT` 0.986).
-  That subset was used to develop the rules that brought it there from 0.93, so read it as an optimistic figure.
-  The wrong names left are mostly runtime functions under another CRT version's name (VS 2015's exception-handling
-  helpers, `__scrt_is_managed_app` as `is_managed_app`), `__crt_seh_guarded_call` lambdas whose names hold
-  per-build hashes, and the UCRT's `try_get_*` stubs, which differ only in the import they load. To keep program
-  code from taking runtime names, some runtime functions are never named: exception funclets and handler stubs,
-  STL template code in `std`, and bodies under 20 bytes that call another function unless what they call is known.
+- MSVC runtime (Visual C++ CRT and UCRT) names come from CRT 14.29 to 14.40 and one UCRT build, that of SDK
+  10.0.10240 (the only UCRT `xwin` fetches, whatever SDK is asked for). On clang-cl and lld-link builds against
+  later CRTs they named 56% of the runtime functions on the held-out split (50% x86, 63% x64; `/MT` 57%, `/MD`
+  35%, since `/MD` builds link only the runtime's static startup code) with no wrong name, counting a name correct
+  when it is any public name of the address. Every split of that corpus links the same UCRT build, so its UCRT
+  figure is recognition, not transfer.
+- On programs built against a newer UCRT (SDK 10.0.22621 or 10.0.26100, the VS 2019 and 2022 defaults of recent
+  years) the rows name only about a tenth of the statically linked UCRT: 0.06 on the four such `/MT` programs in
+  the Assemblage subset and 0.07 on VS 2022 builds of Lua, SQLite and tinyxml2, against 0.61 on the nine that link
+  the 10.0.10240 UCRT. The functions are found but their bodies changed. The Visual C++ CRT part is not affected.
+- On 294 binaries built with Microsoft's compiler and linker (a subset of the Assemblage dataset, mostly `/MD` C++
+  programs built with VS 2015 to 2022), they named 26% of the runtime functions at precision 0.9945 (43 wrong names
+  in 7,807; `/MD` 0.997, `/MT` 0.993). That subset was used to develop the rules that brought it there from 0.93,
+  so read it as an optimistic figure. On 24 VS 2022 builds of Lua, SQLite and tinyxml2 that the rules had not seen,
+  the earlier rows scored precision 0.9716; their three kinds of wrong name now have rules, so a rerun of those
+  programs would no longer be a clean check. The wrong names left on the Assemblage subset are mostly runtime
+  functions under another CRT version's name (VS 2015's exception-handling helpers, `__scrt_is_managed_app` as
+  `is_managed_app`), short program accessors under a C++ library local name, and Concurrency Runtime code. To keep
+  program code from taking runtime names, some runtime functions are never named: exception funclets and handler
+  stubs, STL template code in `std`, functions whose names hold per-build parts (lambdas, anonymous namespaces),
+  and bodies under 32 bytes that call another function, or deleting destructors, unless what they call is known
+  (so `type_info`'s deleting destructor, which calls only `operator delete`, is not named in `/MD` images).
   The Concurrency Runtime (`libconcrt`) is not covered. x86 functions discovery misses and bodies whose
   image-relative jump tables or extents differ from the archive's stay unnamed. No ARM64, ATL or MFC. See the
   [Windows corpus](flywheel.md#windows-corpus).

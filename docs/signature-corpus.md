@@ -23,10 +23,13 @@ refs `LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK`: 
 masked function bodies and function names, with no Microsoft code ([NOTICE](../NOTICE);
 [flywheel.md](flywheel.md#hashed-rows)). The same databases list, per runtime DLL, the keys of the rows'
 answers that only its static library holds, so that an image importing the DLL is not given them; answers of other
-rows under the same names are untouched. The rows (`hashes-1a62258774fa`) name 59% of the runtime functions on the
-Windows corpus's held-out split with no wrong name, and 29% on 294 Microsoft-built Assemblage binaries at precision
-0.991. That subset was the development set for the rules that keep program code from runtime names, so its figure
-is optimistic; see the [known limits](known-limits.md#library-identification).
+rows under the same names are untouched. The rows (`hashes-fb6d805febaa`) name 56% of the runtime functions on the
+Windows corpus's held-out split with no wrong name, and 26% on 294 Microsoft-built Assemblage binaries at precision
+0.9945. That subset was the development set for the rules that keep program code from runtime names, so its figure
+is optimistic; the first VS 2022 acceptance run (Lua, SQLite, tinyxml2) scored the earlier rows at precision 0.9716
+and its wrong names have since been given rules, so it is no longer a clean check either. The UCRT rows come from
+one UCRT build (SDK 10.0.10240) and name about a tenth of a newer UCRT; see the
+[known limits](known-limits.md#library-identification).
 The 15 i386 cases (the seven libraries at O1 and O2 through `tools/signature-corpus.py`, and the Zig compiler
 runtime) were rebuilt and scored with `rampage-eval run --family libid` against full twin truth, with the i386
 database before and after the first hashed rows: 4,845 correct names either way, and no wrong or spurious one. The

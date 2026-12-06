@@ -70,6 +70,7 @@ The UCRT comes from the Windows SDK; each CRT version is paired with an SDK in t
 - **3. Gate, final read, bundle:** held-out gate, one ledgered final read, bundling, NOTICE and docs.
 - **4. Acceptance** on Microsoft-built binaries.
 - **5. False names on Microsoft-built binaries:** rules for the hashed rows, with Assemblage as the development set.
+- **6. Source B's failure classes:** rules for them, the UCRT gap, and a fresh holdout (source C).
 
 ## Slice 0: headroom (done 2026-12-06)
 
@@ -1090,6 +1091,160 @@ False names, by kind:
 The criterion of 99% on the acceptance binaries fails on source B as on source A before slice 5. With the run done,
 source B is no longer an untouched holdout for these programs. A fix made after it must be checked on programs
 outside both sources.
+
+## Slice 6: source B's failure classes, the UCRT gap and source C (2026-12-06)
+
+Goal: a general rule for each of source B's three false-name classes, the cause of its UCRT recall of 0.07, and a
+fresh holdout (source C) that neither the rules nor anyone has seen. The corpus's final split was not read.
+
+### Rules
+
+Applied in `generate_hash_arm` (`crates/rampage-api/src/flywheel/hash_arm.rs`) beside slice 5's.
+
+1. **Names with a part made up per build are never given** (`has_build_specific_part`). A lambda's closure type
+   (`<lambda_` and 32 hex digits, decorated and procedure spellings alike) and an anonymous namespace's scope
+   (`?A0x` and 8 hex digits) are minted per build of the source. Such a name is right only on code from the very
+   library build the row came from, and wrong on every other, even where the body is the same: source B's 42
+   `__crt_seh_guarded_call<…>::operator()` names were the corpus UCRT's lambdas on a newer UCRT's identical
+   bodies. 167 x86 and 148 x64 answers were dropped (151 and 148 distinct names left the shipped rows).
+2. **Deleting destructors answer only by callee key** (`is_deleting_destructor`: `??_G`, `??_E` and their
+   procedure names). The body is "call the destructor, then `operator delete` with the object's size", so two
+   classes of one size share it, and only the destructor it calls tells them apart: source B's tinyxml2
+   `XMLElement` took `basic_stringbuf`'s name. A callee key, not a drop, so the name stays where the destructor is
+   named too. 10 x86 and 12 x64 masked answers became tombstones.
+3. **The short-body bound is 32 bytes, not 20.** Why the collision rule missed `__acrt_getptd`/`__vcrt_getptd`:
+   the rule withholds a body only where the training sources give it two names, and they never did. Every UCRT
+   the corpus holds is one build (below), whose `__acrt_getptd` is a 148-byte body that allocates the per-thread
+   data itself. The VC runtime's `__vcrt_getptd` is the 25-byte check-and-abort wrapper `sub rsp,28h; call
+   __vcrt_getptd_noexit; test rax,rax; je; add rsp,28h; ret; call abort`; the 10.0.26100 UCRT's `__acrt_getptd`
+   is the same wrapper around its own getter, so the two bodies meet only in a library the corpus lacks. What tells
+   such wrappers apart is what they call, which is the short-body rule's premise, and 25 bytes is above its old
+   bound. 32 bytes is the PAT arm's minimum row (`min_pattern_bytes`), under which no pattern row is made for the
+   same reason. Slice 5 measured 32 bytes on Assemblage (precision 0.9922 against 0.9913 at 20) and chose 20
+   for recall, saying only source B could settle the threshold; source B's 25-byte collision does. 411 x86 and 252 x64 masked answers became tombstones
+   (84 and 47 at 20 bytes).
+
+Together the rules leave none of source B's 50 false names standing: rule 1 drops the 42 lambda names from the
+rows, and the 6 `__vcrt_getptd` and 2 `??_E` names can now come only from a callee key, which would need
+`__vcrt_getptd_noexit` or `basic_stringbuf`'s destructor to be named in those binaries. That is a reading of the
+rules, not a run: source B's binaries were deleted with the run.
+
+### UCRT recall on `/MT`: one UCRT build in the corpus
+
+Source B's runner used MSVC 14.44.35207 with UCRT 10.0.26100.0 (`UCRTVersion` in the run's log). Its six x64
+`/MT` binaries hold 3,883 UCRT functions, of which 270 were named, while only 109 of all their runtime functions
+went undiscovered: at least 3,504 UCRT functions were **discovered but unmatched**. On x86 `/MT` (4,734 UCRT
+functions, 348 named) discovery also misses 1,660 runtime functions, the known x86 gap, but most UCRT functions
+there are discovered and unmatched too.
+
+The cause is the corpus, not the runner. Every xwin sysroot's `libucrt.lib`, whatever its SDK label (10.0.19041,
+10.0.22621, 10.0.26100), is the same file (x64 SHA-256 `1911eb27…`): `xwin` takes the UCRT from the VS manifest's
+one `Microsoft.Windows.UniversalCRT.HeadersLibsSources.Msi`, and `windows-packages.json` pins the same `ucrt.msi`
+digest for all three SDKs. Its objects were built on the Threshold branch (`d:\th.obj.amd64fre\…`), so it is the
+UCRT of SDK 10.0.10240 (Windows 10 1507), the same build Assemblage's v140 and v141 programs link. So:
+- the corpus's UCRT figures, training, held out and final, are all one UCRT build: its held-out `ucrt` recall is
+  recognition of the training build, not transfer across SDKs;
+- later UCRTs restructured much of the library: in the 10.0.22621 UCRT many functions take a cached per-thread
+  data host (`__crt_cached_ptd_host`, 17 publics in one Assemblage PDB, none in the corpus's archive), and
+  `_fclose_nolock`'s body is another function's. Their bodies differ from the rows' and stay unnamed.
+
+Assemblage shows the same split by the UCRT its PDBs name:
+
+| `/MT` binaries with UCRT code | Binaries | UCRT functions | Named correctly | Recall |
+| --- | ---: | ---: | ---: | ---: |
+| UCRT 10.0.10240 (`th` objects; v140, v141) | 9 | 4,475 | 2,914 | 0.651 |
+| UCRT 10.0.22621 (`os` objects; v142, v143) | 4 | 4,557 | 269 | 0.059 |
+| the same without `RayTracer.exe` (x86 discovery) | 3 | 1,461 | 182 | 0.125 |
+
+(Slice 5's bundled rows; with slice 6's, 0.608 and 0.056.) The fix is to build rows from the Windows SDKs' own UCRT, which ships
+inside each SDK's installer rather than as the VS manifest's standalone package. That needs a new fetch path
+beside `xwin` and new pinned packages, and makes the UCRT a training version like the CRT. It is not small, so
+it is recorded here and not done.
+
+### Corpus gate
+
+`bundle --hash-arm --hash-source both --replace hashes-1a62258774fa --accept-loss "<reason>"` replaced slice 5's
+rows with **`hashes-fb6d805febaa`** (11,131 x86 and 9,247 x64 keys; slice 5: 10,995 and 9,171):
+
+| Held out | Slice 5 (`hashes-1a62258774fa`) | Slice 6 (`hashes-fb6d805febaa`) |
+| --- | ---: | ---: |
+| recall, all | 0.5902 | **0.5574** |
+| x86 / x64 | 0.5248 / 0.6668 | 0.4969 / 0.6284 |
+| `/MT` / `/MD` | 0.6079 / 0.3728 | 0.5746 / 0.3475 |
+| `msvc-crt` / `ucrt` | 0.5133 / 0.6167 | 0.4829 / 0.5832 |
+| recognised / novel bodies | 0.7967 / 0.0151 | 0.7522 / 0.0151 |
+| precision; false names | 1.0000; 0 | 1.0000; 0 |
+| negatives: runtime recall; names on their own code | 0.5468; +0 | 0.5182; +0 |
+
+Held out −2,248 names, training −1,970, no false name gained or lost anywhere: rules 1 and 2 together cost 1,520
+held-out names (mostly UCRT lambdas, which the corpus's single UCRT build scores right) and the 32-byte bound 728
+more. The loss rules failed and the loss was accepted with its reason recorded; no false-positive rule failed. The
+final split was not read (slice 3's read #1 stands for the old rows).
+
+The same rows change nothing on the x86_64 ELF corpus `libid-00da6363626a` (`bundle --remove hashes-fb6d805febaa
+--patch-only`: +0 on every split).
+
+### Assemblage before and after
+
+Bundled databases with the call graph, `msvc_acceptance.py` unchanged (and both runs with this branch's scorer):
+
+| Slice | Names | False | Precision before | Precision after | Runtime recall before | Runtime recall after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all | 7,807 | 43 | 0.9914 | **0.9945** | 0.2925 | **0.2633** |
+| `/MT` | 3,825 | 28 | 0.9859 | 0.9927 | 0.2828 | 0.2602 |
+| `/MD` | 3,928 | 13 | 0.9969 | 0.9967 | 0.3021 | 0.2663 |
+| `/MDd` | 54 | 2 | 0.9759 | 0.9630 | – | – |
+| x86 | 2,860 | 26 | 0.9872 | 0.9909 | 0.2128 | 0.1899 |
+| x64 | 4,947 | 17 | 0.9938 | 0.9966 | 0.3747 | 0.3389 |
+
+- Recall by origin: `msvc-crt` 0.2657 to 0.2337, `ucrt` 0.3524 to 0.3294.
+- 854 fewer runtime functions are named (8,547 to 7,693). Measured step by step through `pe-names --hash-entry`
+  (without the call graph): rules 1 and 2 at the old 20-byte bound take 385 (mostly `__crt_seh_guarded_call`
+  lambdas on the v140 and v141 programs, which link the corpus's own UCRT build, so its lambda names were right
+  there; and `??_Etype_info` on 195 `/MD` images, see the verdict), and the 32-byte bound 469 more.
+- 32 fewer false names (75 to 43): rule 1 removes 15 lambda names, rule 2 five deleting destructors named as
+  another class's (`??_Etype_info` on `_Ref_count_base`, `regex_error`'s on a ConcRT class, `basic_stringbuf`'s on
+  `wstring_convert`), and the 32-byte bound 12 short bodies. What remains: 8 program accessors under a `msvcprt`
+  local name (`_Transcode_result::_Value`), `is_managed_app` and the FH3 helpers on VS 2015 code (15), ConcRT (6),
+  12 singles (10 short bodies, `_Dtest`, `strpbrk`) and `notify_debugger` (2).
+- Assemblage was the development set of slice 5 and is used again here, so these figures are optimistic.
+
+### Source C
+
+Source B has been seen, so the workflow gains a set C, which is now its default (`set` input, `C` or `B`):
+
+| Program | Source | Pin (SHA-256) | Language |
+| --- | --- | --- | --- |
+| `miniz_zip` | miniz 3.0.2 release zip (`examples/example2.c` + `miniz.c`) | `ada38db0b703a56d3dd6d57bf84a9c5d664921d870d8fea4db153979fb5332c5` | C |
+| `pugixml_driver` | pugixml 1.14 release tarball + an owned driver (`tools/flywheel/msvc-acceptance/pugixml_driver.cpp`: strings, vectors, maps, `std::sort`, string streams, exceptions, iostreams) | `2f10e276870c64b1db6809050a75e11a897a8d7456c4be5c6b2e35a11168a015` | C++17, STL |
+| `yyjson_driver` | yyjson 0.10.0 tag archive + an owned driver (`tools/flywheel/msvc-acceptance/yyjson_driver.c`) | `0d901cb2c45c5586e3f3a4245e58c2252d6b24bf4b402723f6179523d389b165` | C |
+
+- None is in the Windows corpus (zlib, LZ4, inih, tinyexpr, cJSON and owned drivers), in set B, or in the
+  Assemblage subset: no selected project is named after them, and no string `pugixml`, `miniz`, `mz_zip`, `yyjson`
+  or `xxhash` occurs in any of its PDBs. LZ4's CLI, one of the suggested candidates, is out: LZ4 is a held-out
+  program library of the corpus. xxHash was left out because the bundled zstd rows hold its code.
+- The drivers were syntax-checked with clang against the pinned headers; nothing downloaded was run.
+- The build script takes `-Set`, unpacks a zip without a top-level directory into one (`into`), adds `includes`,
+  resolves `repo:` sources against the repository, and records the UCRT version per binary; the scorer slices by
+  `ucrt` and `set`.
+- The safety properties are unchanged: `workflow_dispatch` only, `contents: read` (and `actions: write` only for
+  the job that deletes the binaries), binaries kept a day at most and deleted by the run, only numbers and names
+  published. The YAML passes actionlint. It has not been dispatched: `gh workflow run msvc-acceptance.yml --ref
+  main -f set=C` after review and merge.
+
+### Verdict
+
+Source B's three classes have general rules, and none of them costs a false name on the corpus. They cost recall:
+3.3 points held out on the corpus (0.5902 to 0.5574), and 2.9 points of runtime recall on Assemblage (0.2925 to
+0.2633) for precision 0.9914 to 0.9945 there. Source B's own figure after the fix is not a clean holdout figure
+and cannot be rerun; source C is the check. The UCRT gap is the bigger limit: on programs built against a UCRT
+newer than 10.0.10240, such as every v142 and v143 program in the Assemblage subset and all of source B, the rows
+name about a tenth of the UCRT. Open:
+- UCRT rows from the Windows SDKs' own UCRT (above);
+- source C's first run;
+- `??_Etype_info` on `/MD` images: the deleting destructor calls only `operator delete` (an import-thunk
+  wrapper the rows do not name), so its callee key never matches;
+- the i386 signature-corpus cases were not rebuilt for these rows.
 
 ## Success criteria
 
