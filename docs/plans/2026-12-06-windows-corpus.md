@@ -1189,6 +1189,15 @@ final split was not read (slice 3's read #1 stands for the old rows).
 The same rows change nothing on the x86_64 ELF corpus `libid-00da6363626a` (`bundle --remove hashes-fb6d805febaa
 --patch-only`: +0 on every split).
 
+**Review fix.** The deleting-destructor rule now also matches the PDB's own `` `scalar_deleting_destructor' ``
+spelling, and a deleting destructor whose callees are only `operator delete` and the array-delete helpers gives no
+answer: its callee key tells no class from another of the same size either. `bundle --hash-arm --hash-source both
+--replace hashes-fb6d805febaa --accept-loss "<reason>"` replaced those rows with **`hashes-4396add61bde`** (11,132
+x86 and 9,252 x64 keys; 2 x86 and 5 x64 callee keys became tombstones): held out +0 (every figure in the table
+above stands), training −40, no false name gained or lost, the ELF corpus +0 on every split, and the Assemblage
+figures below unchanged (7,807 names, 43 false). On the 7 x86 `/MT` Assemblage binaries, `pe-names --explain` shows
+none of the 377 deleting destructors named, and no deleting-destructor name put on another function.
+
 ### Assemblage before and after
 
 Bundled databases with the call graph, `msvc_acceptance.py` unchanged (and both runs with this branch's scorer):
@@ -1247,8 +1256,8 @@ newer than 10.0.10240, such as every v142 and v143 program in the Assemblage sub
 name about a tenth of the UCRT. Open:
 - UCRT rows from the Windows SDKs' own UCRT (above);
 - source C's first run;
-- `??_Etype_info` on `/MD` images: the deleting destructor calls only `operator delete` (an import-thunk
-  wrapper the rows do not name), so its callee key never matches;
+- `??_Etype_info` on `/MD` images: the deleting destructor calls only `operator delete`, so it gives no answer
+  (deleting destructors are named only where the destructor they call is);
 - the i386 signature-corpus cases were not rebuilt for these rows.
 
 ## Success criteria

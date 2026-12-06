@@ -23,7 +23,7 @@ refs `LicenseRef-Microsoft-Visual-Studio AND LicenseRef-Microsoft-Windows-SDK`: 
 masked function bodies and function names, with no Microsoft code ([NOTICE](../NOTICE);
 [flywheel.md](flywheel.md#hashed-rows)). The same databases list, per runtime DLL, the keys of the rows'
 answers that only its static library holds, so that an image importing the DLL is not given them; answers of other
-rows under the same names are untouched. The rows (`hashes-fb6d805febaa`) name 56% of the runtime functions on the
+rows under the same names are untouched. The rows (`hashes-4396add61bde`) name 56% of the runtime functions on the
 Windows corpus's held-out split with no wrong name, and 26% on 294 Microsoft-built Assemblage binaries at precision
 0.9945. That subset was the development set for the rules that keep program code from runtime names, so its figure
 is optimistic; the first VS 2022 acceptance run (Lua, SQLite, tinyxml2) scored the earlier rows at precision 0.9716

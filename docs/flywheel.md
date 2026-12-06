@@ -501,7 +501,7 @@ and the bundled databases' C names match the x86 spelling.
 
 **What ships: hashed rows** ([plan, slices 3, 5 and 6](plans/2026-12-06-windows-corpus.md)). The pattern rows above
 hold the CRT's bytes and are not bundled. The bundled databases hold the [hashed rows](#hashed-rows) of source
-`both` (`hashes-fb6d805febaa`, 11,131 x86 and 9,247 x64 keys, with the slice 5 and 6 rules). Slice 3's rows, before those
+`both` (`hashes-4396add61bde`, 11,132 x86 and 9,252 x64 keys, with the slice 5 and 6 rules). Slice 3's rows, before those
 rules, are in the first four lines:
 
 | Rows (same corpus) | Held-out precision | Held-out recall | Held-out false names | Negative false names |
@@ -1006,12 +1006,13 @@ corpus, to check that they change nothing there). The summary carries every spli
 architecture, compiler, origin, program group, novelty), the final read's included.
 
 The shipped databases carry two arms and one hashed arm:
-- **`hashes-fb6d805febaa`**: the MSVC runtime's hashed rows (11,131 x86 and 9,247 x64 keys) from the Windows corpus
-  `libid-132d1366522a`, source `both`, with the short-body (32 bytes), deleting-destructor, per-build-name,
-  funclet, header-code and linkage rules. It replaced `hashes-1a62258774fa` (slice 5's rows, which had replaced
-  slice 3's `hashes-44f447dedfe8`) in one change (`--replace`): held out −2,248 names (novel +0) and training
-  −1,970, with no false name added or removed anywhere, so the loss rules failed and the loss was accepted with its
-  reason recorded (`--accept-loss`). With the rows, held out recall 0.5574 for no false name, nothing on the
+- **`hashes-4396add61bde`**: the MSVC runtime's hashed rows (11,132 x86 and 9,252 x64 keys) from the Windows corpus
+  `libid-132d1366522a`, source `both`, with the short-body (32 bytes), deleting-destructor, compiler-made-name,
+  funclet, header-code and linkage rules. It replaced `hashes-fb6d805febaa` (training −40, held out +0: deleting
+  destructors that call only `operator delete` no longer answer), which had replaced `hashes-1a62258774fa` (slice
+  5's rows, which had replaced slice 3's `hashes-44f447dedfe8`), each in one change (`--replace`): held out −2,248
+  names (novel +0) and training −2,010 in all, with no false name added or removed anywhere, so the loss rules
+  failed and the losses were accepted with their reasons recorded (`--accept-loss`). With the rows, held out recall 0.5574 for no false name, nothing on the
   negatives' own code. The final split was not read again (slice 3's rows' read #1: precision 0.9999, recall
   0.5929). No change on the x86_64 ELF corpus `libid-00da6363626a`; the signature corpus's i386 cases were not
   rebuilt.
