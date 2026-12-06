@@ -74,7 +74,7 @@ The UCRT comes from the Windows SDK; each CRT version is paired with an SDK in t
 14.29.16.11 and 14.44.17.14 (SDK 10.0.26100), per arch, runtime and optimisation, with lld-link `/DEBUG
 /OPT:REF,ICF`; `tools/flywheel/windows_headroom.py` scored `function list` plus `function identify` on the
 stripped copies against the PDB's function publics (any ICF alias counts; C++ names compared after demangling).
-Runtime functions are summed over the five drivers.
+Runtime functions are summed over the five drivers. (Rescored 2026-12-06 after review with a stricter comparison: demangled C++ names must be equal or differ only by the return type, and C names are undecorated only on x86; every figure below came out unchanged.)
 
 | CRT 14.44, x64 `/MT` `/O2` (2,702 runtime functions) | Named correctly | Named wrongly | Unnamed | Not discovered |
 | --- | --- | --- | --- | --- |

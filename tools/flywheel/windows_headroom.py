@@ -49,8 +49,8 @@ def pdb_functions(pdb, exe):
             name = found.group(1)
             continue
         found = re.search(r"flags = ([^,]*), addr = (\d+):(\d+)", line)
-        if found and name is not None and "function" in found.group(1):
-            address = sections.get(int(found.group(2)), 0) + int(found.group(3))
+        if found and name is not None and "function" in found.group(1) and int(found.group(2)) in sections:
+            address = sections[int(found.group(2))] + int(found.group(3))
             functions.setdefault(address, []).append(name)
         name = None
     return functions
@@ -84,14 +84,16 @@ def normal(text):
                  "__fastcall", "__vectorcall", "__ptr64", "struct", "class", "enum", "union"]:
         text = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(word) + r"(?![A-Za-z0-9_])", "", text)
         text = text.replace("unsigned __int64", "uint64_t").replace("__int64", "int64_t")
-    return re.sub(r"\s+", "", text)
+    # One space where a space separates two words (the return type from the name); none around punctuation.
+    text = re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s*([,<>()*&:\[\]])\s*", r"\1", text)
 
 
-def same_cxx(got, form):
-    """rampage's demangled spelling against llvm-undname's: the same name once both are normalised, undname's
-    return type and qualifiers in front allowed."""
-    ours, theirs = normal(got), normal(form)
-    return bool(ours) and (ours == theirs or theirs.endswith(ours))
+def same_cxx(got, demangled_truth):
+    """rampage's demangled spelling against llvm-undname's for one C++ truth name: equal once both are
+    normalised, or equal after undname's return type, which ends at a space."""
+    ours, theirs = normal(got), normal(demangled_truth)
+    return bool(ours) and (ours == theirs or theirs.endswith(" " + ours))
 
 
 def plain(name):
@@ -118,13 +120,17 @@ def score(rampage, configuration):
             address = int(match["address"], 16)
             if named.get(address, "sub_").startswith("sub_"):
                 named[address] = match["name"]
+        x86 = configuration.name.startswith("x86")
         for address, names in truth.items():
             got = named.get(address)
-            accepted = {form for name in names for form in (name, plain(name), spelled.get(name, name))}
+            # Exact names; on x86 also C names without their decoration (x64 C names have none).
+            accepted = set(names) | ({plain(name) for name in names} if x86 else set())
+            mangled = [spelled[name] for name in names if name in spelled]
             counts["runtime functions"] += 1
             if got is None:
                 counts["not discovered"] += 1
-            elif got in accepted or plain(got) in accepted or any(same_cxx(got, form) for form in accepted):
+            elif (got in accepted or (x86 and plain(got) in accepted)
+                  or any(same_cxx(got, form) for form in mangled)):
                 counts["named correctly"] += 1
             elif got.startswith("sub_"):
                 counts["unnamed"] += 1
