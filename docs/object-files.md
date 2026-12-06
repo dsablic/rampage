@@ -201,11 +201,12 @@ into; the patterns leave those out and nothing else. A record whose fixed bytes 
 is not written, since it would only withhold names. The receipt counts members used and skipped, functions,
 signatures, callee keys and `pat_records`.
 
-Names follow the spelling a PDB gives:
-- In a 32-bit x86 COFF member, C names lose their decoration (`_strlen` → `strlen`).
-- A static C++ function would otherwise be named by its decorated symbol, which holds a per-build hash
-  (`?A0x…`). It takes the procedure name from the member's CodeView records instead, with whitespace written
-  `_` (`` `anonymous_namespace'::hidden_scale ``).
+COFF names follow the spelling a PDB gives, for a library's members and for a single `.obj` alike:
+- In a 32-bit x86 object, C names lose their decoration (`_strlen` → `strlen`).
+- A local C++ function (plain `static` or in an anonymous namespace) would otherwise be named by its decorated
+  symbol, which holds a per-build hash (`?A0x…`). It takes the procedure name from the object's CodeView records
+  instead, with whitespace written `_` (`` `anonymous_namespace'::hidden_scale ``). Overloads then share one
+  name. An object built without CodeView keeps the decorated names.
 - Other C++ names stay decorated.
 
 Members are judged by their format before loading: short import objects, machine-independent alias objects and

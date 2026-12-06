@@ -298,6 +298,13 @@ impl Improve {
         if let Some(warning) = overlap.warning() {
             eprintln!("rampage flywheel: {warning}");
         }
+        let reason = &engine.corpus.manifest.split.refuse_heldout_overlap_reason;
+        if !reason.is_empty() {
+            eprintln!(
+                "rampage flywheel: this corpus refuses only above {:.0}% held-out overlap: {reason}",
+                overlap.refused_above * 100.0
+            );
+        }
         PromotedSet::load_repaired(&engine.paths, FAMILY, &engine.corpus.license())?;
         let arm_hash = arm.as_ref().map_or_else(|| "none".to_owned(), Arm::hash);
         let arm_matchers = arm

@@ -29,6 +29,12 @@
 //! names). They join the training binaries' bodies in the same groups and pass the same rules, so a body two
 //! archives or versions name differently is ambiguous, and a row matching another name in any training or negative
 //! binary is dropped. A corpus without archives has the arm it had before they existed.
+//!
+//! The two sources mask differently: a training binary's body as scheme 2 masks it, an archive's by its
+//! relocations. The same function from both sources therefore usually forms two exact groups, which meet only
+//! where their widened patterns agree at some tier. Ambiguity across the sources is seen there. Two exact groups
+//! that never merge are not counted ambiguous against each other; a row from one that matches a training function
+//! of another name is still dropped by the collision check, which reads the linked code itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -38,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use super::candidate::{MAX_PATTERN_BYTES, Row, RowSource, format_pattern, rows_hash, write_pack};
 use super::corpus::{ArmArchive, Corpus, Split};
-use super::engine::{Engine, RUNTIME, pattern_matches};
+use super::engine::{Engine, RUNTIME, TruthFunction, pattern_matches};
 use super::{FlywheelError, build_id, read_bounded, sha256_text, write_atomic};
 
 /// The arm's record inside its directory, beside the data pack holding its rows.
@@ -411,7 +417,7 @@ impl RowMaker<'_> {
                 continue;
             }
             let loaded = self.engine.get(*index)?;
-            if loaded.body(*start).is_some_and(|body| pattern_matches(pattern, body)) {
+            if loaded.body(*start).is_some_and(|body| collides(name, pattern, truth.as_deref(), body)) {
                 return Ok(Err(Dropped::Colliding));
             }
         }
@@ -435,9 +441,24 @@ impl RowMaker<'_> {
     }
 }
 
+/// The name a discovered function of a training or negative binary has in the collision check: its truth name,
+/// except in a negative binary, where only runtime functions (the training CRT a negative links) keep theirs and its
+/// own library's or program's code has none, so every row matching it collides.
+fn collision_name(negative: bool, truth: Option<&TruthFunction>) -> Option<String> {
+    truth.filter(|truth| !negative || truth.origin == RUNTIME).map(|truth| truth.name.clone())
+}
+
+/// Whether a row naming `name` with `pattern` collides with a function named `candidate` (none: not a target name)
+/// whose bytes are `body`: it matches, and the function is not one of that name.
+fn collides(name: &str, pattern: &[Option<u8>], candidate: Option<&str>, body: &[u8]) -> bool {
+    candidate != Some(name) && pattern_matches(pattern, body)
+}
+
 /// Every function body of the corpus's training archives (`arm_archives`), with the archive it came from: read in
 /// parallel, in manifest order.
-fn archive_bodies(engine: &Engine) -> Result<Vec<(&ArmArchive, Vec<crate::signatures::LibraryBody>)>, FlywheelError> {
+pub(super) fn archive_bodies(
+    engine: &Engine,
+) -> Result<Vec<(&ArmArchive, Vec<crate::signatures::LibraryBody>)>, FlywheelError> {
     let archives = &engine.corpus.manifest.arm_archives;
     let indices: Vec<usize> = (0..archives.len()).collect();
     engine.parallel(&indices, |index| {
@@ -532,20 +553,15 @@ pub fn generate_from(
     stats.bodies = groups.len();
 
     // Every discovered function of the training and negative binaries, by (architecture, length), with its truth
-    // name (none for program code, negatives and anything outside the truth), for the collision check.
+    // name for the collision check: none for anything outside the truth, and in a negative binary none except for
+    // its runtime functions, which keep theirs.
     let mut functions: ByShape = BTreeMap::new();
     for &index in train.iter().chain(&negative) {
         let loaded = engine.get(index)?;
         let negative = engine.binary(index).split == super::corpus::Role::Negative;
         for &(start, end) in &loaded.functions {
             let Some(length) = end.checked_sub(start) else { continue };
-            // In a negative binary only the runtime keeps its truth name (a training CRT the negatives link): its
-            // negative library's code is never a target name's.
-            let name = loaded
-                .truth
-                .get(&start)
-                .filter(|truth| !negative || truth.origin == RUNTIME)
-                .map(|truth| truth.name.clone());
+            let name = collision_name(negative, loaded.truth.get(&start));
             functions
                 .entry((engine.binary(index).arch.clone(), length as usize))
                 .or_default()
@@ -815,6 +831,30 @@ mod tests {
         assert_eq!(tiers(&[Imm8, Disp8]), [vec![Disp8, Imm8], vec![]], "relocations only when chosen");
         assert_eq!(tiers(&[]), [Vec::<OperandClass>::new()], "no classes: v1's exact rows");
     }
+
+    /// In a negative binary a runtime function keeps its truth name, so a row of that name matching it is admitted
+    /// and one of another name collides; the negative's own library code has no name and collides with any row.
+    #[test]
+    fn negative_runtime_functions_keep_their_names_in_the_collision_check() {
+        let truth = |name: &str, origin: &str| TruthFunction { name: name.to_owned(), origin: origin.to_owned() };
+        let body = [0x55, 0x48, 0x89, 0xe5, 0xc3];
+        let pattern = [Some(0x55), Some(0x48), None, Some(0xe5), Some(0xc3)];
+
+        let runtime = truth("strlen", RUNTIME);
+        let named = collision_name(true, Some(&runtime));
+        assert_eq!(named.as_deref(), Some("strlen"));
+        assert!(!collides("strlen", &pattern, named.as_deref(), &body), "the row's own name is admitted");
+        assert!(collides("strnlen", &pattern, named.as_deref(), &body), "another name collides");
+
+        let library = truth("inflate", "zlib");
+        let unnamed = collision_name(true, Some(&library));
+        assert_eq!(unnamed, None, "negative library code is never a target name");
+        assert!(collides("inflate", &pattern, unnamed.as_deref(), &body), "even a row of the same name collides");
+
+        assert_eq!(collision_name(false, Some(&library)).as_deref(), Some("inflate"), "training keeps every name");
+        assert_eq!(collision_name(true, None), None);
+        assert!(!collides("strnlen", &pattern, None, &[0u8; 5]), "a body the pattern does not match never collides");
+    }
 }
 
 #[cfg(test)]
@@ -829,14 +869,19 @@ mod archive_source_tests {
     /// The owned PE fixture as a one-binary training corpus whose arm archive is the fixture library's `.lib`
     /// (tests/fixtures/flywheel/pe/build.sh), or none.
     fn engine(arch: &str, with_archive: bool, cache: &std::path::Path) -> Engine {
+        engine_in(arch, "train", "1", with_archive, cache)
+    }
+
+    /// [`engine`] with the binary in `split` at library version `version`.
+    fn engine_in(arch: &str, split: &str, version: &str, with_archive: bool, cache: &std::path::Path) -> Engine {
         let digest = |name: &str| crate::flywheel::sha256_file(&root().join(name)).unwrap();
         let name = if arch == "x64" { "x86_64" } else { "x86" };
         let mut manifest = serde_json::json!({
             "schema_version": 2, "family": "libid", "name": "pe", "version": format!("pe-{arch}"),
             "split": {"rule": "version", "fast_programs_per_library": 1},
             "binaries": [{
-                "id": format!("pe-{arch}"), "program": "pelib/peprog", "library": "pelib", "library_version": "1",
-                "split": "train", "arch": name, "compiler": "clang-cl", "opt": "O2",
+                "id": format!("pe-{arch}"), "program": "pelib/peprog", "library": "pelib", "library_version": version,
+                "split": split, "arch": name, "compiler": "clang-cl", "opt": "O2",
                 "stripped": format!("pe-{arch}.exe"), "twin": format!("pe-{arch}.exe"),
                 "program_object": format!("peprog-{arch}.obj"),
                 "stripped_sha256": digest(&format!("pe-{arch}.exe")), "twin_sha256": digest(&format!("pe-{arch}.exe")),
@@ -910,5 +955,28 @@ mod archive_source_tests {
             directory(&with, 32, &DEFAULT_WILDCARDS, ArmSource::Binaries)
         );
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// A held-out body counts as covered when the coverage includes the archives and a training archive's
+    /// relocation-exact body matches it; against the training binaries alone (none here) nothing is covered.
+    #[test]
+    fn overlap_and_novelty_follow_the_coverage() {
+        for arch in ["x64", "x86"] {
+            let cache = scratch(&format!("coverage-{arch}"));
+            let binaries = engine_in(arch, "heldout", "2", true, &cache).with_coverage(ArmSource::Binaries);
+            let overlap = binaries.heldout_overlap().unwrap();
+            assert!(overlap.heldout_bodies > 0, "{arch}: {overlap:?}");
+            assert_eq!((overlap.in_training, overlap.coverage), (0, ArmSource::Binaries), "{arch}");
+            assert!(binaries.novelty(0).unwrap().values().all(|novel| *novel), "{arch}");
+
+            let archives = engine_in(arch, "heldout", "2", true, &cache);
+            assert_eq!(archives.coverage(), ArmSource::Both, "{arch}: the arm's default source");
+            let overlap = archives.heldout_overlap().unwrap();
+            assert!(overlap.in_training > 0, "{arch}: {overlap:?}");
+            let novelty = archives.novelty(0).unwrap();
+            let covered = novelty.values().filter(|novel| !**novel).count();
+            assert_eq!(covered, overlap.in_training, "{arch}: novelty and overlap agree");
+            let _ = std::fs::remove_dir_all(&cache);
+        }
     }
 }

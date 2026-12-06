@@ -637,18 +637,23 @@ fixture for each item. Start with 0.1 and 0.2.
    truth from the PDB). Slice 2 done:
    - The arm also reads the training CRT archives (relocation-exact masks; static C++ functions named by their
      CodeView procedure name).
-   - Held-out and final binaries link programs that no training binary links (576 PEs).
+   - Held-out and final binaries link programs that no training binary or negative links (544 PEs; negatives are
+     cJSON and owned programs).
    - A collision-rule bug that dropped rows matching the negatives' CRT copies is fixed.
+   - Overlap and novelty follow the arm's sources; archives are checked against each origin's versions.
 
-   Held-out recall with the default source (binaries and archives) is 0.5280 at precision 0.9983, archives
-   alone 0.4594 at 0.9997, bundled 0. Overlap is 91.6%, under the refusal threshold. Next: slice 3, the gate,
-   the final read and the bundle.
+   Held-out recall with the default source (binaries and archives) is 0.5310 at precision 0.9972, archives
+   alone 0.4603 at 0.9994, bundled 0. Overlap against binaries and archives is 97.8%, so the recipe refuses only
+   above 99%, with its reason recorded. Gains are recognition (263 novel bodies). Next: slice 3, the gate, the
+   final read and the bundle; it bundles hashed rows only (arm rows hold Microsoft code bytes) or stops and asks.
+   - [ ] UCRT POSIX aliases (`write`/`_write`, one address) score as false names (32 held out): accept any public
+     name of the address, or rank the underscore name first.
    - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none);
      11,731 held-out CRT functions are not discovered.
    - [ ] Call-graph propagation names `_handle_nan` `atan` (x64, 8 per split); the fast gate's
      `train_fp_increase` fails on it.
-   - [ ] Binary-derived rows name sibling template instances (`string_output_adapter` methods as the
-     `stream_output_adapter` ones); archive rows do not.
+   - [ ] Binary-derived rows name sibling template and wide/narrow instances (`string_output_adapter` methods as
+     the `stream_output_adapter` ones, `_wopen` as `_open`); archive rows do not.
    - [ ] 920 held-out functions get no row because the schema refuses their lambda instances of
      `__crt_seh_guarded_call`.
 

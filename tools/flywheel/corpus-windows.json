@@ -2,7 +2,7 @@
   "schema_version": 2,
   "family": "libid",
   "name": "libid-windows",
-  "description": "Library-identification corpus of Windows PE binaries for the flywheel (docs/flywheel.md, 'Windows corpus'; docs/plans/2026-12-06-windows-corpus.md). The target library is the MSVC runtime: programs are linked against one CRT version (and the UCRT of the Windows SDK paired with it) per binary, per architecture, runtime and optimisation. CRT versions split into train, held-out and final, and so do programs: training binaries link the five w-drivers, held-out and final binaries link other programs (three held-out drivers and one program of each negative library), so a row that only works in the training drivers' layout cannot score. The SDK changes with the split too. Unrelated libraries and owned programs, linked against a training CRT, are negatives: no CRT name may land on their own code, and the negative libraries' code in held-out binaries is program code, never truth. The deterministic arm reads the training versions' runtime archives as a second body source (arm_archives). The CRT and SDK come from xwin under Microsoft's licence and are never committed, nor is any binary linked against them.",
+  "description": "Library-identification corpus of Windows PE binaries for the flywheel (docs/flywheel.md, 'Windows corpus'; docs/plans/2026-12-06-windows-corpus.md). The target library is the MSVC runtime: programs are linked against one CRT version (and the UCRT of the Windows SDK paired with it) per binary, per architecture, runtime and optimisation. CRT versions split into train, held-out and final, and so do programs: training binaries link the five w-drivers, held-out and final binaries link other programs (three held-out drivers and one program of each `program` library: zlib, LZ4, inih, tinyexpr), so a row that only works in the training drivers' layout cannot score; those libraries' code is program code, never truth, and no other split links it. The SDK changes with the split too. Negatives are a library no other split links (cJSON) and owned programs, linked against a training CRT: no CRT name may land on their own code. The deterministic arm reads the training versions' runtime archives as a second body source (arm_archives). The CRT and SDK come from xwin under Microsoft's licence and are never committed, nor is any binary linked against them.",
   "xwin": {
     "version": "0.10.0",
     "manifest_version": "17",
@@ -47,7 +47,7 @@
         {"driver": "negative/inih1.c", "library": "inih"},
         {"driver": "negative/expr1.c", "library": "tinyexpr"}
       ],
-      "programs_note": "drivers link the training split only; heldout_programs link the held-out and final splits. A heldout program with a library links that negative library's sources, compiled against the binary's own CRT; their functions are the program's own (program_names), so a CRT name there is a false positive."
+      "programs_note": "drivers link the training split only; heldout_programs link the held-out and final splits. A heldout program with a library links that `program` library's sources, compiled against the binary's own CRT; their functions are the program's own (program_names), so a CRT name there is a false positive. No negative links them, so the arm's collision check never reads the code the held-out split checks."
     },
     {
       "name": "ucrt",
@@ -67,13 +67,12 @@
     {
       "name": "inih",
       "license": "BSD-3-Clause",
-      "role": "negative",
+      "role": "program",
       "include": ["."],
       "defines": ["_CRT_SECURE_NO_WARNINGS"],
       "sources": ["ini.c"],
-      "drivers": ["negative/inih1.c", "negative/inih2.c"],
       "versions": [
-        {"version": "r58", "split": "negative", "root": "inih-r58",
+        {"version": "r58", "split": "heldout+final", "root": "inih-r58",
          "url": "https://github.com/benhoyt/inih/archive/refs/tags/r58.tar.gz",
          "sha256": "e79216260d5dffe809bda840be48ab0eec7737b2bb9f02d2275c1b46344ea7b7"}
       ]
@@ -81,13 +80,12 @@
     {
       "name": "tinyexpr",
       "license": "Zlib",
-      "role": "negative",
+      "role": "program",
       "include": ["."],
       "defines": ["_CRT_SECURE_NO_WARNINGS"],
       "sources": ["tinyexpr.c"],
-      "drivers": ["negative/expr1.c", "negative/expr2.c"],
       "versions": [
-        {"version": "1.1.1", "split": "negative", "root": "tinyexpr-1.1.1",
+        {"version": "1.1.1", "split": "heldout+final", "root": "tinyexpr-1.1.1",
          "url": "https://github.com/codeplea/tinyexpr/archive/refs/tags/v1.1.1.tar.gz",
          "sha256": "0eca2972395bfd49910f72993a990640540838776cc9bbcdbfc130d81a87c7d5"}
       ]
@@ -95,16 +93,15 @@
     {
       "name": "zlib",
       "license": "Zlib",
-      "role": "negative",
+      "role": "program",
       "include": ["."],
       "defines": ["_CRT_SECURE_NO_WARNINGS", "_CRT_NONSTDC_NO_DEPRECATE"],
       "sources": [
         "adler32.c", "compress.c", "crc32.c", "deflate.c", "gzclose.c", "gzlib.c", "gzread.c", "gzwrite.c",
         "infback.c", "inffast.c", "inflate.c", "inftrees.c", "trees.c", "uncompr.c", "zutil.c"
       ],
-      "drivers": ["zlib/z1.c", "zlib/z2.c"],
       "versions": [
-        {"version": "1.3.1", "split": "negative", "root": "zlib-1.3.1",
+        {"version": "1.3.1", "split": "heldout+final", "root": "zlib-1.3.1",
          "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
          "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"}
       ]
@@ -112,15 +109,29 @@
     {
       "name": "lz4",
       "license": "BSD-2-Clause",
-      "role": "negative",
+      "role": "program",
       "include": ["lib"],
       "defines": [],
       "sources": ["lib/lz4.c", "lib/lz4hc.c", "lib/lz4frame.c", "lib/xxhash.c"],
-      "drivers": ["lz4/l1.c", "lz4/l2.c"],
       "versions": [
-        {"version": "1.10.0", "split": "negative", "root": "lz4-1.10.0",
+        {"version": "1.10.0", "split": "heldout+final", "root": "lz4-1.10.0",
          "url": "https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz",
          "sha256": "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"}
+      ]
+    },
+    {
+      "name": "cjson",
+      "license": "MIT",
+      "role": "negative",
+      "note": "The negative library: no training, held-out or final binary links it.",
+      "include": ["."],
+      "defines": ["_CRT_SECURE_NO_WARNINGS"],
+      "sources": ["cJSON.c"],
+      "drivers": ["cjson/j1.c", "cjson/j2.c", "cjson/j3.c", "cjson/j4.c"],
+      "versions": [
+        {"version": "1.7.15", "split": "negative", "root": "cJSON-1.7.15",
+         "url": "https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.15.tar.gz",
+         "sha256": "5308fd4bd90cef7aa060558514de6a1a4a0819974a26e6ed13973c5f624c24b2"}
       ]
     },
     {
@@ -153,9 +164,11 @@
   "strip": "the stripped binary is the linked image itself in bin/, with no PDB beside it; the twin is the same image in twin/ with its PDB, which the truth reads after checking its GUID and age",
   "split": {
     "rule": "version",
-    "unit": "CRT version (with its SDK's UCRT) and program: every training binary links a training CRT and a training driver, every held-out (and final) binary a held-out (final) CRT and a held-out program; negatives link a training CRT and no CRT name may land on their own code",
+    "unit": "CRT version (with its SDK's UCRT) and program: every training binary links a training CRT and a training driver, every held-out (and final) binary a held-out (final) CRT and a held-out program; negatives link a training CRT, share no program or library code with another split, and no CRT name may land on their own code",
     "fast_programs_per_library": 1,
     "max_heldout_overlap": 0.5,
+    "refuse_heldout_overlap": 0.99,
+    "refuse_heldout_overlap_reason": "The MSVC runtime changes little between CRT versions and their SDKs' UCRT. Against the arm's own sources (training binaries and training archives), 97.8% of held-out runtime bodies also occur in training (libid-30aafdac64bc; 91.6% against the training binaries alone). The held-out split still varies the programs and their layout, and every report splits held-out results into novel and recognised bodies, so recognition is never read as generalisation. Above 99% the held-out split would hold almost nothing new. Decided in docs/plans/2026-12-06-windows-corpus.md, slice 2 review.",
     "final": "CRT versions 14.43 and 14.44 with SDK 10.0.26100, which no other split holds; read only by `flywheel-eval --split final --final-reason TEXT`, which records every read"
   }
 }

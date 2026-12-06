@@ -539,8 +539,9 @@ pub fn undecorated_linkage_name(name: &str, x86: bool) -> &str {
 /// The most CodeView symbol bytes [`coff_local_procedure_names`] reads from one object.
 const MAX_OBJECT_SYMBOL_BYTES: usize = 64 * 1024 * 1024;
 
-/// The procedure names a COFF object's own CodeView records (`.debug$S`, `S_LPROC32` and `S_LPROC32_ID`) give its
-/// static functions, by the symbol each record's code offset is relocated against: `?hidden@?A0x1f@@YAHH@Z` reads
+/// The procedure names a COFF object's own CodeView records (`.debug$S`: `S_LPROC32`, `S_LPROC32_ID` and their
+/// `_DPC` forms, which share the layout) give its static functions, by the symbol each record's code offset is
+/// relocated against: `?hidden@?A0x1f@@YAHH@Z` reads
 /// as `` `anonymous namespace'::hidden ``, `??$tail@PEAE@@YAXPEAE0@Z` as `tail<unsigned char *>`. A linker copies
 /// these records into the PDB unchanged, so this is the name a PDB built from the object gives the function when no
 /// public record names it, which is every static function's case. Only symbols that are not global are listed.
@@ -584,7 +585,7 @@ pub fn coff_local_procedure_names(object_bytes: &[u8]) -> BTreeMap<String, Strin
                     if next > end || size < 2 {
                         break;
                     }
-                    let local = matches!(ushort(data, record + 2), Ok(0x110f | 0x1146));
+                    let local = matches!(ushort(data, record + 2), Ok(0x110f | 0x1146 | 0x1155 | 0x1156));
                     if local
                         && let Some(name) = data.get(record + 39..next).and_then(|tail| {
                             let tail = &tail[..tail.iter().position(|&byte| byte == 0)?];
@@ -1263,6 +1264,36 @@ mod tests {
     #[allow(dead_code)]
     mod fixture_support {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/pdb/support.rs"));
+    }
+
+    /// The fixture's C++ object names its anonymous-namespace function by its procedure record; malformed input of
+    /// any kind gives no names and never panics, and a truncated `.debug$S` keeps what was read before the damage.
+    #[test]
+    fn local_procedure_names_come_from_the_objects_codeview_and_refuse_malformed_input() {
+        let object = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flywheel/pe/pelibxx-x64.obj"),
+        )
+        .unwrap();
+        let names = coff_local_procedure_names(&object);
+        assert_eq!(names.len(), 1, "{names:?}");
+        let (linkage, procedure) = names.first_key_value().unwrap();
+        assert!(linkage.starts_with("?hidden_scale@?A0x"), "{linkage}");
+        assert_eq!(procedure, "`anonymous namespace'::hidden_scale");
+
+        assert!(coff_local_procedure_names(&[]).is_empty());
+        assert!(coff_local_procedure_names(b"not an object at all").is_empty());
+        assert!(coff_local_procedure_names(&object[..object.len() / 3]).is_empty(), "a truncated object");
+        // Every byte of `.debug$S` overwritten in turn with 0xff: lengths and kinds become nonsense, never a panic,
+        // and nothing but the real name is ever found.
+        let file = object::File::parse(&*object).unwrap();
+        let section = object::Object::section_by_name(&file, ".debug$S").unwrap();
+        let (offset, size) = object::ObjectSection::file_range(&section).unwrap();
+        for position in offset..offset + size {
+            let mut damaged = object.clone();
+            damaged[position as usize] = 0xff;
+            let found = coff_local_procedure_names(&damaged);
+            assert!(found.len() <= 1 && found.values().all(|name| name.ends_with("hidden_scale")), "{found:?}");
+        }
     }
 
     #[test]

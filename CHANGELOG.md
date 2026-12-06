@@ -8,13 +8,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
-- `function build-signatures` on a 32-bit x86 COFF object or `.lib` names its rows without the x86 decoration
-  (`_strlen`, `_f@4`, `@f@8` and `f@@8` give `strlen` and `f`), as x64, ELF and the bundled databases spell
-  them. C++ names stay decorated.
-- `function build-signatures` on a COFF `.lib` names a static (internal-linkage) C++ function by the
-  procedure name in the object's CodeView records, with whitespace written `_`
-  (`` `anonymous_namespace'::hidden_scale ``). Previously it used the decorated symbol, which carries a
-  per-build hash (`?A0x…`) and so never matched another build. This is how a PDB names such a function.
+- `function build-signatures` and the MCP `build_signatures` tool, given a 32-bit x86 COFF object (`.obj`) or a
+  `.lib`, name functions without the x86 decoration (`_strlen`, `_f@4`, `@f@8` and `f@@8` give `strlen` and
+  `f`). That is how x64, ELF and the bundled databases spell them. C++ names stay decorated.
+- The same commands, given any COFF object or `.lib`, name every local (internal-linkage) C++ function by its
+  procedure name in the object's CodeView records, with whitespace written `_`. That covers plain `static` and
+  anonymous-namespace functions (`` `anonymous_namespace'::hidden_scale ``).
+  - Previously such a function was named by its decorated symbol. That symbol carries a per-build hash (`?A0x…`),
+    so it never matched another build. The new name is the one a PDB gives such a function.
+  - Overloads now share one name: `static int f(int)` and `static int f(double)` both become `f`.
+  - An object without CodeView records keeps the decorated names.
 
 ## 1.22.1 (2026-12-05)
 

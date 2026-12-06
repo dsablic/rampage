@@ -967,7 +967,8 @@ mod tests {
             "schema_version": 2, "family": "libid", "name": "synthetic", "version": "synthetic-1",
             "libraries": [{"name": "minilib", "license": "Apache-2.0", "role": "target"}],
             "split": {"rule": "version", "fast_programs_per_library": 1, "max_heldout_overlap": 1.0,
-                      "refuse_heldout_overlap": 1.0},
+                      "refuse_heldout_overlap": 1.0,
+                      "refuse_heldout_overlap_reason": "a test corpus"},
             "binaries": binaries,
         });
         std::fs::write(corpus.join("manifest.json"), manifest.to_string()).unwrap();

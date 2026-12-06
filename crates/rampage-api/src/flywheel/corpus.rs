@@ -77,6 +77,10 @@ pub struct SplitConfig {
     /// build again.
     #[serde(default = "default_refused_overlap")]
     pub refuse_heldout_overlap: f64,
+    /// Why a recipe refuses only above a higher share than the default: required whenever it does, so the
+    /// check is never loosened silently.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refuse_heldout_overlap_reason: String,
     /// What the final split holds, when the corpus has one (descriptive).
     #[serde(default, rename = "final", skip_serializing_if = "String::is_empty")]
     pub final_split: String,
@@ -150,20 +154,34 @@ pub struct CorpusBinary {
     pub library_names: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_names_sha256: Option<String>,
+    /// What kind of program links the target, when the corpus tells programs apart (the Windows corpus: `owned`
+    /// for its own drivers, else the library a held-out program is built on, such as `zlib`): reported as a
+    /// `program_group:` slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_group: Option<String>,
+    /// The version of every other library the binary links, by the origin its functions have in the truth (the
+    /// Windows corpus: `ucrt` and the SDK version beside the CRT's `library_version`). The arm archive check reads
+    /// it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_versions: BTreeMap<String, String>,
 }
 
 impl CorpusBinary {
     /// The gated slices this binary is reported under, `all` first. `program_library` is the library the
     /// program links; the origin of each function is reported separately (`origin:` slices).
     pub fn slices(&self) -> Vec<String> {
-        vec![
+        let mut slices = vec![
             "all".to_owned(),
             format!("arch:{}", self.arch),
             format!("compiler:{}", self.compiler),
             format!("opt:{}", self.opt),
             format!("program_library:{}", self.library),
             format!("cell:{}/{}/{}/{}", self.arch, self.compiler, self.opt, self.library),
-        ]
+        ];
+        if let Some(group) = &self.program_group {
+            slices.push(format!("program_group:{group}"));
+        }
+        slices
     }
 
     /// The architecture, compiler and optimisation level, as failures name where a body was seen.
@@ -294,6 +312,16 @@ impl Corpus {
         if !overlaps.iter().all(|share| (0.0..=1.0).contains(share)) {
             return invalid("split.max_heldout_overlap and refuse_heldout_overlap must be in [0, 1]".to_owned());
         }
+        if manifest.split.refuse_heldout_overlap > default_refused_overlap()
+            && manifest.split.refuse_heldout_overlap_reason.trim().is_empty()
+        {
+            return invalid(format!(
+                "split.refuse_heldout_overlap {} is above the default {}: give the reason in \
+                 split.refuse_heldout_overlap_reason",
+                manifest.split.refuse_heldout_overlap,
+                default_refused_overlap()
+            ));
+        }
         if manifest.binaries.is_empty() || manifest.binaries.len() > MAX_BINARIES {
             return invalid(format!("a corpus lists 1 to {MAX_BINARIES} binaries"));
         }
@@ -351,25 +379,41 @@ impl Corpus {
             }
         }
         // The arm reads training archives only: one of a version the held-out or final binaries link would put
-        // their code in the baseline.
-        let measured: BTreeSet<&str> = manifest
-            .binaries
-            .iter()
-            .filter(|binary| matches!(binary.split, Role::Heldout | Role::Final))
-            .map(|binary| binary.library_version.as_str())
-            .collect();
+        // their code in the baseline. Each archive is checked against the versions of its own origin, which every
+        // held-out and final binary must record (as its library or among its runtime versions).
+        let measured: Vec<&CorpusBinary> =
+            manifest.binaries.iter().filter(|binary| matches!(binary.split, Role::Heldout | Role::Final)).collect();
+        for archive in &manifest.arm_archives {
+            for binary in &measured {
+                let linked = if binary.library == archive.origin {
+                    Some(&binary.library_version)
+                } else {
+                    binary.runtime_versions.get(&archive.origin)
+                };
+                match linked {
+                    None => {
+                        return invalid(format!(
+                            "arm archive {} is of origin {}, whose version held-out or final binary {} does not \
+                             record (runtime_versions)",
+                            archive.path, archive.origin, binary.id
+                        ));
+                    }
+                    Some(version) if *version == archive.library_version => {
+                        return invalid(format!(
+                            "arm archive {} is {} {}, which held-out or final binaries link ({})",
+                            archive.path, archive.origin, archive.library_version, binary.id
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         for archive in &manifest.arm_archives {
             if !inside(&archive.path) {
                 return invalid(format!("arm archive {} must stay inside the corpus", archive.path));
             }
             if archive.arch.parse::<rampage_arch::Arch>().is_err() {
                 return invalid(format!("arm archive {}: unknown architecture {}", archive.path, archive.arch));
-            }
-            if measured.contains(archive.library_version.as_str()) {
-                return invalid(format!(
-                    "arm archive {} is of version {}, which held-out or final binaries link",
-                    archive.path, archive.library_version
-                ));
             }
         }
         let fast = fast_programs(&manifest);
@@ -507,6 +551,9 @@ fn identity(manifest: &CorpusManifest) -> String {
                 line.push('|');
                 line.push_str(digest);
             }
+            for (origin, version) in &binary.runtime_versions {
+                line.push_str(&format!("|{origin}={version}"));
+            }
             line
         })
         .collect();
@@ -566,6 +613,8 @@ mod tests {
                         twin_pdb_sha256: None,
                         library_names: None,
                         library_names_sha256: None,
+                        program_group: None,
+                        runtime_versions: Default::default(),
                     });
                 }
             }
@@ -583,6 +632,7 @@ mod tests {
                 fast_programs_per_library: 1,
                 max_heldout_overlap: 0.5,
                 refuse_heldout_overlap: 0.95,
+                refuse_heldout_overlap_reason: String::new(),
                 final_split: String::new(),
             },
             binaries,
@@ -724,5 +774,46 @@ mod arm_archive_tests {
         let mut escaping = with_archive("1");
         escaping.arm_archives[0].path = "../libc.lib".to_owned();
         assert!(Corpus::from_manifest(PathBuf::from("/"), escaping).is_err());
+    }
+
+    /// A refusal threshold above the default needs its reason on record; the default needs none.
+    #[test]
+    fn a_looser_overlap_refusal_needs_a_reason() {
+        let mut manifest = with_archive("1");
+        manifest.split.refuse_heldout_overlap = 0.99;
+        let error = Corpus::from_manifest(PathBuf::from("/"), manifest.clone()).unwrap_err();
+        assert!(error.message().contains("refuse_heldout_overlap_reason"), "{error}");
+        manifest.split.refuse_heldout_overlap_reason = "the runtime barely changes between versions".to_owned();
+        assert!(Corpus::from_manifest(PathBuf::from("/"), manifest).is_ok());
+    }
+
+    /// A UCRT archive is checked against the SDK versions the held-out binaries record, not against their CRT
+    /// version; a held-out binary that records no version for an archive's origin cannot be checked and is refused.
+    #[test]
+    fn a_runtime_archive_is_checked_against_its_own_origins_versions() {
+        let ucrt = |sdk: &str, held_sdk: Option<&str>| {
+            let mut manifest = with_archive("1");
+            for (binary, version) in manifest.binaries.iter_mut().zip(["10.0.19041", "10.0.22621"]) {
+                binary.runtime_versions.insert("ucrt".to_owned(), version.to_owned());
+            }
+            match held_sdk {
+                Some(sdk) => {
+                    manifest.binaries[1].runtime_versions.insert("ucrt".to_owned(), sdk.to_owned());
+                }
+                None => {
+                    manifest.binaries[1].runtime_versions.clear();
+                }
+            }
+            manifest.arm_archives[0].origin = "ucrt".to_owned();
+            manifest.arm_archives[0].library_version = sdk.to_owned();
+            Corpus::from_manifest(PathBuf::from("/"), manifest)
+        };
+        assert!(ucrt("10.0.19041", Some("10.0.22621")).is_ok(), "the training SDK");
+        let error = ucrt("10.0.22621", Some("10.0.22621")).unwrap_err();
+        assert!(error.message().contains("ucrt 10.0.22621, which held-out or final binaries link"), "{error}");
+        // Versions compare within an origin: a UCRT archive numbered like the held-out CRT (2) is not that CRT.
+        assert!(ucrt("2", Some("10.0.22621")).is_ok(), "the held-out CRT's version is not a UCRT version");
+        let error = ucrt("10.0.19041", None).unwrap_err();
+        assert!(error.message().contains("does not record"), "{error}");
     }
 }

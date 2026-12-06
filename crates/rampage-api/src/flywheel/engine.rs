@@ -227,8 +227,12 @@ pub struct Engine {
     pub paths: Paths,
     workers: usize,
     loaded: Vec<OnceLock<Result<Arc<Loaded>, String>>>,
+    /// The training material overlap and novelty compare with ([`Engine::with_coverage`]).
+    coverage: super::arm::ArmSource,
     /// The training split's masked library bodies, once computed.
     training: OnceLock<Result<Arc<BTreeSet<BodyKey>>, String>>,
+    /// The training archives' relocation-exact bodies, once read (only when `coverage` includes archives).
+    archive_cover: OnceLock<Result<Arc<ArchiveCover>, String>>,
     /// Per held-out binary: each target-library truth function and whether its body is novel.
     novelty: Vec<OnceLock<Arc<BTreeMap<u64, bool>>>>,
     /// The build whose cached discovery (function extents, call sequences, loader names) is used in place of this
@@ -252,16 +256,32 @@ impl Engine {
     pub fn new(corpus: Corpus, paths: Paths, workers: usize) -> Engine {
         let loaded = corpus.manifest.binaries.iter().map(|_| OnceLock::new()).collect();
         let novelty = corpus.manifest.binaries.iter().map(|_| OnceLock::new()).collect();
+        let coverage = super::arm::ArmSource::default_for(&corpus);
         Engine {
             corpus,
             paths,
             workers: workers.max(1),
             loaded,
+            coverage,
             training: OnceLock::new(),
+            archive_cover: OnceLock::new(),
             novelty,
             discovery_key: None,
             discovery_dir: None,
         }
+    }
+
+    /// Compares held-out bodies with `source`'s training material for overlap and novelty: the training binaries'
+    /// masked bodies, the training archives' relocation-exact bodies, or both (by default the arm's default source,
+    /// [`super::arm::ArmSource::default_for`]). Set it to the arm's source before anything is scored.
+    pub fn with_coverage(mut self, source: super::arm::ArmSource) -> Engine {
+        self.coverage = source;
+        self
+    }
+
+    /// The training material overlap and novelty compare with.
+    pub fn coverage(&self) -> super::arm::ArmSource {
+        self.coverage
     }
 
     /// Uses the discovery another build cached (its [`super::build_id`]) instead of analysing with this one; a binary
@@ -962,6 +982,9 @@ pub struct Overlap {
     pub limit: f64,
     /// The corpus's `split.refuse_heldout_overlap`: above it, servers refuse the corpus.
     pub refused_above: f64,
+    /// What "in training" compares with: the training binaries, the training archives or both.
+    #[serde(default)]
+    pub coverage: super::arm::ArmSource,
 }
 
 impl Overlap {
@@ -999,20 +1022,61 @@ impl Engine {
         Ok(keys)
     }
 
+    /// Whether the training material of [`Engine::coverage`] holds the held-out body at `address` of the binary at
+    /// `index`: its masked body `key` is a training binary's, or a training archive's relocation-exact body matches
+    /// its bytes.
+    fn covered(&self, index: usize, address: u64, key: Option<&BodyKey>) -> Result<bool, FlywheelError> {
+        if self.coverage != super::arm::ArmSource::Archives
+            && let Some(key) = key
+            && self.training_bodies()?.contains(key)
+        {
+            return Ok(true);
+        }
+        if self.coverage == super::arm::ArmSource::Binaries {
+            return Ok(false);
+        }
+        let loaded = self.get(index)?;
+        let Some(body) = loaded.body(address) else { return Ok(false) };
+        Ok(self.archive_cover()?.holds(&self.binary(index).arch, body))
+    }
+
+    /// The training archives' bodies, read once.
+    fn archive_cover(&self) -> Result<Arc<ArchiveCover>, FlywheelError> {
+        self.archive_cover
+            .get_or_init(|| {
+                let mut cover = ArchiveCover::default();
+                for (archive, bodies) in super::arm::archive_bodies(self).map_err(|error| error.to_string())? {
+                    for body in bodies {
+                        cover.insert(&archive.arch, body.pattern);
+                    }
+                }
+                Ok(Arc::new(cover))
+            })
+            .clone()
+            .map_err(FlywheelError::Corpus)
+    }
+
     /// The held-out split's library bodies that training already holds: a high share means the split measures
     /// recognition of the same code, not generalisation.
     pub fn heldout_overlap(&self) -> Result<Overlap, FlywheelError> {
-        let training = self.training_bodies()?;
         let indices = self.corpus.indices(super::corpus::Split::Heldout);
-        let lists = self.parallel(&indices, |index| self.library_keys(index))?;
-        let heldout: Vec<(String, String)> = lists.into_iter().flatten().map(|(_, key)| key).collect();
-        let in_training = heldout.iter().filter(|key| training.contains(*key)).count();
+        let lists = self.parallel(&indices, |index| {
+            let keys = self.library_keys(index)?;
+            let mut covered = 0;
+            for (address, key) in &keys {
+                covered += usize::from(self.covered(index, *address, Some(key))?);
+            }
+            Ok((keys.len(), covered))
+        })?;
+        let heldout_bodies: usize = lists.iter().map(|(bodies, _)| bodies).sum();
+        let in_training: usize = lists.iter().map(|(_, covered)| covered).sum();
         Ok(Overlap {
-            heldout_bodies: heldout.len(),
+            heldout_bodies,
             in_training,
-            fraction: if heldout.is_empty() { 0.0 } else { in_training as f64 / heldout.len() as f64 },
+            fraction: if heldout_bodies == 0 { 0.0 } else { in_training as f64 / heldout_bodies as f64 },
             limit: self.corpus.manifest.split.max_heldout_overlap,
             refused_above: self.corpus.manifest.split.refuse_heldout_overlap,
+            coverage: self.coverage,
         })
     }
 
@@ -1038,7 +1102,6 @@ impl Engine {
         }
         let mut novelty = BTreeMap::new();
         if matches!(self.binary(index).split, super::corpus::Role::Heldout | super::corpus::Role::Final) {
-            let training = self.training_bodies()?;
             let loaded = self.get(index)?;
             for (address, truth) in &loaded.truth {
                 if truth.origin != RUNTIME {
@@ -1046,7 +1109,7 @@ impl Engine {
                 }
             }
             for (address, key) in self.library_keys(index)? {
-                novelty.insert(address, !training.contains(&key));
+                novelty.insert(address, !self.covered(index, address, Some(&key))?);
             }
         }
         Ok(Arc::clone(self.novelty[index].get_or_init(|| Arc::new(novelty))))
@@ -1056,7 +1119,6 @@ impl Engine {
     /// those whose masked body training also holds (recognition of unchanged code) and the novel ones
     /// (generalisation). For the operator's reports only: it reads held-out truth.
     pub fn heldout_gains(&self, layers: &[Layer]) -> Result<Gains, FlywheelError> {
-        let training = self.training_bodies()?;
         let indices = self.corpus.indices(super::corpus::Split::Heldout);
         let proposals = self.propose(&indices, layers)?;
         let mut gains = Gains::default();
@@ -1073,7 +1135,8 @@ impl Engine {
                     .and_then(|body| rampage_signatures::masked_body_in(&target, &loaded.image, body, *address));
                 let key =
                     seen.map(|masked| (self.binary(index).arch.clone(), super::candidate::format_pattern(&masked)));
-                if key.is_some_and(|key| training.contains(&key)) {
+                // A body failing the confidence gate is novel, as in [`Engine::novelty`].
+                if key.is_some() && self.covered(index, *address, key.as_ref())? {
                     gains.seen_in_training += 1;
                 } else {
                     gains.novel += 1;
@@ -1082,6 +1145,25 @@ impl Engine {
             }
         }
         Ok(gains)
+    }
+}
+
+/// The training archives' relocation-exact bodies by (architecture, length), each distinct pattern once.
+#[derive(Debug, Default)]
+struct ArchiveCover {
+    patterns: BTreeMap<(String, usize), BTreeSet<Vec<Option<u8>>>>,
+}
+
+impl ArchiveCover {
+    fn insert(&mut self, arch: &str, pattern: Vec<Option<u8>>) {
+        self.patterns.entry((arch.to_owned(), pattern.len())).or_default().insert(pattern);
+    }
+
+    /// Whether an archive body of `arch` matches `body` byte for byte outside its relocations.
+    fn holds(&self, arch: &str, body: &[u8]) -> bool {
+        self.patterns
+            .get(&(arch.to_owned(), body.len()))
+            .is_some_and(|patterns| patterns.iter().any(|pattern| pattern_matches(pattern, body)))
     }
 }
 
@@ -1258,6 +1340,8 @@ mod pdb_truth_tests {
             library_names_sha256: Some(
                 crate::flywheel::sha256_file(&root().join(format!("pelib-{arch}.names.json"))).unwrap(),
             ),
+            program_group: None,
+            runtime_versions: Default::default(),
         };
         let manifest = CorpusManifest {
             schema_version: super::super::corpus::SCHEMA_VERSION,
@@ -1272,6 +1356,7 @@ mod pdb_truth_tests {
                 fast_programs_per_library: 1,
                 max_heldout_overlap: 0.5,
                 refuse_heldout_overlap: 0.95,
+                refuse_heldout_overlap_reason: String::new(),
                 final_split: String::new(),
             },
             binaries: vec![binary],

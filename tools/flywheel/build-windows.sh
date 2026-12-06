@@ -7,21 +7,23 @@
 # CRT version (and the UCRT of the SDK paired with it), per architecture (x86, x64), runtime (/MT static, /MD) and
 # optimisation (/Od, /O2). CRT versions are split into train, held-out and final in the recipe, and so are
 # programs: training binaries link the owned training drivers (the recipe's `drivers`), held-out and final binaries
-# other programs (`heldout_programs`: owned held-out drivers, and negative libraries' programs with the library
-# compiled against the binary's CRT, whose functions are listed as the program's own). Negative libraries and
-# owned programs are linked the same way against a training CRT; no CRT name may land on their own code.
+# other programs (`heldout_programs`: owned held-out drivers, and programs of the `program` libraries, compiled
+# against the binary's CRT, whose functions are listed as the program's own). Negatives (a library no other split
+# links, and owned programs) are linked the same way against a training CRT; no CRT name may land on their own
+# code.
 #
 # Each link gives one image: twin/<id>.exe with twin/<id>.pdb beside it (where the truth comes from, GUID and age
 # checked), and the same image as bin/<id>.exe with no PDB beside it (what is evaluated). obj/<id>.obj is the
 # driver's object (the program's own functions). lib/<crt>-<sdk>-<arch>-<runtime>.names.json lists, per origin
 # (`msvc-crt`, `ucrt`), the functions the CRT archives define (llvm-nm, import members left out) and the archives'
 # file names (a static function the PDB names only undecorated takes the origin of its archive); for negatives,
-# lib/<library>-<version>-<arch>-<runtime>-<opt>.names.json lists the negative library's own functions.
+# lib/<library>-<version>-<arch>-<runtime>-<opt>.names.json lists the negative library's own functions. Every
+# binary records the versions of the runtimes it links (`runtime_versions`: the UCRT's SDK beside the CRT).
 # lib/archives/<version>/<arch>/ holds a clone of every runtime archive of the training versions, which the
 # manifest lists in arm_archives with its SHA-256: the deterministic arm's second body source.
 #
 # Output: OUT/<version>/ with bin/, twin/, obj/, lib/ and manifest.json (the schema build-corpus.sh writes, plus
-# twin_pdb, library_names and arm_archives), where <version> is "libid-" and the first 12 hex digits of a SHA-256 over this
+# twin_pdb, library_names, program_group, runtime_versions and arm_archives), where <version> is "libid-" and the first 12 hex digits of a SHA-256 over this
 # script, the recipe, the package pins, the driver sources and the toolchain versions. The same inputs give the
 # same version.
 #
@@ -94,15 +96,21 @@ elif what == 'drivers':
 elif what == 'heldout-programs':
     for program in crt['heldout_programs']:
         print(program['driver'] + '|' + program.get('library', ''))
-elif what == 'negatives':
-    only = sys.argv[3] if len(sys.argv) > 3 else None
+elif what in ('negatives', 'sourced', 'library'):
+    # negatives: the negative libraries; sourced: every library built from sources here (negatives and the held-out
+    # programs' libraries); library NAME: that library alone.
+    only = sys.argv[3] if what == 'library' else None
     for library in recipe['libraries']:
-        if library['role'] != 'negative' or (only and library['name'] != only):
+        if what == 'negatives' and library['role'] != 'negative':
+            continue
+        if what == 'sourced' and library['role'] not in ('negative', 'program'):
+            continue
+        if what == 'library' and library['name'] != only:
             continue
         for version in library['versions']:
             print('|'.join([library['name'], version['version'], version.get('url', ''), version.get('sha256', ''),
                             version.get('root', ''), ' '.join(library['include']), ' '.join(library['defines']),
-                            ' '.join(library['sources']), ' '.join(library['drivers'])]))
+                            ' '.join(library['sources']), ' '.join(library.get('drivers', []))]))
 elif what == 'archives':
     runtime, lib = sys.argv[3], sys.argv[4]
     for library in recipe['libraries']:
@@ -115,7 +123,23 @@ elif what == 'runtimes':
     print('\n'.join(recipe['runtimes']))
 elif what == 'optimizations':
     print('\n'.join(recipe['optimizations']))
+else:
+    sys.exit(f'unknown recipe query {what}')
 " "$recipe" "$@"
+}
+
+# records NAME QUERY...: the query's records, one per line, into the array NAME. A failing query stops the build
+# (or the cell it runs in), which a process substitution would not.
+# shellcheck disable=SC2034 # `into` names the caller's array.
+records() {
+    local -n into=$1
+    shift
+    local text
+    text=$(query "$@") || { echo "recipe query failed: $*" >&2; exit 1; }
+    into=()
+    if [[ -n "$text" ]]; then
+        mapfile -t into <<<"$text"
+    fi
 }
 
 clang_version=$("$clang_cl" --version | head -n 1)
@@ -124,11 +148,13 @@ nm_version=$("$llvm_nm" --version | grep -i version | head -n 1)
 
 version_input() {
     cat "$0" "$recipe" "$pins"
-    {
+    local listed
+    listed=$(
         query drivers
         query heldout-programs | cut -d'|' -f1
         query negatives | cut -d'|' -f9 | tr ' ' '\n'
-    } | LC_ALL=C sort -u | while read -r driver; do
+    ) || { echo "recipe query failed" >&2; exit 1; }
+    printf '%s\n' "$listed" | LC_ALL=C sort -u | while read -r driver; do
         [[ -n "$driver" ]] || continue
         printf '%s\n' "$driver"
         cat "$here/drivers/$driver"
@@ -143,7 +169,10 @@ if [[ -f "$root/manifest.json" ]]; then
     exit 0
 fi
 
-mapfile -t crts < <(query crts)
+# The recipe's lists, filled by `records`.
+declare -a crts=() sourced=() negatives=() drivers=() heldout_programs=() arches=() runtimes=() optimizations=() \
+    archive_records=()
+records crts crts
 negative_crt=$(query negative-crt)
 manifest_sha=$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))['xwin']['manifest_sha256'])" \
     "$recipe")
@@ -173,9 +202,10 @@ for record in "${crts[@]}"; do
 done
 echo "building corpus $version into $root ($clang_version; $lld_version; jobs $jobs)"
 
-# Fetch and check every negative library's source archive, then extract it.
-mapfile -t negatives < <(query negatives)
-for record in "${negatives[@]}"; do
+# Fetch and check every source archive (negatives and the held-out programs' libraries), then extract it.
+records negatives negatives
+records sourced sourced
+for record in "${sourced[@]}"; do
     IFS="|" read -r name library_version url sha256 source_root _rest <<<"$record"
     [[ -n "$url" ]] || continue
     archive="$cache/$name-$library_version-$(basename "$url")"
@@ -207,13 +237,15 @@ library_names() {
     local sysroot="$xwin_dir/$crt-$sdk" file="$root/lib/$crt-$sdk-$arch-$runtime.names.json"
     local listing="$work/names-$crt-$arch-$runtime"
     mkdir -p "$listing"
-    local origins=()
-    while IFS="|" read -r origin archive; do
+    local origins=() archives
+    records archives archives "$runtime" "$lib"
+    for record in "${archives[@]}"; do
+        IFS="|" read -r origin archive <<<"$record"
         [[ -f "$sysroot/$archive" ]] || { echo "$sysroot: no $archive" >&2; return 1; }
         defined_functions "$sysroot/$archive" >>"$listing/$origin"
         basename "$archive" >>"$listing/$origin.archives"
         [[ " ${origins[*]} " == *" $origin "* ]] || origins+=("$origin")
-    done < <(query archives "$runtime" "$lib")
+    done
     python3 -I - "$file" "$listing" "${origins[@]}" <<'PYTHON'
 import json, pathlib, sys
 file, listing, origins = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3:]
@@ -256,11 +288,18 @@ compile() {
     )
 }
 
+# row ID KEY=VALUE...: one binary's manifest fields, one per line (values may hold any character but a newline).
 row() {
-    printf '%s\n' "$*" >"$work/rows/$1.row"
+    local id=$1
+    shift
+    local field
+    for field in "$@"; do
+        [[ "$field" != *$'\n'* ]] || { echo "row $id: a field holds a newline" >&2; return 1; }
+    done
+    printf '%s\n' "id=$id" "$@" >"$work/rows/$id.row"
 }
 
-# compile_library NEGATIVE_RECORD SYSROOT TARGET RUNTIME OPT TAG: compiles a negative library's sources into
+# compile_library LIBRARY_RECORD SYSROOT TARGET RUNTIME OPT TAG: compiles a library's sources into
 # .work/TAG/ against SYSROOT and writes lib/TAG.names.json (its functions, origin the library's name). Sets the
 # caller's include_flags (the library's include directories and defines, for its drivers), library_objects and
 # library_names_file (empty for a library without sources).
@@ -308,16 +347,21 @@ build_crt_cell() {
         IFS="|" read -r driver library <<<"$record"
         program=$(basename "${driver%.*}")
         local id="msvc-crt-$crt-$program-$arch-$runtime-$opt"
-        local include_flags=() library_objects=() library_names_file="" owner=msvc-crt
+        local include_flags=() library_objects=() library_names_file="" owner=msvc-crt group=owned
         if [[ -n "$library" ]]; then
-            compile_library "$(query negatives "$library")" "$sysroot" "$target" "$runtime" "$opt" \
+            local library_record
+            library_record=$(query library "$library") || return 1
+            [[ -n "$library_record" ]] || { echo "the recipe has no library $library" >&2; return 1; }
+            compile_library "$library_record" "$sysroot" "$target" "$runtime" "$opt" \
                 "msvc-crt-$crt-$library-$arch-$runtime-$opt"
             owner=$library
+            group=$library
         fi
         link_binary "$id" "$sysroot" "$target" "$machine" "$lib" "$runtime" "$opt" ".work/drivers/$driver" \
             "${library_objects[@]}"
-        row "$id" "$owner/$program" msvc-crt "$crt" "$split" "$arch" "clang-cl-$runtime" "$opt" "$names" \
-            ${library_names_file:+"$library_names_file"}
+        row "$id" "program=$owner/$program" library=msvc-crt "library_version=$crt" "split=$split" "arch=$arch" \
+            "compiler=clang-cl-$runtime" "opt=$opt" "library_names=$names" "program_names=$library_names_file" \
+            "program_group=$group" "runtime=ucrt=$sdk"
     done
     echo "  built msvc-crt $crt-$sdk $arch-$runtime-$opt ($split)"
 }
@@ -340,16 +384,18 @@ build_negative_cell() {
         local id="$name-$library_version-$program-$arch-$runtime-$opt"
         link_binary "$id" "$sysroot" "$target" "$machine" "$lib" "$runtime" "$opt" ".work/drivers/$driver" \
             "${library_objects[@]}"
-        row "$id" "$name/$program" "$name" "$library_version" negative "$arch" "clang-cl-$runtime" "$opt" "$names"
+        row "$id" "program=$name/$program" "library=$name" "library_version=$library_version" split=negative \
+            "arch=$arch" "compiler=clang-cl-$runtime" "opt=$opt" "library_names=$names" "runtime=msvc-crt=$crt" \
+            "runtime=ucrt=$sdk"
     done
     echo "  built negative $tag"
 }
 
-mapfile -t drivers < <(query drivers)
-mapfile -t heldout_programs < <(query heldout-programs)
-mapfile -t arches < <(query arches)
-mapfile -t runtimes < <(query runtimes)
-mapfile -t optimizations < <(query optimizations)
+records drivers drivers
+records heldout_programs heldout-programs
+records arches arches
+records runtimes runtimes
+records optimizations optimizations
 
 # The CRT's function names per configuration, before any cell needs them.
 for record in "${crts[@]}"; do
@@ -363,7 +409,8 @@ for record in "${crts[@]}"; do
 done
 
 # The training versions' runtime archives, cloned (copy-on-write where the file system allows) into lib/archives/ for
-# the deterministic arm: one copy per (version, arch, file), the UCRT once per SDK.
+# the deterministic arm: one copy per (version, arch, file), the UCRT once per SDK. A UCRT archive another CRT
+# version's sysroot already gave must be byte-identical to it. The list is tab-separated, one archive per line.
 : >"$work/arm-archives"
 for record in "${crts[@]}"; do
     IFS="|" read -r crt sdk split <<<"$record"
@@ -371,16 +418,25 @@ for record in "${crts[@]}"; do
     for arch_record in "${arches[@]}"; do
         IFS="|" read -r arch _target _machine lib <<<"$arch_record"
         for runtime in "${runtimes[@]}"; do
-            while IFS="|" read -r origin archive; do
+            records archive_records archives "$runtime" "$lib"
+            for archive_record in "${archive_records[@]}"; do
+                IFS="|" read -r origin archive <<<"$archive_record"
                 archive_version=$crt
                 [[ "$origin" == msvc-crt ]] || archive_version=$sdk
+                source_archive="$xwin_dir/$crt-$sdk/$archive"
                 destination="lib/archives/$archive_version/$arch/$(basename "$archive")"
-                [[ -f "$root/$destination" ]] && continue
+                if [[ -f "$root/$destination" ]]; then
+                    cmp -s "$source_archive" "$root/$destination" || {
+                        echo "$source_archive differs from the $destination another sysroot of $origin" \
+                            "$archive_version gave" >&2
+                        exit 1
+                    }
+                    continue
+                fi
                 mkdir -p "$(dirname "$root/$destination")"
-                cp -c "$xwin_dir/$crt-$sdk/$archive" "$root/$destination" 2>/dev/null ||
-                    cp "$xwin_dir/$crt-$sdk/$archive" "$root/$destination"
-                printf '%s|%s|%s|%s\n' "$destination" "$arch" "$origin" "$archive_version" >>"$work/arm-archives"
-            done < <(query archives "$runtime" "$lib")
+                cp -c "$source_archive" "$root/$destination" 2>/dev/null || cp "$source_archive" "$root/$destination"
+                printf '%s\t%s\t%s\t%s\n' "$destination" "$arch" "$origin" "$archive_version" >>"$work/arm-archives"
+            done
         done
     done
 done
@@ -424,7 +480,7 @@ echo "$built binaries built in ${SECONDS}s"
 python3 -I - "$root" "$version" "$recipe" "$clang_version" "$lld_version" "$nm_version" "$expected" "$record_digests" <<'PYTHON'
 import hashlib, json, pathlib, sys
 
-root, version, recipe_path, clang_version, lld_version, nm_version, expected_path, record = sys.argv[1:]
+root, corpus_version, recipe_path, clang_version, lld_version, nm_version, expected_path, record = sys.argv[1:]
 root = pathlib.Path(root)
 recipe = json.loads(pathlib.Path(recipe_path).read_text())
 
@@ -433,10 +489,20 @@ def digest(path):
 
 binaries = []
 for row in sorted((root / ".work" / "rows").glob("*.row")):
-    fields = row.read_text().split()
-    identifier, program, library, library_version, split, arch, compiler, opt = fields[:8]
-    names = fields[8] if len(fields) > 8 else ""
-    program_library = fields[9] if len(fields) > 9 else ""
+    fields, runtime_versions = {}, {}
+    for line in row.read_text().split("\n"):
+        if not line:
+            continue
+        key, _, value = line.partition("=")
+        if key == "runtime":
+            origin, _, runtime_version = value.partition("=")
+            runtime_versions[origin] = runtime_version
+        else:
+            fields[key] = value
+    identifier, program, library, library_version, split, arch, compiler, opt = (
+        fields[key] for key in ("id", "program", "library", "library_version", "split", "arch", "compiler", "opt"))
+    names = fields.get("library_names", "")
+    program_library = fields.get("program_names", "")
     entry = {
         "id": identifier,
         "program": program,
@@ -451,6 +517,10 @@ for row in sorted((root / ".work" / "rows").glob("*.row")):
         "program_object": f"obj/{identifier}.obj",
         "twin_pdb": f"twin/{identifier}.pdb",
     }
+    if fields.get("program_group"):
+        entry["program_group"] = fields["program_group"]
+    if runtime_versions:
+        entry["runtime_versions"] = runtime_versions
     if names:
         entry["library_names"] = names
     if program_library:
@@ -465,7 +535,7 @@ manifest = {
     "schema_version": 2,
     "family": recipe["family"],
     "name": recipe["name"],
-    "version": version,
+    "version": corpus_version,
     "toolchains": {"clang-cl": clang_version, "lld-link": lld_version, "llvm-nm": nm_version,
                    "xwin": recipe["xwin"]["version"]},
     "libraries": [
@@ -476,15 +546,15 @@ manifest = {
     "split": recipe["split"],
     "binaries": binaries,
     "arm_archives": [
-        {"path": path, "sha256": digest(path), "arch": arch, "origin": origin, "library_version": version}
-        for path, arch, origin, version in (line.split("|") for line in
-                                            (root / ".work" / "arm-archives").read_text().split())
+        {"path": path, "sha256": digest(path), "arch": arch, "origin": origin, "library_version": archive_version}
+        for path, arch, origin, archive_version in (line.split("\t") for line in
+                                            (root / ".work" / "arm-archives").read_text().split("\n") if line)
     ],
 }
 digests = {entry["id"]: entry["stripped_sha256"] for entry in binaries}
 expected_path = pathlib.Path(expected_path)
 if record == "true":
-    expected_path.write_text(json.dumps({"corpus_version": version, "stripped_sha256": digests}, indent=1,
+    expected_path.write_text(json.dumps({"corpus_version": corpus_version, "stripped_sha256": digests}, indent=1,
                                         sort_keys=True) + "\n")
     print(f"recorded {len(digests)} expected digests in {expected_path}")
 else:

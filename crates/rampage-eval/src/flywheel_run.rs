@@ -465,6 +465,8 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
         Some(text) => text.parse::<ArmSource>()?,
         None => ArmSource::default_for(&engine.corpus),
     };
+    // Overlap and novelty compare held-out bodies with the arm's own sources.
+    let engine = engine.with_coverage(source);
     let directory = arm_directory(&engine, gate.min_pattern_bytes, &wildcards, source);
     if args.regenerate {
         let _ = std::fs::remove_file(directory.join(rampage_api::flywheel::ARM_FILE));
@@ -574,12 +576,15 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
     for split in [Split::Train, Split::Heldout, Split::Negative] {
         let evaluation = &evaluations[&split];
         let (bundled, armed) = (evaluation.reference_metrics(), evaluation.metrics());
-        // Overall (and novel and recognised, held out), then per architecture and per origin; `origin:` slices
+        // Overall (and novel and recognised, held out), then per architecture, program group and origin; `origin:` slices
         // count every outcome and are never gated.
         let mut slices: Vec<&str> =
             REFERENCE_SLICES.into_iter().filter(|slice| split == Split::Heldout || *slice == "all").collect();
         slices.extend(
-            armed.keys().filter(|slice| slice.starts_with("arch:") || slice.starts_with("origin:")).map(String::as_str),
+            armed
+                .keys()
+                .filter(|slice| ["arch:", "program_group:", "origin:"].iter().any(|prefix| slice.starts_with(prefix)))
+                .map(String::as_str),
         );
         for slice in slices {
             for (label, metrics) in [("bundled", &bundled), ("bundled + arm", &armed)] {
@@ -590,7 +595,7 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
     text.push_str(&format!(
         "\nGate on the arm against the bundled databases: fast {} ({}), held-out {} ({}).\n\
          Held-out functions the arm newly names: {} whose body training holds, {} novel.\n\
-         Held-out overlap: {} of {} held-out library bodies ({:.1}%) also occur in training.\n\n\
+         Held-out overlap: {} of {} held-out library bodies ({:.1}%) also occur in training ({}).\n\n\
          Novel reach (operator only; reads held-out truth): of {} novel held-out library functions, {} have a masked \
          body, {} a training body of the same name and architecture, {} one of exactly the same length (the only \
          ones a PAT row, which binds the module length, can reach), and {} would merge with it into a row the schema \
@@ -609,6 +614,11 @@ pub fn baseline(args: FlywheelBaselineArgs) -> Result<ExitCode, String> {
         overlap.in_training,
         overlap.heldout_bodies,
         overlap.fraction * 100.0,
+        match overlap.coverage {
+            ArmSource::Binaries => "the training binaries",
+            ArmSource::Archives => "the training archives",
+            ArmSource::Both => "the training binaries and archives",
+        },
         reach.novel,
         reach.maskable,
         reach.same_name,

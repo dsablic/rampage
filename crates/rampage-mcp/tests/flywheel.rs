@@ -115,7 +115,8 @@ pub(crate) fn synthetic(name: &str) -> Synthetic {
         "schema_version": 2, "family": "libid", "name": "synthetic", "version": "synthetic-1",
         "libraries": [{"name": "minilib", "license": "Apache-2.0", "role": "target"}],
         // Most minilib functions are unchanged between versions by design: the limit is lifted for this corpus.
-        "split": {"rule": "version", "fast_programs_per_library": 1, "max_heldout_overlap": 1.0, "refuse_heldout_overlap": 1.0},
+        "split": {"rule": "version", "fast_programs_per_library": 1, "max_heldout_overlap": 1.0, "refuse_heldout_overlap": 1.0,
+                  "refuse_heldout_overlap_reason": "a test corpus"},
         "binaries": binaries,
     }))
     .unwrap();

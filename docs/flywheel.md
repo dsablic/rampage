@@ -218,9 +218,24 @@ as `rampage function build-signatures` reads them: the object's bytes over the s
 discovery finds, each byte a relocation patches a wildcard (relocation-exact), and named as those rows are named.
 These bodies join the training binaries' bodies in one set of groups, so the rules above apply across both sources
 at once: a body any archive or version names differently from another is ambiguous, and a row that also matches
-another name or non-truth code in a training or negative binary is dropped. `--source binaries|archives|both`
-chooses the source; the default is `both` when the corpus lists archives and `binaries` otherwise, so an ELF
-corpus's arm, its rows and its directory key are what they were before archives existed. For an arm with archives
+another name or non-truth code in a training or negative binary is dropped.
+
+The two sources mask differently: binary bodies by scheme 2, archive bodies by their relocations. So the same
+function from both usually forms two exact groups, which meet only where their widened patterns agree at some tier.
+Ambiguity between the sources is found there. Two exact groups that never merge are not ambiguous against each
+other, but a row from either that matches a training function of another name is still dropped by the collision
+check, which reads the linked code.
+
+In a negative binary, the collision check keeps the truth names of the runtime functions (the training CRT a
+negative links), so a row matching its own name there is admitted. The negative's own code has no name, and any
+row matching it is dropped.
+
+`--source binaries|archives|both` chooses the source; the default is `both` when the corpus lists archives and
+`binaries` otherwise. An ELF corpus's directory key is what it was before archives existed. Its rows were measured
+unchanged for that corpus build (`libid-00da6363626a`): no ELF row matched a same-named runtime function in a
+negative, so keeping the negatives' runtime names changed no row. Overlap and novelty compare held-out bodies with the
+same sources as the arm: with archives, a held-out body a training archive's relocation-exact body matches counts as
+held in training. For an arm with archives
 the report adds why held-out library functions stay unnamed (the residue classes, read from held-out truth for the
 operator only), and `archive-names.json` beside `arm.json` records why each archive name made no row.
 
@@ -304,11 +319,13 @@ Programs are held out too, so a row that only works in the training programs' la
 - **Training** binaries link the five drivers `w1`–`w5`.
 - **Held-out and final** binaries link other programs:
   - the drivers `h1_records.c`, `h2_numeric.c` and `h3_text.cpp`;
-  - one program of each negative library (zlib `z1`, LZ4 `l1`, `inih1`, `expr1`), with the library's sources
-    compiled against the binary's own CRT.
+  - one program of each `program` library (zlib `z1`, LZ4 `l1`, inih `inih1`, tinyexpr `expr1`), with the
+    library's sources compiled against the binary's own CRT.
 
   The library code there is the program's own (`program_names` in the manifest): a CRT name on it is a false
-  positive.
+  positive. No training or negative binary links those libraries, so the arm's collision check never reads the
+  code the held-out split checks. Each binary's `program_group` (`owned`, or the library) is reported as a
+  `program_group:` slice.
 
 **Configurations.**
 
@@ -320,10 +337,11 @@ Programs are held out too, so a row that only works in the training programs' la
 - Every compile and link runs in the corpus root on relative paths (inputs are reached through links in `.work/`),
   so no local directory reaches an object or a PDB. Through `/Brepro`, the PDB's hash is part of the image's
   identity, so this is what makes a rebuild elsewhere give the same images.
-- Negatives are inih, tinyexpr, zlib, LZ4 and the two owned programs, linked against CRT 14.40 (training). The CRT
-  functions in them are `runtime`, so no CRT name may land on their own code.
+- Negatives are cJSON 1.7.15 (four programs) and the two owned programs, linked against CRT 14.40 (training).
+  No other split links their code. The CRT functions in them are `runtime`, so no CRT name may land on their own
+  code.
 
-The result (`libid-…`, 576 binaries: 160 training, 224 held-out, 112 final, 80 negative) is byte-reproducible and
+The result (`libid-…`, 544 binaries: 160 training, 224 held-out, 112 final, 48 negative) is byte-reproducible and
 checked against `expected-digests-windows.json`: a binary whose digest differs, or one that either side lacks,
 fails the build and no manifest is written (`--record-digests` records a new reference on purpose). A sysroot
 fetched from another channel manifest than the recipe's `manifest_sha256` stops the build as well.
@@ -337,8 +355,10 @@ fetched from another channel manifest than the recipe's `manifest_sha256` stops 
 - `lib/<crt>-<sdk>-<arch>-<runtime>.names.json`: per origin (`msvc-crt`, `ucrt`), the functions the runtime
   archives define (`llvm-nm`, with import-library members left out) and the archives' file names.
 - `lib/archives/<crt>/<arch>/*.lib`: the training versions' runtime archives, listed in the manifest's
-  `arm_archives` (path, SHA-256, arch, origin, CRT version) for the deterministic arm. The manifest refuses an
-  archive whose version a held-out or final binary links.
+  `arm_archives` (path, SHA-256, arch, origin, version: the CRT's, or the SDK's for the UCRT) for the
+  deterministic arm. Every binary records the runtime versions it links besides its library (`runtime_versions`:
+  `ucrt` and its SDK). The manifest refuses an archive whose origin and version a held-out or final binary links,
+  and one whose origin a held-out or final binary records no version for.
 
 The manifest adds `twin_pdb` and `library_names` (with their SHA-256, which a manifest that names either file
 must give) to the ELF schema. Both are part of the corpus identity and of the truth cache key. An ELF corpus keeps the identity and the cache keys it had before.
@@ -394,22 +414,25 @@ way. A mismatch would silently score correct names as false positives. The rule:
 The deterministic arm takes its row names from this truth. Arm rows and truth therefore agree by construction,
 and the bundled databases' C names match the x86 spelling.
 
-**Measured** (`libid-0f5ebed3d2a7`; the plan's slice 2 has the full tables, the residue and the false names):
+**Measured** (`libid-132d1366522a`; the plan's slice 2 has the full tables, the residue and the false names):
 
 | Arm source | Rows | Held-out precision | Held-out recall | Held-out false names | Negative false names |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | none (bundled only) | – | – | 0.0000 | 0 | 0 |
-| binaries | 2,438 | 0.9977 | 0.5260 | 84 | 4 |
-| archives | 8,228 | 0.9997 | 0.4594 | 8 | 0 |
-| both (default) | 8,998 | 0.9983 | 0.5280 | 60 | 0 |
+| binaries | 2,445 | 0.9957 | 0.5290 | 156 | 0 |
+| archives | 8,230 | 0.9994 | 0.4603 | 20 | 0 |
+| both (default) | 9,007 | 0.9972 | 0.5310 | 104 | 0 |
 
-- 91.6% of held-out bodies also occur in training. That is above the 50% warning and below the 95% refusal, so
-  the recipe keeps the default thresholds.
-- In the negatives the arm names 41–47% of the CRT functions (`origin:runtime`, not gated). The collision
-  rule compares a row with those functions under their truth names.
-- Most false names under `both` come from binary rows: sibling template instances whose bodies coincide in
-  held-out versions. The other 8 come from call-graph propagation (`_handle_nan` named `atan`, also in
-  training).
+- Overlap and novelty compare held-out bodies with the arm's own sources. Against the training binaries and
+  archives together, 97.8% of held-out bodies are held in training (91.6% against the binaries alone). The recipe
+  refuses only above 99%, with its reason in the manifest (`split.refuse_heldout_overlap_reason`).
+- Held-out gains are recognition: `both` names 263 novel bodies, and the archive arm by construction none.
+- In the negatives the arm names 42–48% of the CRT functions (`origin:runtime`, not gated) and no negative code.
+- False names under `both`, by cause:
+  - 64 sibling template and wide/narrow instances from binary rows;
+  - 32 UCRT POSIX aliases (`write` and `_write` are one address, truth's canonical name is `write`, and scoring
+    accepts only that);
+  - 8 from call-graph propagation (`_handle_nan` named `atan`, also in training).
 
 ## The gate
 

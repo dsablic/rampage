@@ -87,7 +87,10 @@ impl Project {
             }
             Err(_) => BTreeMap::new(),
         };
-        SignatureDb::from_binary_with_extents(&self.binary, &extents)
+        match renamed_coff_object(&self.binary) {
+            Some(object) => SignatureDb::from_binary_with_extents(&object, &extents),
+            None => SignatureDb::from_binary_with_extents(&self.binary, &extents),
+        }
     }
 
     /// Identifies discovered functions against `database`. When `apply` is set, matches for functions that are
@@ -485,6 +488,24 @@ fn name_static_cpp_as_procedures(binary: &mut Binary, object_bytes: &[u8]) {
     }
 }
 
+/// A COFF object loaded again with its symbols named as a library member's are ([`name_static_cpp_as_procedures`],
+/// [`undecorate_x86_coff`]), so a single `.obj` and a `.lib` holding it give the same names; `None` for anything
+/// else, or an object neither changes (x64 without C++ symbols).
+fn renamed_coff_object(binary: &Binary) -> Option<Binary> {
+    if binary.format != rampage_loaders::Format::Pe || binary.relocated().is_none() {
+        return None;
+    }
+    let cpp = binary.symbols.iter().any(|symbol| symbol.name.starts_with('?'));
+    if binary.arch != rampage_arch::Arch::X86 && !cpp {
+        return None;
+    }
+    let bytes = binary.image_bytes();
+    let mut object = Binary::from_owned_native_bytes(bytes.to_vec(), binary.arch).ok()?;
+    name_static_cpp_as_procedures(&mut object, bytes);
+    undecorate_x86_coff(&mut object);
+    Some(object)
+}
+
 /// A procedure name as rows and PDB truth spell it: each run of whitespace written `_`, since no row name may hold
 /// whitespace (`` `anonymous namespace'::f `` reads as `` `anonymous_namespace'::f ``).
 pub fn procedure_spelling(name: &str) -> String {
@@ -833,6 +854,54 @@ mod x86_coff_tests {
         let entry = records.iter().find(|record| record.address == truth["pe_entry"]).unwrap();
         let body = image.read(entry.address, entry.size.unwrap()).unwrap();
         assert_eq!(patterns.identify_in(&target, &context, body, entry.address), Some("pe_entry"));
+    }
+
+    const HIDDEN: &str = "`anonymous_namespace'::hidden_scale";
+
+    /// Every name a database answers with, from its JSON (hash entries) and its pattern records.
+    fn database_names(database: &rampage_signatures::SignatureDb) -> (String, BTreeSet<String>) {
+        let rows = database
+            .patterns()
+            .map(|patterns| {
+                patterns.records().iter().flat_map(|record| record.names()).map(|name| name.name.clone()).collect()
+            })
+            .unwrap_or_default();
+        (database.to_json(), rows)
+    }
+
+    /// A `.lib` names its anonymous-namespace function by the procedure name and makes a pattern row for it; the
+    /// same member as a single `.obj` gives the same name, as does the x86 program object its undecorated C names.
+    #[test]
+    fn libraries_and_single_objects_name_static_cpp_functions_by_their_procedure() {
+        for arch in ["x64", "x86"] {
+            let built =
+                super::build_library_signatures(&fixture(&format!("pelib-{arch}.lib")), None, &|| false).unwrap();
+            let (json, rows) = database_names(&built.database);
+            assert!(json.contains(HIDDEN), "{arch}: no hash entry names it");
+            assert!(rows.contains(HIDDEN), "{arch}: no pattern row names it: {rows:?}");
+            assert!(!json.contains("?hidden_scale@"), "{arch}: the decorated name is gone");
+
+            let object = crate::Project::new(Binary::open(fixture(&format!("pelibxx-{arch}.obj"))).unwrap());
+            let json = object.build_signatures().to_json();
+            assert!(json.contains(HIDDEN) && !json.contains("?hidden_scale@"), "{arch}: the single object");
+            assert!(json.contains("?scale@pe@@"), "{arch}: global C++ names stay decorated");
+        }
+        let program = crate::Project::new(Binary::open(fixture("peprog-x86.obj")).unwrap());
+        let json = program.build_signatures().to_json();
+        assert!(json.contains("\"pe_entry\"") && !json.contains("_pe_entry"), "x86 C names are undecorated");
+    }
+
+    /// Without CodeView a static C++ function has no procedure name to take, and keeps its decorated symbol.
+    #[test]
+    fn a_library_without_codeview_keeps_decorated_static_names() {
+        for arch in ["x64", "x86"] {
+            let built =
+                super::build_library_signatures(&fixture(&format!("pelibxx-nodebug-{arch}.lib")), None, &|| false)
+                    .unwrap();
+            let (json, _) = database_names(&built.database);
+            assert!(json.contains("?hidden_scale@?A0x"), "{arch}");
+            assert!(!json.contains(HIDDEN), "{arch}");
+        }
     }
 
     #[test]

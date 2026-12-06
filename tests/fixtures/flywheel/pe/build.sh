@@ -6,7 +6,9 @@
 #
 # Outputs, per arch: pe-<arch>.exe and pe-<arch>.pdb (the twin), peprog-<arch>.obj (the program's object),
 # pelib-<arch>.names.json (the library's functions and archive, as build-windows.sh lists a runtime's archives) and
-# pelib-<arch>.lib, the archive itself (the deterministic arm's archive source and the signature builder's tests).
+# pelib-<arch>.lib, the archive itself (the deterministic arm's archive source and the signature builder's tests),
+# pelibxx-<arch>.obj (its C++ member as a single object) and pelibxx-nodebug-<arch>.lib (that member built without
+# CodeView, whose static functions keep their decorated names).
 #
 # Licence: nothing from the Microsoft CRT or Windows SDK goes in. No source includes a header, the link uses
 # /nodefaultlib with its own entry point, and nothing is imported. Sources are compiled by relative name with
@@ -38,6 +40,9 @@ build() {
             "/Fo:$object" -- "$source"
     done
     "$llvm_lib" "/out:pelib-$arch.lib" "pelib-$arch.obj" "pelibxx-$arch.obj"
+    # The C++ object again without CodeView: an archive whose static functions keep their decorated names.
+    "$clang_cl" --target="$target" /c /O2 /GS- /Zl /Gy /Brepro "/Fo:pelibxx-nodebug-$arch.obj" -- pelibxx.cpp
+    "$llvm_lib" "/out:pelibxx-nodebug-$arch.lib" "pelibxx-nodebug-$arch.obj"
     ./lld-link "peprog-$arch.obj" "pelib-$arch.lib" "/out:pe-$arch.exe" "/pdb:pe-$arch.pdb" \
         /pdbaltpath:%_PDB% /pdbsourcepath:/rampage/flywheel-pe /debug /nodefaultlib /entry:pe_entry \
         /subsystem:console "/machine:$machine" "/base:$base" /opt:ref /opt:icf /Brepro /timestamp:0 \
@@ -49,10 +54,12 @@ import json, sys
 print(json.dumps([{'origin': 'pelib', 'archives': [sys.argv[1]], 'names': sorted(set(sys.stdin.read().split()))}],
                  indent=0))" "pelib-$arch.lib" \
         >"pelib-$arch.names.json"
-    cp "pe-$arch.exe" "pe-$arch.pdb" "peprog-$arch.obj" "pelib-$arch.names.json" "pelib-$arch.lib" "$source_dir/"
+    cp "pe-$arch.exe" "pe-$arch.pdb" "peprog-$arch.obj" "pelibxx-$arch.obj" "pelib-$arch.names.json" \
+        "pelib-$arch.lib" "pelibxx-nodebug-$arch.lib" "$source_dir/"
 }
 
 build x64 x86_64-pc-windows-msvc x64 0x140000000
 build x86 i686-pc-windows-msvc x86 0x400000 /safeseh:no
 python3 -I "$source_dir/../../scrub-paths.py" --check pe-x64.exe pe-x64.pdb peprog-x64.obj pe-x86.exe pe-x86.pdb \
-    peprog-x86.obj pelib-x64.lib pelib-x86.lib
+    peprog-x86.obj pelibxx-x64.obj pelibxx-x86.obj pelib-x64.lib pelib-x86.lib pelibxx-nodebug-x64.lib \
+    pelibxx-nodebug-x86.lib

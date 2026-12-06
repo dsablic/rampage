@@ -2226,6 +2226,8 @@ mod tests {
             twin_pdb_sha256: None,
             library_names: None,
             library_names_sha256: None,
+            program_group: None,
+            runtime_versions: Default::default(),
         };
         let manifest = CorpusManifest {
             schema_version: 2,
@@ -2240,6 +2242,7 @@ mod tests {
                 fast_programs_per_library: 1,
                 max_heldout_overlap: 0.5,
                 refuse_heldout_overlap: 0.95,
+                refuse_heldout_overlap_reason: String::new(),
                 final_split: String::new(),
             },
             binaries: vec![binary("a", Role::Train), binary("f", Role::Final)],
