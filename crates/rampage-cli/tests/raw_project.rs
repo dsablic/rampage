@@ -174,3 +174,62 @@ fn binary_peripheral_map_lists_blocks_and_functions() {
         .stdout(contains("0xe000ed00 SCB: 0x8 VTOR w"))
         .stdout(contains("next: decompile"));
 }
+
+/// Field gap: fs_list, fs_extract, endpoint_inventory, lock_mechanisms and integrity_checks were MCP-only, and a run
+/// had to hand-write a JSON-RPC client to call them.
+#[test]
+fn filesystem_endpoint_lock_and_integrity_tools_run_from_the_cli() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let image = fixtures.join("fsimages/squashfs-xz.img");
+    let listing = json_output(&mut rampage(&["binary", "fs-list", "--limit", "2"], &image));
+    assert_eq!(
+        (listing["layers"][0]["format"].as_str(), listing["entries"].as_array().map(Vec::len)),
+        (Some("squashfs"), Some(2))
+    );
+    let endpoints = json_output(&mut rampage(&["binary", "endpoints", "--kind", "local"], &image));
+    assert_eq!(endpoints["image"], "squashfs", "{endpoints}");
+    assert!(endpoints.to_string().contains("https://telemetry.example.invalid/collect"), "{endpoints}");
+    let fixture = Fixture::new();
+    let output = fixture.0.join("rootfs");
+    let mut extract = rampage(&["binary", "fs-extract", "--path", "bin", "--output-dir"], &output);
+    extract.arg(&image);
+    let extracted = json_output(&mut extract);
+    assert_eq!(extracted["executables_total"], 1, "{extracted}");
+    assert!(output.join("bin/hello").is_file());
+
+    let firmware = fixtures.join("firmware/raw-cortex-m-crc.bin");
+    let raw = r#"{"profile":"cortex-m3","offset":0,"length":2048,"base_address":"0x8000000","vector_table":true}"#;
+    let checks =
+        json_output(&mut rampage(&["--raw-json", raw, "binary", "integrity-checks", "--no-emulate"], &firmware));
+    assert!(!checks["checks"].as_array().unwrap().is_empty(), "{checks}");
+    let locks = json_output(&mut rampage(&["--raw-json", raw, "binary", "lock-mechanisms", "--limit", "5"], &firmware));
+    assert_eq!(locks["supported"], true, "{locks}");
+    rampage(&["--arch", "arm", "binary", "fs-list"], &image).assert().failure().stderr(contains("--arch"));
+    rampage(&["--image-offset", "0", "binary", "endpoints"], &image).assert().failure();
+}
+
+/// Field gap: the `--raw-json` help did not say which profile names it takes.
+#[test]
+fn raw_json_help_lists_the_profiles() {
+    let output = Command::cargo_bin("rampage").unwrap().args(["function", "list", "--help"]).output().unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    for profile in ["ARM:LE:32:Cortex (cortexm", "ARM:LE:32:v7 (arm", "TI_MSP430:LE:16:default (msp430"] {
+        assert!(help.contains(profile), "{profile} missing from:\n{help}");
+    }
+}
+
+/// Field gap: a decompressed kernel's strings were out of reach; a file with no executable header has its bytes'
+/// strings listed by file offset, with the reason on stderr.
+#[test]
+fn string_list_reads_a_headerless_file_by_file_offset() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.binary(), b"\x00\x01\x02\x03 dm-verity: not here\0\xffLinux version 9.9\0").unwrap();
+    let rows = json_output(&mut rampage(&["--json", "string", "list", "--contains", "linux"], &fixture.binary()));
+    assert_eq!(rows["source"], "file_bytes");
+    assert_eq!(rows["items"][0]["file_offset"], 26);
+    rampage(&["string", "list"], &fixture.binary())
+        .assert()
+        .success()
+        .stdout(contains("0x0000001a a Linux version 9.9"))
+        .stderr(contains("Read as the file's own bytes"));
+}

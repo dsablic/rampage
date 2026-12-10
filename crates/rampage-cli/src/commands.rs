@@ -31,12 +31,27 @@ pub fn patch_tool(
     input: serde_json::Value,
     options: &Options,
 ) -> Result<()> {
+    let mut input = input;
+    if let Some(object) = input.as_object_mut() {
+        object.retain(|_, value| !value.is_null());
+    }
     let mut project = open(path, options)?;
     let (text, failed) = rampage_api::tools::call_shared(&rampage_api::tools::tools(), &mut project, name, input);
     anyhow::ensure!(!failed, "{text}");
     out.write_all(text.as_bytes())?;
     writeln!(out)?;
     Ok(())
+}
+
+/// Runs the file tool `name` with `input` (its MCP arguments; nulls are dropped) and prints its JSON result.
+pub fn file_tool(out: &mut impl Write, name: &str, mut input: serde_json::Value, options: &Options) -> Result<()> {
+    if let Some(object) = input.as_object_mut() {
+        object.retain(|_, value| !value.is_null());
+    }
+    let tools = rampage_api::tools::file_tools();
+    let tool = tools.iter().find(|tool| tool.name == name).ok_or_else(|| anyhow::anyhow!("no file tool {name}"))?;
+    let result = tool.call(&options.packs, input).map_err(anyhow::Error::msg)?;
+    write_json(out, &result)
 }
 
 pub fn inspect_sleigh(out: &mut impl Write, args: &crate::args::InspectSleighArgs, options: &Options) -> Result<()> {
@@ -489,6 +504,7 @@ mod data_text_tests {
             address: 0x1000,
             raw_value: Some(0x2000),
             interpretation: "raw_word_candidate",
+            as_float: None,
             import: Some(rampage_api::DataImport { name: injected.into(), library: Some(injected.into()) }),
             candidate: Some(rampage_api::DataTarget {
                 address: 0x2000,
@@ -1414,7 +1430,14 @@ pub fn disasm(
 }
 
 pub fn strings(out: &mut impl Write, path: &Path, query: &StringsQuery, options: &Options) -> Result<()> {
-    let found = open(path, options)?.strings(query).items;
+    let project = match open(path, options) {
+        Ok(project) => project,
+        Err(error) if file_bytes_strings(&error, path, options) => {
+            return strings_of_file(out, path, query, &error, options);
+        }
+        Err(error) => return Err(error),
+    };
+    let found = project.strings(query).items;
     if options.json {
         return write_json(out, &found);
     }
@@ -1424,6 +1447,63 @@ pub fn strings(out: &mut impl Write, path: &Path, query: &StringsQuery, options:
             Encoding::Utf16Le => "u",
         };
         writeln!(out, "{:#018x} {encoding} {}", string.address, string.text)?;
+    }
+    Ok(())
+}
+
+/// Whether `error` opening `path` leaves its strings to be read from the file's bytes: no executable header, no
+/// format of its own, and no selector.
+fn file_bytes_strings(error: &anyhow::Error, path: &Path, options: &Options) -> bool {
+    options.raw.is_none()
+        && options.image.is_none()
+        && options.arch.is_none()
+        && matches!(
+            error.downcast_ref::<rampage_api::ApiError>(),
+            Some(rampage_api::ApiError::Load { source: rampage_loaders::LoadError::Parse(_), .. })
+        )
+        && format!("{error:#}").contains("Unknown file magic")
+        && rampage_api::reads_file_bytes(path)
+}
+
+/// `string list` on a file with no executable header: its bytes' strings by file offset (at most 1000 rows; the
+/// rest are counted).
+fn strings_of_file(
+    out: &mut impl Write,
+    path: &Path,
+    query: &StringsQuery,
+    error: &anyhow::Error,
+    options: &Options,
+) -> Result<()> {
+    let mut arguments = serde_json::json!({ "limit": 1000 });
+    if let Some(min_len) = query.min_len {
+        arguments["min_len"] = min_len.into();
+    }
+    if let Some(contains) = &query.contains {
+        arguments["contains"] = contains.as_str().into();
+    }
+    if let Some(kind) = query.kind {
+        arguments["kind"] = serde_json::to_value(kind)?;
+    }
+    let reason = format!("{error:#}");
+    let found = rampage_api::file_strings(path, &arguments, &reason).map_err(anyhow::Error::msg)?;
+    if options.json {
+        return write_json(out, &found);
+    }
+    for note in found["notes"].as_array().into_iter().flatten() {
+        eprintln!("rampage: {}", note.as_str().unwrap_or_default());
+    }
+    for row in found["items"].as_array().into_iter().flatten() {
+        let encoding = if row["encoding"] == "utf16_le" { "u" } else { "a" };
+        writeln!(
+            out,
+            "{:#010x} {encoding} {}",
+            row["file_offset"].as_u64().unwrap_or(0),
+            row["text"].as_str().unwrap_or("")
+        )?;
+    }
+    let shown = found["items"].as_array().map_or(0, Vec::len);
+    if found["total"].as_u64().unwrap_or(0) > shown as u64 {
+        eprintln!("rampage: {} of {} strings shown; narrow with --contains", shown, found["total"]);
     }
     Ok(())
 }

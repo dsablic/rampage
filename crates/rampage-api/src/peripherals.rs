@@ -753,6 +753,46 @@ impl AccessIndex {
     }
 }
 
+/// The p-code decoder and evaluator the constant-address scans run on: ARM keeps context commits, and its callees
+/// preserve r4-r11 (every other register is forgotten at a call).
+fn emulation_setup<'a>(
+    binary: &'a rampage_loaders::Binary,
+    purpose: &str,
+) -> Result<(SleighDecoder, Evaluator<'a>), ApiError> {
+    let target = binary.target();
+    let mut decoder = SleighDecoder::for_emulation(&target)
+        .map_err(|error| ApiError::Unavailable(format!("{purpose} decoder: {error}")))?;
+    let metadata = decoder.metadata().clone();
+    let space = |name: &str| metadata.spaces.iter().find(|space| space.name == name).map(|space| space.id);
+    let arm = binary.arch == rampage_arch::Arch::Arm;
+    if arm {
+        decoder.keep_context_commits(true);
+    }
+    let evaluator = Evaluator {
+        binary,
+        constant: space("const").ok_or_else(|| ApiError::Unavailable("decoder lacks a constant space".into()))?,
+        register: space("register"),
+        ram: metadata.code_space,
+        preserved: if arm {
+            (4..=11)
+                .filter_map(|index| decoder.register(&format!("r{index}")))
+                .map(|storage| (storage.offset, storage.size))
+                .collect()
+        } else {
+            Vec::new()
+        },
+    };
+    Ok((decoder, evaluator))
+}
+
+/// A store instruction's address and the constant it writes, each when known.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoreValue {
+    pub address: Option<u64>,
+    pub width: u8,
+    pub value: Option<u64>,
+}
+
 /// Known varnode values at a point of a function: `(space, offset, size)` to value.
 type Values = HashMap<(u32, u64, u32), u64>;
 
@@ -796,9 +836,26 @@ impl Evaluator<'_> {
         values: &mut Values,
         mut record: impl FnMut(u64, bool, u8),
     ) {
+        self.step_stores(ops, values, |at, write, width, _| {
+            if let Some(at) = at {
+                record(at, write, width);
+            }
+        });
+    }
+
+    /// [`Self::step`], also reporting each store whose address is not known, and the constant a store writes when
+    /// it is known: `record(address, write, width, stored value)`.
+    fn step_stores(
+        &self,
+        ops: &[rampage_decompiler::sleigh_decode::PcodeOp],
+        values: &mut Values,
+        mut record: impl FnMut(Option<u64>, bool, u8, Option<u64>),
+    ) {
         // After a CBRANCH inside the instruction (ARM conditional execution, IT blocks) the rest of its p-code may
-        // not run, so what it writes is unknown.
+        // not run, so what it writes is unknown after it; inside it the values hold when it runs, so a conditional
+        // store still reports the constant it stores. Those values are dropped when the instruction ends.
         let mut conditional = false;
+        let mut while_executed = Vec::new();
         for op in ops {
             let branch = matches!(op.name.as_str(), "BRANCH" | "CBRANCH" | "CALL");
             // Direct memory operands in the code space are accesses at constant addresses.
@@ -810,7 +867,7 @@ impl Evaluator<'_> {
                     && let Some(at) = node.offset
                     && (write || self.binary.read_constant(at, u8::try_from(node.size).unwrap_or(0)).is_none())
                 {
-                    record(at, write, u8::try_from(node.size).unwrap_or(0));
+                    record(Some(at), write, u8::try_from(node.size).unwrap_or(0), None);
                 }
             }
             let input = |index: usize| op.inputs.get(index).and_then(|node| self.value(node, values));
@@ -818,15 +875,25 @@ impl Evaluator<'_> {
             let result = match op.name.as_str() {
                 "LOAD" | "STORE" => {
                     let write = op.name == "STORE";
-                    input(1).and_then(|at| {
-                        let bytes = if write { op.inputs.get(2).map_or(0, |node| node.size) } else { size };
-                        let folded =
-                            (!write).then(|| self.binary.read_constant(at, u8::try_from(bytes).unwrap_or(0))).flatten();
-                        if folded.is_none() {
-                            record(at, write, u8::try_from(bytes).unwrap_or(0));
+                    let bytes = if write { op.inputs.get(2).map_or(0, |node| node.size) } else { size };
+                    let stored = if write { input(2).map(|value| mask(value, bytes)) } else { None };
+                    match input(1) {
+                        Some(at) => {
+                            let folded = (!write)
+                                .then(|| self.binary.read_constant(at, u8::try_from(bytes).unwrap_or(0)))
+                                .flatten();
+                            if folded.is_none() {
+                                record(Some(at), write, u8::try_from(bytes).unwrap_or(0), stored);
+                            }
+                            folded
                         }
-                        folded
-                    })
+                        None => {
+                            if write {
+                                record(None, true, u8::try_from(bytes).unwrap_or(0), stored);
+                            }
+                            None
+                        }
+                    }
                 }
                 "CALL" | "CALLIND" => {
                     values.retain(|&(space, offset, size), _| {
@@ -844,6 +911,8 @@ impl Evaluator<'_> {
                 "INT_OR" => input(0).zip(input(1)).map(|(a, b)| a | b),
                 "INT_AND" => input(0).zip(input(1)).map(|(a, b)| a & b),
                 "INT_XOR" => input(0).zip(input(1)).map(|(a, b)| a ^ b),
+                "INT_NEGATE" => input(0).map(|a| !a),
+                "INT_2COMP" => input(0).map(u64::wrapping_neg),
                 "INT_LEFT" => input(0).zip(input(1)).map(|(a, b)| if b < 64 { a << b } else { 0 }),
                 "INT_RIGHT" => input(0).zip(input(1)).map(|(a, b)| if b < 64 { a >> b } else { 0 }),
                 "INT_MULT" => input(0).zip(input(1)).map(|(a, b)| a.wrapping_mul(b)),
@@ -861,11 +930,17 @@ impl Evaluator<'_> {
                         || start.saturating_add(u64::from(size)) <= offset
                         || offset.saturating_add(u64::from(output.size)) <= start
                 });
-                if let Some(result) = result.filter(|_| !conditional) {
+                if let Some(result) = result {
                     values.insert((output.space, offset, output.size), result);
+                    if conditional {
+                        while_executed.push((output.space, offset, output.size));
+                    }
                 }
             }
             conditional |= op.name == "CBRANCH";
+        }
+        for key in while_executed {
+            values.remove(&key);
         }
     }
 }
@@ -902,29 +977,8 @@ impl Project {
     ) -> Result<AccessIndex, ApiError> {
         let binary = &self.binary;
         let target = binary.target();
-        let mut decoder = SleighDecoder::for_emulation(&target)
-            .map_err(|error| ApiError::Unavailable(format!("access scan decoder: {error}")))?;
-        let metadata = decoder.metadata().clone();
-        let space = |name: &str| metadata.spaces.iter().find(|space| space.name == name).map(|space| space.id);
         let arm = binary.arch == rampage_arch::Arch::Arm;
-        if arm {
-            decoder.keep_context_commits(true);
-        }
-        let evaluator = Evaluator {
-            binary,
-            constant: space("const").ok_or_else(|| ApiError::Unavailable("decoder lacks a constant space".into()))?,
-            register: space("register"),
-            ram: metadata.code_space,
-            // ARM callees preserve r4-r11; every other register is forgotten at a call.
-            preserved: if arm {
-                (4..=11)
-                    .filter_map(|index| decoder.register(&format!("r{index}")))
-                    .map(|storage| (storage.offset, storage.size))
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        };
+        let (mut decoder, evaluator) = emulation_setup(binary, "access scan")?;
         let analysis = self.analysis()?;
         let modes = &analysis.program.code_modes;
         let mut accesses: Vec<Access> = Vec::new();
@@ -1039,6 +1093,60 @@ impl Project {
         let mut by_instruction: Vec<usize> = (0..accesses.len()).collect();
         by_instruction.sort_by_key(|&index| (accesses[index].instruction, accesses[index].address));
         Ok(AccessIndex { by_address: accesses, by_instruction, incomplete })
+    }
+
+    /// The stores at each of `sites` (instruction addresses), in p-code order (a store-multiple writes several):
+    /// each one's address, width and the constant it writes, when those are known from the start of the discovered
+    /// block holding it (nothing is assumed on entry). Each block is decoded once, however many sites it holds.
+    /// Sites that are no store, or lie in no discovered block, are left out.
+    pub(crate) fn store_values(&self, sites: &[u64]) -> Result<HashMap<u64, Vec<StoreValue>>, ApiError> {
+        const MAX_BLOCK_INSTRUCTIONS: usize = 4096;
+        let binary = &self.binary;
+        let target = binary.target();
+        let arm = binary.arch == rampage_arch::Arch::Arm;
+        let (mut decoder, evaluator) = emulation_setup(binary, "store")?;
+        let analysis = self.analysis()?;
+        let modes = &analysis.program.code_modes;
+        // The sites each block holds, by the block's start and end.
+        let mut by_block: BTreeMap<(u64, u64), Vec<u64>> = BTreeMap::new();
+        for &site in sites {
+            let Some(function) = analysis.function_containing(site) else { continue };
+            let Some(discovered) = analysis.program.function_at(function) else { continue };
+            if let Some(block) = discovered.blocks.iter().find(|block| block.start <= site && site < block.end) {
+                by_block.entry((block.start, block.end)).or_default().push(site);
+            }
+        }
+        let mut found: HashMap<u64, Vec<StoreValue>> = HashMap::new();
+        for ((start, _), block_sites) in by_block {
+            let last = block_sites.iter().copied().max().unwrap_or(start);
+            if arm {
+                let thumb = modes
+                    .binary_search_by_key(&start, |&(address, _)| address)
+                    .map_or_else(|_| binary.m_profile() || target.is_thumb(start), |index| modes[index].1);
+                decoder.set_context_variable("TMode", u32::from(thumb));
+            }
+            let mut values = Values::new();
+            let mut address = start;
+            for _ in 0..MAX_BLOCK_INSTRUCTIONS {
+                if address > last {
+                    break;
+                }
+                let Some(bytes) = binary.read_to_segment_end(address) else { break };
+                let instruction = decoder.decode_instruction(&bytes[..bytes.len().min(16)], address);
+                if instruction.status != DecodeStatus::Valid || instruction.length == 0 {
+                    break;
+                }
+                let here = address;
+                let wanted = block_sites.contains(&here);
+                evaluator.step_stores(&instruction.pcode, &mut values, |at, write, width, value| {
+                    if write && wanted {
+                        found.entry(here).or_default().push(StoreValue { address: at, width, value });
+                    }
+                });
+                address += u64::from(instruction.length);
+            }
+        }
+        Ok(found)
     }
 
     /// Accesses to imported peripherals' registers at `instruction`, named.

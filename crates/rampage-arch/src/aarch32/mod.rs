@@ -145,6 +145,18 @@ enum Profile {
     M,
 }
 
+/// The mnemonic of a Thumb instruction only an A/R-profile (Cortex-A/R) processor has: the system and state
+/// instructions M-profile leaves UNDEFINED (see [`m_profile::a_profile_only`]), and coprocessor moves to CP15, the
+/// A/R-profile system control coprocessor. `None` for anything else, an unallocated word included.
+pub fn a_profile_system(first: u16, second: Option<u16>) -> Option<&'static str> {
+    let decoded = decode_thumb(first, second, ItState::default(), Profile::A)?;
+    let word = decoded.word;
+    let mnemonic = decoded.mnemonic();
+    let coprocessor = matches!(mnemonic, "MRC" | "MCR" | "MRRC" | "MCRR") && decoded.set == Set::T32;
+    let cp15 = coprocessor && (word >> 8) & 0xf == 15;
+    (cp15 || m_profile::a_profile_only(decoded.encoding, word)).then_some(mnemonic)
+}
+
 /// Decodes an A32 instruction word, or `None` when it is unallocated.
 pub fn decode_a32(word: u32) -> Option<Decoded> {
     decode_word(Set::A32, word, ItState::default(), Profile::A)

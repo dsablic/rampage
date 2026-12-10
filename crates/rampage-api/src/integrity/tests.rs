@@ -100,6 +100,7 @@ fn search<'a>(blocks: &'a [Block<'a>], constants: &'a BTreeSet<u64>, budget: u64
             skipped_items: 0,
         },
         matches: Vec::new(),
+        weak_lookups: [0; 2],
     }
 }
 
@@ -248,6 +249,7 @@ fn device_checks_agree_disagree_or_stay_unconfirmed() {
         seeds: vec![],
         vector_table: Some(BASE),
         pointer_tables: false,
+        vector_table_search: false,
     };
     let project = Project::new(Binary::from_raw_code(image.clone(), options).unwrap());
     let elf = Binary::open(format!("{FIRMWARE}.elf")).unwrap();
@@ -296,4 +298,47 @@ fn field_values_read_the_bytes_at_their_width_and_byte_order() {
     assert_eq!(field_value(&[0xff; 8], Endian::Big), Some(Value::from("0xffffffffffffffff")));
     assert_eq!(field_value(&[0; 16], Endian::Bytes), None);
     assert_eq!(field_value(&[], Endian::Little), None);
+}
+
+/// Review finding: 8-bit matches the search would meet by chance leave, unless there are many more than chance
+/// predicts or code references them; 16-bit values count both byte orders.
+#[test]
+fn chance_matches_leave_unless_they_outnumber_chance() {
+    let check = |field: u64, code_bound: bool| Found {
+        algorithm: Some(Algorithm::Sum8),
+        field,
+        endian: Endian::Little,
+        range: (0, field),
+        score: 0.2,
+        emulated: false,
+        routine: None,
+        code_bound,
+        evidence: Vec::new(),
+        alternatives: 0,
+    };
+    let rates = chance_rates([256, 1 << 14]);
+    assert_eq!(rates, [(256, 2), (1 << 14, 1)]);
+    let mut found = vec![check(0x10, false), check(0x20, true), check(0x30, false)];
+    let taken = take_chance_matches(&mut found, rates);
+    assert_eq!(taken.iter().map(|check| check.field).collect::<Vec<_>>(), [0x10, 0x30]);
+    assert_eq!(found.iter().map(|check| check.field).collect::<Vec<_>>(), [0x20]);
+    // Nine against an expected two is more than chance: all stay.
+    let mut found: Vec<_> = (1..=9).map(|field| check(field * 0x10, false)).collect();
+    assert!(take_chance_matches(&mut found, rates).is_empty());
+    let mut notes = Vec::new();
+    chance_notes(&taken, rates, false, &mut notes);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].starts_with("2 8-bit matches omitted") && notes[0].ends_with("(emulation was not requested)"));
+}
+
+/// Field gap: a CRC-8 chance match survived because its "stored value" was a word of a CRC-32 routine's literal
+/// pool, which the routine loads. A literal load references the constant it loads, not its slot.
+#[test]
+fn literal_pool_loads_are_told_from_base_register_loads() {
+    assert!(literal_load("ldr r0, 0x20278"));
+    assert!(literal_load("ldr.w r12, 0x86c4c"));
+    assert!(literal_load("vldr d0, 0x1000"));
+    assert!(!literal_load("ldrh r1, [r1]"));
+    assert!(!literal_load("ldr r0, [sl, r0]"));
+    assert!(!literal_load("str r0, 0x1000"));
 }

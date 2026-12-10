@@ -31,6 +31,9 @@ this operation does not make unrecognized firmware loadable.
 The result includes the selected image's architecture, format, optional Mach-O UUID, source-file slice offset
 and size. Byte spans distinguish `stored`, `zero_fill`, `unavailable`, `unmapped` and `unreadable` states.
 Only stored bytes have hexadecimal/ASCII contents. Zero-fill declarations are not returned as observed zeros.
+Over MCP a window with zero-fill bytes adds `zero_fill_note`: the program fills them at run time, and `read_data`
+at the same address lists the recorded stores there (`runtime_writers`, with the constant each stores when its
+block fixes it).
 ELF mapped zero-fill follows load-segment extents, not TLS NOBITS section ranges that may overlap stored data.
 
 Span `image_offset` is relative to the selected image; `file_offset` is relative to its outer file, including

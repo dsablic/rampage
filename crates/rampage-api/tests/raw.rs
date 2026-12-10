@@ -40,6 +40,7 @@ fn project() -> Arc<Project> {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     Arc::new(Project::new(Binary::from_raw_code(vec![0x30, 0x41], options).unwrap()))
 }
@@ -103,6 +104,7 @@ fn supplying_a_persistent_annotation_log_cannot_enable_raw_sidecar_writes() {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     let binary = Binary::from_raw_code(vec![0x30, 0x41], input).unwrap();
     let project = Project::with_annotations(binary, annotations);

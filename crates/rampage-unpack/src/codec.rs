@@ -45,7 +45,7 @@ fn corrupt(codec: Codec, error: impl std::fmt::Display) -> UnpackError {
 }
 
 /// A streaming decoder for `codec` over `input`; block-only codecs have none.
-fn stream<'a>(codec: Codec, input: Box<dyn Read + 'a>) -> Result<Box<dyn Read + 'a>> {
+pub(crate) fn stream<'a>(codec: Codec, input: Box<dyn Read + 'a>) -> Result<Box<dyn Read + 'a>> {
     Ok(match codec {
         Codec::Zlib => Box::new(flate2::read::ZlibDecoder::new(input)),
         Codec::Deflate => Box::new(flate2::read::DeflateDecoder::new(input)),
@@ -59,6 +59,40 @@ fn stream<'a>(codec: Codec, input: Box<dyn Read + 'a>) -> Result<Box<dyn Read + 
             return Err(UnpackError::Unsupported(format!("{} has no stream form", codec.name())));
         }
     })
+}
+
+/// A raw LZMA stream (no `.lzma` header) after its five property bytes (`lc`/`lp`/`pb` and the dictionary size),
+/// of unknown length: it ends at its end marker or where the caller stops reading.
+pub(crate) fn raw_lzma<'a>(mut input: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
+    let mut properties = [0u8; 5];
+    input.read_exact(&mut properties).map_err(|error| corrupt(Codec::LzmaAlone, error))?;
+    let dict_size = u32::from_le_bytes(properties[1..].try_into().expect("4 bytes"));
+    let needed = lzma_rust2::lzma_get_memory_usage_by_props(dict_size, properties[0])
+        .map_err(|error| corrupt(Codec::LzmaAlone, error))?;
+    if needed > LZMA_MEMORY_KIB {
+        return Err(UnpackError::Limit(format!("an LZMA dictionary needing {needed} KiB of memory")));
+    }
+    let reader = lzma_rust2::LzmaReader::new_with_props(input, u64::MAX, properties[0], dict_size, None)
+        .map_err(|error| corrupt(Codec::LzmaAlone, error))?;
+    Ok(Box::new(reader))
+}
+
+/// A raw LZMA2 stream after its one dictionary-size property byte.
+pub(crate) fn raw_lzma2<'a>(mut input: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
+    let mut property = [0u8; 1];
+    let corrupt = |error: &dyn std::fmt::Display| UnpackError::Invalid(format!("corrupt lzma2 data: {error}"));
+    input.read_exact(&mut property).map_err(|error| corrupt(&error))?;
+    let bits = u32::from(property[0]);
+    let dict_size = match bits {
+        0..40 => (2 | (bits & 1)) << (bits / 2 + 11),
+        40 => u32::MAX,
+        _ => return Err(corrupt(&format!("dictionary property {bits}"))),
+    };
+    let needed = lzma_rust2::lzma2_get_memory_usage(dict_size);
+    if needed > LZMA_MEMORY_KIB {
+        return Err(UnpackError::Limit(format!("an LZMA2 dictionary needing {needed} KiB of memory")));
+    }
+    Ok(Box::new(lzma_rust2::Lzma2Reader::new(input, dict_size, None)))
 }
 
 /// Decompresses `input` whole, refusing more than `limit` bytes of output.

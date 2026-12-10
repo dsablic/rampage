@@ -40,7 +40,17 @@ impl Project {
             }
         }
         warnings.extend(self.packs().problems_for("peid"));
-        Ok(ToolDetections { detections: identify(&self.binary, &db), warnings })
+        let mut detections = identify(&self.binary, &db);
+        for detection in &mut detections {
+            if detection.name == "Inno Setup" {
+                detection.evidence.push(
+                    "next: fs_list and fs_extract (group `carve`) read a 6.0-6.4 installer's files, or open one in \
+                     place as `<installer>::<path>`"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(ToolDetections { detections, warnings })
     }
 
     /// Scan this binary's image bytes with the given YARA rule source, then with the data packs' rules, returning

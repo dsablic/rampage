@@ -171,6 +171,9 @@ pub struct ScatterCopy {
     /// The code it jumped to stored into it: data, not code.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub written_after_jump: bool,
+    /// A copy no store was seen for, read from the startup copy table entry at this address (`copy_table`).
+    #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
+    pub table_entry: Option<u64>,
     pub status: CopyStatus,
     /// The region it is mapped as.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -266,7 +269,119 @@ pub struct ScatterLoad {
     /// Why the table at the last VTOR value was not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_table_refused: Option<String>,
+    /// The table of (load, run start, run end or size) entries a copy the follow saw is listed in; its other
+    /// entries are copies too (`table_entry` on each), made by the same startup loop after the follow stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_table: Option<CopyTable>,
     pub note: &'static str,
+}
+
+/// How a startup copy table states each entry after its load address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyTableLayout {
+    /// Words (load address, run start, run end).
+    StartEnd,
+    /// Words (load address, run start, byte count).
+    StartLength,
+    /// Words (load address, run start, word count).
+    StartWords,
+}
+
+/// A table of three-word copy entries in the mapped bytes, found where a copy the follow saw is listed with its exact
+/// source, destination and size; the entries run on while each names a source wholly inside one backed region.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CopyTable {
+    /// Address of the first entry.
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    pub layout: CopyTableLayout,
+    pub entries: usize,
+}
+
+/// One entry of a [`CopyTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopyTableEntry {
+    pub address: u64,
+    pub source: u64,
+    pub destination: u64,
+    pub length: u64,
+}
+
+/// Entries a copy table may hold.
+const MAX_COPY_TABLE_ENTRIES: usize = 64;
+/// The largest copy an entry may state.
+const MAX_COPY_TABLE_BYTES: u64 = 64 << 20;
+
+/// The copy table in `memory`'s backed bytes that lists one of the `observed` (source, destination, length)
+/// copies, with all of its entries: three words each, laid out as (load, start, end) or (load, start, size), a
+/// source wholly inside one backed region, a destination that is not the source and stays in 32 bits. The table
+/// must hold another entry besides the observed ones it lists; the first table found is taken.
+pub(crate) fn find_copy_table(
+    memory: &[Mapped<'_>],
+    observed: &[(u64, u64, u64)],
+) -> Option<(CopyTable, Vec<CopyTableEntry>)> {
+    let backed: Vec<(u64, &[u8])> =
+        memory.iter().filter_map(|region| Some((region.range.start, region.bytes?))).collect();
+    let in_backed = |source: u64, length: u64| {
+        backed.iter().any(|&(base, bytes)| source >= base && source + length <= base + bytes.len() as u64)
+    };
+    let entry_at = |bytes: &[u8], base: u64, at: usize, layout: CopyTableLayout| -> Option<CopyTableEntry> {
+        let word = |index: usize| -> Option<u64> {
+            let start = at.checked_add(index * 4)?;
+            Some(u64::from(u32::from_le_bytes(bytes.get(start..start + 4)?.try_into().ok()?)))
+        };
+        let (source, destination, third) = (word(0)?, word(1)?, word(2)?);
+        let length = match layout {
+            CopyTableLayout::StartEnd => third.checked_sub(destination)?,
+            CopyTableLayout::StartLength => third,
+            CopyTableLayout::StartWords => third.checked_mul(4)?,
+        };
+        // Copies go to memory: peripheral space and the system region are no destination, so a word that happens
+        // to fit ends the table there.
+        let device = |address: u64| (0x4000_0000..0x6000_0000).contains(&address) || address >= 0xe000_0000;
+        let valid = (1..=MAX_COPY_TABLE_BYTES).contains(&length)
+            && destination != source
+            && destination + length <= 1 << 32
+            && !device(destination)
+            && !device(destination + length - 1)
+            && in_backed(source, length);
+        valid.then_some(CopyTableEntry { address: base + at as u64, source, destination, length })
+    };
+    let sources: std::collections::HashSet<u64> = observed.iter().map(|&(source, _, _)| source).collect();
+    for &(base, bytes) in &backed {
+        // Entries are word-aligned in memory.
+        let first = (base.next_multiple_of(4) - base) as usize;
+        for at in (first..bytes.len().saturating_sub(11)).step_by(4) {
+            let word = u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes")));
+            if !sources.contains(&word) {
+                continue;
+            }
+            for layout in [CopyTableLayout::StartEnd, CopyTableLayout::StartLength, CopyTableLayout::StartWords] {
+                let Some(entry) = entry_at(bytes, base, at, layout) else { continue };
+                let listed =
+                    |entry: &CopyTableEntry| observed.contains(&(entry.source, entry.destination, entry.length));
+                if !listed(&entry) {
+                    continue;
+                }
+                let mut start = at;
+                while start >= 12 && (at - start) / 12 < MAX_COPY_TABLE_ENTRIES {
+                    if entry_at(bytes, base, start - 12, layout).is_none() {
+                        break;
+                    }
+                    start -= 12;
+                }
+                let entries: Vec<CopyTableEntry> = (0..MAX_COPY_TABLE_ENTRIES)
+                    .map_while(|index| entry_at(bytes, base, start + index * 12, layout))
+                    .collect();
+                if entries.iter().any(|entry| !listed(entry)) {
+                    let table = CopyTable { address: base + start as u64, layout, entries: entries.len() };
+                    return Some((table, entries));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -279,8 +394,10 @@ const NOTE: &str = "the reset code is followed by a bounded Thumb interpreter ov
                     call returned, or the entry moved on to a call) are complete, those of a segment abandoned or still \
                     open when the follow stopped are not. A complete copy whose source lies in one backed region and \
                     whose destination is unmapped is mapped at its run address (code when the copied code ran and \
-                    nothing stored into it afterwards, writable RAM otherwise), a zero fill as unbacked RAM. After the \
-                    jump into copied code the follow goes on for VTOR stores";
+                    nothing stored into it afterwards, writable RAM otherwise), a zero fill as unbacked RAM. A table of \
+                    (load, start, end or size) words listing a complete copy exactly is read as the startup copy \
+                    table: its other entries are mapped the same way (code when a reset-table handler or the jump \
+                    lands in one, writable RAM otherwise). After the jump into copied code the follow goes on for VTOR stores";
 
 /// What [`follow`] returns besides the report: each listed write's internal facts.
 #[derive(Debug, Clone)]
@@ -1115,6 +1232,7 @@ impl<'a> Machine<'a> {
                 routine: write.call.map(|(_, target)| u64::from(target)),
                 executed: write.executed,
                 written_after_jump: write.written_later,
+                table_entry: None,
                 status: CopyStatus::NotMapped,
                 region: None,
                 not_mapped_reason: None,
@@ -1140,6 +1258,7 @@ impl<'a> Machine<'a> {
                 vector_table: None,
                 vector_table_bytes: None,
                 vector_table_refused: None,
+                copy_table: None,
                 note: NOTE,
             },
             complete,
@@ -2146,6 +2265,7 @@ mod tests {
             seeds: Vec::new(),
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let image = crate::RawImage {
             bytes,
@@ -2456,5 +2576,170 @@ mod tests {
         assert_eq!(report.stop, FollowStop::StepBudget);
         assert!(report.skipped_calls_not_listed > 100_000, "{}", report.skipped_calls_not_listed);
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    /// Writes `words` little-endian at `at` of `bytes`.
+    fn put_words(bytes: &mut [u8], at: usize, words: &[u32]) {
+        for (index, word) in words.iter().enumerate() {
+            bytes[at + 4 * index..at + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    /// Admits `bytes` at `BASE` with its reset vector table at `BASE + table` (entry from its Reset).
+    fn admit_with_table(bytes: Vec<u8>, table: u32) -> crate::Binary {
+        let options = crate::RawCodeOptions {
+            profile: crate::RawProfile::CortexM,
+            base: u64::from(BASE),
+            entry: None,
+            seeds: Vec::new(),
+            vector_table: Some(u64::from(BASE + table)),
+            pointer_tables: false,
+            vector_table_search: false,
+        };
+        let image = crate::RawImage {
+            bytes,
+            options,
+            source: None,
+            regions: Vec::new(),
+            records: None,
+            esp: None,
+            scatter_load: Some(true),
+            writable: None,
+        };
+        crate::Binary::from_raw_image(image).unwrap()
+    }
+
+    /// (destination, length, table entry, status, why not mapped) per copy.
+    type Listed = (u64, u64, Option<u64>, CopyStatus, Option<NotMappedReason>);
+
+    fn listed(binary: &crate::Binary) -> Vec<Listed> {
+        let report = binary.raw_code_image().unwrap().scatter_load().unwrap();
+        report
+            .copies
+            .iter()
+            .map(|copy| (copy.destination, copy.length, copy.table_entry, copy.status, copy.not_mapped_reason))
+            .collect()
+    }
+
+    fn kind_at(binary: &crate::Binary, address: u64) -> Option<crate::RawRegionKind> {
+        let raw = binary.raw_code_image().unwrap();
+        raw.regions().iter().find(|region| region.base_address == address).map(|region| region.kind)
+    }
+
+    /// The startup loop copies one entry of its table before the follow stops; the table that lists that copy
+    /// exactly gives the others, each with its entry's address: code where a reset-table handler lands, writable
+    /// RAM otherwise.
+    #[test]
+    fn a_copy_table_listing_an_observed_copy_maps_its_other_entries() {
+        let (mut bytes, _) = image(&[(0x1000_0000, 64, BASE + 0x100)], 0x300);
+        let table = [
+            BASE + 0x100,
+            0x1000_0000,
+            0x1000_0040,
+            BASE + 0x140,
+            0x8000_0000,
+            0x8000_0040,
+            BASE + 0x180,
+            0x6000_1000,
+            0x6000_1020,
+        ];
+        put_words(&mut bytes, 0x200, &table);
+        put_words(&mut bytes, 0x224, &[0, 0, 0]);
+        // A reset table whose NMI handler lies in the external-RAM copy.
+        put_words(&mut bytes, 0x280, &[0x2000_8000, BASE | 1, 0x8000_0011, 0]);
+        let binary = admit_with_table(bytes.clone(), 0x280);
+        let raw = binary.raw_code_image().unwrap();
+        let report = raw.scatter_load().unwrap();
+        let found = report.copy_table.as_ref().expect("copy table");
+        assert_eq!(
+            (found.address, found.layout, found.entries),
+            (u64::from(BASE) + 0x200, CopyTableLayout::StartEnd, 3)
+        );
+        assert_eq!(
+            listed(&binary),
+            [
+                (0x1000_0000, 64, None, CopyStatus::Mapped, None),
+                (0x8000_0000, 64, Some(u64::from(BASE) + 0x20c), CopyStatus::Mapped, None),
+                (0x6000_1000, 32, Some(u64::from(BASE) + 0x218), CopyStatus::Mapped, None),
+            ]
+        );
+        assert_eq!(kind_at(&binary, 0x8000_0000), Some(crate::RawRegionKind::Code));
+        // No handler lands in the other entry: data, wherever it is copied.
+        assert_eq!(kind_at(&binary, 0x6000_1000), Some(crate::RawRegionKind::Ram));
+        let code = raw.regions().iter().find(|region| region.base_address == 0x8000_0000).unwrap();
+        assert_eq!(&binary.image_bytes()[code.data_range()], &bytes[0x140..0x180]);
+        // Without the handler the external-RAM copy is data too.
+        let binary = admit(bytes.clone(), Vec::new()).unwrap();
+        assert_eq!(kind_at(&binary, 0x8000_0000), Some(crate::RawRegionKind::Ram));
+
+        // A table that lists no observed copy is no evidence: nothing more is mapped.
+        let mut unlisted = bytes.clone();
+        put_words(&mut unlisted, 0x200, &[BASE + 0x104]);
+        let binary = admit(unlisted, Vec::new()).unwrap();
+        let raw = binary.raw_code_image().unwrap();
+        assert!(raw.scatter_load().unwrap().copy_table.is_none());
+        assert!(!raw.regions().iter().any(|region| region.base_address == 0x8000_0000));
+
+        // A source outside the mapped bytes ends the table, and so does a destination in peripheral space.
+        for (at, word) in [(0x218, 0x0900_0000), (0x21c, 0x4000_1000)] {
+            let mut short = bytes.clone();
+            put_words(&mut short, at, &[word]);
+            let binary = admit(short, Vec::new()).unwrap();
+            let report = binary.raw_code_image().unwrap().scatter_load().unwrap().clone();
+            assert_eq!(report.copy_table.map(|table| table.entries), Some(2), "{word:#x}");
+        }
+    }
+
+    /// (load, start, size) and (load, start, words) tables; an entry whose destination is already mapped is listed
+    /// and not mapped; a long table lists at most [`MAX_LISTED_COPIES`] copies.
+    #[test]
+    fn copy_tables_take_sizes_or_word_counts_and_respect_mapped_destinations_and_the_list_cap() {
+        for (layout, unit) in [(CopyTableLayout::StartLength, 1), (CopyTableLayout::StartWords, 4)] {
+            let (mut bytes, _) = image(&[(0x1000_0000, 64, BASE + 0x100)], 0x300);
+            let third = |size: u32| size / unit;
+            // The second entry's destination overlaps the observed copy: destination_mapped.
+            let table = [
+                BASE + 0x100,
+                0x1000_0000,
+                third(64),
+                BASE + 0x140,
+                0x1000_0020,
+                third(32),
+                BASE + 0x180,
+                0x2000_1000,
+                third(32),
+            ];
+            put_words(&mut bytes, 0x200, &table);
+            put_words(&mut bytes, 0x224, &[0, 0, 0]);
+            let binary = admit(bytes, Vec::new()).unwrap();
+            let report = binary.raw_code_image().unwrap().scatter_load().unwrap().clone();
+            assert_eq!(report.copy_table.map(|table| (table.layout, table.entries)), Some((layout, 3)));
+            assert_eq!(
+                listed(&binary)[1..],
+                [
+                    (
+                        0x1000_0020,
+                        32,
+                        Some(u64::from(BASE) + 0x20c),
+                        CopyStatus::NotMapped,
+                        Some(NotMappedReason::DestinationMapped)
+                    ),
+                    (0x2000_1000, 32, Some(u64::from(BASE) + 0x218), CopyStatus::Mapped, None),
+                ]
+            );
+        }
+
+        // 80 entries of 4 bytes each: the observed one and 63 more are listed.
+        let (mut bytes, _) = image(&[(0x1000_0000, 8, BASE + 0x100)], 0x800);
+        let mut table = vec![BASE + 0x100, 0x1000_0000, 0x1000_0008];
+        for index in 1..80u32 {
+            table.extend([BASE + 0x100, 0x3000_0000 + 0x10 * index, 0x3000_0004 + 0x10 * index]);
+        }
+        put_words(&mut bytes, 0x200, &table);
+        put_words(&mut bytes, 0x200 + 4 * table.len(), &[0, 0, 0]);
+        let binary = admit(bytes, Vec::new()).unwrap();
+        let report = binary.raw_code_image().unwrap().scatter_load().unwrap().clone();
+        assert_eq!(report.copy_table.map(|table| table.entries), Some(MAX_COPY_TABLE_ENTRIES));
+        assert_eq!(report.copies.len(), MAX_LISTED_COPIES);
     }
 }

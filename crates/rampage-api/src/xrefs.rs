@@ -90,7 +90,100 @@ impl ObjcEdge {
     }
 }
 
+/// A store into bytes the image leaves zero-filled: what the program writes there at run time.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeWriter {
+    /// The byte the store writes first.
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    /// The store instruction.
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub site: u64,
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub function: u64,
+    pub function_name: String,
+    /// Bytes stored.
+    pub width: u8,
+    /// The constant stored, when the instructions before the store in its block fix it.
+    #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+}
+
+/// References into a zero-fill window checked for stores.
+const MAX_RUNTIME_WRITER_SITES: usize = 256;
+
+/// The first of an instruction's stores (a store-multiple writes several) that writes `window`, not one that stores
+/// the referenced address somewhere else; a store to an unknown address counts only where discovery marked the
+/// reference a write (`field_write`).
+fn window_store(
+    stores: &[crate::peripherals::StoreValue],
+    window: std::ops::Range<u64>,
+    field_write: bool,
+) -> Option<crate::peripherals::StoreValue> {
+    stores.iter().find(|store| store.address.map_or(field_write, |address| window.contains(&address))).copied()
+}
+
 impl Project {
+    /// The stores the analysis finds into `[start, end)`: referencing instructions (direct, or through a base
+    /// register plus an offset) that store there, with the constant stored when it is fixed in the store's block.
+    /// Returns the writers and whether more references than were checked reach the window.
+    pub fn runtime_writers(&self, start: u64, end: u64) -> Result<(Vec<RuntimeWriter>, bool), ApiError> {
+        let analysis = self.analysis()?;
+        let program = &analysis.program;
+        let first = program.xrefs.partition_point(|xref| xref.to < start);
+        let last = program.xrefs.partition_point(|xref| xref.to < end);
+        let candidates: Vec<Xref> = program.xrefs[first..last]
+            .iter()
+            .filter(|xref| xref.kind == XrefKind::Data)
+            // A base-plus-offset reference already known to be a load is no store.
+            .filter(|xref| program.field_ref(xref.from, xref.to).is_none_or(|field| field.write))
+            .copied()
+            .collect();
+        let more = candidates.len() > MAX_RUNTIME_WRITER_SITES;
+        let candidates = &candidates[..candidates.len().min(MAX_RUNTIME_WRITER_SITES)];
+        if candidates.is_empty() {
+            return Ok((Vec::new(), more));
+        }
+        let sites: Vec<u64> = candidates.iter().map(|xref| xref.from).collect();
+        // Without a p-code decoder for the target, the stores discovery itself marks are still writers.
+        let stores = self.store_values(&sites).ok();
+        let mut writers = Vec::new();
+        for xref in candidates {
+            let field = program.field_ref(xref.from, xref.to).filter(|field| field.write);
+            let marked = field.map(|field| crate::peripherals::StoreValue {
+                address: Some(xref.to),
+                width: field.width,
+                value: None,
+            });
+            let store = match &stores {
+                None => marked,
+                Some(stores) => {
+                    stores.get(&xref.from).and_then(|stores| window_store(stores, start..end, field.is_some()))
+                }
+            };
+            let Some(store) = store else { continue };
+            let Some(function) = analysis.function_containing(xref.from) else { continue };
+            writers.push(RuntimeWriter {
+                address: store.address.unwrap_or(xref.to),
+                site: xref.from,
+                function,
+                function_name: self.function_name(function),
+                width: store.width,
+                value: store.value,
+            });
+        }
+        writers.sort_by_key(|writer| (writer.address, writer.site));
+        writers.dedup_by_key(|writer| writer.site);
+        Ok((writers, more))
+    }
+
+    /// The stub (`name@plt`) code calls the import whose slot is at `address` through.
+    fn import_stub(&self, address: u64) -> Option<u64> {
+        let slot = self.binary.import_slot(address)?;
+        let name = slot.name.strip_prefix("__imp_").unwrap_or(&slot.name);
+        self.symbol_address(&format!("{name}@plt")).filter(|&stub| stub != address)
+    }
+
     /// Cross-references to or from an address, ordered by source then target.
     pub fn xrefs(
         &self,
@@ -114,7 +207,14 @@ impl Project {
             },
         };
         let mut selected: Vec<(Xref, Option<&rampage_analysis::objc_dispatch::Send>)> = match query {
-            XrefQuery::To(address) => analysis.program.xrefs_to(address).iter().map(|&xref| (xref, None)).collect(),
+            XrefQuery::To(address) => {
+                let mut rows: Vec<_> = analysis.program.xrefs_to(address).iter().map(|&xref| (xref, None)).collect();
+                // An import's slot is read only by its stub: the stub's callers are the import's callers too.
+                if let Some(stub) = self.import_stub(address) {
+                    rows.extend(analysis.program.xrefs_to(stub).iter().map(|&xref| (xref, None)));
+                }
+                rows
+            }
             XrefQuery::From(_) => {
                 ranges.iter().flat_map(|&(start, end)| from_range(start, end)).map(|xref| (xref, None)).collect()
             }
@@ -347,4 +447,20 @@ pub(crate) fn thumb_bl_target(first: u16, second: u16, site: u64) -> Option<u64>
     // Sign-extend the 25-bit offset.
     let offset = i64::from(((offset << 7) as i32) >> 7);
     (site + 4).checked_add_signed(offset)
+}
+
+#[cfg(test)]
+mod window_store_tests {
+    use super::*;
+    use crate::peripherals::StoreValue;
+
+    /// Review of the ninth-run fix: the store a read window lists is the first that writes it.
+    #[test]
+    fn the_first_store_writing_the_window_is_kept() {
+        let store = |address, value| StoreValue { address, width: 4, value: Some(value) };
+        let stores = [store(Some(0x100), 1), store(Some(0x204), 2), store(Some(0x208), 3), store(None, 4)];
+        assert_eq!(window_store(&stores, 0x200..0x210, false).and_then(|store| store.value), Some(2));
+        assert!(window_store(&stores, 0x300..0x310, false).is_none());
+        assert_eq!(window_store(&stores, 0x300..0x310, true).and_then(|store| store.value), Some(4));
+    }
 }

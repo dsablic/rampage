@@ -1,5 +1,6 @@
 //! Lists and extracts firmware filesystem images: SquashFS 4.0, ext2/3/4, Android sparse images, Android OTA
-//! payloads (full payloads), cpio (newc), tar, ZIP (APK, AAB, JAR), UBI and UBIFS, nested inside one another. Every image is treated as hostile:
+//! payloads (full payloads), cpio (newc), tar, ZIP (APK, AAB, JAR), UBI, UBIFS, device trees and Inno Setup 6.x
+//! installers, nested inside one another. Every image is treated as hostile:
 //! see [`Limits`] and [`extract`] for what is enforced. Design: docs/plans/2026-11-15-firmware-unpacking.md.
 
 mod codec;
@@ -7,7 +8,9 @@ mod cpio;
 mod error;
 mod ext;
 mod extract;
+mod fdt;
 mod image;
+mod inno;
 mod limits;
 mod ota;
 mod source;
@@ -23,8 +26,12 @@ use std::sync::Arc;
 
 pub use codec::{Codec, decompress};
 pub use error::{Result, UnpackError};
-pub use extract::{Executable, ExtractReport, Skipped, executable_format, safe_components};
-pub use image::{Entry, EntryKind, Format, Image, Layer, Opened, detect, detect_bytes, find, normalize, open_chain};
+pub use extract::{Executable, ExtractReport, Skipped, boot_image_format, executable_format, safe_components};
+pub use image::{
+    Entry, EntryKind, Format, Image, Layer, Opened, detect, detect_bytes, detect_slice, find, normalize, open_chain,
+    open_entry,
+};
+pub use inno::encode_call_instructions;
 pub use limits::{Budget, Limits, RATIO_FLOOR};
 pub use source::{Cursor, FileRange, ReadAt, Slice, Source};
 
@@ -123,7 +130,8 @@ pub fn read_entries(
 }
 
 /// As [`read_entries`], with `choose` seeing every entry at once and returning the indexes to read, in the order
-/// to read them (the budget is charged in that order).
+/// to read them (the budget is charged in that order), unless the image reads its data best in another order
+/// ([`Image::read_order`]: an Inno Setup installer's solid chunks).
 pub fn read_chosen(
     path: &Path,
     at: At,
@@ -136,7 +144,9 @@ pub fn read_chosen(
     let opened = open_chain(file_source(path, at)?, inner, &mut budget)?;
     let entries = opened.image.entries().to_vec();
     let mut contents = Vec::new();
-    for index in choose(&entries) {
+    let mut chosen = choose(&entries);
+    opened.image.read_order(&mut chosen);
+    for index in chosen {
         let Some(entry) = entries.get(index) else { continue };
         if entry.kind != EntryKind::File {
             continue;
@@ -149,6 +159,39 @@ pub fn read_chosen(
         contents.push((index, bytes));
     }
     Ok(Selected { layers: opened.layers, entries, contents })
+}
+
+/// As [`read_chosen`], but each file is handed to `take` as it is read, with its own outcome (a file that fails to
+/// read fails alone), and reading stops when `take` returns false. Returns the layers and every entry.
+pub fn read_each(
+    path: &Path,
+    at: At,
+    inner: &[String],
+    limits: Limits,
+    choose: &mut dyn FnMut(&[Entry]) -> Vec<usize>,
+    take: &mut dyn FnMut(usize, Result<Vec<u8>>) -> bool,
+) -> Result<(Vec<Layer>, Vec<Entry>)> {
+    let mut budget = Budget::new(limits);
+    let _meter = limits::MeterScope::new(budget.limits.max_ratio);
+    let opened = open_chain(file_source(path, at)?, inner, &mut budget)?;
+    let entries = opened.image.entries().to_vec();
+    let mut chosen = choose(&entries);
+    opened.image.read_order(&mut chosen);
+    for index in chosen {
+        let Some(entry) = entries.get(index) else { continue };
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let outcome = opened.image.read(index, &mut budget, &mut |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        });
+        if !take(index, outcome.map(|()| bytes)) {
+            break;
+        }
+    }
+    Ok((opened.layers, entries))
 }
 
 /// Opens the image `at` selects in `path` (or the one `inner` names inside it) and runs `work` on it with one

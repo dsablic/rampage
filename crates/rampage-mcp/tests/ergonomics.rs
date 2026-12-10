@@ -136,11 +136,21 @@ async fn six_tool_views_use_identical_projection_semantics_and_full_default_with
             ("binary_info", ToolViewKind::BinaryInfo, json!({"path":path})),
             ("disassemble", ToolViewKind::Disassemble, json!({"path":path,"at":"sub_1000","count":2})),
             ("function_graph", ToolViewKind::FunctionGraph, json!({"path":path,"at":"sub_1000"})),
-            ("function_summary", ToolViewKind::FunctionSummary, json!({"path":path,"at":"sub_1000"})),
+            ("function_summary", ToolViewKind::FunctionSummary, json!({"path":path,"at":"sub_1000","view":"full"})),
             ("decompile", ToolViewKind::Decompile, json!({"path":path,"at":"sub_1000"})),
             ("inspect_data", ToolViewKind::InspectData, json!({"path":elf,"at":at,"size":16,"word_size":8})),
         ] {
-            let full = body(&connection.call(name, args.clone()).await);
+            // decompile defaults to its code view; the others to full.
+            let full = if kind == ToolViewKind::Decompile {
+                let mut input = args.clone();
+                input["view"] = json!("full");
+                let full = body(&connection.call(name, input).await);
+                let default = body(&connection.call(name, args.clone()).await);
+                assert_eq!(default, project_tool_view(full.clone(), kind, ToolView::Code).unwrap());
+                full
+            } else {
+                body(&connection.call(name, args.clone()).await)
+            };
             for view in [ToolView::Full, ToolView::Summary, ToolView::Code] {
                 let mut input = args.clone();
                 input["view"] = serde_json::to_value(view).unwrap();

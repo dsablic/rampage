@@ -55,11 +55,18 @@ pub(super) fn lookup(word: u32) -> Option<&'static Encoding> {
 /// Whether an encoding of the A-profile tables is UNDEFINED on an ARMv6-M/ARMv7-M(E) processor. Floating-point
 /// (VFP, coprocessors 10 and 11) instructions of the FP extension stay allocated.
 pub(super) fn undefined(encoding: &Encoding, word: u32) -> bool {
-    let name = encoding.name;
     let wide = word > 0xffff;
     let top = word >> 24;
     // Advanced SIMD data processing (0xEF/0xFF) and element/structure loads and stores (0xF9 with bit 20 clear).
     let simd = wide && (top == 0xef || top == 0xff || (top == 0xf9 && (word >> 20) & 1 == 0));
+    simd || a_profile_only(encoding, word)
+}
+
+/// Whether an encoding is one of the A/R-profile system and state instructions an M-profile processor has no form
+/// of (CPS with a mode or the A flag, SRS, RFE, ERET, SMC, HVC, MRS/MSR of banked registers, BLX to A32, SETEND,
+/// doubleword exclusives). Advanced SIMD is left out: it says less about the profile.
+pub(super) fn a_profile_only(encoding: &Encoding, word: u32) -> bool {
+    let name = encoding.name;
     let a_profile_only = [
         "BL_i_T2", "SETEND_T1", "SRS_T1_AS", "SRS_T2_AS", "RFE_T1_AS", "RFE_T2_AS", "ERET_T1", "SUBS_PC_T5_AS",
         "SMC_T1_AS", "HVC_T1", "MSR_br_T1_AS", "MRS_br_T1_AS", "LDREXD_T1", "STREXD_T1", "LDAEXD_T1", "STLEXD_T1",
@@ -67,7 +74,7 @@ pub(super) fn undefined(encoding: &Encoding, word: u32) -> bool {
     ]
     .contains(&name);
     let cps_a = matches!(name, "CPSID_T1_AS" | "CPSIE_T1_AS") && encoding.field(word, "A") == Some(1);
-    simd || a_profile_only || cps_a
+    a_profile_only || cps_a
 }
 
 /// The special register SYSm names, as LLVM spells it; MSR to an APSR form names the flags `mask` writes.

@@ -209,8 +209,9 @@ logic), network_surface, persistence_surface (autostart locations, service and r
 (algorithm constants and crypto APIs with the code that uses them) is in detection. Every workflow finding carries \
 its evidence, source tool and confidence, and every report states its limitations. triage and binary_info answer \
 quick layout questions; list_functions pages with offset/limit; decompile (to C) is the best starting point to \
-understand a function and falls back to function_summary, a structural CFG/reference summary, where no decompiler \
-specification is available; or disassemble or function_graph it. list_imports and list_strings are good starting \
+understand a function (several per call as a list) and falls back to function_summary, a brief of its calls, \
+strings, data and constants (view gives its block graph), where no decompiler specification is available; or \
+disassemble or function_graph it. list_imports and list_strings are good starting \
 points for finding behavior. Record findings with rename and set_comment, or many at once with annotate_batch (all \
 or nothing; check_names pre-flights candidate names). Annotations persist beside the \
 binary and every client of the same binary, including the rampage UI, picks them up. record_finding keeps a ledger \
@@ -238,8 +239,7 @@ successful decoding do not authenticate content or prove stream boundaries. Tool
 object open that explicit file range as a headerless Raw project with a closed profile instead of a native image \
 (never with arch/image_offset/image_length; null means absent). `raw` fields: profile (one of the Raw profiles \
 listed at the end), offset (default 0) and length (default the rest of the file; original-file bytes, up to \
-128 KiB, 4 MiB for ARM:LE:32:Cortex, \
-the MIPS profiles and Xtensa), \
+128 KiB, 64 MiB for the ARM and MIPS profiles and Xtensa), \
 base_address, optional entry and up to 8192 seeds (internal code-space byte coordinates, even for word-addressed \
 processors; hex strings or integers). The mapping is an analyst assertion; annotations are memory-only for this \
 server and interpretation. Cortex-M flash (profile cortex-m): vector_table true reads the vector table at \
@@ -248,7 +248,7 @@ every word with its verdict and, for a base that misplaces the handlers, a base_
 pointer_tables true also seeds functions from tables of Thumb code pointers (handler arrays, command tables) that \
 show prologue or call evidence; binary_info reports each table, accepted or refused, with evidence per entry. \
 Unset, the scan runs by itself when discovery finds fewer than one function per 16 KiB of code or covers under \
-an eighth of it (raw.pointer_tables.automatic and a list_functions note say so); false never scans. Every code \
+a quarter of it (raw.pointer_tables.automatic and a list_functions note say so); false never scans. Every code \
 region is scanned, and discovery also follows code pointers in records the code addresses (thread definitions). \
 The reset code at the entry is followed (a bounded interpreter; nothing runs natively) for the sections startup \
 code copies to their run addresses and the RAM it zeroes: binary_info's raw.scatter_load lists each copy \
@@ -256,6 +256,8 @@ code copies to their run addresses and the RAM it zeroes: binary_info's raw.scat
 unmapped destination is mapped there (code when the copy ran and was not stored into afterwards, else RAM; zero \
 fill as unbacked RAM; a copy cut off by a skipped call or an unclean stop is reported only) and the jump into \
 the copied code is seeded; scatter_load false reports them only. \
+Cortex-A/R code: profile cortex-a-thumb (Thumb-2) or arm (A32); vector_table reads the eight A32 exception vectors \
+and seeds each handler in its state. \
 MIPS32 boot ROMs and bare-metal code (profile mips or mipsel): \
 the entry defaults to base_address (the reset vector, 0xbfc00000 on MIPS32 boot ROMs); find_main follows the reset \
 code's jump to its C entry, and decompile and evaluate_function run. \
@@ -323,8 +325,8 @@ pages. observe_indirect_branch takes explicit hexadecimal start/at addresses for
 links are conditional decoding evidence, not proof of execution or a call edge. compare_pointer_observations takes \
 another explicit capture path and hexadecimal at/other_at slots; before/after ordering and slot correspondence are \
 supplied by the analyst, not independently verified. Carve: carve scans any file (firmware, installer, archive) for \
-embedded executables and containers by validated header, with offsets and header-estimated extents; it extracts and \
-decompresses nothing. Pass an executable candidate's offset as image_offset to any binary tool to analyze it in place, \
+embedded executables and containers by validated header, with offsets and header-estimated extents; it extracts nothing and \
+decompresses only to check a zlib stream or decode a uImage payload. Pass an executable candidate's offset as image_offset to any binary tool to analyze it in place, \
 with annotations kept apart from the outer file's.";
 
 const INSTRUCTIONS_DEBUG: &str = "\
@@ -587,7 +589,7 @@ fn with_binary_arguments(name: &str, schema: &Value) -> Map<String, Value> {
             "arch".to_owned(),
             json!({
                 "type": ["string", "null"],
-                "description": "Universal Mach-O slice (x86_64, aarch64, ...); default x86_64, then aarch64, then x86."
+                "description": "Universal Mach-O slice; default x86_64, then aarch64, then x86."
             }),
         );
         // Not `offset`, which many tools already take for paging. docs/mcp.md has the details.
@@ -595,8 +597,8 @@ fn with_binary_arguments(name: &str, schema: &Value) -> Map<String, Value> {
             "image_offset".to_owned(),
             json!({
                 "type": ["string", "integer", "null"],
-                "description": "Open the ELF, PE or Mach-O image embedded at this file offset instead (e.g. a \
-                                carve candidate's); its annotations are kept apart."
+                "description": "Open the ELF, PE or Mach-O image embedded at this file offset (a carve \
+                                candidate's) instead; annotations are kept apart."
             }),
         );
         properties.insert(
@@ -718,6 +720,103 @@ fn target_listing(targets: &[Target]) -> String {
     names.join("; ")
 }
 
+/// For `fs_list` and `fs_extract` on a member path naming a directory (and no non-empty `inner`): the offset of the
+/// filesystem holding it, the caller's `image_offset` when given.
+fn directory_member(name: &str, arguments: &Map<String, Value>, parsed: &rampage_api::MemberPath) -> Option<u64> {
+    if !matches!(name, "fs_list" | "fs_extract") {
+        return None;
+    }
+    if arguments.get("inner").is_some_and(|inner| inner.as_array().is_none_or(|steps| !steps.is_empty())) {
+        return None;
+    }
+    let offset = match arguments.get("image_offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => Some(number.as_u64()?),
+        Some(Value::String(text)) => Some(match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+            None => text.parse().ok()?,
+        }),
+        Some(_) => return None,
+    };
+    rampage_api::member_directory(parsed, offset)
+}
+
+/// `arguments` rewritten to list (`fs_list`) or write (`fs_extract`) the directory `parsed` names in its image at
+/// `offset`: a caller's `prefix` or `paths` are taken inside the directory.
+fn within_directory(
+    name: &str,
+    arguments: &mut Map<String, Value>,
+    parsed: &rampage_api::MemberPath,
+    image: String,
+    offset: u64,
+) {
+    arguments.insert("path".to_owned(), Value::String(image));
+    arguments.insert("inner".to_owned(), json!(parsed.inner));
+    if offset != 0 && !arguments.contains_key("image_offset") {
+        arguments.insert("image_offset".to_owned(), json!(offset));
+    }
+    let inside = |path: &str| {
+        let path = path.trim_start_matches("./").trim_matches('/');
+        if path.is_empty() { parsed.member.clone() } else { format!("{}/{path}", parsed.member) }
+    };
+    if name == "fs_list" && arguments.contains_key("read") {
+        within_read(arguments, inside);
+    } else if name == "fs_list" {
+        let prefix = arguments.get("prefix").and_then(Value::as_str).map_or_else(|| parsed.member.clone(), inside);
+        arguments.insert("prefix".to_owned(), json!(prefix));
+    } else {
+        let paths: Vec<String> = match arguments.get("paths").and_then(Value::as_array) {
+            Some(paths) if !paths.is_empty() => paths.iter().filter_map(Value::as_str).map(inside).collect(),
+            _ => vec![parsed.member.clone()],
+        };
+        arguments.insert("paths".to_owned(), json!(paths));
+    }
+}
+
+/// `fs_list`'s `read` paths, each mapped by `inside` (from the member path's directory or file), except one starting
+/// with `/`, which names a path from the image's root; an empty list reads the member itself.
+fn within_read(arguments: &mut Map<String, Value>, inside: impl Fn(&str) -> String) {
+    let mapped = |path: &str| match path.strip_prefix('/') {
+        Some(absolute) => absolute.trim_start_matches('/').to_owned(),
+        None => inside(path),
+    };
+    let paths: Vec<String> = match arguments.get("read").and_then(Value::as_array) {
+        Some(paths) if !paths.is_empty() => {
+            paths.iter().map(|path| path.as_str().map_or_else(|| path.to_string(), mapped)).collect()
+        }
+        _ => vec![inside("")],
+    };
+    arguments.insert("read".to_owned(), json!(paths));
+}
+
+/// `arguments` rewritten so that `fs_list` with `read` on `image::...::file` reads that file (or the paths `read`
+/// names beside it) as text from its image, at the filesystem holding it (as staging would pick one of several
+/// that carve finds), in place of staging the file and listing it as an image.
+fn read_file_member(
+    arguments: &mut Map<String, Value>,
+    parsed: &rampage_api::MemberPath,
+    image: String,
+) -> Result<(), String> {
+    if !arguments.contains_key("image_offset") {
+        let offset = rampage_api::member_offset(parsed)?;
+        if offset != 0 {
+            arguments.insert("image_offset".to_owned(), json!(offset));
+        }
+    }
+    arguments.insert("path".to_owned(), Value::String(image));
+    arguments.insert("inner".to_owned(), json!(parsed.inner));
+    let directory = parsed.member.rsplit_once('/').map_or("", |(directory, _)| directory).to_owned();
+    within_read(arguments, |path| {
+        let path = path.trim_start_matches("./").trim_matches('/');
+        match path {
+            "" | "." => parsed.member.clone(),
+            path if directory.is_empty() => path.to_owned(),
+            path => format!("{directory}/{path}"),
+        }
+    });
+    Ok(())
+}
+
 /// Whether inspect_data cannot read the file at `path` as a native image (no executable header it admits), so it
 /// would fail without a Raw selector.
 fn native_headerless(path: &str) -> bool {
@@ -737,6 +836,41 @@ fn with_session_target(mut result: CallToolResult, target: &str) -> CallToolResu
             result.content[0] = ContentBlock::text(Value::Object(object).to_string());
         }
         _ => result.content.push(ContentBlock::text(format!("session_target: {target}"))),
+    }
+    result
+}
+
+/// `output` with `opened_with` (the `raw` selector a call without one was read with, and why) added to its JSON
+/// object, or a line appended to other text and to errors.
+fn with_opened_with(output: String, failed: bool, raw: &Value, reason: &str, facts: &[String]) -> String {
+    if !failed && let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(&output) {
+        object.insert("opened_with".to_owned(), json!({ "raw": raw, "reason": reason, "facts": facts }));
+        return Value::Object(object).to_string();
+    }
+    format!("{output}\n(opened with \"raw\":{raw}: {reason}; {})", facts.join("; "))
+}
+
+/// `result` with `member_of` (the image, nested images and member a `path` of `image::...::member` named, and the
+/// staged copy read) added to its JSON object, or a line appended to other text.
+fn with_member_of(result: CallToolResult, from: Value) -> CallToolResult {
+    with_field(result, "member_of", from)
+}
+
+/// `result` with `key` set to `value` in its JSON object, or a `key: value` line appended to other text.
+fn with_field(mut result: CallToolResult, key: &str, value: Value) -> CallToolResult {
+    let text = result.content.first().and_then(|content| content.as_text()).map(|text| text.text.clone());
+    match text.as_deref().map(serde_json::from_str::<Value>) {
+        Some(Ok(Value::Object(mut object))) if result.is_error != Some(true) => {
+            object.insert(key.to_owned(), value);
+            result.content[0] = ContentBlock::text(Value::Object(object).to_string());
+        }
+        _ => {
+            let line = match value {
+                Value::String(text) => format!("{key}: {text}"),
+                other => format!("{key}: {other}"),
+            };
+            result.content.push(ContentBlock::text(line));
+        }
     }
     result
 }
@@ -1130,10 +1264,62 @@ impl RampageServer {
         cancel: &DebugCancel,
         used: Option<String>,
     ) -> CallToolResult {
+        let mut arguments = arguments;
+        // `image::inner::...::member`: the member, staged once from the image (never from the flywheel corpus).
+        let mut staged_from = None;
+        // Nothing is staged before the call is known to be served and the image is outside the guarded corpus.
+        let served = self.improve.is_none() && self.catalog().any(|(_, tool)| tool == name);
+        if served
+            && let Some(Value::String(spec)) = arguments.get("path").cloned()
+            && let Some(parsed) = rampage_api::parse_member(&spec)
+        {
+            let parsed = match parsed {
+                Ok(parsed) => parsed,
+                Err(message) => return CallToolResult::error(vec![ContentBlock::text(message)]),
+            };
+            let image = parsed.image.to_string_lossy().into_owned();
+            let probe = Map::from_iter([("path".to_owned(), Value::String(image.clone()))]);
+            if self.guarded_argument(&probe).is_some() {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "`{image}` is inside the flywheel corpus or its working directory, which no tool may read on \
+                     this server; nothing was run"
+                ))]);
+            }
+            // Eighth field run: `fs_list` on `<image>::<directory>` lists that directory, at the image's filesystem
+            // (`fs_extract` writes it), in place of the refusal to stage a directory. Checked before staging, which
+            // would extract the whole directory first.
+            if let Some(offset) = directory_member(name, &arguments, &parsed) {
+                within_directory(name, &mut arguments, &parsed, image, offset);
+            } else if name == "fs_list" && arguments.contains_key("read") {
+                if let Err(message) = read_file_member(&mut arguments, &parsed, image) {
+                    return CallToolResult::error(vec![ContentBlock::text(message)]);
+                }
+            } else {
+                match rampage_api::stage_member(&parsed) {
+                    Ok((path, from)) => {
+                        // Fifth field run: the i.MX default ran on the `image::member` spelling, before staging.
+                        if name == "inspect_data"
+                            && !arguments.contains_key(RAW)
+                            && let Some((raw, ..)) = rampage_api::container_file_selector(&path)
+                            && native_headerless(&path.to_string_lossy())
+                        {
+                            arguments.insert(RAW.to_owned(), raw);
+                        }
+                        arguments.insert("path".to_owned(), Value::String(path.to_string_lossy().into_owned()));
+                        staged_from = Some(from);
+                    }
+                    Err(message) => return CallToolResult::error(vec![ContentBlock::text(message)]),
+                }
+            }
+        }
         let used = RefCell::new(used);
         let result = self.dispatch(name, arguments, cancel, &used);
-        match used.into_inner() {
+        let result = match used.into_inner() {
             Some(target) => with_session_target(result, &target),
+            None => result,
+        };
+        match staged_from {
+            Some(from) => with_member_of(result, from),
             None => result,
         }
     }
@@ -1282,6 +1468,20 @@ impl RampageServer {
                         .map(|value| (value.to_string(), false))
                         .map_err(|_| reason);
                 }
+                // A decompressed kernel, a bootloader blob or a data dump still has strings: the file's own bytes, by
+                // file offset.
+                if name == "list_strings"
+                    && image.is_none()
+                    && arch.is_none()
+                    && headerless(&error)
+                    && rampage_api::reads_file_bytes(Path::new(path))
+                {
+                    let reason = open_error(&error);
+                    let reason = reason.split(". ").next().unwrap_or(&reason).to_owned();
+                    // Not through the tool dispatch, so fitted to the result budget here.
+                    return rampage_api::file_strings(Path::new(path), &Value::Object(arguments.clone()), &reason)
+                        .map(|value| (tools::result_text(value), false));
+                }
                 // Agents reach for the core diff_builds on two firmware files; the comparison they need is in a group.
                 if name == "diff_builds" && matches!(error, rampage_api::ApiError::Load { .. }) {
                     return Err(format!("{}. {DIFF_FIRMWARE_HINT}", open_error(&error)));
@@ -1304,6 +1504,22 @@ impl RampageServer {
                     return Ok(call(&mut project, Map::from_iter([(RAW.to_owned(), raw)]), identity, target.records));
                 }
                 let selector = rampage_api::record_file_selector(Path::new(path));
+                // A bare i.MX boot image whose IVT fills the file, or a DfuSe file of one Cortex-M element: opened with
+                // the selector its refusal would name.
+                if selector.is_none()
+                    && let Some((raw, reason, facts)) = rampage_api::container_file_selector(Path::new(path))
+                {
+                    let request: rampage_api::RawProjectRequest =
+                        serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
+                    // A selector that does not open keeps the refusal, which names it.
+                    let Ok(mut project) = self.session.open_raw(Path::new(path), &request) else {
+                        return container(error);
+                    };
+                    let identity = raw_identity(&project);
+                    let selectors = Map::from_iter([(RAW.to_owned(), raw.clone())]);
+                    let (output, failed) = call(&mut project, selectors, identity, false);
+                    return Ok((with_opened_with(output, failed, &raw, &reason, &facts), failed));
+                }
                 let Some(request) = selector.clone().and_then(|selector| serde_json::from_value(selector).ok()) else {
                     return container(error);
                 };
@@ -1458,6 +1674,16 @@ impl RampageServer {
                 arguments.insert(RAW.to_owned(), target.selectors.get(RAW).cloned().unwrap_or_default());
                 return Ok(Some(target.summary()));
             }
+            // Fourth field run: a bare i.MX boot image that binary_info and list_strings open as Raw unasked was
+            // refused here; it is read with the same selector.
+            // The i.MX check reads 0x420 bytes, so it goes before the full native open.
+            if name == "inspect_data"
+                && !own_selector
+                && let Some((raw, ..)) = rampage_api::container_file_selector(Path::new(path))
+                && native_headerless(path)
+            {
+                arguments.insert(RAW.to_owned(), raw);
+            }
             return Ok(None);
         }
         let targets = self.targets();
@@ -1553,10 +1779,12 @@ fn open_error(error: &rampage_api::ApiError) -> String {
     }
 }
 
-/// Whether a native open failed because the file has no recognised executable header.
+/// Whether a native open failed because the file has no recognised executable header (or is shorter than one: a
+/// 7-byte version file).
 fn headerless(error: &rampage_api::ApiError) -> bool {
+    let text = error_text(error);
     matches!(error, rampage_api::ApiError::Load { source: rampage_loaders::LoadError::Parse(_), .. })
-        && error_text(error).contains("Unknown file magic")
+        && (text.contains("Unknown file magic") || text.contains("Could not read file magic"))
 }
 
 /// An `image_offset` or `image_length` argument (see [`FileOffset`]); `null` means none.
@@ -1597,6 +1825,156 @@ impl ServerHandler for RampageServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.listed_tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.into_owned();
+        let mut arguments = request.arguments.unwrap_or_default();
+        if name == ENABLE_TOOLS {
+            let result = match self.enable(&arguments) {
+                Ok((listing, changed)) => {
+                    if changed {
+                        // A client that ignores the notification still sees the change in this result.
+                        let _ = context.peer.notify_tool_list_changed().await;
+                    }
+                    CallToolResult::success(vec![ContentBlock::text(listing.to_string())])
+                }
+                Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+            };
+            return Ok(result.into());
+        }
+        if let Some(reason) = self.disabled_reason(&name) {
+            let reason = if name == "import_pdb_names" {
+                let apply_requested = arguments.get("apply").map_or(Some(false), Value::as_bool);
+                tools::pdb_import_error(&reason, apply_requested)
+            } else if name == "import_debug_layouts" {
+                let apply_requested = arguments.get("apply").map_or(Some(false), Value::as_bool);
+                tools::debug_layout_import_error(&reason, apply_requested)
+            } else {
+                reason
+            };
+            return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
+        }
+        let schema = self.advertised_schema(&name);
+        let mut renamed = Vec::new();
+        if let Some(schema) = &schema {
+            // Clients often call a deferred tool before loading its schema; take unambiguous aliases and numbers
+            // sent as strings rather than refusing the call, and say which names were read as another.
+            renamed = tools::normalize_arguments(&name, schema, &mut arguments);
+        }
+        // Unknown arguments are refused before the session's target fills in `path` (optional in every schema).
+        let checked = self
+            .svd_as_path(&name, &mut arguments)
+            .and_then(|()| match &schema {
+                Some(schema) => tools::check_arguments(&name, schema, &arguments),
+                None => Ok(()),
+            })
+            .and_then(|()| self.default_target(&name, &mut arguments));
+        let used = match checked {
+            Ok(used) => used,
+            Err(message) => {
+                // The import tools answer every failure with their own JSON receipt.
+                let apply_requested = arguments.get("apply").map_or(Some(false), Value::as_bool);
+                let message = match name.as_str() {
+                    "import_pdb_names" => tools::pdb_import_error(&message, apply_requested),
+                    "import_debug_layouts" => tools::debug_layout_import_error(&message, apply_requested),
+                    _ => message,
+                };
+                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
+            }
+        };
+        let server = self.for_call();
+        // A cancelled request (notifications/cancelled, or the connection closing) sets the flag the debug tools
+        // check: waits return early with the target untouched, long reads stop between chunks.
+        let cancel = DebugCancel::new();
+        let watcher = {
+            let (cancel, token) = (cancel.clone(), context.ct.clone());
+            tokio::spawn(async move {
+                token.cancelled().await;
+                cancel.cancel();
+            })
+        };
+        // Analysis is blocking work; keep it off the async runtime.
+        let result = tokio::task::spawn_blocking(move || server.run(&name, arguments, &cancel, used)).await;
+        watcher.abort();
+        let result = result.map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let result = if renamed.is_empty() {
+            result
+        } else {
+            with_field(result, "arguments_note", Value::from(renamed.join("; ")))
+        };
+        Ok(result.into())
+    }
+}
+
+/// Every tool's `_meta`: results fit [`tools::RESULT_LIMIT_CHARS`], so a client must not cut them shorter.
+fn result_size_meta() -> rmcp::model::MetaObject {
+    let mut meta = rmcp::model::MetaObject::new();
+    meta.insert(MAX_RESULT_SIZE_META.to_owned(), json!(tools::RESULT_LIMIT_CHARS));
+    meta
+}
+
+/// The MCP annotations of a debug tool: every one reaches a target outside rampage. Inspection is read-only; a
+/// snapshot only adds a new file; execution control changes the target's state and is neither idempotent nor
+/// merely additive.
+fn debug_annotations(effect: tools::Effect) -> rmcp::model::ToolAnnotations {
+    let annotations = rmcp::model::ToolAnnotations::new().open_world(true);
+    match effect {
+        tools::Effect::Execution | tools::Effect::TargetWrite => {
+            annotations.read_only(false).destructive(true).idempotent(false)
+        }
+        tools::Effect::FileWrite => annotations.read_only(false).destructive(false).idempotent(false),
+        _ => annotations.read_only(true),
+    }
+}
+
+/// Serves MCP over stdin/stdout until the client disconnects, listing `groups` (and core) from the start, with
+/// `packs` layered over the bundled databases and, when `debug` is given, the `debug` group. Debug sessions detach
+/// when the client disconnects.
+pub async fn serve_stdio(
+    groups: BTreeSet<Group>,
+    packs: Arc<Packs>,
+    debug: Option<DebugRegistry>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_stdio_with(groups, packs, debug, None, None, None).await
+}
+
+/// [`serve_stdio`], with the `improve` group over `improve`'s corpus, `report_observation` recording into
+/// `observations`, and every decompilation in the `required_worker` (see [`decompiler_worker_startup`]) when they
+/// are given.
+pub async fn serve_stdio_with(
+    groups: BTreeSet<Group>,
+    packs: Arc<Packs>,
+    debug: Option<DebugRegistry>,
+    improve: Option<Arc<Improve>>,
+    observations: Option<Arc<ObservationStore>>,
+    required_worker: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut server = RampageServer::with_groups(groups).with_packs(packs);
+    if let Some(worker) = required_worker {
+        server = server.requiring_decompiler_worker(worker);
+    }
+    if let Some(registry) = debug {
+        server = server.with_debug(registry);
+    }
+    if let Some(improve) = improve {
+        server = server.with_improve(improve);
+    }
+    if let Some(store) = observations {
+        server = server.with_observations(store);
+    }
+    server.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    Ok(())
+}
+
+impl RampageServer {
+    /// The tools a `tools/list` request answers with, in its order: `enable_tools`, then the enabled groups'.
+    pub fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
         let enabled = self.enabled();
         let meta = rmcp::model::Tool::new(
             ENABLE_TOOLS,
@@ -1668,145 +2046,21 @@ impl ServerHandler for RampageServer {
             .chain(observation)
             .chain(debug_tools)
             .chain(improve_tools);
-        Ok(ListToolsResult::with_all_items(all.map(|tool| tool.with_meta(result_size_meta())).collect()))
+        all.map(|tool| tool.with_meta(result_size_meta())).collect()
     }
 
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.into_owned();
-        let mut arguments = request.arguments.unwrap_or_default();
-        if name == ENABLE_TOOLS {
-            let result = match self.enable(&arguments) {
-                Ok((listing, changed)) => {
-                    if changed {
-                        // A client that ignores the notification still sees the change in this result.
-                        let _ = context.peer.notify_tool_list_changed().await;
-                    }
-                    CallToolResult::success(vec![ContentBlock::text(listing.to_string())])
-                }
-                Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
-            };
-            return Ok(result.into());
-        }
-        if let Some(reason) = self.disabled_reason(&name) {
-            let reason = if name == "import_pdb_names" {
-                let apply_requested = arguments.get("apply").map_or(Some(false), Value::as_bool);
-                tools::pdb_import_error(&reason, apply_requested)
-            } else if name == "import_debug_layouts" {
-                let apply_requested = arguments.get("apply").map_or(Some(false), Value::as_bool);
-                tools::debug_layout_import_error(&reason, apply_requested)
-            } else {
-                reason
-            };
-            return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
-        }
-        let schema = self.advertised_schema(&name);
-        if let Some(schema) = &schema {
-            // Clients often call a deferred tool before loading its schema; take unambiguous aliases and numbers
-            // sent as strings rather than refusing the call.
-            tools::normalize_arguments(&name, schema, &mut arguments);
-        }
-        // Unknown arguments are refused before the session's target fills in `path` (optional in every schema).
-        let checked = self
-            .svd_as_path(&name, &mut arguments)
-            .and_then(|()| match &schema {
-                Some(schema) => tools::check_arguments(&name, schema, &arguments),
-                None => Ok(()),
+    /// [`Self::listed_tools`] with each tool's group (`meta` for `enable_tools`), as `rampage mcp tools` prints them.
+    pub fn tool_catalog(&self) -> Vec<(String, rmcp::model::Tool)> {
+        let groups: std::collections::HashMap<&str, Group> =
+            self.catalog().map(|(group, name)| (name, group)).collect();
+        self.listed_tools()
+            .into_iter()
+            .map(|tool| {
+                let group = groups.get(tool.name.as_ref()).map_or("meta", |group| group.name());
+                (group.to_owned(), tool)
             })
-            .and_then(|()| self.default_target(&name, &mut arguments));
-        let used = match checked {
-            Ok(used) => used,
-            Err(message) => {
-                // The import tools answer every failure with their own JSON receipt.
-                let apply_requested = arguments.get("apply").map_or(Some(false), Value::as_bool);
-                let message = match name.as_str() {
-                    "import_pdb_names" => tools::pdb_import_error(&message, apply_requested),
-                    "import_debug_layouts" => tools::debug_layout_import_error(&message, apply_requested),
-                    _ => message,
-                };
-                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
-            }
-        };
-        let server = self.for_call();
-        // A cancelled request (notifications/cancelled, or the connection closing) sets the flag the debug tools
-        // check: waits return early with the target untouched, long reads stop between chunks.
-        let cancel = DebugCancel::new();
-        let watcher = {
-            let (cancel, token) = (cancel.clone(), context.ct.clone());
-            tokio::spawn(async move {
-                token.cancelled().await;
-                cancel.cancel();
-            })
-        };
-        // Analysis is blocking work; keep it off the async runtime.
-        let result = tokio::task::spawn_blocking(move || server.run(&name, arguments, &cancel, used)).await;
-        watcher.abort();
-        let result = result.map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        Ok(result.into())
+            .collect()
     }
-}
-
-/// Every tool's `_meta`: results fit [`tools::RESULT_LIMIT_CHARS`], so a client must not cut them shorter.
-fn result_size_meta() -> rmcp::model::MetaObject {
-    let mut meta = rmcp::model::MetaObject::new();
-    meta.insert(MAX_RESULT_SIZE_META.to_owned(), json!(tools::RESULT_LIMIT_CHARS));
-    meta
-}
-
-/// The MCP annotations of a debug tool: every one reaches a target outside rampage. Inspection is read-only; a
-/// snapshot only adds a new file; execution control changes the target's state and is neither idempotent nor
-/// merely additive.
-fn debug_annotations(effect: tools::Effect) -> rmcp::model::ToolAnnotations {
-    let annotations = rmcp::model::ToolAnnotations::new().open_world(true);
-    match effect {
-        tools::Effect::Execution | tools::Effect::TargetWrite => {
-            annotations.read_only(false).destructive(true).idempotent(false)
-        }
-        tools::Effect::FileWrite => annotations.read_only(false).destructive(false).idempotent(false),
-        _ => annotations.read_only(true),
-    }
-}
-
-/// Serves MCP over stdin/stdout until the client disconnects, listing `groups` (and core) from the start, with
-/// `packs` layered over the bundled databases and, when `debug` is given, the `debug` group. Debug sessions detach
-/// when the client disconnects.
-pub async fn serve_stdio(
-    groups: BTreeSet<Group>,
-    packs: Arc<Packs>,
-    debug: Option<DebugRegistry>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_stdio_with(groups, packs, debug, None, None, None).await
-}
-
-/// [`serve_stdio`], with the `improve` group over `improve`'s corpus, `report_observation` recording into
-/// `observations`, and every decompilation in the `required_worker` (see [`decompiler_worker_startup`]) when they
-/// are given.
-pub async fn serve_stdio_with(
-    groups: BTreeSet<Group>,
-    packs: Arc<Packs>,
-    debug: Option<DebugRegistry>,
-    improve: Option<Arc<Improve>>,
-    observations: Option<Arc<ObservationStore>>,
-    required_worker: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut server = RampageServer::with_groups(groups).with_packs(packs);
-    if let Some(worker) = required_worker {
-        server = server.requiring_decompiler_worker(worker);
-    }
-    if let Some(registry) = debug {
-        server = server.with_debug(registry);
-    }
-    if let Some(improve) = improve {
-        server = server.with_improve(improve);
-    }
-    if let Some(store) = observations {
-        server = server.with_observations(store);
-    }
-    server.serve(rmcp::transport::stdio()).await?.waiting().await?;
-    Ok(())
 }
 
 #[cfg(test)]

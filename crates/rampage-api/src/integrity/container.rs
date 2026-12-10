@@ -462,6 +462,7 @@ fn decoded_selector(
         let request = crate::DecodeFileRequest {
             codec,
             lzss: None,
+            sysex: None,
             offset,
             length: length as usize,
             expected_output_size: size as usize,

@@ -34,6 +34,16 @@ fn functions_are_paginated_and_filterable() {
         project.functions(&FunctionsQuery { name_contains: Some("MAIN".into()), ..Default::default() }).unwrap();
     assert!(mains.items.iter().any(|row| row.name == "main"));
     assert!(mains.items.iter().all(|row| row.name.to_lowercase().contains("main")));
+
+    // Fourth field run: an address range (DSP code clustered in one) had no filter.
+    let (low, high) = (all.items[1].address, all.items[4].address);
+    let range =
+        FunctionsQuery { from: Some(format!("{low:#x}")), to: Some(format!("{high:#x}")), ..Default::default() };
+    let range = project.functions(&range).unwrap();
+    assert_eq!(addresses(&range.items), addresses(&all.items[1..4]));
+    let reversed =
+        FunctionsQuery { from: Some(format!("{high:#x}")), to: Some(format!("{low:#x}")), ..Default::default() };
+    assert!(project.functions(&reversed).unwrap_err().to_string().contains("must be below"));
 }
 
 #[test]
@@ -155,6 +165,56 @@ fn bare_import_names_resolve_to_elf_plt_stubs() {
     let stub = project.resolve("puts").unwrap();
     let rows = project.xrefs(XrefQuery::To(stub), None, None).unwrap().items;
     assert!(rows.iter().any(|row| row.to_name.as_deref() == Some("puts@plt")), "{rows:?}");
+}
+
+/// Ninth field run: nothing said which functions and imports a function reaches, to know what a harness must stub.
+#[test]
+fn function_reach_lists_imports_by_depth_and_counts_internal_functions() {
+    let project = Session::default().open(&fixture("hello-x64-dyn.elf"), None).unwrap();
+    let main = project.resolve("main").unwrap();
+    let reach = project.function_reach(main, 4).unwrap();
+    let puts = reach.imports.iter().find(|import| import.name == "puts").unwrap_or_else(|| panic!("{reach:#?}"));
+    assert_eq!((puts.depth, puts.via), (1, main));
+    assert!(project.function_reach(main, 0).is_err() && project.function_reach(main, 65).is_err());
+    // Every function at the depth limit calls only imports or unknown targets: none is cut short.
+    for depth in 1..=4 {
+        let reach = project.function_reach(main, depth).unwrap();
+        assert!(reach.depth_limited_functions == 0 && !reach.truncated, "{reach:#?}");
+    }
+
+    // A static binary: puts is an internal function, and everything it calls is reached deeper, each once.
+    let project = Session::default().open(&fixture("hello-x64.elf"), None).unwrap();
+    let main = project.resolve("main").unwrap();
+    let near = project.function_reach(main, 1).unwrap();
+    let puts = project.resolve("puts").unwrap();
+    assert!(near.functions.iter().any(|function| function.address == puts && function.depth == 1), "{near:#?}");
+    assert!(near.depth_limited_functions > 0 && near.truncated, "{near:#?}");
+    let deep = project.function_reach(main, 64).unwrap();
+    assert!(deep.functions_reached > near.functions_reached, "{deep:#?}");
+    let mut seen = std::collections::BTreeSet::new();
+    assert!(deep.functions.iter().all(|function| seen.insert(function.address)), "each function once");
+    assert!(deep.functions.windows(2).all(|pair| pair[0].depth <= pair[1].depth));
+}
+
+/// Review of the ninth-run fix: every read of an import slot counted as a call, with nothing telling a call through
+/// the slot from a load of it.
+#[test]
+fn function_reach_marks_imports_only_read_through_their_slot() {
+    let project = Session::default().open(&fixture("hello-x64.exe"), None).unwrap();
+    let read_only = |root: u64, name: &str| {
+        let reach = project.function_reach(root, 1).unwrap();
+        let import = reach.imports.iter().find(|import| import.name == name).unwrap_or_else(|| panic!("{reach:#?}"));
+        import.read_only
+    };
+    // `call [slot]` calls through it; `mov reg, [slot]` only loads it (to call through the register later).
+    assert!(!read_only(0x1_4000_1060, "SetUnhandledExceptionFilter"));
+    assert!(read_only(0x1_4000_1060, "Sleep"));
+    // A stub's `jmp [slot]` is its call.
+    assert!(!read_only(0x1_4002_8d60, "puts"));
+    // A one-instruction stub read from an ELF PLT is no read either.
+    let project = Session::default().open(&fixture("hello-arm64.elf"), None).unwrap();
+    let stub = project.resolve("puts@plt").unwrap();
+    assert!(project.function_reach(stub, 1).unwrap().imports.iter().all(|import| !import.read_only));
 }
 
 #[test]

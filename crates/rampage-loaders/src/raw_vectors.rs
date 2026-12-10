@@ -133,6 +133,14 @@ pub struct VectorTable {
     /// usable Reset handler), as when the image starts with code: no handler of it becomes the entry or a seed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused_reason: Option<String>,
+    /// How the table was found when `vector_table: true` found none at the base: the boot header read (an i.MX RT
+    /// FlexSPI configuration block and IVT) and the search over the image's first 64 KiB.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub located: Vec<String>,
+    /// The external vector word the table stopped at when it was an odd word pointing outside the image (`stop_detail`
+    /// names it): a handler in memory the image is copied to, which `vectors` does not list.
+    #[serde(skip)]
+    pub stopped_outside: Option<u64>,
 }
 
 impl VectorTable {
@@ -172,7 +180,19 @@ pub(crate) fn read_reset_table(
     ram: &dyn Fn(u64) -> bool,
 ) -> Result<VectorTable, LoadError> {
     let end = base.saturating_add(bytes.len() as u64);
-    let mut table = read_checked_table(bytes, base, address, &|target| (base..end).contains(&target), ram)?;
+    read_reset_table_in(bytes, base, address, &|target| (base..end).contains(&target), ram)
+}
+
+/// [`read_reset_table`], with `in_image` deciding which handler targets lie in mapped code: an image of several
+/// code regions (the runs of Intel HEX or S-record text) has handlers outside the table's own bytes.
+pub(crate) fn read_reset_table_in(
+    bytes: &[u8],
+    base: u64,
+    address: u64,
+    in_image: &dyn Fn(u64) -> bool,
+    ram: &dyn Fn(u64) -> bool,
+) -> Result<VectorTable, LoadError> {
+    let mut table = read_checked_table(bytes, base, address, in_image, ram)?;
     if let Some(reason) = table.refused_reason.take() {
         table.refused_reason = Some(format!("not a reset {reason}{RESET_TABLE_ADVICE}"));
     }
@@ -241,6 +261,142 @@ pub(crate) fn read_checked_table(
         table.refused_reason = Some(format!("vector table: {}; no handler was used", reasons.join("; ")));
     }
     Ok(table)
+}
+
+/// How far past the base a reset table is searched for when none is at the base.
+pub const TABLE_SEARCH_BYTES: u64 = 64 << 10;
+/// Where an i.MX RT FlexSPI NOR image keeps its boot header: the FlexSPI configuration block (`FCFB`) at the start
+/// of flash (or 0x400 into it) and the IVT at 0x1000.
+const FCFB_OFFSETS: [usize; 2] = [0, 0x400];
+const RT_IVT_OFFSET: usize = 0x1000;
+
+/// The alignment VTOR requires of a table at the least (more for more external interrupts).
+const VTOR_ALIGNMENT: usize = 0x80;
+/// The handlers, Reset included, a table found by searching must have more than, without an IVT entry to match.
+const MIN_SEARCHED_HANDLERS: usize = 3;
+
+/// An i.MX RT boot header at the start of an image: the FlexSPI configuration block and the IVT, whose entry is the
+/// Reset handler and whose boot data gives the image's start and length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtBootHeader {
+    pub fcfb_offset: Option<usize>,
+    pub ivt_offset: usize,
+    pub entry: u64,
+    pub start: Option<u64>,
+    pub length: Option<u64>,
+}
+
+/// The i.MX RT boot header of `bytes`: an IVT at 0x1000 (tag 0xd1, version 0x4x) and a FlexSPI configuration block
+/// at 0 or 0x400 or a Thumb entry, which tell it from an i.MX 6/7/8M IVT.
+pub fn rt_boot_header(bytes: &[u8]) -> Option<RtBootHeader> {
+    let ivt = crate::imx::parse(bytes, RT_IVT_OFFSET)?;
+    let fcfb_offset = FCFB_OFFSETS.into_iter().find(|&at| bytes.get(at..at + 4) == Some(b"FCFB"));
+    if fcfb_offset.is_none() && ivt.entry & 1 == 0 {
+        return None;
+    }
+    Some(RtBootHeader {
+        fcfb_offset,
+        ivt_offset: RT_IVT_OFFSET,
+        entry: u64::from(ivt.entry),
+        start: ivt.boot_data.as_ref().map(|data| u64::from(data.start)),
+        length: ivt.boot_data.as_ref().map(|data| u64::from(data.length)),
+    })
+}
+
+/// [`read_reset_table`] at the base, and when that table is refused, the best reset table in the first
+/// [`TABLE_SEARCH_BYTES`] of the image: an initial SP in RAM and a Reset handler in the image, and either Reset
+/// equal to an i.MX RT IVT's entry (anywhere word-aligned: firmware may copy its table to RAM before setting VTOR)
+/// or, as VTOR requires, 128-byte aligned with the reserved slots 7 to 10 empty and more than
+/// [`MIN_SEARCHED_HANDLERS`] handlers in the image, which pointer structs in data rarely have (Reset equal to the
+/// entry, then most handlers, then lowest address, wins). Returns the table (`located` says how it was found) and, when no table is found, the
+/// IVT entry an i.MX RT boot header names. `in_image` decides which addresses hold mapped code: `bytes` may be a
+/// window over several code regions with their gaps zero-filled, so each candidate is judged by `read_at`, which
+/// reads it from the bytes of the region holding it (its external vectors end with that region).
+pub(crate) fn locate_reset_table(
+    bytes: &[u8],
+    base: u64,
+    in_image: &dyn Fn(u64) -> bool,
+    ram: &dyn Fn(u64) -> bool,
+    read_at: &dyn Fn(u64) -> Result<VectorTable, LoadError>,
+) -> Result<(VectorTable, Option<u64>), LoadError> {
+    let mut table = read_at(base)?;
+    if table.refused_reason.is_none() {
+        return Ok((table, None));
+    }
+    let header = rt_boot_header(bytes);
+    let mut located = Vec::new();
+    if let Some(header) = &header {
+        located.push(format!(
+            "i.MX RT boot header: {}IVT at {:#x}, entry {:#x}{}",
+            header.fcfb_offset.map_or_else(String::new, |at| format!(
+                "FlexSPI configuration block (FCFB) at {:#x}, ",
+                base + at as u64
+            )),
+            base + header.ivt_offset as u64,
+            header.entry,
+            match (header.start, header.length) {
+                (Some(start), Some(length)) => format!(", image {start:#x}..{:#x}", start + length),
+                _ => String::new(),
+            }
+        ));
+    }
+    let word = |at: usize| bytes.get(at..at + 4).map(|word| u64::from(u32::from_le_bytes(word.try_into().unwrap())));
+    let search = bytes.len().min(TABLE_SEARCH_BYTES as usize);
+    let mut best: Option<(usize, bool, VectorTable)> = None;
+    for at in (4..search).step_by(4) {
+        // Cheap checks first: an aligned SP in the RAM-like range and an odd Reset word in the image.
+        let (Some(sp), Some(reset)) = (word(at), word(at + 4)) else { break };
+        if sp == 0 || sp & 3 != 0 || !(RAM_LIKE.contains(&sp) || ram(sp)) || reset & 1 == 0 || !in_image(reset & !1) {
+            continue;
+        }
+        let Ok(candidate) = read_at(base + at as u64) else { continue };
+        if candidate.refused_reason.is_some()
+            || candidate.vectors.first().is_some_and(|sp| sp.status != VectorStatus::StackPointer)
+        {
+            continue;
+        }
+        let matches_entry = header.as_ref().is_some_and(|header| header.entry == reset);
+        let handlers = candidate.handlers().count();
+        let reserved_empty =
+            (7..=10).all(|slot| word(at + 4 * slot).is_some_and(|word| word == 0 || word == u64::from(u32::MAX)));
+        if !matches_entry && !(at.is_multiple_of(VTOR_ALIGNMENT) && reserved_empty && handlers > MIN_SEARCHED_HANDLERS)
+        {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((_, best_matches, best_table)) => {
+                (matches_entry, handlers) > (*best_matches, best_table.handlers().count())
+            }
+        };
+        if better {
+            best = Some((at, matches_entry, candidate));
+        }
+    }
+    let base_reason = table.refused_reason.clone().unwrap_or_default();
+    let base_reason = base_reason.strip_suffix(RESET_TABLE_ADVICE).unwrap_or(&base_reason).to_owned();
+    match best {
+        Some((at, matches_entry, mut found)) => {
+            located.push(format!(
+                "the words at the base are {base_reason}; the reset table at {:#x} (offset {at:#x}) was found by \
+                 searching the first {} KiB{}",
+                base + at as u64,
+                TABLE_SEARCH_BYTES >> 10,
+                if matches_entry { ", its Reset equal to the IVT entry" } else { "" }
+            ));
+            found.located = located;
+            Ok((found, None))
+        }
+        None => {
+            located.push(format!("no reset table was found in the first {} KiB either", TABLE_SEARCH_BYTES >> 10));
+            let entry = header.map(|header| header.entry).filter(|&entry| entry & 1 == 1 && in_image(entry & !1));
+            if let Some(entry) = entry {
+                located.push(format!("the IVT entry {entry:#x} is the entry"));
+            }
+            table.located = located;
+            Ok((table, entry.map(|entry| entry & !1)))
+        }
+    }
 }
 
 /// The Reset handler of the Cortex-M reset vector table at the start of `bytes` mapped at `base`, judged as
@@ -341,6 +497,8 @@ pub(crate) fn read_with(
         vectors,
         base_address_suggestion: None,
         refused_reason: None,
+        located: Vec::new(),
+        stopped_outside: None,
     };
     if index == SYSTEM_VECTORS {
         read_external(&mut table, &word_at, &verdict, &vector, end);
@@ -388,6 +546,9 @@ fn read_external(
                 table.vectors.push(vector(index, word, judged));
             }
             _ => {
+                if judged.2 == Some(RefusedReason::OutsideImage) {
+                    table.stopped_outside = Some(word);
+                }
                 table.stop_reason = StopReason::NonHandlerWord;
                 table.stop_detail = format!(
                     "word {word:#x} at slot {slot:#x} is neither empty nor a handler in the image, so the external \

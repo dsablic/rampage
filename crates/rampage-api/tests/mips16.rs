@@ -243,3 +243,98 @@ fn fuzzy_signatures_treat_mips16e_functions_as_mips32_ones() {
     assert_eq!(build.references + reasons.len(), 3, "{:?}", build.rejected);
     assert!(reasons.iter().all(|reason| *reason == reasons[0] && !reason.contains("mode")), "{reasons:?}");
 }
+
+/// `data` with its section headers gone, as `sstrip` leaves a file.
+fn sectionless(mut data: Vec<u8>) -> Vec<u8> {
+    for range in [32..36, 48..50, 50..52] {
+        data[range].fill(0);
+    }
+    data
+}
+
+/// A program without section headers keeps `.rodata` in its R-X segment: its strings are found there (no code
+/// section says the segment is all code), and a MIPS16e function keeps the global pointer it copied into `$s0`
+/// past an epilogue's `restore` that discovery decodes before the function's later blocks, so its calls through
+/// the GOT are references to the imports.
+#[test]
+fn a_sectionless_mips16e_program_has_strings_and_import_references() {
+    for name in PROGRAMS {
+        let data = std::fs::read(format!("{DIR}{name}.elf")).unwrap();
+        let binary = Binary::from_owned_native_bytes(sectionless(data), rampage_arch::Arch::Mips).unwrap();
+        assert!(binary.sections.is_empty(), "{name}");
+        let project = Project::new(binary);
+        let strings = project.strings(&rampage_api::StringsQuery::default());
+        let texts: Vec<&str> = strings.items.iter().map(|string| string.text.as_str()).collect();
+        for expected in ["firmware upgrade requested", "/firmware/upgrade", "not found: %s"] {
+            assert!(texts.contains(&expected), "{name}: {expected:?} in {texts:?}");
+        }
+        // ELF names the libraries it needs, not which one defines each import.
+        let report = serde_json::to_string(&project.triage_report(rampage_api::ReportLimits::default()).unwrap());
+        let report = report.unwrap();
+        assert!(report.contains("libc.so.6 (the only needed library): "), "{name}: {report}");
+        let truth = truth(&format!("{name}-sym.elf"));
+        let handler = truth["handle_request"].0.clone();
+        for import in ["strncmp", "printf", "strcmp", "puts", "fprintf"] {
+            let slots: Vec<u64> = project
+                .binary
+                .import_slots
+                .iter()
+                .filter(|slot| slot.name == import)
+                .map(|slot| slot.address)
+                .collect();
+            let from: Vec<u64> = slots
+                .iter()
+                .flat_map(|&slot| project.xrefs(XrefQuery::To(slot), None, None).unwrap().items)
+                .map(|row| row.from)
+                .collect();
+            assert!(
+                from.iter().any(|at| handler.contains(at)),
+                "{name}: {import} slots {slots:x?} referenced from {from:x?}"
+            );
+        }
+    }
+}
+
+/// A MIPS16e decoder over code at 0x1000 whose global pointer is `GP`.
+fn mips16_decoder() -> Box<dyn rampage_arch::Disassembler> {
+    let mut target = rampage_arch::Target::new(rampage_arch::Arch::Mips);
+    target.big_endian = true;
+    target.data_big_endian = true;
+    target.mips16 = true;
+    let modes = std::iter::once(0x1000..0x2000).collect::<Vec<std::ops::Range<u64>>>();
+    target.thumb = std::sync::Arc::from(modes);
+    target.global_pointer = Some(GP);
+    rampage_arch::decoder(&target).unwrap()
+}
+
+const GP: u64 = 0x28000;
+
+/// Decodes `code` (big-endian MIPS16e) from the function entry 0x1000 as one run, then `later` as the run of a
+/// block discovery reaches by a branch, and returns the data reference of `later`'s first instruction.
+fn later_reference(code: &[u8], later: &[u8]) -> Option<u64> {
+    let mut decoder = mips16_decoder();
+    decoder.begin_function(0x1000);
+    let mut address = 0x1000;
+    let mut at = 0;
+    while at < code.len() {
+        let insn = decoder.decode(&code[at..], address);
+        at += usize::from(insn.len);
+        address += u64::from(insn.len);
+    }
+    decoder.reset();
+    decoder.decode(later, 0x1800).data_ref
+}
+
+/// `move $s0, $gp`, then `lw $s0, -0x7fac($s0)`: the path's last use of the global pointer when a call through `$s0`
+/// follows (other blocks still hold it), but data when `$s0` is read first, as a loop over a GOT-addressed object
+/// reads it (`lw $a0, 4($s0)`): then no later block takes `$s0` for the global pointer, so it makes no GOT reference.
+#[test]
+fn a_global_pointer_register_reloaded_through_itself_stays_only_for_a_call_through_it() {
+    const SETUP: [u8; 6] = [0x67, 0x1c, 0xf0, 0x50, 0x98, 0x14];
+    const READ: [u8; 2] = [0x98, 0x81]; // lw $a0, 4($s0)
+    const CALL: [u8; 4] = [0xe8, 0x40, 0x65, 0x38]; // jalr $s0; move $t9, $s0
+    let called = [&SETUP[..], &CALL].concat();
+    assert_eq!(later_reference(&called, &READ), Some(GP + 4));
+    let read = [&SETUP[..], &READ].concat();
+    assert_eq!(later_reference(&read, &READ), None);
+}

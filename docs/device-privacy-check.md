@@ -112,7 +112,7 @@ Run `privacy_surface` on each program that links audio, video or input libraries
 ```
 
 ```text
-23 capture sources in 10 functions (microphone 15, camera 3, input devices 5); 3 functions can send over the
+23 capture sources in 10 functions (audio input 15, camera 3, input devices 5); 3 functions can send over the
 network or a socket and 1 more can write files; 4 capture-to-send paths; 3 captures are reached from program
 start with no user-facing trigger found among their callers.
 ```

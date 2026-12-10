@@ -135,12 +135,14 @@ impl Project {
         let tags = capability_section("Capabilities", limits, &capabilities);
         report.sections.push(tags);
 
+        let unattributed = match super::unattributed_library(binary) {
+            Some(library) if library.starts_with("one of ") => format!("({library})"),
+            Some(library) => library,
+            None => "(library not recorded)".to_owned(),
+        };
         let mut by_library: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for import in &binary.imports {
-            by_library
-                .entry(import.library.as_deref().unwrap_or("(library not recorded)"))
-                .or_default()
-                .push(&import.name);
+            by_library.entry(import.library.as_deref().unwrap_or(&unattributed)).or_default().push(&import.name);
         }
         let mut libraries: Vec<(&str, Vec<&str>)> = by_library.into_iter().collect();
         libraries.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
@@ -174,22 +176,62 @@ impl Project {
             .iter()
             .filter_map(|found| classify(&found.text).map(|indicator| (indicator, found)))
             .collect();
-        // Network indicators first: build-provenance paths are common and would otherwise fill the cap.
-        notable.sort_by_key(|(indicator, found)| (indicator.kind, found.address));
-        let network_strings = notable.iter().any(|(indicator, _)| indicator.kind.is_network());
+        // Network peers first: build-provenance paths are common and would otherwise fill the cap. Documentation
+        // links and type-URL prefixes name no peer, so they go after the other kinds.
+        let rank =
+            |indicator: &super::indicators::Indicator| match (indicator.names_a_peer(), indicator.kind.is_network()) {
+                (true, _) => 0,
+                (false, false) => 1,
+                (false, true) => 2,
+            };
+        notable.sort_by_key(|(indicator, found)| (rank(indicator), indicator.kind, found.address));
+        let network_strings = notable.iter().any(|(indicator, _)| indicator.names_a_peer());
         let first_string = notable.first().map(|(_, found)| found.address);
+        // Fourth field run: a build's source paths, one per assert or log site, filled the section with copies of
+        // one prefix. Past PATHS_PER_PREFIX under the same leading directories, one finding counts the rest.
+        let mut per_prefix: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let notable: Vec<_> = notable
+            .into_iter()
+            .filter(|(indicator, found)| {
+                let Some(prefix) = path_prefix(indicator) else { return true };
+                let entry = per_prefix.entry(prefix).or_insert((0, found.address));
+                entry.0 += 1;
+                entry.0 <= PATHS_PER_PREFIX
+            })
+            .collect();
+        let collapsed: usize = per_prefix.values().map(|(count, _)| count.saturating_sub(PATHS_PER_PREFIX)).sum();
+        let mut shown_per_prefix: BTreeMap<String, usize> = BTreeMap::new();
         for (indicator, found) in &notable {
+            // A prefix's count goes right after its last shown path, so a full section never drops it alone.
+            let summary = path_prefix(indicator).and_then(|prefix| {
+                let shown = shown_per_prefix.entry(prefix.clone()).or_insert(0);
+                *shown += 1;
+                let (count, first) = per_prefix[&prefix];
+                (*shown == PATHS_PER_PREFIX && count > PATHS_PER_PREFIX).then_some((prefix, count, first))
+            });
             strings.push(
                 Finding::new(
                     "list_strings",
-                    indicator.kind.confidence(),
-                    format!("{}: {}", indicator.kind.label(), quote(&indicator.value)),
+                    indicator.confidence(),
+                    format!("{}: {}", indicator.label(), quote(&indicator.value)),
                 )
                 .at(found.address)
                 .evidence([format!("string {} at {:#x}", quote(&found.text), found.address)]),
             );
+            if let Some((prefix, count, first)) = summary {
+                strings.push(
+                    Finding::new(
+                        "list_strings",
+                        Confidence::Observed,
+                        format!("{} more file paths under {prefix} (build or source paths)", count - PATHS_PER_PREFIX),
+                    )
+                    .at(first)
+                    .evidence([format!("list_strings with contains {} lists them", quote(&prefix))]),
+                );
+            }
         }
-        let notable_strings = strings.total;
+        // Every notable string, the collapsed paths included; a count row is none.
+        let notable_strings = notable.len() + collapsed;
         report.sections.push(strings);
 
         let mut functions = Section::new("Functions", limits);
@@ -382,4 +424,19 @@ impl Project {
         let method = page.items.iter().flat_map(|ty| &ty.methods).find(|method| method.il.is_some())?;
         Some((method.token, "No managed entry point (a library): list the CIL of its first method with an IL body."))
     }
+}
+
+/// Paths under one leading directory shown before the rest are counted in one finding.
+const PATHS_PER_PREFIX: usize = 3;
+
+/// The first four directories of a long absolute file path (`/opt/build/src/app`), which a build's many
+/// source paths share; none for another indicator or a short path.
+fn path_prefix(indicator: &super::indicators::Indicator) -> Option<String> {
+    if indicator.kind != super::indicators::IndicatorKind::FilePath {
+        return None;
+    }
+    // Cut after the fifth separator, keeping the path's own separators so `contains` matches it.
+    let value = &indicator.value;
+    let cut = value.match_indices(['/', '\\']).nth(4).map(|(at, _)| at)?;
+    (value.matches(['/', '\\']).count() > 5).then(|| value[..cut].to_owned())
 }

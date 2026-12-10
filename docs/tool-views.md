@@ -3,7 +3,8 @@
 ## Read-result views
 
 `decompile`, `function_summary`, `disassemble`, `function_graph`, `binary_info` and standalone `inspect_data`
-accept `view: "full" | "summary" | "code"`. Full is the default. Binary-info and data-inspection tools reject
+accept `view: "full" | "summary" | "code"`. Full is the default, except for `decompile` (the code view) and
+`function_summary` (a brief without the block graph; see [MCP](mcp.md)). Binary-info and data-inspection tools reject
 code view because their results are metadata/data evidence, not recovered code.
 
 | View | Result |

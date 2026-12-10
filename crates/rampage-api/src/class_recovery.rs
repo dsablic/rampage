@@ -915,7 +915,8 @@ fn layouts(
 /// Types `kept` (a class's fields) from its members' evidence, and returns the group each pointer field's value is
 /// passed to (the most common, then the lowest), by field index: a pointer-sized field whose value some member
 /// dereferences or calls is a pointer; the one at offset 0 whose value has a slot read and called is the vtable
-/// pointer; one passed unchanged to a grouped parameter points to that parameter's class.
+/// pointer; one passed unchanged to a grouped parameter points to that parameter's class; a 4- or 8-byte field some
+/// member types as a float (it loads or stores it as one) and none as a pointer is a float or double.
 fn field_types(
     kept: &mut [PointeeField],
     members: &[Position],
@@ -949,6 +950,20 @@ fn field_types(
             field.pointer = true;
             targets.push((index, root.clone()));
         }
+    }
+    // A float or double some member's own view types as one, where no member's makes it a pointer.
+    for field in kept.iter_mut().filter(|field| !field.pointer && !field.vtable && matches!(field.size, 4 | 8)) {
+        let views = members
+            .iter()
+            .filter_map(|member| fields_of.get(member))
+            .flat_map(|fields| fields.iter())
+            .filter(|own| own.offset == field.offset && own.size == field.size);
+        let (mut floating, mut pointer) = (false, false);
+        for own in views {
+            floating |= own.floating;
+            pointer |= own.pointer || own.vtable;
+        }
+        field.floating = floating && !pointer;
     }
     targets
 }
@@ -1152,6 +1167,45 @@ mod tests {
         assert_eq!(layout.name, "aclass_100_RDI");
         assert_eq!(layout.fields, vec![field(8, 8), field(0x10, 4)]);
         assert_eq!(layout.size, 0x14);
+    }
+
+    /// Seventh field run: a constructor stored `field_0x8 = 0x2e158899;`, a float another method reads as one.
+    #[test]
+    fn a_field_one_member_reads_as_a_float_is_a_float_for_every_member() {
+        let floating = |offset, size| PointeeField { floating: true, ..field(offset, size) };
+        let mut evidence = BTreeMap::new();
+        evidence.insert(
+            0x100,
+            Evidence {
+                parameters: vec![(position(0x100, 0x38), vec![field(8, 4), field(0xc, 4)])],
+                links: vec![(0, 0x200, Pairing::Storage("register".to_owned(), 0x38, 8))],
+                labels: vec!["RDI".to_owned()],
+                ..Default::default()
+            },
+        );
+        evidence.insert(
+            0x200,
+            Evidence {
+                parameters: vec![(
+                    position(0x200, 0x38),
+                    vec![floating(8, 4), PointeeField { pointer: true, ..floating(0xc, 4) }, floating(0x10, 2)],
+                )],
+                links: vec![],
+                labels: vec![],
+                ..Default::default()
+            },
+        );
+        let classes = layouts(
+            &evidence,
+            &group(&evidence, &none(), &BTreeMap::new()),
+            &none(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        let (_, layout, _) = &classes[0];
+        // A field some member reads as a pointer, or a 2-byte one, stays as it was.
+        assert_eq!(layout.fields, vec![floating(8, 4), field(0xc, 4), field(0x10, 2)]);
     }
 
     #[test]

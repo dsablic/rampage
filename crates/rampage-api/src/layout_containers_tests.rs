@@ -109,6 +109,10 @@ fn crc_and_seed_limits_are_reported_instead_of_silently_missing_components() {
     assert!(search.crc_bytes <= full.crc_bytes / 2);
     let (_, search) = candidates(&image, 0, &seeds, &fill, SearchLimits { max_seeds: 1, ..SearchLimits::default() });
     assert!(search.seed_limit_reached);
+    // No entropy samples: no payload counts as packed, so the boundary-only candidates go, and the report says why.
+    let none = SearchLimits { max_entropy_bytes: 0, ..SearchLimits::default() };
+    let (_, search) = candidates(&image, 0, &seeds, &fill, none);
+    assert!(search.entropy_budget_exhausted && !full.entropy_budget_exhausted, "{search:?}");
 }
 
 #[test]
@@ -139,4 +143,58 @@ fn unchecked_code_random_data_and_wrong_sums_give_no_candidate() {
     image.extend(&payload);
     image.extend(encode::synthetic_firmware(4000, 8));
     assert!(hints(&image).is_empty(), "{:#?}", hints(&image));
+}
+
+/// Field gaps: a chunked update's zlib payload was found without its codec, and a version word (low half zero) came
+/// first among the decoded sizes.
+#[test]
+fn a_payload_codec_is_named_and_round_words_come_last_among_decoded_sizes() {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&Random(31).bytes(30_000)).unwrap();
+    let payload = encoder.finish().unwrap();
+    let mut image = encode::synthetic_firmware(2000, 4);
+    image.extend([0xff; 64]);
+    for word in [0x0003_0000u32, 0x0001_2345, payload.len() as u32] {
+        image.extend(word.to_be_bytes());
+    }
+    image.extend(&payload);
+    let found = hints(&image);
+    let container = found.iter().find_map(|hint| hint.container.as_ref()).expect("a candidate");
+    assert_eq!(container.payload_codec, Some("zlib"), "{container:#?}");
+    let sizes: Vec<u32> = container.decoded_size_candidates.iter().map(|word| word.value).collect();
+    assert_eq!(sizes, [0x0001_2345, 0x0003_0000]);
+    assert!(
+        found[0].evidence.iter().any(|line| line.contains("decode_file_range with codec zlib")),
+        "{:?}",
+        found[0].evidence
+    );
+}
+
+/// Field gap: a payload decoding to two parts laid end to end, the header giving the first part's size and then the
+/// second part's (offset, length): the sum is offered after the single words, and only for such a pair.
+#[test]
+fn an_offset_and_length_pair_after_an_earlier_part_size_offers_their_sum() {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&Random(37).bytes(30_000)).unwrap();
+    let payload = encoder.finish().unwrap();
+    let header = |words: &[u32]| {
+        let mut image = encode::synthetic_firmware(2000, 4);
+        image.extend([0xff; 64]);
+        for word in words.iter().copied().chain([payload.len() as u32]) {
+            image.extend(word.to_be_bytes());
+        }
+        image.extend(&payload);
+        image
+    };
+    let (first, second) = (0x0002_7001u32, 0x0000_1234u32);
+    let container = |image: &[u8]| hints(image).into_iter().find_map(|hint| hint.container).expect("a candidate");
+    let found = container(&header(&[0, first, 5, first, second]));
+    let sums: Vec<u64> = found.decoded_size_sums.iter().map(|sum| sum.value).collect();
+    assert_eq!(sums, [u64::from(first + second)], "{found:#?}");
+    assert_eq!(found.decoded_size_candidates[0].value, first);
+    // Without the earlier part's size the pair is no evidence.
+    let found = container(&header(&[0, 7, 5, first, second]));
+    assert!(found.decoded_size_sums.is_empty(), "{found:#?}");
 }

@@ -42,10 +42,11 @@ These may change or disappear in any minor release. Each is marked as experiment
   change as they are verified further.
 - **Raw processor profiles beyond the reviewed ones:** the Sleigh profiles other than MSP430 (`default`) and AVR8
   (`gcc`), which have reviewed C models; the Cortex-M profile (`ARM:LE:32:Cortex`) with its `vector_table`
-  and `pointer_tables` seeding, multiple `regions` and `ihex`/`srec` input; the MIPS32 profiles
-  (`MIPS:BE:32:default`, `MIPS:LE:32:default`); and the Xtensa profile (`Xtensa:LE:32:default`) with its `esp`
-  format. Their names, discovery behaviour and results may change, and so may the `raw` selector's `vector_table`,
-  `pointer_tables`, `regions`, `writable` and `format` fields. The `raw` field of `binary_info` (`raw.esp` included) is
+  and `pointer_tables` seeding, multiple `regions` and `ihex`/`srec` input; the A/R-profile profiles
+  (`ARM:LE:32:v7`, `ARM:LE:32:v8T`); the MIPS32 profiles (`MIPS:BE:32:default`, `MIPS:LE:32:default`); and the
+  Xtensa profile (`Xtensa:LE:32:default`) with its `esp` format. Their names, discovery behaviour and results may
+  change, and so may the `raw` selector's `vector_table`, `pointer_tables`, `regions`, `writable` and `format`
+  fields. The `raw` field of `binary_info` (`raw.esp` included) is
   experimental for every Raw profile, though its fields are pinned in the contract snapshots so changes are seen.
 - **Xtensa analysis:** Xtensa ELF files, ESP app images and flash dumps, and what `binary_info`, `file_layout`,
   `carve` (`esp_image`, `esp_partition_table`) and `list_dir` (`esp_image`, `esp_flash`) report about them.

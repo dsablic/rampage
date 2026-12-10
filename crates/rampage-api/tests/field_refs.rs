@@ -119,3 +119,68 @@ fn accesses_without_a_known_base_are_not_field_references() {
     let distinct: std::collections::BTreeSet<&String> = readers.iter().collect();
     assert_eq!(distinct.len(), 4, "{readers:?}");
 }
+
+/// Ninth field run: `read_data` on a zero-fill global showed zeros and never named the function that stores there
+/// at run time. With the structure's SRAM mapped as zero-fill RAM, the read names set_link's two stores, and the
+/// constant one of them stores.
+#[test]
+fn a_read_of_zero_fill_bytes_names_the_functions_that_store_there() {
+    let path = Path::new(FIXTURES).join("firmware/raw-cortex-m-fields.bin");
+    let length = std::fs::metadata(&path).unwrap().len();
+    let request: RawProjectRequest = serde_json::from_value(json!({
+        "profile": "cortex-m3", "offset": 0, "length": length, "base_address": "0x8000000", "vector_table": true,
+        "regions": [{ "kind": "ram", "base_address": "0x20000000", "length": "0x1000" }],
+    }))
+    .unwrap();
+    let project = Session::default().with_analysis_store(None).open_raw(&path, &request).unwrap();
+    let read = call(&project, "read_data", json!({ "at": "0x20000100", "size": 16 }));
+    let writers = read["runtime_writers"].as_array().unwrap_or_else(|| panic!("{read:#}"));
+    let rows: Vec<(&str, Option<&str>)> =
+        writers.iter().map(|row| (row["address"].as_str().unwrap(), row["value"].as_str())).collect();
+    // `mode = 1` stores a constant; `state = up` stores the argument, which the block does not fix.
+    assert!(rows.contains(&("0x20000104", Some("0x1"))), "{read:#}");
+    assert!(rows.contains(&("0x2000010b", None)), "{read:#}");
+    let functions: std::collections::BTreeSet<&str> =
+        writers.iter().map(|row| row["function_name"].as_str().unwrap()).collect();
+    assert_eq!(functions.len(), 1, "only set_link writes the structure: {read:#}");
+    assert!(read["runtime_writers_note"].as_str().unwrap().contains("zero-fill"), "{read:#}");
+    // Stored bytes get no such list.
+    let code = call(&project, "read_data", json!({ "at": "0x8000000", "size": 8 }));
+    assert!(code.get("runtime_writers").is_none(), "{code:#}");
+}
+
+/// Eleventh field run: an initialised `.data` global read through a literal showed its file value with no writer and
+/// no word that the program may change it. A read of writable stored bytes says they are the file's initial values
+/// and names the stores into them.
+#[test]
+fn a_read_of_initialised_writable_data_says_its_values_are_initial() {
+    // mov dword ptr [rip + 0x1ff6], 1 (writes 0x3000); ret
+    let snapshot = json!({
+        "format": "rampage-snapshot-v1", "arch": "x86_64",
+        "provenance": "Owned data-read fixture; inspected, never executed",
+        "regions": [
+            { "name": "text", "address": "0x1000", "permissions": "r-x", "bytes": "c705f61f000001000000c3" },
+            { "name": "data", "address": "0x3000", "permissions": "rw-", "bytes": "2a0000000000c03f" },
+            { "name": "rodata", "address": "0x4000", "permissions": "r--", "bytes": "2a000000" },
+            { "name": ".got", "address": "0x5000", "permissions": "rw-", "bytes": "0000000000000000" },
+        ],
+        "entry": "0x1000", "seeds": ["0x1000"],
+    });
+    let binary = rampage_loaders::Binary::from_snapshot_bytes(serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let project = Arc::new(Project::new(binary));
+    let written = call(&project, "read_data", json!({ "at": "0x3000", "size": 4 }));
+    let note = written["initial_value_note"].as_str().unwrap_or_else(|| panic!("{written:#}"));
+    assert!(note.contains("initial values") && note.contains("1 store"), "{written:#}");
+    assert_eq!(written["runtime_writers"][0]["site"], "0x1000", "{written:#}");
+    let untouched = call(&project, "read_data", json!({ "at": "0x3004", "size": 4 }));
+    let note = untouched["initial_value_note"].as_str().unwrap_or_else(|| panic!("{untouched:#}"));
+    assert!(note.contains("no store the analysis records"), "{untouched:#}");
+    assert!(untouched.get("runtime_writers").is_none(), "{untouched:#}");
+    // Read-only data gets no such note.
+    let constant = call(&project, "read_data", json!({ "at": "0x4000", "size": 4 }));
+    assert!(constant.get("initial_value_note").is_none(), "{constant:#}");
+    // A slot the loader fills holds no initial value of the program's: the note says so instead.
+    let slot = call(&project, "read_data", json!({ "at": "0x5000", "size": 8 }));
+    let note = slot["initial_value_note"].as_str().unwrap_or_else(|| panic!("{slot:#}"));
+    assert!(note.contains(".got is filled in by the loader"), "{slot:#}");
+}

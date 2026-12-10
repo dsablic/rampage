@@ -9,7 +9,7 @@ use rampage_arch::{Flow, Insn, OperandEvidence, OperandKind};
 use serde::Serialize;
 
 use crate::project::Analysis;
-use crate::search::{SearchControl, SearchStopReason};
+use crate::search::{SearchControl, SearchFieldAccess, SearchStopReason};
 use crate::{ApiError, Project};
 
 const MAX_INSTRUCTIONS: usize = 1_000_000;
@@ -65,7 +65,7 @@ impl CodeImmediate {
 /// every other character (including backslash) is literal. Whitespace is collapsed to one space.
 /// Assembly patterns are ASCII, bounded to 512 bytes, and never interpreted as regular expressions.
 #[derive(Debug, Clone)]
-pub struct CodePattern(String);
+pub struct CodePattern(String, Option<String>);
 
 impl CodePattern {
     pub fn new(pattern: &str) -> Result<Self, ApiError> {
@@ -76,12 +76,22 @@ impl CodePattern {
         if pattern.is_empty() {
             return Err(invalid("assembly glob must not be whitespace-only"));
         }
-        Ok(Self(pattern))
+        let canonical = pattern.bytes().any(|byte| byte.is_ascii_digit()).then(|| canonical_numbers(&pattern, true));
+        Ok(Self(pattern, canonical))
     }
 
+    /// Matches the text as rendered, or, when the pattern names a number, with the numbers of both in hex:
+    /// decoders print immediates in decimal (`#1472`) or hex (`0x5c0`), and a pattern may name either.
     fn matches(&self, text: &str) -> bool {
         let text = normalize(text);
-        let (pattern, text) = (self.0.as_bytes(), text.as_bytes());
+        glob_matches(&self.0, &text)
+            || self.1.as_ref().is_some_and(|canonical| glob_matches(canonical, &canonical_numbers(&text, false)))
+    }
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    {
+        let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
         let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
         while t < text.len() {
             if p < pattern.len() && pattern[p] == b'*' {
@@ -146,8 +156,78 @@ pub enum CodeReference {
 #[derive(Debug, Clone)]
 pub enum CodeSearchKind {
     Immediate(CodeImmediate),
-    Instruction { mnemonic: CodePattern, operands: Option<CodePattern> },
+    Instruction {
+        mnemonic: CodePattern,
+        operands: Option<CodePattern>,
+    },
     FunctionsReferencing(CodeReference),
+    /// Loads, stores and address formations at `offset` from a base register (not the stack pointer or PC): a
+    /// structure field, grouped by function.
+    Field {
+        offset: i64,
+        access: SearchFieldAccess,
+        /// Only stores of this constant (masked to the store's width), known from the store's block.
+        value: Option<u64>,
+    },
+}
+
+impl SearchFieldAccess {
+    fn admits(self, access: FieldAccess) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Read => matches!(access, FieldAccess::Read | FieldAccess::ReadWrite),
+            Self::Write => matches!(access, FieldAccess::Write | FieldAccess::ReadWrite),
+            Self::Address => access == FieldAccess::Address,
+        }
+    }
+}
+
+/// How one instruction uses a base-register-plus-offset operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldAccess {
+    Read,
+    Write,
+    /// A read-modify-write (`add [rdi+8], 1`, an atomic).
+    ReadWrite,
+    /// The field's address is formed (`add r0, r4, #8`, `lea rdi, [rbx+8]`), as when a sub-object is passed on.
+    Address,
+}
+
+/// Sample sites listed per function in a field search.
+const MAX_FIELD_SITES: usize = 4;
+
+/// One function's uses of the searched field: counts over every matching site the scan reached, and the first
+/// few sites.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FieldAccessSummary {
+    /// Reads, including read-modify-writes.
+    pub reads: usize,
+    /// Writes, including read-modify-writes.
+    pub writes: usize,
+    pub addresses: usize,
+    pub sites: Vec<FieldSite>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldSite {
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub site: u64,
+    pub access: FieldAccess,
+    pub text: String,
+}
+
+impl FieldAccessSummary {
+    fn record(&mut self, site: u64, access: FieldAccess, text: &str) {
+        self.reads += usize::from(matches!(access, FieldAccess::Read | FieldAccess::ReadWrite));
+        self.writes += usize::from(matches!(access, FieldAccess::Write | FieldAccess::ReadWrite));
+        self.addresses += usize::from(access == FieldAccess::Address);
+        if self.sites.len() < MAX_FIELD_SITES {
+            let mut text = text.to_owned();
+            truncate_text(&mut text, 256);
+            self.sites.push(FieldSite { site, access, text });
+        }
+    }
 }
 
 /// Checked native query. Ranges are half-open instruction-site ranges; a range never seeds decoding.
@@ -254,6 +334,8 @@ pub struct CodeSearchHit {
     pub flow: Flow,
     pub evidence: CodeSearchEvidence,
     pub decode_gate: Option<rampage_arch::DecodeGate>,
+    /// For a field search: the function's uses of the field.
+    pub field: Option<FieldAccessSummary>,
 }
 
 impl Serialize for CodeSearchHit {
@@ -272,6 +354,9 @@ impl Serialize for CodeSearchHit {
         map.serialize_entry("evidence", &self.evidence)?;
         if let Some(gate) = self.decode_gate {
             map.serialize_entry("decode_gate", &gate)?;
+        }
+        if let Some(field) = &self.field {
+            map.serialize_entry("field", field)?;
         }
         map.end()
     }
@@ -301,6 +386,10 @@ pub struct CodeSearchReport {
     pub stop_reason: SearchStopReason,
     pub scan_complete: bool,
     pub hit_cap_reached: bool,
+    /// When a budget or cancellation stopped the block scan: the first instruction site not searched. Searching
+    /// again with the range starting here (and the same end) continues the scan; sites in blocks overlapping it may
+    /// be reported again.
+    pub resume_at: Option<u64>,
     pub limitations: Vec<String>,
 }
 
@@ -356,6 +445,7 @@ fn cancelled_report(query: &CodeSearchQuery, limitation: &str) -> CodeSearchRepo
         stop_reason: SearchStopReason::Cancelled,
         scan_complete: false,
         hit_cap_reached: false,
+        resume_at: None,
         limitations: vec![limitation.into()],
     }
 }
@@ -405,6 +495,8 @@ fn search_program(
     let mut unresolved_flows = 0;
     let mut source_bytes = 0;
     let mut unknown_gates = 0;
+    // Instructions decoded without the semantic context they needed (an unknown mode, unbacked lookahead).
+    let mut evidence_gaps = 0;
     let mut source_truncated = false;
     let mut references_read = 0;
     let mut inspection = SourceInspection { bytes: &mut source_bytes, truncated: &mut source_truncated };
@@ -417,30 +509,60 @@ fn search_program(
             Prepared::default()
         }
     };
-    if !incomplete {
-        // The decoder copies the retained mode map. Charge its bounded construction before entering it: the map
-        // is collected from a slice, a merge sort (one comparison per element per halving) and a linear bulk build.
-        // A B-tree descent per element would cost twelve times as much and spent half the budget on a
-        // Thumb image of 140,000 mode entries.
-        let mode_work = (program.code_modes.len() as u64)
-            .saturating_mul(slice_search_work(program.code_modes.len()) + 1)
-            .saturating_add(project.binary.thumb.len() as u64);
-        if let Err(reason) = charge_work(query, control, &mut work, mode_work) {
-            incomplete = true;
-            stop_reason = reason;
-        }
-    }
     let mut decoder = if incomplete { None } else { Some(crate::decoder::project_decoder(project)?) };
     let mut preview_decoder: Option<Box<dyn rampage_arch::Disassembler>> = None;
     if let Some(decoder) = &mut decoder {
-        decoder.set_code_modes(&program.code_modes);
+        // The analysis builds the shared mode map once, like the block index: charging its construction to every
+        // search spent two thirds of the budget on a large Thumb image before the first instruction.
+        decoder.set_shared_code_modes(analysis.shared_code_modes());
     }
     let annotations = project.annotations();
-    let reference_mode = matches!(&query.kind, CodeSearchKind::FunctionsReferencing(_));
-    'blocks: for (_, (block, function)) in blocks {
+    let reference_mode = matches!(&query.kind, CodeSearchKind::FunctionsReferencing(_) | CodeSearchKind::Field { .. });
+    // A field search's uses by function, attached to each function's row at the end.
+    let mut fields: BTreeMap<u64, FieldAccessSummary> = BTreeMap::new();
+    // With a value filter: the field stores found, kept once their stored constants are known.
+    let mut valued: Vec<(FieldAccess, CodeSearchHit)> = Vec::new();
+    // Stores the filter left out because their block does not fix what they store.
+    let mut value_unknown = 0;
+    // Visited in (start, end, function, index) order. The block and instruction the scan is at, for `resume_at`
+    // when it stops early.
+    let blocks = match blocks {
+        Some(retained) => Visit::Retained(retained.into_values().collect()),
+        None => Visit::Spans(analysis.block_spans(query.range.as_ref())),
+    };
+    let mut position: Option<(usize, u64)> = None;
+    // Instructions charged to the instruction budget: those at or after the range start. A block that overlaps
+    // the range start is decoded from its own start, uncharged up to the range, so a resumed scan always reaches
+    // further than the call before it.
+    let mut counted = 0;
+    'blocks: for block_index in 0..blocks.len() {
         if incomplete {
             break;
         }
+        let (block, function) = match &blocks {
+            Visit::Retained(retained) => retained[block_index],
+            Visit::Spans(spans) => {
+                // Resolving a block is one binary search of the functions.
+                if let Err(reason) = charge_work(query, control, &mut work, slice_search_work(program.functions.len()))
+                {
+                    incomplete = true;
+                    stop_reason = reason;
+                    break;
+                }
+                let span = &spans[block_index];
+                if query.range.as_ref().is_some_and(|range| span.end <= range.start) {
+                    continue;
+                }
+                match program.function_at(span.function).and_then(|function| function.blocks.get(span.index)) {
+                    Some(block) => (block, span.function),
+                    None => {
+                        invalid_blocks += 1;
+                        continue;
+                    }
+                }
+            }
+        };
+        position = Some((block_index, block.start));
         if control.cancelled() {
             incomplete = true;
             stop_reason = SearchStopReason::Cancelled;
@@ -470,7 +592,19 @@ fn search_program(
             if query.range.as_ref().is_some_and(|range| address >= range.end) {
                 break;
             }
-            if decoded == query.max_instructions {
+            position = Some((block_index, address));
+            let charged = query.range.as_ref().is_none_or(|range| address >= range.start);
+            // Past the instruction budget the scan goes on only until a resume would get further than this call's
+            // range start: through the blocks that start at or before it, which a resume could not reach.
+            if charged
+                && counted >= query.max_instructions
+                && resume_point(
+                    blocks.next_start(block_index, query.range.as_ref()),
+                    address,
+                    query.range.as_ref().map(|range| range.start),
+                )
+                .is_some()
+            {
                 incomplete = true;
                 stop_reason = SearchStopReason::InstructionBudget;
                 break 'blocks;
@@ -535,12 +669,19 @@ fn search_program(
                 &mut work,
             ) {
                 Ok(limit) => limit,
+                // Unknown semantic context (no retained mode here) costs this instruction its get-PC lookahead,
+                // not the rest of the scan: it is decoded from its own window and the total becomes a lower bound.
+                Err(SearchStopReason::IncompleteEvidence) => {
+                    evidence_gaps += 1;
+                    None
+                }
                 Err(reason) => {
                     incomplete = true;
                     stop_reason = reason;
                     break 'blocks;
                 }
             };
+            let mut expanded_window = None;
             if let Some(limit) = semantic_limit.filter(|&limit| limit > window) {
                 // Production get-PC classification reads following instructions, potentially past this
                 // discovered block. code_from stops at the original code range/file-backed segment end.
@@ -551,17 +692,16 @@ fn search_program(
                     stop_reason = reason;
                     break 'blocks;
                 }
-                let Some(available) = project.binary.code_from(address) else {
-                    incomplete = true;
-                    stop_reason = SearchStopReason::IncompleteEvidence;
-                    break 'blocks;
-                };
+                let available = project.binary.code_from(address).unwrap_or_default();
                 let expanded = available.len().min(limit);
                 if expanded < window {
-                    incomplete = true;
-                    stop_reason = SearchStopReason::IncompleteEvidence;
-                    break 'blocks;
+                    evidence_gaps += 1;
+                    expanded_window = None;
+                } else {
+                    expanded_window = Some((available, expanded));
                 }
+            }
+            if let Some((available, expanded)) = expanded_window.take() {
                 let extra = expanded - window;
                 if extra as u64 > query.max_bytes - decoded_bytes - source_bytes as u64 {
                     incomplete = true;
@@ -588,6 +728,7 @@ fn search_program(
             source_bytes = pointer_state.source_bytes;
             work = pointer_state.work;
             decoded += 1;
+            counted += usize::from(charged);
             if let Some(reason) = pointer_state.stop {
                 incomplete = true;
                 stop_reason = reason;
@@ -655,6 +796,53 @@ fn search_program(
                         unsupported_operands += 1;
                     }
                     immediate_evidence(value, &instruction, operands.as_deref(), address_bits, project.binary.arch)
+                }
+                CodeSearchKind::Field { offset, access, value } => {
+                    // ARM and AArch64 are read from their own rendering (`ldr r0, [r4, #8]`, `ldp x0, x1,
+                    // [x19, #16]!`), which covers every addressing form; other targets from typed operands, and an
+                    // instruction with a memory operand but no evidence is a gap.
+                    let rendered = matches!(project.binary.arch, rampage_arch::Arch::Arm | rampage_arch::Arch::Aarch64);
+                    let operands = if rendered { None } else { decoder.operands(native, address) };
+                    if !rendered && operands.is_none() && text.contains(['[', '(']) {
+                        unsupported_operands += 1;
+                    }
+                    match field_access(project.binary.arch, &text, operands.as_deref(), *offset) {
+                        // A store of a given constant is decided once the scan is over, all its blocks at once.
+                        Some((found, operand)) if value.is_some() && SearchFieldAccess::Write.admits(found) => {
+                            // Its stored value is evaluated after the scan: charged here, so the match-work budget
+                            // bounds that pass too.
+                            if let Err(reason) = charge_work(query, control, &mut work, VALUE_SITE_WORK) {
+                                incomplete = true;
+                                stop_reason = reason;
+                                break 'blocks;
+                            }
+                            let mut text = text.clone();
+                            let text_truncated = truncate_text(&mut text, MAX_TEXT);
+                            valued.push((
+                                found,
+                                CodeSearchHit {
+                                    address: function,
+                                    site: address,
+                                    function,
+                                    function_name: String::new(),
+                                    function_name_truncated: false,
+                                    bytes: rampage_arch::hex::bytes(native),
+                                    text,
+                                    text_truncated,
+                                    flow: instruction.flow,
+                                    evidence: evidence("field_access", None, operand),
+                                    decode_gate,
+                                    field: None,
+                                },
+                            ));
+                            None
+                        }
+                        Some((found, operand)) if value.is_none() && access.admits(found) => {
+                            fields.entry(function).or_default().record(address, found, &text);
+                            Some(evidence("field_access", None, operand))
+                        }
+                        _ => None,
+                    }
                 }
                 CodeSearchKind::Instruction { mnemonic, operands } => {
                     let (actual_mnemonic, actual_operands) = assembly_fields(&text);
@@ -729,41 +917,73 @@ fn search_program(
             };
             let Some(evidence) = evidence else { continue };
             let key = if reference_mode { function } else { address };
-            if let Some(previous) = hits.get(&key)
-                && (previous.site, previous.function) <= (address, function)
-            {
-                continue;
-            }
-            if !hits.contains_key(&key) && hits.len() == query.max_hits {
-                hit_cap = true;
-                if hits.last_key_value().is_some_and(|(&last, _)| key > last) {
-                    continue;
-                }
-                hits.pop_last();
-            }
-            let mut function_name = project.function_name_in(&annotations, function);
-            let function_name_truncated = truncate_text(&mut function_name, 512);
             let mut text = text;
             let text_truncated = truncate_text(&mut text, MAX_TEXT);
-            hits.insert(
-                key,
-                CodeSearchHit {
-                    address: key,
-                    site: address,
-                    function,
-                    function_name,
-                    function_name_truncated,
-                    bytes: rampage_arch::hex::bytes(native),
-                    text,
-                    text_truncated,
-                    flow: instruction.flow,
-                    evidence,
-                    decode_gate,
-                },
-            );
+            let hit = CodeSearchHit {
+                address: key,
+                site: address,
+                function,
+                function_name: String::new(),
+                function_name_truncated: false,
+                bytes: rampage_arch::hex::bytes(native),
+                text,
+                text_truncated,
+                flow: instruction.flow,
+                evidence,
+                decode_gate,
+                field: None,
+            };
+            retain_hit(&mut hits, &mut hit_cap, query.max_hits, hit, |function| {
+                project.function_name_in(&annotations, function)
+            });
         }
     }
-    let scan_complete = !incomplete && invalid_blocks == 0 && unsupported_operands == 0 && unknown_gates == 0;
+    if let CodeSearchKind::Field { value: Some(value), .. } = &query.kind
+        && !valued.is_empty()
+    {
+        // The stores whose block fixes the stored constant to `value`; the rest are left out. Sites are evaluated
+        // in address order, a chunk at a time (each block decoded once per chunk), with cancellation checked
+        // between chunks.
+        valued.sort_by_key(|(_, hit)| hit.site);
+        let mut unknown = 0;
+        let mut kept = Vec::new();
+        for chunk in valued.chunks(VALUE_CHUNK_SITES) {
+            if control.cancelled() {
+                incomplete = true;
+                stop_reason = SearchStopReason::Cancelled;
+                // The scan went past sites never evaluated: no resume point would cover them.
+                position = None;
+                break;
+            }
+            let sites: Vec<u64> = chunk.iter().map(|(_, hit)| hit.site).collect();
+            let stores = project.store_values(&sites).map_err(|error| {
+                ApiError::Unavailable(format!("a field value filter needs the target's p-code stores: {error}"))
+            })?;
+            for (found, hit) in chunk {
+                match stores.get(&hit.site).map(Vec::as_slice) {
+                    // A store-multiple or pair writes several words; which one lies at the offset is not known.
+                    Some([store]) if store.value.is_some() => {
+                        if store.value.is_some_and(|stored| stored_matches(*value, stored, store.width)) {
+                            kept.push((*found, hit.clone()));
+                        }
+                    }
+                    _ => unknown += 1,
+                }
+            }
+        }
+        for (found, hit) in kept {
+            fields.entry(hit.function).or_default().record(hit.site, found, &hit.text);
+            retain_hit(&mut hits, &mut hit_cap, query.max_hits, hit, |function| {
+                project.function_name_in(&annotations, function)
+            });
+        }
+        value_unknown = unknown;
+    }
+    for hit in hits.values_mut() {
+        hit.field = fields.remove(&hit.function);
+    }
+    let scan_complete =
+        !incomplete && invalid_blocks == 0 && unsupported_operands == 0 && unknown_gates == 0 && evidence_gaps == 0;
     let mut limitations = vec![
         "Only production-discovered blocks and retained xrefs are searched; undiscovered code, unresolved indirect \
          references, and runtime-generated/decoded strings are not covered. No target code is executed."
@@ -795,8 +1015,21 @@ fn search_program(
              their legacy Invalid flow is a STOP sentinel, and no successor or complete-search claim is made."
         ));
     }
+    if evidence_gaps != 0 {
+        limitations.push(format!(
+            "{evidence_gaps} instructions were decoded without their get-PC lookahead (no retained mode or backed \
+             bytes there); a hit there may be missed."
+        ));
+    }
     if unresolved_flows != 0 {
         limitations.push(format!("{unresolved_flows} decoded indirect transfers lacked retained resolved flows."));
+    }
+    if value_unknown != 0 {
+        limitations.push(format!(
+            "{value_unknown} stores to the field were left out because their block does not fix the value stored \
+             (a value from an argument, a load, another block or a condition) or they write several words (a pair, \
+             a store-multiple); search without value to see every store."
+        ));
     }
     if source_truncated {
         limitations
@@ -820,6 +1053,30 @@ fn search_program(
     let total_is_lower_bound =
         !scan_complete || hit_cap || unsupported_operands != 0 || source_truncated || missing_import_identity;
     let total = hits.len() + usize::from(hit_cap);
+    let resumable = matches!(
+        stop_reason,
+        SearchStopReason::InstructionBudget
+            | SearchStopReason::MatchWorkBudget
+            | SearchStopReason::ScanByteBudget
+            | SearchStopReason::Cancelled
+    );
+    let resume_at = position.filter(|_| incomplete && resumable).and_then(|(index, site)| {
+        resume_point(
+            blocks.next_start(index, query.range.as_ref()),
+            site,
+            query.range.as_ref().map(|range| range.start),
+        )
+    });
+    if incomplete && resumable && resume_at.is_none() && stop_reason != SearchStopReason::Cancelled {
+        limitations.push(format!(
+            "The budget stopped the scan before it got past the range start ({work} of {} match work, {} of {} \
+             scanned bytes used), so there is no resume point: a larger budget, if below its maximum, or a range \
+             starting further on (past a block that starts here) lets it progress.",
+            query.max_work,
+            decoded_bytes + source_bytes as u64,
+            query.max_bytes
+        ));
+    }
     if stop_reason == SearchStopReason::Complete && total_is_lower_bound {
         stop_reason = if hit_cap { SearchStopReason::ResultCap } else { SearchStopReason::IncompleteEvidence };
     }
@@ -839,8 +1096,261 @@ fn search_program(
         stop_reason,
         scan_complete,
         hit_cap_reached: hit_cap,
+        resume_at,
         limitations,
     })
+}
+
+/// Match work charged per field store a value filter evaluates after the scan (its block is emulated up to it).
+const VALUE_SITE_WORK: u64 = 64;
+/// Sites a value filter evaluates between cancellation checks.
+const VALUE_CHUNK_SITES: usize = 512;
+
+/// Whether a store of `width` bytes that wrote `stored` stores `value`: the value fits the width, or is its sign
+/// extension (-1 for a byte of 0xff), never a value whose higher bits the store drops (0x101 is no byte of 1).
+fn stored_matches(value: u64, stored: u64, width: u8) -> bool {
+    if width >= 8 {
+        return stored == value;
+    }
+    let bits = 8 * u32::from(width.max(1));
+    let mask = (1u64 << bits) - 1;
+    let fits = value & !mask == 0;
+    let sign_extended = value | mask == u64::MAX && value & (1 << (bits - 1)) != 0;
+    (fits || sign_extended) && stored & mask == value & mask
+}
+
+/// Keeps `hit` under its key (the earliest site per key wins), dropping the largest key past `max_hits`, and names
+/// its function with `name` once it is kept.
+fn retain_hit(
+    hits: &mut BTreeMap<u64, CodeSearchHit>,
+    hit_cap: &mut bool,
+    max_hits: usize,
+    mut hit: CodeSearchHit,
+    name: impl FnOnce(u64) -> String,
+) {
+    let key = hit.address;
+    if let Some(previous) = hits.get(&key)
+        && (previous.site, previous.function) <= (hit.site, hit.function)
+    {
+        return;
+    }
+    if !hits.contains_key(&key) && hits.len() == max_hits {
+        *hit_cap = true;
+        if hits.last_key_value().is_some_and(|(&last, _)| key > last) {
+            return;
+        }
+        hits.pop_last();
+    }
+    hit.function_name = name(hit.function);
+    hit.function_name_truncated = truncate_text(&mut hit.function_name, 512);
+    hits.insert(key, hit);
+}
+
+/// The blocks a scan visits, in (start, end, function, index) order.
+enum Visit<'a> {
+    /// The blocks preparation retained: for an address or string reference, only those holding a matching xref.
+    Retained(Vec<(&'a Block, u64)>),
+    /// The analysis' sorted block index over the range, resolved as each block is visited, so a scan of the whole
+    /// image costs nothing before its first instruction.
+    Spans(&'a [crate::project::BlockSpan]),
+}
+
+impl Visit<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Visit::Retained(blocks) => blocks.len(),
+            Visit::Spans(spans) => spans.len(),
+        }
+    }
+
+    /// The start of the first block after `index` that the scan visits: the index's spans include blocks nested in
+    /// an earlier one that end at or before the range start, which the scan skips.
+    fn next_start(&self, index: usize, range: Option<&Range<u64>>) -> Option<u64> {
+        match self {
+            Visit::Retained(blocks) => blocks.get(index + 1).map(|(block, _)| block.start),
+            Visit::Spans(spans) => spans
+                .get(index + 1..)?
+                .iter()
+                .find(|span| range.is_none_or(|range| span.end > range.start))
+                .map(|span| span.start),
+        }
+    }
+}
+
+/// Where a scan stopped at `site` continues, given the start of the block after the one being scanned: at or below
+/// every site not yet searched (`site` itself, and each later block from where it enters the range; blocks are in
+/// start order, so the next one starts lowest), so nothing is skipped. `None` unless that point lies past the
+/// requested range start: the next call would stop where this one did.
+fn resume_point(next_start: Option<u64>, site: u64, range_start: Option<u64>) -> Option<u64> {
+    let lower = range_start.unwrap_or(0);
+    let next = next_start.map_or(site, |start| start.max(lower));
+    Some(site.min(next)).filter(|&at| at > lower)
+}
+
+/// How the instruction `text` uses `offset` from a base register that is neither the stack pointer nor PC, with the
+/// operand evidence when the decoder gives it: from typed memory operands, or on 32-bit ARM from its rendering.
+fn field_access(
+    arch: rampage_arch::Arch,
+    text: &str,
+    operands: Option<&[OperandEvidence]>,
+    offset: i64,
+) -> Option<(FieldAccess, Option<OperandEvidence>)> {
+    let (mnemonic, operand_text) = assembly_fields(text);
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    if matches!(arch, rampage_arch::Arch::Arm | rampage_arch::Arch::Aarch64) {
+        return arm_field_access(&mnemonic, &operand_text.to_ascii_lowercase(), offset).map(|access| (access, None));
+    }
+    let x86 = matches!(arch, rampage_arch::Arch::X86 | rampage_arch::Arch::X86_64);
+    // Hints that name memory (`nop dword ptr [rax + 8]`, prefetches) touch no field, even as an address.
+    if x86 && x86_field_access(&mnemonic, 0).is_none() {
+        return None;
+    }
+    for operand in operands? {
+        let Some(memory) = &operand.memory else { continue };
+        if memory.relative || memory.index.is_some() || memory.displacement != offset {
+            continue;
+        }
+        let Some(base) = memory.base.as_deref() else { continue };
+        if is_stack_or_pc(base) {
+            continue;
+        }
+        let access = if memory.access_size.is_none() {
+            FieldAccess::Address
+        } else if x86 {
+            x86_field_access(&mnemonic, operand.index)?
+        } else {
+            load_store_access(&mnemonic)?
+        };
+        return Some((access, Some(operand.clone())));
+    }
+    None
+}
+
+/// Stack slots, PC-relative words and the AArch64 frame pointer's locals are not structure fields; nor is MIPS
+/// `$gp` plus an offset, a slot of the global table.
+fn is_stack_or_pc(register: &str) -> bool {
+    let register = register.to_ascii_lowercase();
+    let register = register.trim_start_matches('$');
+    matches!(
+        register,
+        "sp" | "wsp" | "r13" | "pc" | "r15" | "esp" | "rsp" | "rip" | "eip" | "29" | "gp" | "28" | "x29" | "fp"
+    )
+}
+
+/// A load-store architecture's access from its mnemonic: stores start with `s` (`str`, `stp`, `sw`, `stw`, `s32i`),
+/// loads with `l`; atomics read and write; prefetches and cache operations are no access.
+fn load_store_access(mnemonic: &str) -> Option<FieldAccess> {
+    const ATOMICS: [&str; 18] = [
+        "ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin", "stadd", "stclr", "steor", "stset",
+        "stsmax", "stsmin", "stumax", "stumin", "swp", "cas",
+    ];
+    let mnemonic = mnemonic.strip_prefix('v').unwrap_or(mnemonic);
+    if ATOMICS.iter().any(|atomic| mnemonic.starts_with(atomic)) {
+        Some(FieldAccess::ReadWrite)
+    } else if mnemonic.starts_with('s') {
+        Some(FieldAccess::Write)
+    } else if mnemonic.starts_with('l') {
+        Some(FieldAccess::Read)
+    } else {
+        None
+    }
+}
+
+/// An x86 memory operand's access. Exchanges (`xchg`, `xadd`, `cmpxchg*`) read and write it wherever it is; any
+/// other source operand is read. A destination is written by moves, stores and `set`cc, read and written by
+/// arithmetic, logic, shifts, rotates and bit-set/clear/complement, and otherwise read (compares, tests, `div`,
+/// one-operand `mul`, x87 loads, pushes, indirect transfers).
+fn x86_field_access(mnemonic: &str, index: u8) -> Option<FieldAccess> {
+    const SKIPPED: [&str; 4] = ["nop", "prefetch", "clflush", "clwb"];
+    const EXCHANGES: [&str; 3] = ["xchg", "xadd", "cmpxchg"];
+    const WRITES: [&str; 15] = [
+        "mov",
+        "vmov",
+        "set",
+        "pop",
+        "fst",
+        "fist",
+        "fnst",
+        "fbstp",
+        "stmxcsr",
+        "vstmxcsr",
+        "vextract",
+        "fxsave",
+        "pextr",
+        "vpextr",
+        "extractps",
+    ];
+    const READ_WRITES: [&str; 25] = [
+        "add", "adc", "sub", "sbb", "and", "or", "xor", "inc", "dec", "neg", "not", "shl", "shr", "sar", "sal", "rol",
+        "ror", "rcl", "rcr", "shld", "shrd", "bts", "btr", "btc", "andn",
+    ];
+    if SKIPPED.iter().any(|prefix| mnemonic.starts_with(prefix)) {
+        return None;
+    }
+    Some(if EXCHANGES.iter().any(|prefix| mnemonic.starts_with(prefix)) {
+        FieldAccess::ReadWrite
+    } else if index != 0 {
+        FieldAccess::Read
+    } else if WRITES.iter().any(|prefix| mnemonic.starts_with(prefix)) {
+        FieldAccess::Write
+    } else if READ_WRITES.contains(&mnemonic) {
+        FieldAccess::ReadWrite
+    } else {
+        FieldAccess::Read
+    })
+}
+
+/// 32-bit ARM, Thumb and AArch64 from the rendering: a load or store (pair, exclusive, acquire/release, atomic,
+/// FP/SIMD) at `[rN]`, `[rN, #imm]` or `[rN, #imm]!` (a post-indexed `[rN], #imm` reaches offset 0), and a
+/// non-flag-setting `add`/`sub rd, rN, #imm` with `rd` other than `rN` forming a field's address (a pointer bump
+/// such as `add r4, r4, #8` is not one). The second word of a pair (`ldrd`, `ldp`) and register-offset forms are
+/// not matched.
+fn arm_field_access(mnemonic: &str, operands: &str, offset: i64) -> Option<FieldAccess> {
+    let mnemonic = mnemonic.split('.').next().unwrap_or(mnemonic);
+    let general = |register: &str| {
+        !is_stack_or_pc(register)
+            && (register.starts_with(['r', 'x']) && register != "xzr" || matches!(register, "lr" | "ip" | "sb" | "sl"))
+    };
+    if let Some(open) = operands.find('[') {
+        let close = open + operands[open..].find(']')?;
+        let mut inner = operands[open + 1..close].split(',').map(str::trim);
+        let base = inner.next()?;
+        let displacement = match (inner.next(), inner.next()) {
+            (None, _) => 0,
+            (Some(immediate), None) => parse_arm_immediate(immediate)?,
+            _ => return None,
+        };
+        // Post-indexed: the access is at the base itself.
+        let post_indexed = operands[close + 1..].trim_start().starts_with(',');
+        let displacement = if post_indexed { 0 } else { displacement };
+        if displacement != offset || !general(base) || mnemonic.starts_with("pl") {
+            return None;
+        }
+        return load_store_access(mnemonic);
+    }
+    let sign = match mnemonic {
+        "add" | "addw" => 1,
+        "sub" | "subw" => -1,
+        _ => return None,
+    };
+    let parts: Vec<&str> = operands.split(',').map(str::trim).collect();
+    let [target, base, immediate] = parts[..] else { return None };
+    (target != base && general(base) && parse_arm_immediate(immediate)?.checked_mul(sign)? == offset)
+        .then_some(FieldAccess::Address)
+}
+
+/// `#8`, `#-8`, `#0x5c0` or `#-0x8`.
+fn parse_arm_immediate(text: &str) -> Option<i64> {
+    let text = text.strip_prefix('#')?;
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let value = match digits.strip_prefix("0x") {
+        Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+        None => digits.parse::<i64>().ok()?,
+    };
+    Some(if negative { -value } else { value })
 }
 
 fn immediate_evidence(
@@ -902,7 +1412,8 @@ type PreparedBlocks<'a> = BTreeMap<(u64, u64, u64, usize), (&'a Block, u64)>;
 
 #[derive(Default)]
 struct Prepared<'a> {
-    blocks: PreparedBlocks<'a>,
+    /// The blocks to visit; none means every block in the range, read from the analysis' block index.
+    blocks: Option<PreparedBlocks<'a>>,
     import_targets: BTreeSet<u64>,
     /// Data-xref targets whose source text contains the queried string (string references only).
     string_targets: BTreeSet<u64>,
@@ -917,7 +1428,8 @@ struct SourceInspection<'a> {
 /// Preparation is all-or-nothing: a partial inventory cannot establish the global address order.
 /// Entries and conservative tree-comparison work are charged before retention; there is no unbounded sort.
 /// String and address references visit only the blocks holding a retained xref that can match, so their
-/// cost follows the matching references rather than the size of the program.
+/// cost follows the matching references rather than the size of the program. Every other search retains nothing
+/// here: it walks the analysis' sorted block index, so a whole-image scan starts at once and can always resume.
 fn prepare_search<'a>(
     project: &Project,
     analysis: &'a Analysis,
@@ -972,11 +1484,13 @@ fn prepare_search<'a>(
         if query.range.as_ref().is_some_and(|range| block.start >= range.end || range.start >= block.end) {
             return Ok(());
         }
-        charge_work(query, control, work, tree_work(prepared.blocks.len()))?;
-        prepared.blocks.insert((block.start, block.end, function, index), (block, function));
+        let blocks = prepared.blocks.get_or_insert_default();
+        charge_work(query, control, work, tree_work(blocks.len()))?;
+        blocks.insert((block.start, block.end, function, index), (block, function));
         Ok(())
     };
     if let Some(sources) = sources {
+        prepared.blocks = Some(PreparedBlocks::new());
         for source in sources {
             charge_work(query, control, work, tree_work(analysis.block_count()))?;
             for (function, index) in analysis.blocks_containing(source) {
@@ -988,13 +1502,7 @@ fn prepare_search<'a>(
         }
         return Ok(prepared);
     }
-    for function in &program.functions {
-        count(work)?;
-        for (index, block) in function.blocks.iter().enumerate() {
-            count(work)?;
-            retain(&mut prepared, function.address, index, block, work)?;
-        }
-    }
+    // Every other search visits the analysis' sorted block index directly, charging each block as it is reached.
     Ok(prepared)
 }
 
@@ -1419,6 +1927,41 @@ fn assembly_fields(text: &str) -> (&str, &str) {
             return (mnemonic, operands.trim());
         }
     }
+}
+
+/// `text` with each standalone decimal number (not part of a name such as `r10`, and not an x86 scale such as the
+/// `8` of `rcx*8`) written in hex, so `#1472` and `#0x5c0` read alike. In a `pattern`, `*` before a number is the
+/// wildcard unless a name precedes it (`*1472*` is a number; `rcx*8` a scale).
+fn canonical_numbers(text: &str, pattern: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut at = 0;
+    while at < bytes.len() {
+        let before = at.checked_sub(1).map(|index| bytes[index]);
+        let scale = before == Some(b'*')
+            && (!pattern || at >= 2 && (bytes[at - 2].is_ascii_alphanumeric() || bytes[at - 2] == b'_'));
+        let standalone = before.is_none_or(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
+        if standalone && !scale && bytes[at].is_ascii_digit() {
+            let hex = bytes[at] == b'0' && bytes.get(at + 1) == Some(&b'x');
+            let start = if hex { at + 2 } else { at };
+            let mut end = start;
+            while end < bytes.len() && (if hex { bytes[end].is_ascii_hexdigit() } else { bytes[end].is_ascii_digit() })
+            {
+                end += 1;
+            }
+            let ends_cleanly = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            match u64::from_str_radix(&text[start..end], if hex { 16 } else { 10 }).ok().filter(|_| ends_cleanly) {
+                Some(value) => out.push_str(&format!("{value:#x}")),
+                None => out.push_str(&text[at..end.max(at + 1)]),
+            }
+            at = end.max(at + 1);
+            continue;
+        }
+        let next = text[at..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[at..at + next]);
+        at += next;
+    }
+    out
 }
 
 fn normalize(text: &str) -> String {
@@ -2122,8 +2665,10 @@ mod tests {
         assert!(report.total_is_lower_bound && !report.scan_complete);
     }
 
+    /// A budget too small for one instruction stops before decoding; with nothing searched there is no resume point,
+    /// and the report says what was used and how to get further.
     #[test]
-    fn tiny_work_stops_cached_block_preparation_without_collecting_the_inventory() {
+    fn a_budget_below_one_instruction_stops_with_no_resume_and_says_why() {
         let hex = "7500".repeat(2048) + "c3";
         let project = Project::new(snapshot("x86_64", &[(0x1000, "r-x", &hex)], &[0x1000]));
         let analysis = project.analysis().unwrap();
@@ -2136,9 +2681,14 @@ mod tests {
         .with_scan_bounds(1024, 1)
         .unwrap();
         let report = project.search_code(&query).unwrap();
-        assert_eq!(report.match_work, 1);
+        assert_eq!(report.match_work, 0);
         assert_eq!(report.stop_reason, SearchStopReason::MatchWorkBudget);
-        assert_eq!(report.decoded_instructions, 0);
+        assert_eq!((report.decoded_instructions, report.resume_at), (0, None));
+        assert!(
+            report.limitations.iter().any(|text| text.contains("(0 of 1 match work, 0 of 1024 scanned bytes used)")),
+            "{:?}",
+            report.limitations
+        );
         assert!(report.hits.is_empty() && report.total_is_lower_bound);
     }
 
@@ -2200,10 +2750,349 @@ mod tests {
         assert_eq!(report.total, 2);
         assert_eq!(report.stop_reason, SearchStopReason::InstructionBudget);
         assert!(report.total_is_lower_bound);
+        // Ninth field run: a stopped instruction scan names where to continue, and continuing there finishes it.
+        assert_eq!(report.resume_at, Some(0x2000));
+        let resumed = query.clone().with_range(Some(0x2000..0x3000)).unwrap().with_page(0, 10).unwrap();
+        let resumed = retained_search(&project, &program, &resumed);
+        assert_eq!(
+            (sites(&resumed), resumed.stop_reason, resumed.resume_at),
+            (vec![0x2000], SearchStopReason::Complete, None)
+        );
         let report = retained_search(&project, &program, &query.with_scan_bounds(1024, 1).unwrap());
         assert!(report.hits.is_empty());
         assert_eq!(report.stop_reason, SearchStopReason::MatchWorkBudget);
         assert!(report.total_is_lower_bound);
+    }
+
+    /// Review of the ninth-run fix: a block overlapping the range start was decoded from its own start and charged
+    /// for it, so a resume could stop where the call before it did; and a resume at the stop site dropped a later
+    /// block starting between the stopped block's start and that site.
+    #[test]
+    fn repeated_resumes_always_progress_terminate_and_keep_overlapping_blocks() {
+        let nops = "1f2003d5".repeat(64);
+        let project = Project::new(snapshot("aarch64", &[(0x1000, "r-x", &nops), (0x2000, "r-x", "1f2003d5")], &[]));
+        // A 64-instruction block, a second function's block inside it, and a third function after it.
+        let functions = vec![function(0x1000, 0x1100), function(0x1010, 0x1020), function(0x2000, 0x2004)];
+        let program = Analysis::new(Program { functions, ..Default::default() });
+        let kind = || CodeSearchKind::Instruction { mnemonic: CodePattern::new("nop").unwrap(), operands: None };
+        let mut start = None;
+        let mut seen = BTreeSet::new();
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(calls <= 64, "resumes never end");
+            let query = CodeSearchQuery::new(kind())
+                .unwrap()
+                .with_range(start.map(|start| start..0x3000))
+                .unwrap()
+                .with_page(0, 1000)
+                .unwrap()
+                .with_bounds(10, 1000)
+                .unwrap();
+            let report = retained_search(&project, &program, &query);
+            seen.extend(sites(&report));
+            let Some(resume) = report.resume_at else {
+                assert_eq!(report.stop_reason, SearchStopReason::Complete, "{report:?}");
+                break;
+            };
+            assert!(start.is_none_or(|start| resume > start), "{resume:#x} does not pass {start:?}");
+            // The block inside the first one starts below the first stop: the resume keeps it.
+            if start.is_none() {
+                assert_eq!(resume, 0x1010);
+            }
+            start = Some(resume);
+        }
+        assert_eq!(seen.len(), 65, "every instruction is searched");
+        // The block at the range start is charged only from the range on: a range inside the 64-instruction block
+        // gets ten instructions past its start.
+        let query = CodeSearchQuery::new(kind())
+            .unwrap()
+            .with_range(Some(0x10c0..0x3000))
+            .unwrap()
+            .with_bounds(10, 1000)
+            .unwrap();
+        assert_eq!(retained_search(&project, &program, &query).resume_at, Some(0x10e8));
+        // Resuming from inside the long block, past the nested block that ends before the range start, reaches every
+        // instruction from the range start on.
+        let (mut start, mut seen, mut calls) = (0x10c0, BTreeSet::new(), 0);
+        loop {
+            calls += 1;
+            assert!(calls <= 16, "resumes never end");
+            let query = CodeSearchQuery::new(kind())
+                .unwrap()
+                .with_range(Some(start..0x3000))
+                .unwrap()
+                .with_bounds(10, 1000)
+                .unwrap();
+            let report = retained_search(&project, &program, &query);
+            seen.extend(sites(&report));
+            let Some(resume) = report.resume_at else { break };
+            assert!(resume > start);
+            start = resume;
+        }
+        assert_eq!(seen.len(), 17, "{seen:x?}");
+        assert!(seen.iter().all(|&site| site >= 0x10c0));
+        // A stop at the range start with nothing later gives no resume: the next call would stop there again.
+        assert_eq!(resume_point(None, 0x1000, Some(0x1000)), None);
+    }
+
+    /// Tenth field run: an instruction or immediate scan of a large image charged every block's retention (and the
+    /// mode map) before decoding, and stopped at the match-work budget with nothing scanned and no resume point.
+    /// The scan now walks the analysis' block index: a budget far below that old preparation cost still decodes,
+    /// stops with a resume point, and resuming covers every instruction.
+    #[test]
+    fn a_whole_image_scan_starts_at_once_and_resumes_to_the_end() {
+        let hex = "7500".repeat(2048) + "c3";
+        let project = Project::new(snapshot("x86_64", &[(0x1000, "r-x", &hex)], &[0x1000]));
+        let blocks: usize =
+            project.analysis().unwrap().program.functions.iter().map(|function| function.blocks.len()).sum();
+        assert!(blocks > 1000);
+        let mut start = None;
+        let mut seen = BTreeSet::new();
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(calls <= 64, "resumes never end");
+            let query = CodeSearchQuery::new(CodeSearchKind::Instruction {
+                mnemonic: CodePattern::new("*").unwrap(),
+                operands: None,
+            })
+            .unwrap()
+            .with_range(start.map(|start| start..0x3000))
+            .unwrap()
+            .with_page(0, 1000)
+            .unwrap()
+            .with_bounds(MAX_INSTRUCTIONS, MAX_HITS)
+            .unwrap()
+            .with_scan_bounds(1 << 20, 5_000)
+            .unwrap();
+            let report = project.search_code(&query).unwrap();
+            assert!(report.decoded_instructions > 0, "call {calls} made no progress: {report:?}");
+            assert!(report.total < 1000, "one page holds every hit of a call");
+            seen.extend(report.hits.iter().map(|hit| hit.site));
+            let Some(resume) = report.resume_at else {
+                assert_eq!(report.stop_reason, SearchStopReason::Complete, "{report:?}");
+                break;
+            };
+            assert_eq!(report.stop_reason, SearchStopReason::MatchWorkBudget);
+            assert!(start.is_none_or(|start| resume > start));
+            start = Some(resume);
+        }
+        assert!(calls > 1);
+        assert_eq!(seen.len(), 2049, "every instruction is searched once resumed");
+    }
+
+    fn field(offset: i64, access: SearchFieldAccess) -> CodeSearchQuery {
+        CodeSearchQuery::new(CodeSearchKind::Field { offset, access, value: None }).unwrap()
+    }
+
+    fn field_summary(report: &CodeSearchReport) -> (usize, usize, usize) {
+        let field = report.hits[0].field.as_ref().unwrap();
+        (field.reads, field.writes, field.addresses)
+    }
+
+    #[test]
+    fn x86_field_search_groups_reads_writes_and_address_formation_by_function() {
+        // mov [rdi+0x30], eax; mov eax, [rdi+0x30]; add dword [rdi+0x30], 1; lea rsi, [rdi+0x30];
+        // mov [rsp+0x30], eax (a stack slot); cmp dword [rdi+0x30], 0; mov [rdi+0x34], eax; ret
+        let code = "894730".to_owned()
+            + "8b4730"
+            + "83473001"
+            + "488d7730"
+            + "89442430"
+            + "837f3000"
+            + "894734"
+            + "0f1f4030"
+            + "c3";
+        let project = Project::new(snapshot("x86_64", &[(0x1000, "r-x", &code)], &[0x1000]));
+        let report = project.search_code(&field(0x30, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(report.hits.len(), 1, "one row per function");
+        assert_eq!((report.hits[0].address, report.hits[0].site), (0x1000, 0x1000));
+        assert_eq!(field_summary(&report), (3, 2, 1));
+        let sites: Vec<(u64, FieldAccess)> =
+            report.hits[0].field.as_ref().unwrap().sites.iter().map(|site| (site.site, site.access)).collect();
+        assert_eq!(
+            sites,
+            [
+                (0x1000, FieldAccess::Write),
+                (0x1003, FieldAccess::Read),
+                (0x1006, FieldAccess::ReadWrite),
+                (0x100a, FieldAccess::Address)
+            ]
+        );
+        let writes = project.search_code(&field(0x30, SearchFieldAccess::Write)).unwrap();
+        assert_eq!(field_summary(&writes), (1, 2, 0));
+        let addresses = project.search_code(&field(0x30, SearchFieldAccess::Address)).unwrap();
+        assert_eq!(field_summary(&addresses), (0, 0, 1));
+        assert!(project.search_code(&field(0x38, SearchFieldAccess::Any)).unwrap().hits.is_empty());
+        // The renderer's own text of a displacement matches an operand glob in either radix.
+        let text = &report.hits[0].text;
+        assert!(CodePattern::new("*0x30]*").unwrap().matches(text), "{text}");
+        assert!(CodePattern::new("*48]*").unwrap().matches(text), "{text}");
+    }
+
+    #[test]
+    fn x86_field_accesses_by_mnemonic_and_operand_position() {
+        use FieldAccess::{Read, ReadWrite, Write};
+        let table = [
+            ("mov", 0, Some(Write)),
+            ("mov", 1, Some(Read)),
+            ("movss", 0, Some(Write)),
+            ("setne", 0, Some(Write)),
+            ("pop", 0, Some(Write)),
+            ("fstp", 0, Some(Write)),
+            ("add", 0, Some(ReadWrite)),
+            ("add", 1, Some(Read)),
+            ("inc", 0, Some(ReadWrite)),
+            ("bts", 0, Some(ReadWrite)),
+            ("shl", 0, Some(ReadWrite)),
+            ("cmpxchg", 0, Some(ReadWrite)),
+            ("cmpxchg16b", 0, Some(ReadWrite)),
+            ("xchg", 1, Some(ReadWrite)),
+            ("xadd", 0, Some(ReadWrite)),
+            ("cmp", 0, Some(Read)),
+            ("test", 0, Some(Read)),
+            ("bt", 0, Some(Read)),
+            ("div", 0, Some(Read)),
+            ("idiv", 0, Some(Read)),
+            ("mul", 0, Some(Read)),
+            ("imul", 0, Some(Read)),
+            ("vucomiss", 1, Some(Read)),
+            ("push", 0, Some(Read)),
+            ("call", 0, Some(Read)),
+            ("fld", 0, Some(Read)),
+            ("nop", 0, None),
+            ("prefetcht0", 0, None),
+        ];
+        for (mnemonic, index, expected) in table {
+            assert_eq!(x86_field_access(mnemonic, index), expected, "{mnemonic} operand {index}");
+        }
+    }
+
+    #[test]
+    fn mips_field_search_uses_typed_operands_and_skips_the_global_pointer() {
+        // sw $v0, 0x24($a0); lw $v0, 0x24($a0); sw $v0, 0x24($gp); sw $v0, 0x24($sp); jr $ra; nop
+        let code = "ac8200248c820024af820024afa2002403e0000800000000";
+        let project = Project::new(snapshot_endian("mips", &[(0x1000, "r-x", code)], &[0x1000], true));
+        let report = project.search_code(&field(0x24, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(field_summary(&report), (1, 1, 0), "{report:?}");
+        let sites: Vec<u64> = report.hits[0].field.as_ref().unwrap().sites.iter().map(|site| site.site).collect();
+        assert_eq!(sites, [0x1000, 0x1004]);
+    }
+
+    #[test]
+    fn arm_field_search_reads_the_rendering_and_skips_stack_slots() {
+        // str r0, [r4, #0x5c0]; ldr r1, [r4, #0x5c0]; add r0, r4, #0x24; str r0, [sp, #0x5c0]; bx lr
+        let project =
+            Project::new(snapshot("arm", &[(0x1000, "r-x", "c00584e5c01594e5240084e2c0058de51eff2fe1")], &[0x1000]));
+        let report = project.search_code(&field(0x5c0, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(field_summary(&report), (1, 1, 0), "{report:?}");
+        let writes = project.search_code(&field(0x5c0, SearchFieldAccess::Write)).unwrap();
+        assert_eq!(writes.hits[0].site, 0x1000);
+        let sub_object = project.search_code(&field(0x24, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(field_summary(&sub_object), (0, 0, 1));
+        assert_eq!(sub_object.hits[0].site, 0x1008);
+        assert_eq!(arm_field_access("ldr", "r0, [r4], #8", 0), Some(FieldAccess::Read));
+        assert_eq!(arm_field_access("ldr", "r0, [r4, r5]", 0), None);
+        assert_eq!(arm_field_access("sub", "r0, r4, #8", -8), Some(FieldAccess::Address));
+        assert_eq!(arm_field_access("pld", "[r4, #8]", 8), None);
+        // A pointer bump and a flag-setting add are not field addresses.
+        assert_eq!(arm_field_access("add", "r4, r4, #8", 8), None);
+        assert_eq!(arm_field_access("adds", "r0, r4, #8", 8), None);
+    }
+
+    /// Eleventh field run: a ready flag set to 1 at offset 0 was lost among every `[reg]` store of the range. A
+    /// value keeps only the stores whose block fixes the stored constant to it.
+    #[test]
+    fn a_field_value_keeps_only_stores_of_that_constant() {
+        // mov r3, #1; str r3, [r0]; mov r2, #2; strb r2, [r1]; str r4, [r5]; ldr r6, [r7]; bx lr
+        let code = "0130a0e3003080e50220a0e30020c1e5004085e5006097e51eff2fe1";
+        let project = Project::new(snapshot("arm", &[(0x1000, "r-x", code)], &[0x1000]));
+        let valued = |value: u64| {
+            let kind = CodeSearchKind::Field { offset: 0, access: SearchFieldAccess::Any, value: Some(value) };
+            project.search_code(&CodeSearchQuery::new(kind).unwrap()).unwrap()
+        };
+        let one = valued(1);
+        assert_eq!(one.hits.len(), 1, "{one:?}");
+        assert_eq!(one.hits[0].site, 0x1004);
+        assert_eq!(field_summary(&one), (0, 1, 0), "only the store of 1 is counted");
+        assert!(one.limitations.iter().any(|text| text.starts_with("1 stores to the field were left out")), "{one:?}");
+        // A byte store matches a value that fits a byte, never one whose higher bits it would drop.
+        let two = valued(2);
+        assert_eq!(two.hits.first().map(|hit| hit.site), Some(0x100c), "{two:?}");
+        assert!(valued(0x102).hits.is_empty());
+        assert!(valued(7).hits.is_empty());
+        assert!(stored_matches(u64::MAX, 0xff, 1) && stored_matches(0xff, 0xff, 1));
+        assert!(!stored_matches(0x101, 1, 1) && !stored_matches(u64::MAX, 0x7f, 1));
+        assert!(stored_matches(u64::MAX, u64::MAX, 8));
+        // A conditional store reports the value it stores when it runs, and mvn's complement is known.
+        // mov r3, #1; cmp r1, #0; strne r3, [r0]; mvn r2, #0; str r2, [r0]; bx lr
+        let arm = Project::new(snapshot(
+            "arm",
+            &[(0x1000, "r-x", "0130a0e3000051e3003080150020e0e3002080e51eff2fe1")],
+            &[0x1000],
+        ));
+        let site = |value: u64| {
+            let kind = CodeSearchKind::Field { offset: 0, access: SearchFieldAccess::Any, value: Some(value) };
+            let report = arm.search_code(&CodeSearchQuery::new(kind).unwrap()).unwrap();
+            report.hits.iter().map(|hit| hit.site).collect::<Vec<_>>()
+        };
+        assert_eq!(site(1), [0x1008]);
+        assert_eq!(site(u64::MAX), [0x1010]);
+        // A pair writes two words: which one lies at the offset is not known, so it is counted, not matched.
+        // mov x1, #1; stp x0, x1, [x19]; ret
+        let pair = Project::new(snapshot("aarch64", &[(0x1000, "r-x", "210080d2600600a9c0035fd6")], &[0x1000]));
+        let kind = CodeSearchKind::Field { offset: 0, access: SearchFieldAccess::Any, value: Some(1) };
+        let report = pair.search_code(&CodeSearchQuery::new(kind).unwrap()).unwrap();
+        assert!(report.hits.is_empty(), "{report:?}");
+        assert!(report.limitations.iter().any(|text| text.starts_with("1 stores to the field")), "{report:?}");
+        let all = project.search_code(&field(0, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(field_summary(&all), (1, 3, 0), "{all:?}");
+    }
+
+    #[test]
+    fn a64_field_search_covers_pairs_writeback_fp_acquire_and_atomics() {
+        // str w0, [x19, #0x30]; ldr w0, [x19, #0x30]; stp x0, x1, [x19, #0x30]!; ldp x0, x1, [x19], #0x30;
+        // ldr d0, [x19, #0x30]; stadd w1, [x19]; ldar w0, [x19]; add x0, x19, #0x30; add x19, x19, #0x30;
+        // ldr x0, [x29, #0x30]; ret
+        let code = "603200b9".to_owned()
+            + "603240b9"
+            + "600683a9"
+            + "6006c3a8"
+            + "601a40fd"
+            + "7f0221b8"
+            + "60fedf88"
+            + "60c20091"
+            + "73c20091"
+            + "a01b40f9"
+            + "c0035fd6";
+        let project = Project::new(snapshot("aarch64", &[(0x1000, "r-x", &code)], &[0x1000]));
+        let report = project.search_code(&field(0x30, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(field_summary(&report), (2, 2, 1), "{report:?}");
+        assert_eq!(report.hits[0].evidence.kind, "field_access");
+        // Every instruction is read from the rendering: nothing is missing operand evidence.
+        assert_eq!(report.stop_reason, SearchStopReason::Complete, "{:?}", report.limitations);
+        let at_base = project.search_code(&field(0, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(field_summary(&at_base), (3, 1, 0), "{at_base:?}");
+        let sites: Vec<(u64, FieldAccess)> =
+            at_base.hits[0].field.as_ref().unwrap().sites.iter().map(|site| (site.site, site.access)).collect();
+        assert_eq!(sites, [(0x100c, FieldAccess::Read), (0x1014, FieldAccess::ReadWrite), (0x1018, FieldAccess::Read)]);
+    }
+
+    #[test]
+    fn operand_patterns_match_hex_and_decimal_immediates() {
+        assert!(CodePattern::new("*#0x5c0*").unwrap().matches("r0, [r4, #1472]"));
+        assert!(CodePattern::new("*#1472]").unwrap().matches("r0, [r4, #0x5c0]"));
+        assert!(CodePattern::new("*+ 1472]").unwrap().matches("dword ptr [rdi + 0x5c0]"));
+        assert!(!CodePattern::new("*0xa*").unwrap().matches("r10, r1"));
+        // A scale is not a number to rewrite, in the text or in the pattern.
+        assert!(!CodePattern::new("*0x8*").unwrap().matches("qword ptr [rbx + rcx*8]"));
+        assert!(CodePattern::new("*rcx*8]").unwrap().matches("qword ptr [rbx + rcx*8]"));
+        // Each number is compared in hex on both sides, so a pattern mixing radixes still matches.
+        assert!(CodePattern::new("*#0x5c0*lsl #2*").unwrap().matches("r0, [r4, #1472, lsl #2]"));
+        assert_eq!(canonical_numbers("r10, [r4, #-16]", false), "r10, [r4, #-0x10]");
+        assert_eq!(canonical_numbers("*1472*", true), "*0x5c0*");
+        assert!(CodePattern::new("eax, *").unwrap().1.is_none(), "a pattern without digits is matched as written");
     }
 
     #[test]

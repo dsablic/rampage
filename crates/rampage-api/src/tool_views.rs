@@ -250,6 +250,24 @@ pub fn project_function_summary(value: Value, view: ToolView, pages: SummaryPage
     fit_summary(value, view, pages)
 }
 
+/// A decompilation with no `view` asked: the code view (the C with its diagnostics and warnings, without the token
+/// array, which tripled a result's size for no reading benefit), or when the C is too long for one result its
+/// first page, with a `view_note` saying so. Field runs spent a call on the refusal every time a large function
+/// was decompiled; view=full keeps the tokens on request.
+pub(crate) fn default_decompilation_view(value: Value, page: Option<usize>) -> Result<Value, ApiError> {
+    if page.is_some() {
+        return project_decompilation(value, ToolView::Code, page);
+    }
+    if let Ok(code) = project_decompilation(value.clone(), ToolView::Code, None) {
+        return Ok(code);
+    }
+    let mut code = project_decompilation(value, ToolView::Code, Some(0))?;
+    code["view_note"] = Value::from(
+        "the C is too long for one result, so this is page 0 of view=code: `code_page` names the next page",
+    );
+    Ok(code)
+}
+
 fn fits(value: &Value) -> bool {
     fits_within(value, MAX_TOOL_VIEW_BYTES)
 }
@@ -1062,7 +1080,7 @@ fn validate_native_shape(value: &Value, kind: ToolViewKind) -> Result<(), ApiErr
                     ("truncated", Bool),
                     ("warnings", Array),
                 ],
-                &[],
+                &[("elsewhere", Unsigned)],
             )?;
             rows(&value["spans"], "/spans", |span, path| {
                 fields(
@@ -1919,6 +1937,22 @@ mod tests {
         assert!(fitted["variables_omitted"].as_u64() > Some(0), "{}", fitted["view_projection"]);
     }
 
+    /// Fourth field run: with no view asked, a large function's refusal cost a retry every time. Tenth: the full
+    /// view's token array was the default and tripled the result.
+    #[test]
+    fn no_view_asked_is_the_code_view_and_then_its_first_page() {
+        let mut value = native_decompilation();
+        let default = default_decompilation_view(value.clone(), None).unwrap();
+        assert!(default.get("view_note").is_none());
+        assert!(default.get("tokens").is_none(), "{default}");
+        assert_eq!(default["code"], value["code"]);
+        assert_eq!(default, project_decompilation(value.clone(), ToolView::Code, None).unwrap());
+        value["code"] = json!("  x = x + 1;\n".repeat(5000));
+        let page = default_decompilation_view(value, None).unwrap();
+        assert_eq!(page["code_page"]["page"], 0);
+        assert!(page["view_note"].as_str().unwrap().contains("page 0"), "{}", page["view_note"]);
+    }
+
     #[test]
     fn a_page_of_decompiled_c_carries_its_page_and_a_code_receipt() {
         let mut value = native_decompilation();
@@ -2171,6 +2205,7 @@ mod tests {
                     message: "missing backing".into(),
                     text_truncated: false,
                 }],
+                elsewhere: 0,
             },
             pointer_targets_suppressed: true,
             address: 0x1000,
@@ -2204,6 +2239,7 @@ mod tests {
                 address: 0x1000,
                 raw_value: None,
                 interpretation: "unavailable",
+                as_float: None,
                 import: Some(crate::DataImport { name: "owned_name".into(), library: None }),
                 candidate: None,
             }],

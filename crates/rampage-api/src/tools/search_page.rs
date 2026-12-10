@@ -13,9 +13,15 @@ pub(crate) fn page(project: &Project, request: &SearchRequest) -> Result<Value, 
     receipt["unavailable_observed_hits"] = json!(report.total.saturating_sub(available));
     receipt["totals_scope"] = json!("whole_scan");
     receipt["continuation_scope"] = json!("observed_hit_rows_not_scan_resume");
-    if let Some(resume) = report.resume_at {
+    // The end a resumed scan keeps: the requested one, else the image's; with neither there is nothing to name.
+    let end =
+        report.scope.requested_range.map(|range| range.end).or_else(|| {
+            project.binary.segments.iter().map(|segment| segment.address.saturating_add(segment.size)).max()
+        });
+    if let (Some(resume), Some(end)) = (report.resume_at, end) {
         receipt["scan_resume"] = json!(format!(
-            "the scan stopped at {resume:#x}; search again with range.start {resume:#x} to cover unscanned_ranges"
+            "the scan stopped at {resume:#x}; search again with \"range\": {{\"start\": \"{resume:#x}\", \"end\": \
+             \"{end:#x}\"}} (and the same mode) to continue it"
         ));
     }
     update_page(&mut receipt, report.offset, report.total, available, false);

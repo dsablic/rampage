@@ -49,7 +49,9 @@ For other clients, a JSON `mcpServers` entry:
 ```
 
 An absolute path to the installed CLI can replace `rampage`. For clients that do not refresh their tool list, add
-`--all-tools` (`claude mcp add rampage -- rampage server serve --all-tools`).
+`--all-tools` (`claude mcp add rampage -- rampage server serve --all-tools`). `rampage server serve tools` (or
+`rampage mcp tools`) lists every tool and its group from a shell; `rampage mcp tools NAME` prints one tool's
+arguments.
 
 ### Agents, subagents and scripted sessions
 
@@ -247,9 +249,13 @@ off any result can be passed back. Runtime comparison slots/ranges and branch wi
 explicit hexadecimal addresses. See [CLI global options](cli-reference.md#global-options-and-addresses).
 
 List queries use `offset`/`limit`, generally defaulting to 100 entries and capped at 1000. `list_functions`
-filters with `name_contains`; strings/imports/exports filter with `contains`. Disassembly counts are capped at
-1000. Large ordinary binary-tool results can be truncated after 60,000 UTF-8 bytes with an added text marker;
-workflow reports shrink to remain valid JSON and retain limitations. Page or narrow a query rather than
+filters with `name_contains` and an address range `from`..`to`; strings/imports/exports filter with `contains`. Disassembly counts are capped at
+1000. A page of rows (`total`, `offset`, `items`) over 60,000 UTF-8 bytes keeps the rows that fit and adds
+`byte_capped: true` and `next_offset`, the offset to ask for next (`null` after the last row); a page that fits
+has neither field, so its next page starts at `offset` plus its row count. A `list_strings` row holds at most
+16,384 characters of its string, with `text_chars` giving the whole length. Other large ordinary binary-tool
+results can be truncated after 60,000 bytes with an added text marker; workflow reports shrink to remain valid JSON and retain
+limitations. Page or narrow a query rather than
 assuming a large response is complete. Every tool declares `_meta["anthropic/maxResultSizeChars"]` = 61,024 (the
 60,000-byte cap plus room for the marker), so Claude Code shows such a page whole instead of a 50,000-character preview.
 
@@ -259,8 +265,9 @@ arguments, marks the required ones, and suggests the likely intended name for a 
 `at`, `length` for `count` or `size`, `query` for `mode` or `contains`), so a client calling before it has
 loaded a schema can correct the call at once; at most 8 unknown names are listed, the rest counted. Debug tools
 refuse unknown arguments through their own parsing, without the argument list. The CLI builds its own inputs.
-Over MCP, a few names that can mean only one argument are taken as it when that argument is not also given, without
-appearing in the schema: `address`/`addr`/`ea` as `at`, `file`/`file_path`/`filename`/`binary` as `path`, `length`/`len` as `size`,
+Over MCP and in the agent and desktop assistant, a few names that can mean only one argument are taken as it when
+that argument is not also given, without appearing in the schema (an MCP result then says so in `arguments_note`,
+such as "`length` was read as `size`"): `address`/`addr`/`ea` as `at`, `file`/`file_path`/`filename`/`binary` as `path`, `length`/`len` as `size`,
 and per tool `xrefs` `target` as `to`, `peripheral_access` `at` as `peripheral`, `evaluate_function` `arguments`
 as `args`, and `inspect_data` `count` as `size` (bytes, or words of `word_size` bytes when that is given). A
 string holding the JSON text of a list is taken as that list where the schema admits only lists.
@@ -461,9 +468,26 @@ not waited on); a FIFO, socket or device is `other` and never opened.
 fill (0xff, 0x00, other repeated byte) and occupied regions with per-region SHA-256 and entropy, block entropy
 with high and low spans, printable-string clusters with previews, the range's SHA-256, and labelled heuristic
 hints such as Cortex-M vector-table and header-checked compressed-component candidates, which are evidence, not
-mappings. `probe_compression` ranks LZSS and LZ4-block parameter sets for such a payload and returns
+mappings, and the structure of a DfuSe file (a `raw` selector per element), an IFF-style chunked container (its
+chunks and their payload codecs) or a MIDI SysEx run (arguments for `decode_file_range`'s `sysex` codec) that
+starts the range. `probe_compression` decodes a gzip, xz, zlib or LZMA stream that starts the range (`framed_stream`), and
+otherwise ranks LZSS and LZ4-block parameter sets for such a payload; both return
 `decode_arguments` for `decode_file_range`; see [decoding](decoding.md#probing-an-unknown-variant). Capped lists report totals and
 the first omitted offset, and `continuation` gives the next call's range. See [file layout](file-layout.md).
+
+A file with no executable header and no format of its own (a decompressed kernel, a bootloader blob, a data dump),
+named without `raw`, is read as its own bytes: `list_strings` then returns `source: "file_bytes"`, rows with
+`file_offset` (and `match_offset` with `contains`) in place of addresses, and a note with the open error; at most
+the first 64 MiB are read. A device tree or FIT image is read the same way (`fs_list` lists its nodes). Open a Raw project over it for addresses, xrefs and decompilation.
+
+`list_strings` `kind` keeps strings of one shape: `path` (the whole string is an absolute path, or a relative
+one starting `./`, `../` or `~/`, or with a directory and a file extension, or three segments under a lowercase
+directory; `and/or` and MIME types such as `text/html` are not, and neither are a single mixed-case segment such
+as `/vGVN`), `device` (names a `/dev/` node, alone or inside a message or command), `url` (`scheme://host...`) or
+`format` (a printf conversion such as `%08x` or `% d`; not `%%`, a URL's `%2F`, a word like `50%off`, or a
+`strftime` format with two of its conversions such as `%Y-%m-%d`). Windows paths and `file:///` URLs are not
+classified. Pages follow `next_offset` to the last match; a page ends early at its byte budget (`byte_capped`),
+never at a row cap.
 
 With `contains`, `list_strings` rows carry `match_address`, where the text matches inside the string. Go string
 data is not NUL-terminated, so in a Go image a run that code references at more than one address carries a
@@ -474,6 +498,13 @@ the start has. When a header gives the start's length, `header_length` carries i
 references in `search` (`functions_referencing`) end a Go literal the same way. Do not count offsets into such a
 run by hand. Listing strings in a Go image runs the cached whole-program analysis.
 
+`function_summary` with no `view` returns a brief: `bytes`, `blocks`, `instructions`, `edges` and `returns`; the
+direct `calls` (target, name, count, and `import`/`library` when the target is an import or its stub; at most 32,
+`calls_total` counts all) and the `imports` called; `indirect_calls` and `indirect_jumps`; the `strings` it
+references (by text) and its other `data` references (address and name); `constants` (immediates of at least 0x100
+that are no address in the image, with their uses); and `notable` instructions (indirect transfers, system calls
+and traps, system-register and interrupt control, barriers), each list at most 32 with a total. The block graph is
+`view=full` (as before this change), `summary` or `code`, or `function_graph`.
 `function_summary` with `view=summary` or `view=code` adds `callees` (distinct call targets with names and call
 counts, taken from all of the function's references, not only the 1,000 the native summary keeps) and refuses for
 size only when a single graph block exceeds 60,000 bytes. When a large function does not fit, its graph blocks,
@@ -488,13 +519,53 @@ A byte or text `search` charges one unit of match work per candidate start for e
 budget covers a 50 MB image; byte patterns with wildcards charge their length per start. When a budget or
 cancellation stops a byte/text scan, the report gives `resume_at` (search again with `range.start` there),
 the first 32 `unscanned_ranges` with `unscanned_range_count` and `unscanned_bytes`, and the page a `scan_resume`
-hint. A regex stopped by its text-run limit gives no `resume_at`, since resuming would meet the same run.
+hint. A regex stopped by its text-run limit gives no `resume_at`, since resuming would meet the same run. An
+instruction scan (immediate, instruction, field, functions_referencing) stopped by its 1,000,000-instruction
+maximum or its match-work budget gives `resume_at` too, and `scan_resume` names the `range` to search next; each
+resume gets further and skips no block, but sites near `resume_at` (and with functions_referencing or field whole
+functions) may repeat across calls. `field` mode (`{"kind": "field", "offset": "0x5c0", "access": "write"}`) lists
+each function that reads, writes or forms the address of `[reg, #offset]` with read/write/address counts and up to
+four sample sites; instruction operand globs match numbers in hex or decimal. See [search](search.md#field-access). An
+immediate search whose instruction scan finished with no hit lists the aligned `data_words` holding the value (a
+literal-pool constant, such as a float, is loaded rather than encoded) with the function loading each.
 
-`decompile` returns C and address-linked semantic tokens alongside structured recovery evidence. Token byte
+`function_graph` with `reach_depth` (1 to 64) returns, instead of the graph, what the function reaches through
+direct calls, tail jumps and calls through import slots, breadth first with each function visited once (so cycles
+end): `imports` (name, library when the format records it, depth of the shortest call path, and the function
+calling it on that path), `functions_reached` with the nearest 100 `functions`, `unknown_targets`,
+`depth_limited_functions` (functions at the depth limit that call further functions) and `truncated`. An import
+only read through its slot (`stdout`, `environ`, or a function loaded into a register to call there) is
+marked `read_only`; long names are cut and the lists shortened, the
+deepest entries first, to fit the result. `view` and `block_offset` are refused with `reach_depth`. Indirect calls
+the analysis did not resolve are not followed; it lists what a harness running the function must stub.
+
+`read_data` over zero-fill bytes (`.bss`, an unbacked RAM region) adds `runtime_writers`: each store the analysis
+records into the window (a direct reference or a base register plus an offset), with its function, width and the
+constant stored when the instructions before it in its block fix it, and a `runtime_writers_note`. Standalone
+`inspect_data` over zero-fill bytes adds a `zero_fill_note` pointing at `read_data`. A read of initialised writable
+data (stored in the file, as `.data` is) adds an `initial_value_note`: the values shown are the file's initial
+values, with the stores the analysis records into them as `runtime_writers` when there are any, or a note that it
+records none (a store through a computed pointer is not seen). `inspect_data` adds the note without the writers.
+In a section the loader fills (`.got`, `.data.rel.ro`, `.init_array`, `__la_symbol_ptr` and the like) the note
+says instead that the file holds link-time values or placeholders, not what the program reads.
+
+`decompile` takes `at` as one address or name, or a list of up to 16: the list returns `functions`, each one's view
+(the code view by default, its `variables` counted in `variables_count` and `structure_metadata` left out, both
+named in `omitted`) with its `at`, or its `error`, in the order given (entries naming one function once). When
+the next function would not fit the 60,000-byte result, or the call has run 60 seconds, it and the rest are named
+in `next`, the arguments (with the same `view`, `exact_entry`, `explore_encrypted`) of the call that continues,
+with `next_note` saying why; a function whose C needs pages is named in `decompile_alone` (decompile it alone to
+page it). `page` refuses with a
+list. `decompile` returns C with its diagnostics and structured recovery evidence; `view: "full"` adds the
+address-linked semantic tokens (the default code view counts them in `tokens_count`). Token byte
 spans index the rendered C; flow-only records can be spanless. Storage offsets are qualified by address space,
 not automatically program virtual addresses. C production and `no_reported_issues` do not establish correct
 recovery. See the [decompiler reference](../crates/rampage-decompiler/README.md) for token/output bounds,
 diagnostics and worker requirements; `function_summary` remains a structural alternative, not decompiled C.
+A run of two or more consecutive constant stores into adjacent stack variables (or adjacent `*(T *)(base + off)`
+fields of one base) whose bytes, in the image's byte order, spell at least five printable characters gets them as
+a comment after the run: `local_10 = 0x7070612f; /* "/var/log/app" */` (a `std::string` built inline). The text
+ends at a stored zero byte or at the run's end. String search does not see these strings.
 
 `decompile` `view=summary` (no C) and `view=code` (C without tokens or structure rows) fit large functions
 instead of refusing. When the evidence does not fit the 60,000-byte budget, `variables`,
@@ -507,7 +578,11 @@ only) returns whole lines of the C (a single line longer than a page is a page a
 `pages`, `next_page` (null on the last page), `first_line`, `lines` and `total_lines`, and a `/code` receipt with
 the C's whole size. A page of a longer function gets no `evaluate_function` hint. Every fitted result leaves about
 1 KB of the budget free for `next` and `note`, and a view that fits is returned unchanged. Nothing is truncated
-inside a string. `view=full` still refuses when oversized. CLI: `function decompile --view code --page N`.
+inside a string. With no `view` the result is the code view (the C with its diagnostics and warnings, no token
+array), or its page 0 with a `view_note` when the C is longer than a page; `view=full` adds the token array and
+the structure rows, and refuses when oversized. CLI: `function decompile --view code --page N`; the CLI prints
+the C as text by default, and its `--json` output without `--view` stays the full view (a script reading the
+tokens keeps them).
 
 `evaluate_function` (core, experimental) runs one function of the image on given arguments and returns its
 result, so a question like "what does this return for (0x00F0A500, 3)?" is answered by running the code rather
@@ -625,18 +700,25 @@ against the DllCharacteristics that triage reports. Both return null for a non-P
 [PE resources and load config](file-formats.md#pe-resources-and-load-config).
 
 `carve` accepts any file path rather than requiring a loadable binary. Pages use `offset`/`limit` and `more`,
-not a total; scanning stops at the candidate after the page. It extracts/decompresses nothing. It recognises ELF,
-PE, Mach-O, zip, gzip, xz, zstd, LZMA, bzip2, LZ4 frames, lzop, SquashFS, ext2/3/4, UBI, UBIFS, JFFS2, CramFS, FAT,
+not a total; scanning stops at the candidate after the page. It extracts nothing; the only decompression is a zlib
+candidate's trial inflate of its first 4 KiB (at most 256 KiB out; header bytes alone match by chance too often)
+and a uImage payload's decode. It recognises ELF,
+PE, Mach-O, zip, gzip, zlib (the four common headers; an extent and decoded size when the stream ends within the
+trial), xz, zstd, LZMA, bzip2, LZ4 frames, lzop, SquashFS, ext2/3/4, UBI, UBIFS, JFFS2, CramFS, FAT,
 Android sparse and boot images, OTA payloads, cpio, tar, uImage (its notes give the load address, entry, data size
-and compression by name), TRX, device trees (and FIT images), MBR and GPT disks (at 512-byte-aligned offsets), UEFI
-firmware volumes and capsules, and ESP app images and partition tables (`esp_image`, `esp_partition_table`). A UBI
+and compression by name and, when the header names gzip or LZMA and the payload starts with that stream's header, its
+decoded size and ready `decode_file_range` arguments; an uncompressed payload gets no note; the first 4 uImages share a 3-second decode budget), TRX, device trees (and FIT images), MBR and GPT disks (at 512-byte-aligned offsets), UEFI
+firmware volumes and capsules, ESP app images and partition tables (`esp_image`, `esp_partition_table`), and ARM
+Linux `zImage` kernels (`arm_zimage`, by the header word at 0x24; `file_layout` describes the kernel inside), and NXP
+i.MX boot images (`imx_boot_image`, by the IVT; its notes give the entry, load address, DCD and HAB signature
+state, and magic-only matches inside it are left out). A UBI
 image's extent includes erase blocks that carry OpenWrt's end-of-image marker, with a note counting them. Inside a
 SquashFS, UBIFS, JFFS2, CramFS, Android sparse or OTA payload image whose validated extent fits the file, whose
 contents are compressed blocks or chunks, it reports only executables whose headers validate; inside such an ext, UBI, tar, cpio or ZIP
 image, whose files or volumes are stored whole, it reports every candidate whose header validates. The image's notes count what was
 left out inside it; `fs_list` lists the image's files (not yet for JFFS2 or CramFS). Inside a TRX, device tree,
-MBR or GPT disk, FAT volume or UEFI volume or capsule, which `fs_list` does not read, it reports every candidate,
-each noting its container.
+MBR or GPT disk, FAT volume or UEFI volume or capsule it reports every candidate, each noting its container;
+`fs_list` reads none of these but the device tree, whose nodes and properties it lists with decoded values.
 `archive_inventory` similarly needs no image or sidecar, but inventories bounded standalone ZIP32 central-directory
 metadata, or a static (`ar`) library's members with their index symbols and an `open` path for each (see
 [object files](object-files.md#static-libraries)). Its member ordinals and metadata hashes are not payload validation or extraction-safe paths; whole-record
@@ -645,11 +727,12 @@ JSON pages stay within 60,000 bytes and errors within 4,096 bytes. See [archive 
 OTA payloads, cpio, tar, UBI volumes, UBIFS) and ZIP archives (APKs included) in any file, at an `image_offset` or nested through `inner`; `fs_extract` writes into a new
 or empty `output_dir` under traversal, symlink, special-file and size limits and returns the executables it wrote.
 See [firmware filesystem images](firmware-images.md).
-`endpoint_inventory` lists the URLs, hosts, IPs, pins and certificates of a file or a directory tree (paged by
+`endpoint_inventory` lists the URLs, hosts, IPs, pins and certificates of a file, a filesystem image (also at an
+`image_offset` in a file, as `fs_list` takes it) or a directory tree (paged by
 `cursor` under `max_files` and `timeout_ms`), classified and grouped by domain and component; `endpoint_blocklist`
 writes chosen hosts to an absolute `output` file as a hosts, dnsmasq, unbound, domain or IP list. See
 [endpoint inventory and blocklists](endpoint-inventory.md).
-`privacy_surface` is a guided report on one binary: microphone, camera, screen and input-device capture sources
+`privacy_surface` is a guided report on one binary: audio-input, camera, screen and input-device capture sources
 (with `evidence` `argument`, `name` or `string`), network and file sinks with the endpoints they name, ranked
 capture-to-send call paths, and what reaches each capture (program start, timer, network command, user input;
 `no_user_trigger`). Its `path` may also be an APK or DEX file (DEX call graph, manifest and framework triggers,
@@ -755,6 +838,9 @@ out. The feature guide linked for each tool is the full reference.
   set on some paths only, and the stack pointer give none. In a Raw Cortex-M project a field in unmapped RAM or
   peripheral space (0x10000000 to 0xe0100000) is listed when its base is mapped or lies in that space too.
   `search` `references` hits carry the same `base`. See [Raw code](raw-code.md#who-reads-a-structure-field).
+- `xrefs` `to` and `from` take a name as well as an address: an import (`system` resolves to its stub
+  `system@plt`), an export or a symbol. `list_imports` rows carry the import's `slot` and, for an ELF PLT, its
+  `stub`; `to` an import's slot lists the stub's callers as well as the stub's read of the slot.
 - `xrefs` `to` that finds nothing adds `notes`: the start of the string the address lies inside, when that start is
   referenced and NUL-terminated; on M-profile images and the Thumb ranges of other little-endian ARM images, up to
   eight Thumb `bl` encodings outside every discovered function that target it (code discovery did not reach, to
@@ -771,8 +857,11 @@ out. The feature guide linked for each tool is the full reference.
 - `record_finding`: the ledger holds at most 1024 entries and 2 MiB, and a write that would leave the shared
   annotation log less than a quarter of its budget free is refused, so names and comments keep room.
 - `discard_undo`: the annotation log is not rewritten; the dropped step's edits stay.
-- `class_evidence`: RTTI pages are also bounded to 16,000 JSON bytes and vftable pages to 24,000; a vftable lists
-  at most 64 slot targets.
+- `class_evidence`: RTTI pages are also bounded to 16,000 JSON bytes (compact ones to 24,000) and vftable pages to
+  24,000; a vftable lists at most 64 slot targets. `compact: true` drops every slot list and pages RTTI classes as
+  name, vtable and slot count only (`rtti_classes_compact`, 200 a page; vftables 100 a page); limits above the
+  maximum are refused. Named vtables skipped for one reason make one warning with their count and first three
+  addresses.
 - `patch_bytes`: `original_hex` must be the original file's bytes, not an existing patch's; headers, captured or
   debugger memory and source files are never written. See [patching](patching.md).
 - `inspect_data`: image addresses, selected-image offsets and outer-file offsets are distinct; retained Mach-O
@@ -788,7 +877,9 @@ out. The feature guide linked for each tool is the full reference.
 - `decode_file_range`: lzss-4k is LSB-first flags with 1 meaning a literal, 12-bit references and lengths of the
   nibble plus 3, its ring starting at 4078 with an explicit fill. The decode deadline is cooperative; file I/O and
   hashing are not timed out. See [decoding](decoding.md).
-- `probe_compression`: LZSS sweeps windows of 10..13 bits, minimum match 2 or 3, flag bit order and polarity, five
+- `probe_compression`: a gzip, xz, zlib or LZMA header at the range start is decoded as `framed_stream`, and a
+  verified one skips the sweep. LZMA has no checksum: a stream with a stated size verifies only by ending on its
+  end marker or matching a supplied `expected_output_size`. LZSS sweeps windows of 10..13 bits, minimum match 2 or 3, flag bit order and polarity, five
   16-bit reference layouts, and distance or ring offsets with ring start and fill. See [decoding](decoding.md).
 - `file_layout`: high-entropy spans are at least 7.2 bits/byte and low ones at most 2.0. A vector-table candidate
   has an initial SP in SRAM and an odd reset address; a compressed-component candidate has a header word equal to
@@ -844,13 +935,16 @@ Raw-capable tools (`binary_info`, `list_functions`, `disassemble`, `function_gra
 `annotate_batch`, `list_annotations`, `undo`, `redo`, `decompile`, `evaluate_function`, `check_claim`, `import_svd`,
 `peripheral_access`, `list_patches`, `patch_bytes`, `revert_patch`, `integrity_checks`, `export_image`,
 `identify_functions`, `lock_mechanisms`, `function_summary`, `find_crypto`, `triage`, `triage_report`,
-`find_main`, and the file tool `inspect_data`) take an optional `raw` object in place of a native image. `find_crypto`, `triage` and
+`find_main`, `network_surface`, and the file tool `inspect_data`) take an optional `raw` object in place of a native
+image. On a Raw project `network_surface` has no imports: it finds networking functions by the names `rename` or
+`identify_functions` (apply=true) gave them, and its strings and capability tags still apply. `find_crypto`, `triage` and
 `triage_report` read every backed region (decoded ones included) at mapped addresses; `triage` adds a hint and
 `triage_report` a limitation saying which file-format facts (build time, libraries, imports, hardening, overlay,
 imphash) do not apply. `find_main` follows a MIPS reset vector's code (past `b reset` over the exception vectors)
 to the jump into its C entry, and a
 Cortex-M reset handler to the first call that never returns, or to
-the copied code that starts the scheduler (see [find main](raw-code.md#find-main)). `function_summary` and `lock_mechanisms` work on the functions discovery found, pointer
+the copied code that starts the scheduler, and on an A/R profile takes the entry's last call before its endless loop
+(see [find main](raw-code.md#find-main)). `function_summary` and `lock_mechanisms` work on the functions discovery found, pointer
 tables and scatter-load copies included; when no function qualifies, `lock_mechanisms` says why none was
 analysed. `list_strings` lists every backed region's strings at their mapped addresses (decoded regions
 included); in a code region, where flash images keep constants among instructions, only runs a NUL ends and no
@@ -878,9 +972,11 @@ changes image bytes, `mmio` maps a page for each value it sets, and imported SVD
 alias such as `msp430`, `avr`, `8051`, `z80` or `cortex-m4` (`cortex-m0`, `cortex-m0+`, `cortex-m3`, `cortex-m7`,
 `arm-cortex-m` and `thumb` too, also with `arm`/`thumb` around them, as in `arm_cortex_m4_thumb`). An unknown name
 gets the closest profiles; an ARMv8-M core (`cortex-m33`, `cortex-m23`, `cortex-m55`, ...) is told that the
-Cortex-M profile decodes ARMv6-M/ARMv7-M and can be chosen explicitly; an A-profile ARM, AArch64 or x86 name is
-pointed to `inspect_raw_code` with an example, since those have no Raw profile; `offset`/`length` select
-original-file bytes (1..=131072, or up to 4 MiB for `ARM:LE:32:Cortex`, the MIPS32 profiles and Xtensa). `offset`
+Cortex-M profile decodes ARMv6-M/ARMv7-M and can be chosen explicitly; A32 (ARM-state) application-processor names
+(`arm`, `armv7a`, `cortex-a9`, `cortex-r5`, ...) select `ARM:LE:32:v7`, and A/R-profile Thumb-2 names
+(`cortex-a-thumb`, `cortex-r-thumb`, `armv7a-thumb`) `ARM:LE:32:v8T`; an AArch64, ARMv8-A core or x86 name is pointed to
+`inspect_raw_code` with an example, since those have no Raw profile; `offset`/`length` select original-file bytes
+(1..=131072, or up to 64 MiB for the ARM profiles, the MIPS32 profiles and Xtensa). `offset`
 defaults to 0 and `length` to the rest of the file from `offset`; `base_address` has no default. A range past the
 end of the file is refused with the range asked for, the file's size and the longest length that fits.
 `"format": "binary"` is the default (`"bin"` and `"raw"` mean the same), and a `raw` sent as a JSON string holding
@@ -889,14 +985,14 @@ one object is parsed as that object;
 processors, and tool addresses use the same coordinates. The mapping is an analyst assertion, not header admission.
 `raw` cannot be combined with `arch`, `image_offset` or `image_length`, and other tools refuse it with "tool X does not
 accept Raw projects". Tools that cannot answer on Raw code refuse explicitly (immediate search on Sleigh profiles;
-decompilation for every profile except MSP430, AVR8, Cortex-M, MIPS32 and Xtensa, which have reviewed C models). Annotations are
+decompilation for every profile except MSP430, AVR8, the ARM profiles, MIPS32 and Xtensa, which have reviewed C models). Annotations are
 memory-only for the server session and the exact interpretation (bytes, profile, mapping, entry, seed set): no sidecar
 or log is written, changed seeds or bytes give a fresh project, and at most 32 interpretations are retained. Each tool's
 `raw` schema is a compact shape
 (about 0.7 KB); the field meanings and profile list appear once in the server instructions to keep the catalog small. See [explicit Sleigh decoding](sleigh-decoding.md#ordinary-raw-projects).
 
 A MIPS32 boot ROM or bare-metal image opens with `MIPS:BE:32:default` (alias `mips`) or `MIPS:LE:32:default`
-(`mipsel`), decoded natively as Cortex-M is: up to 4 MiB, further `regions`, and `decompile` and
+(`mipsel`), decoded natively as Cortex-M is: up to 64 MiB, further `regions`, and `decompile` and
 `evaluate_function` with the o32 model. Without `entry` the entry is `base_address`, the reset vector of a boot ROM
 mapped at 0xbfc00000 ([MIPS boot ROMs](raw-code.md#mips-boot-roms-and-bare-metal-mips)). MIPS64, microMIPS and
 MIPS16e have no Raw profile; MIPS16e code in an ELF whose header marks it is decoded when the ELF is opened
@@ -936,13 +1032,20 @@ table whose Reset and two more handlers check out is kept with an SP outside RAM
 the SP word `refused` with `sp_outside_ram`. A table that VTOR stores install in a mapped region is not held to the
 SP rule. A refused table adds a `binary_info` `warnings` line. When it leaves the project without an entry,
 the line, and a `next` on `list_functions`, say to reopen without `vector_table` and with `entry`; when you gave
-`entry`, the line only says to drop `vector_table`.
+`entry`, the line only says to drop `vector_table`. With `true` and no table at the base, an i.MX RT boot header
+(FlexSPI configuration block, IVT at 0x1000) is read and the first 64 KiB searched for a reset table;
+`located` says what was found where, and with no table the IVT's entry is the entry
+([raw code](raw-code.md#open-a-raw-project)). A `binary_info` warning also says when the Cortex-M reset path uses
+A/R-profile instructions (`mrc p15`, `cps` with a mode, banked `msr`): the image looks like Cortex-A/R code, to
+reopen with `cortex-a-thumb` (`ARM:LE:32:v8T`) or `arm`. On those profiles `vector_table` reads the eight A32
+exception vectors instead ([raw code](raw-code.md#ar-profile-thumb-2-cortex-a-cortex-r)).
 
-`"pointer_tables": true` (Cortex-M only) also seeds functions from tables of Thumb code pointers,
+`"pointer_tables": true` (ARM profiles: Thumb pointers on Cortex-M and `ARM:LE:32:v8T`, A32 ones on `ARM:LE:32:v7`)
+also seeds functions from tables of code pointers,
 such as handler arrays and command tables, so a raw image needs no hand-built symbol list. `false` never scans.
 Left unset, the scan runs automatically when discovery from the entry, seeds, vector table, scatter-load jump and
 data records finds fewer than one function per 16 KiB of code (none at all in a smaller image) or functions whose
-bodies cover less than an eighth of its code-like bytes (runs of 64 or more copies of one byte excluded), and `list_functions` adds a one-line `note`. Every backed code region is
+bodies cover less than a quarter of its code-like bytes (runs of 64 or more copies of one byte excluded), and `list_functions` adds a one-line `note`. Every backed code region is
 scanned (the primary one, mapped startup copies and `regions`), each table's targets in the region that holds it.
 `raw.pointer_tables.automatic` gives `functions_before`, `code_bytes`, `covered_bytes`, `applied`, `reason` and
 `outcome`: `applied` (the project is opened with the scan, the interpretation of `"pointer_tables": true`),
@@ -1009,8 +1112,8 @@ moves code and initialised data from its load address to its run address (scatte
 top-level `decode`); `region` is `0`, `"primary"` or `"raw.code"` for the primary region, or `n` or its name
 `raw.<kind>.<n>` for `regions[n-1]`, which must come earlier and have bytes. Copies count against the byte cap,
 and patches go to the source region, never to a copy. Regions never overlap (the refusal names both), all backed
-regions together hold at most 4 MiB, `vector_table` reads the primary region only and `pointer_tables` every code
-region. Discovery,
+regions together hold at most 64 MiB, `vector_table` (an explicit address, `true`'s boot-header read and its
+search) and `pointer_tables` read every code region. Discovery,
 data references, calls and the decompiler's memory image span every region, so a call from flash through a literal
 pool into the RAM stage, and back, resolves.
 
@@ -1019,17 +1122,33 @@ pool into the RAM stage, and back, resolves.
 when stated or decided by a Cortex-M rule; see [writable code regions](#writable-code-regions)) and `source`: `file_range`
 (`offset`, `length`), `decoded` (`offset`, `length` and the provider's `receipt`: codec, parameters, source-range
 SHA-256, output SHA-256, consumption and limits, without the path and preview), `slice` (`region`, `offset`,
-`length`), `records` (`format`) or `unbacked`. Each region is also a segment and section with its permissions.
+`length`), `records` (`format`; `offset` for a load stream) or `unbacked`. Each region is also a segment and section with its permissions.
 
 `"format": "ihex"` (Intel HEX) or `"srec"` (Motorola S1/S2/S3 with S7/S8/S9) reads a record file instead; omit
 `offset`, `length` and `base_address`, since every address comes from the records. Each record's checksum is
-verified; a missing end record, data after it, an unknown record type or overlapping records are refused, and
-nothing is filled across gaps. Each contiguous run of records becomes a `code` region, the lowest one the primary
-region; a `regions` entry without `offset` whose `base_address` and `length` match a later run exactly states that
-run's kind (say, `ram` for initialised data); other `regions` entries may only add unbacked RAM, since
-`offset` and `decode` would read the record text itself and are refused. Toolchain HEX files often leave
-alignment gaps between sections, and each gap starts another run: an image with many gaps can reach the 16-region
-limit and is then refused (convert it to a binary and use `regions` instead). `binary_info`
+verified; a missing end record, a record anywhere after it (other bytes after it are ignored and counted in
+`raw.records.trailing_bytes`), an unknown record type or overlapping records are refused. Each contiguous run of
+records becomes a `code` region, the lowest one the primary region; a `regions` entry without `offset` whose
+`base_address` and `length` match a later run exactly states that run's kind (say, `ram` for initialised data); a
+`regions` entry with `from` maps a slice of a run at another address (`region` `n` is the run listed as
+`raw.<kind>.n`, 0 the first: a run linked to execute from external RAM, say); other `regions` entries may only add
+unbacked RAM, since `offset` and `decode` would read the record text itself and are refused. Toolchain HEX files
+often leave alignment gaps between sections, and each gap starts another run: when the runs and `regions` would
+pass the 16-region cap (a `regions` entry stating a run's kind adds no region), the closest runs are merged, their
+gaps (at most 256 KiB each, none holding a stated region) zero-filled, down to eight runs, and `raw.records` reports
+`gaps_filled` and `gap_bytes`; runs further apart than that, or merged bytes past the profile's byte cap, are
+refused. A merged region keeps a stated kind only when all its runs state it. `export_image` in the original
+format refuses a patch inside a filled gap.
+`"format": "load_records"` reads a binary load-record stream at `offset` (default 0; omit `length` and
+`base_address`): 16-byte block headers (flags whose top byte is a signature and whose second byte makes the
+header's bytes XOR to zero, address, count, argument); a first block (`0x4000`) gives the entry and the stream's
+length, fill blocks (`0x100`) repeat their argument word, ignored blocks (`0x1000`) are skipped, and the blocks must
+end exactly at the stated length (`trailing_bytes` counts the bytes after it, such as further streams, and
+`next_stream_offset` gives the file offset of the next stream when a valid one starts right there, with a
+`trailing_note` to open it with `raw.offset`, dropping or adjusting `raw.length`, or list every stream with
+`file_layout`); runs at
+most 64 bytes apart are merged, and the run holding the entry is the primary region. `file_layout`
+lists each stream at the start of its range with this selector. `binary_info`
 reports `raw.records`: `format`, `data_records` and `start_address` (`word` as written, `status` `accepted`,
 `empty` or `refused`, `target`, `refused_reason` `outside_code`, `unaligned` or `in_vector_table`). An accepted start
 address becomes the entry unless `entry` or the vector table's Reset names another address, in which case it is a
@@ -1070,9 +1189,15 @@ the writes of a call that is skipped, or of the segment the follow stops in afte
 still maps when a later call polls a peripheral, and a copy cut off mid-routine never does. By default each
 complete copy is mapped as a region (`raw.<kind>.<n>`, source `scatter_load` with the copy's index) when it was
 not overwritten, a copy's source lies wholly in one backed region, the destination is unmapped, and the 16-region
-and 4 MiB caps hold. A copy maps as `code` when the copied code ran and nothing stored into it after the jump;
+and 64 MiB caps hold. A copy maps as `code` when the copied code ran and nothing stored into it after the jump;
 every other copy is data and maps as writable `ram` with its initial bytes; a zero fill maps as unbacked `ram`.
-Otherwise `not_mapped_reason` says why: `not_requested`, `incomplete`, `overwritten`, `computed_bytes`,
+A table of `(load, start, end)`, `(load, start, size)` or `(load, start, words)` words in the mapped bytes that lists
+a complete copy exactly is read as the startup copy table (`copy_table`: `address`, `layout` `start_end`,
+`start_length` or `start_words`,
+`entries`): the entries run on while each names a source wholly inside one backed region and a destination outside
+peripheral and system space, and each one the follow did not see is added to `copies` with its `table_entry`
+address and mapped, as `code` when a reset-table handler or the jump into copied code lands in it, as writable
+`ram` otherwise. Otherwise `not_mapped_reason` says why: `not_requested`, `incomplete`, `overwritten`, `computed_bytes`,
 `source_not_mapped`, `destination_mapped`, `region_limit`, `byte_limit` or `out_of_range`. `"scatter_load": false` reports the copies
 without mapping them; a region you state yourself (for example with `from`) always wins, since a copy into it is
 `destination_mapped`. A patch inside a mapped copy is refused with the load address to patch in its source region
@@ -1093,7 +1218,7 @@ table lies in memory nothing copied or filled, and when a mapped region begins l
 that region's name and the room it leaves).
 
 When discovery from the entry and seeds finds fewer than one function per 16 KiB of a Raw project's code (none at all
-in a smaller image), or functions covering less than an eighth of it, `list_functions` adds a one-line `next` naming what to try, and so does `binary_info` once
+in a smaller image), or functions covering less than a quarter of it, `list_functions` adds a one-line `next` naming what to try, and so does `binary_info` once
 discovery has run (it never starts discovery itself): `"pointer_tables":
 true` on Cortex-M when `false` turned it off, and dropping `"scatter_load": false` when the startup copies it
 reported were left unmapped. With `pointer_tables` unset, the scan runs by itself instead (above). Startup code and calls through function pointers are the usual reasons discovery stops early.
@@ -1126,7 +1251,7 @@ a reopen that cannot be admitted keeps the first project and says why in `raw.po
 `decode` on the selector itself maps a decoder provider's output as the primary code region, so a compressed
 application in a vendor update file is analysed like a plain flash image: `vector_table`, `pointer_tables`, `entry`
 and seeds read and address the decoded bytes. `offset`/`length` then select the encoded bytes (at most 8 MiB), and
-`decode.expected_output_size` is the mapped size, under the profile's cap (4 MiB for Cortex-M, 128 KiB otherwise),
+`decode.expected_output_size` is the mapped size, under the profile's cap (64 MiB for Cortex-M, 128 KiB otherwise),
 with any `regions` sharing that cap. `decode` takes the same fields as a region's; any profile accepts it.
 `binary_info` reports the receipt as the primary region's `source`, as for a decoded region.
 
@@ -1142,7 +1267,7 @@ with any `regions` sharing that cap. `decode` takes the same fields as a region'
 
 `decode_file_range` (when the decode succeeds) and each reproduced `probe_compression` candidate return this selector
 without `profile` and `base_address` as `open_as_raw`, with a one-line `next`: add the profile and load address and
-pass it as `raw` with the same path. A decoded size above 4 MiB has no selector.
+pass it as `raw` with the same path. A decoded size above 64 MiB has no selector.
 
 ### Writable code regions
 

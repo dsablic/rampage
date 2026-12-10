@@ -253,3 +253,20 @@ fn request_files_refuse_links_special_files_and_oversize_and_core_tool_is_discov
     assert!(!failed, "{text}");
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["total"], 1);
 }
+
+/// A `vldr d0` of a double literal loads two pool words; only the first has the reference, so `loaded_by` named the
+/// loader for one of the two hits.
+#[test]
+fn both_words_of_a_doubleword_literal_name_their_loader() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m4f.elf");
+    let project = Project::new(Binary::open(path).unwrap());
+    let args = json!({"mode":{"kind":"bytes","pattern":"00 00 00 00"},
+        "range":{"start":"0x8000378","end":"0x8000380"}});
+    let page = run(&project, args);
+    let loader = |address: &str| {
+        let hit = page["hits"].as_array().unwrap().iter().find(|hit| hit["address"] == address).unwrap();
+        hit["loaded_by"]["address"].clone()
+    };
+    assert!(loader("0x8000378").is_string(), "{page}");
+    assert_eq!(loader("0x800037c"), loader("0x8000378"), "{page}");
+}

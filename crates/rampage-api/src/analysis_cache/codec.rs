@@ -88,6 +88,7 @@ pub(crate) fn encode(key: &str, program: &Program) -> Vec<u8> {
     out.uint(u64::from(record.rounds));
     out.uint(record.work);
     out.0.push(u8::from(record.truncated));
+    out.0.push(u8::from(program.vtable_writer_pools_truncated));
     out.uint(program.field_refs.len() as u64);
     let mut previous = 0u64;
     for field in &program.field_refs {
@@ -229,6 +230,11 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
         0 => false,
         1 => true,
         _ => return Err(Malformed("record truncation flag")),
+    };
+    program.vtable_writer_pools_truncated = match input.take(1)?[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(Malformed("vtable writer truncation flag")),
     };
     let count = input.count()?;
     program.field_refs.reserve(count.min(MAX_RESERVE));
@@ -494,6 +500,7 @@ mod tests {
                 work: 1234,
                 truncated: true,
             },
+            vtable_writer_pools_truncated: true,
         }
     }
 

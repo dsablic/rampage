@@ -398,4 +398,213 @@ impl Project {
         }
         Ok(Vec::new())
     }
+
+    /// Candidates for the program's own entry logic in a Raw A/R-profile image (`ARM:LE:32:v7`, `ARM:LE:32:v8T`),
+    /// from its entry: bare-metal startup sets up the system (coprocessor registers, modes, stacks, BSS), calls the
+    /// init or main, often with arguments, and parks in an endless loop should it return. The candidate is the
+    /// entry's last unconditional call before that loop (or before the entry ends): at medium confidence when the
+    /// loop follows it or the call never returns, else (no loop) the largest callee called once, at low confidence.
+    /// Only the last call is asked whether it never returns: an earlier init whose error path calls a spinning
+    /// `fatal` reads as never returning too.
+    pub(super) fn cortex_a_candidates(&self, walk: &mut Walk) -> Result<Vec<Candidate>, ApiError> {
+        let Some(entry) = self.binary.entry else { return Ok(Vec::new()) };
+        let lines = self.ordered_lines(walk, entry);
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut trail = vec![format!("entry at {entry:#x}")];
+        let system =
+            lines.iter().filter(|line| SYSTEM_SETUP.iter().any(|prefix| line.text.starts_with(prefix))).count();
+        if system > 0 {
+            trail.push(format!(
+                "the entry sets up the system: {system} coprocessor or mode instruction{} (mcr/mrc, msr, vmsr, cps)",
+                if system == 1 { "" } else { "s" }
+            ));
+        }
+        let parked = endless_loop(&lines);
+        let before = parked.map_or(u64::MAX, |(start, _)| start);
+        let calls: Vec<(usize, u64)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(index, line)| line.address < before && !conditional(&lines, *index))
+            .filter_map(|(index, line)| match line.flow {
+                Flow::Call(target) if target != entry => Some((index, target)),
+                _ => None,
+            })
+            .collect();
+        let call_evidence = |index: usize, target: u64| {
+            let mut arguments: Vec<&str> = lines[index.saturating_sub(4)..index]
+                .iter()
+                .filter(|line| ARGUMENT_WRITERS.iter().any(|prefix| line.text.starts_with(prefix)))
+                .filter_map(|line| line.text.split_once(' ').and_then(|(_, operands)| operands.split(',').next()))
+                .map(str::trim)
+                .filter(|register| ["r0", "r1", "r2", "r3"].contains(register))
+                .collect();
+            arguments.sort_unstable();
+            arguments.dedup();
+            let mut text = describe(&lines[index]);
+            if !text.contains(&format!("{target:#x}")) {
+                text.push_str(&format!(" -> {target:#x}"));
+            }
+            if !arguments.is_empty() {
+                text.push_str(&format!(" after setting {} (arguments)", arguments.join(", ")));
+            }
+            text
+        };
+        let candidate = |target: u64, confidence: Confidence, observation: &str, evidence: Vec<String>| Candidate {
+            address: target,
+            confidence,
+            source: "disassemble",
+            observation: format!("{observation} (heuristic)"),
+            evidence,
+        };
+        if let Some(&(index, target)) = calls.last() {
+            let never_returns = match self.never_returns(walk, target, NEVER_RETURNS_DEPTH)? {
+                Some((reason, ends)) if ends != Ends::Trap => Some(reason),
+                _ => None,
+            };
+            // `exit(main(argc, argv))`: the final call that never returns takes the call before it's result in r0
+            // (nothing writes r0 between, and the callee reads r0 first): that earlier call is main.
+            if let Some(reason) = &never_returns
+                && let [.., (main_index, main), _] = calls[..]
+                && !lines[main_index + 1..index].iter().any(|line| line.flow != Flow::Next || writes_r0(line))
+                && self.reads_r0_first(walk, target)
+            {
+                let mut evidence = trail;
+                evidence.push(call_evidence(main_index, main));
+                evidence.push(format!(
+                    "then {}, which never returns ({reason}), gets its result in r0: exit(main(...))",
+                    describe(&lines[index])
+                ));
+                return Ok(vec![candidate(
+                    main,
+                    Confidence::Medium,
+                    "the call whose result the entry passes to its final call that never returns (an exit routine); \
+                     startup calls main so",
+                    evidence,
+                )]);
+            }
+            if parked.is_some() || never_returns.is_some() {
+                let mut call = call_evidence(index, target);
+                if let Some(reason) = &never_returns {
+                    call.push_str(&format!(", which never returns: {reason}"));
+                }
+                let mut evidence = trail;
+                evidence.push(call);
+                if let Some((_, jump)) = parked {
+                    evidence.push(format!(
+                        "then {} loops forever (the startup parks there if the call returns)",
+                        describe(&lines[jump])
+                    ));
+                }
+                let observation = if parked.is_some() {
+                    "the entry's last call before its endless loop; bare-metal startup calls its init or main there"
+                } else {
+                    "the entry's last call, which never returns; a bare-metal init or main looks so"
+                };
+                return Ok(vec![candidate(target, Confidence::Medium, observation, evidence)]);
+            }
+        }
+        if parked.is_none() {
+            let analysis = self.analysis()?;
+            let size =
+                |address: u64| analysis.program.function_at(address).map_or(0, |function| function.end() - address);
+            let once = calls
+                .iter()
+                .filter(|(_, target)| calls.iter().filter(|(_, other)| other == target).count() == 1)
+                .max_by_key(|(_, target)| size(*target));
+            if let Some(&(index, target)) = once.filter(|(_, target)| size(*target) > 0) {
+                let mut evidence = trail;
+                evidence.push(format!(
+                    "{} ({} bytes, the largest callee the entry calls once)",
+                    call_evidence(index, target),
+                    size(target)
+                ));
+                return Ok(vec![candidate(
+                    target,
+                    Confidence::Low,
+                    "the largest function the entry calls once; no endless loop or call that never returns shows \
+                     where the startup ends",
+                    evidence,
+                )]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Whether the function at `function` reads r0 before writing it or calling anything, in its first instructions:
+    /// it takes an argument (an exit routine's status).
+    fn reads_r0_first(&self, walk: &mut Walk, function: u64) -> bool {
+        for line in self.ordered_lines(walk, function).iter().take(8) {
+            if line.flow != Flow::Next {
+                return false;
+            }
+            let operands = line.text.split_once(' ').map_or("", |(_, operands)| operands);
+            let mut registers = operands.split(|letter: char| !letter.is_ascii_alphanumeric());
+            if writes_r0(line) {
+                // `add r0, r0, #1` reads it too.
+                return registers.skip(1).any(|register| register == "r0");
+            }
+            if registers.any(|register| register == "r0") {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether `line` writes r0 as its first operand.
+fn writes_r0(line: &DisassemblyLine) -> bool {
+    ARGUMENT_WRITERS.iter().any(|prefix| line.text.starts_with(prefix))
+        && line.text.split_once(' ').and_then(|(_, operands)| operands.split(',').next()).map(str::trim) == Some("r0")
+}
+
+/// Mnemonic prefixes of the instructions that set up an A/R core: coprocessor and banked-mode registers.
+const SYSTEM_SETUP: [&str; 5] = ["mcr", "mrc", "msr", "vmsr", "cps"];
+/// Mnemonic prefixes of the instructions that write their first operand, so a register it names is an argument set
+/// before a call (`cmp`, `tst` and stores name a register without writing it).
+const ARGUMENT_WRITERS: [&str; 13] =
+    ["mov", "mvn", "ldr", "adr", "add", "sub", "rsb", "orr", "and", "eor", "bic", "lsl", "lsr"];
+
+/// Whether the call at `index` runs only on a condition: an A32 condition suffix (`blne`), or a place inside a
+/// Thumb `it` block.
+fn conditional(lines: &[DisassemblyLine], index: usize) -> bool {
+    let mnemonic = |line: &DisassemblyLine| -> String {
+        let word = line.text.split_whitespace().next().unwrap_or_default();
+        word.trim_end_matches(".w").trim_end_matches(".n").to_owned()
+    };
+    if !matches!(lines[index].flow, Flow::Call(_)) {
+        return false;
+    }
+    if !matches!(mnemonic(&lines[index]).as_str(), "bl" | "blx") {
+        return true;
+    }
+    // `it`, `itt`, `ite`, ... cover the next one to four instructions.
+    (1..=4).filter_map(|distance| Some((distance, mnemonic(&lines[index.checked_sub(distance)?])))).any(
+        |(distance, earlier)| {
+            earlier.starts_with("it")
+                && earlier.len() <= 5
+                && earlier[1..].chars().all(|letter| matches!(letter, 't' | 'e'))
+                && earlier.len() > distance
+        },
+    )
+}
+
+/// Where a function parks in an endless loop: the first unconditional backward branch whose body (its target up to
+/// it) starts on an instruction and holds no return, indirect jump or branch out (a halt such as `wfi` parks too);
+/// as (the loop's first address, the branch's index).
+fn endless_loop(lines: &[DisassemblyLine]) -> Option<(u64, usize)> {
+    lines.iter().enumerate().find_map(|(index, line)| {
+        let Flow::Jump(target) = line.flow else { return None };
+        let body = target..=line.address;
+        if target > line.address || !lines.iter().any(|line| line.address == target) {
+            return None;
+        }
+        let leaves = lines.iter().filter(|line| body.contains(&line.address)).any(|line| match line.flow {
+            Flow::Return | Flow::IndirectJump | Flow::Invalid => true,
+            Flow::Jump(to) | Flow::ConditionalJump(to) => !body.contains(&to),
+            _ => false,
+        });
+        (!leaves).then_some((target, index))
+    })
 }

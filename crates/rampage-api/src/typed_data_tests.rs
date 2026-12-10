@@ -425,6 +425,7 @@ fn raw(bytes: &[u8]) -> DataInspection {
             warnings_omitted: 0,
             truncated: false,
             warnings: Vec::new(),
+            elsewhere: 0,
         },
         pointer_targets_suppressed: false,
         address: 0x2000,

@@ -131,11 +131,13 @@ fn triage_report_surfaces_network_strings_and_suggests_network_surface() {
 }
 
 #[test]
-fn triage_report_lists_network_indicators_before_build_paths() {
+fn triage_report_lists_documentation_links_after_other_strings() {
     let report = open(fixture("hello-go-x64.elf")).triage_report(ReportLimits::new(Some(1))).unwrap();
     let strings = section(&report, "Notable strings");
     assert!(strings.truncated, "{strings:#?}");
-    assert!(strings.findings[0].observation.starts_with("URL:"), "{:?}", observations(strings));
+    // The Go runtime's godebug link, quoted in a message, is a documentation URL: it names no peer, so it sorts
+    // after the other kinds, and no network-like string is reported.
+    assert!(!strings.findings[0].observation.contains("URL"), "{:?}", observations(strings));
 }
 
 #[test]
@@ -190,6 +192,58 @@ fn find_main_trusts_the_main_symbol_and_corroborates_it_from_the_startup_code() 
     assert!(report.next_steps.iter().all(|step| step.tool != "rename"));
 }
 
+/// Tenth field run: what a program sets up at start took about 25 calls of string filtering and xrefs. The Thumb
+/// build's table holds odd code pointers; the x86-64 PIE's holds zeros that R_X86_64_RELATIVE relocations fill.
+#[test]
+fn find_main_lists_static_initializers_and_the_strings_main_s_callees_reference() {
+    for name in ["startup-init-thumb.elf", "startup-init-x64-pie.elf"] {
+        let project = open(fixture(name));
+        let report = project.find_main(ReportLimits::default(), false).unwrap();
+        assert_well_formed(&report);
+        let initializers = section(&report, "Static initializers");
+        // Three init_array entries: the one referencing no string is counted, not listed; the one reaching a
+        // device path through a (tail-)called callee comes first.
+        assert_eq!(initializers.total, 2, "{name}: {initializers:#?}");
+        let first = &initializers.findings[0];
+        assert!(first.observation.contains("init_array entry 1 (run 1) runs `port_setup`"), "{name}: {first:#?}");
+        assert!(first.evidence.iter().any(|line| line.starts_with("\"/dev/ttyS1\"")), "{name}: {first:#?}");
+        let second = &initializers.findings[1];
+        assert!(second.observation.contains("init_array entry 2 (run 2) runs `banner`"), "{name}: {second:#?}");
+        assert_eq!(second.evidence, ["\"startup banner\""]);
+        assert!(
+            report.summary.iter().any(|line| line.starts_with("3 static initializers (init_array) run before main")),
+            "{name}: {report:#?}"
+        );
+        let calls = section(&report, "Candidate calls");
+        let config = calls.findings.iter().find(|finding| finding.observation.contains("`load_config`")).unwrap();
+        assert!(config.observation.ends_with("reference 2 strings"), "{name}: {config:#?}");
+        assert_eq!(config.evidence[1..], ["\"/etc/app.conf\"", "\"config loaded\""]);
+    }
+}
+
+/// Eleventh field run: on a router daemon whose two initializers reference no string the section was empty, the
+/// reason only in the summary. The section now says why it lists nothing.
+#[test]
+fn an_initializer_section_with_nothing_to_list_says_why() {
+    let path = fixture("startup-init-x64-pie.elf");
+    let named = open(path.clone());
+    let main = named.resolve("main").unwrap();
+    let mut binary = rampage_loaders::Binary::open(&path).unwrap();
+    // The fixture's first init_array entry references no string (see the test above); one past main's start begins
+    // no discovered function.
+    let silent = *binary.initializers.entries.iter().find(|entry| entry.table == "init_array").unwrap();
+    assert_eq!(silent.index, 0);
+    binary.initializers.entries =
+        vec![silent, rampage_loaders::Initializer { table: "init_array", index: 1, address: main + 1 }];
+    let project = Project::new(binary);
+    let report = project.find_main(ReportLimits::default(), false).unwrap();
+    let initializers = section(&report, "Static initializers");
+    assert_eq!(initializers.total, 1, "{initializers:#?}");
+    let observation = &initializers.findings[0].observation;
+    assert!(observation.starts_with("none of the 2 initializers references a string"), "{observation}");
+    assert!(observation.contains("1 reference none") && observation.contains("1 start no discovered function"));
+}
+
 #[test]
 fn find_main_follows_the_libc_start_main_argument_in_a_stripped_binary() {
     let symbols = open(local_fixture("net-client-x64.elf"));
@@ -204,6 +258,40 @@ fn find_main_follows_the_libc_start_main_argument_in_a_stripped_binary() {
     assert!(has_observation(section(&report, "Candidate calls"), "`send@plt`"));
     assert!(report.section("Decompilation preview").is_none());
     assert!(report.next_steps.iter().any(|step| step.tool == "rename"));
+}
+
+/// Field gap: `list_imports` gave no address callers use, and xrefs to an import's GOT slot found only its stub.
+#[test]
+fn an_import_lists_its_stub_and_its_slot_finds_the_callers() {
+    use rampage_api::{ListQuery, XrefQuery};
+    let project = open(local_fixture("net-client-x64-stripped.elf"));
+    let query = ListQuery { contains: Some("send".to_owned()), ..ListQuery::default() };
+    let send = project.imports(&query).items.into_iter().next().unwrap();
+    let (slot, stub) = (send.slot.unwrap(), send.stub.unwrap());
+    let to_stub = project.xrefs(XrefQuery::To(stub), None, None).unwrap();
+    assert!(to_stub.items.iter().any(|row| row.kind == rampage_analysis::discover::XrefKind::Call), "{to_stub:?}");
+    let to_slot = project.xrefs(XrefQuery::To(slot), None, None).unwrap();
+    assert!(to_slot.items.iter().any(|row| row.to == stub), "{to_slot:?}");
+    assert_eq!(to_slot.total, to_stub.total + 1);
+}
+
+/// Field gap: on a stripped armhf glibc program the heuristic did not model 32-bit ARM. glibc's ARM `_start` loads
+/// main from a literal pool into r0 before `bl __libc_start_main`.
+#[test]
+fn find_main_reads_main_from_the_arm_literal_pool() {
+    let main = open(local_fixture("start-arm.elf")).resolve("main").unwrap();
+    let report = open(local_fixture("start-arm-stripped.elf")).find_main(ReportLimits::default(), false).unwrap();
+    let best = best_candidate(&report);
+    assert_eq!(best.address, Some(main));
+    assert_eq!(best.confidence, FindingConfidence::Medium);
+    assert!(best.evidence.iter().any(|line| line.contains("ldr r0")), "{best:#?}");
+    assert!(!report.limitations.iter().any(|line| line.contains("not arm")), "{:?}", report.limitations);
+    // Review: with main in Thumb the pool holds main | 1; the candidate is the even address the function starts at.
+    let thumb = open(local_fixture("start-thumb-stripped.elf"));
+    let best = best_candidate(&thumb.find_main(ReportLimits::default(), false).unwrap()).clone();
+    let address = best.address.unwrap();
+    assert_eq!(address & 1, 0, "{best:#?}");
+    assert_eq!(thumb.function_containing(address).unwrap(), Some(address));
 }
 
 #[test]

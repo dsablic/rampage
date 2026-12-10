@@ -50,4 +50,22 @@ Run/RunOnce corroboration requires the exact key after an optional recognized us
 not accept a subkey or a `Runtime` prefix collision. Credential paths allow descendants of their protected keys
 after an optional recognized machine-hive prefix. VM/sandbox detection here is import/string-based, not CPUID
 instruction analysis. Shutdown matches do not prove a shutdown privilege was enabled or a reboot occurred.
+## Hardware through files
+
+Two rules in category `hardware` pair a name group with path strings, listing at most 8 strings and counting the
+rest (`more:N more ... strings`):
+
+| Rule ID | Requires | Evidence |
+| --- | --- | --- |
+| `device-shell-control` | A command runner (`system`, `popen`, `execl`/`execv*`, `posix_spawn`); a shell command line (a command word such as `echo`, `stty`, `modprobe` first, an output redirection into a path such as `> /sys/...`, or a pipe between words) naming a device node or sysfs device path | `import:system`, `shell:echo 17 > /sys/class/gpio/export` |
+| `device-files` | A file opener (`open`, `openat`, `fopen`, their 64-bit forms); a string that is a whole device node or sysfs device path | `import:fopen`, `string:/dev/ttyS1` |
+
+Device nodes are `/dev/` entries other than `/dev/null`, `/dev/zero`, the random devices, `/dev/tty`,
+`/dev/console`, `/dev/log`, `/dev/ptmx`, the standard streams and anything under `/dev/fd`, `/dev/shm` or
+`/dev/pts`. sysfs device paths lie under `/sys/class`, `/sys/bus`, `/sys/devices`, `/sys/block` or
+`/sys/firmware`, except `/sys/devices/system/cpu`; cgroups (`/sys/fs/cgroup`) and memory-manager tuning
+(`/sys/kernel/mm`) are not hardware. A usage message's `<port>` placeholder is no shell syntax. Like every rule
+here, a hit does not show that the runner or opener receives that string; `xrefs` to the string shows the code
+that uses it.
+
 The legacy `capabilities` CLI spelling remains accepted.

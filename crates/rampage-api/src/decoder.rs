@@ -89,7 +89,7 @@ pub(crate) fn decoder_for_project(binary: &Binary) -> Result<Box<dyn Disassemble
         return Err(initialization("Raw decoder has no interpretation identity"));
     }
     if raw.profile().native_decoder() {
-        // The retained identity already checked that the target's Thumb ranges are exactly the mapped range.
+        // The retained identity already checked the target's Thumb ranges: the mapped range for Cortex-M, none for A32.
         return binary.decoder().map_err(DecoderInitializationError::Unsupported);
     }
     let decoder = rampage_decompiler::sleigh_decode::SleighDecoder::open(raw.profile().language_id())

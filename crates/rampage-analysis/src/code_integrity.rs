@@ -322,6 +322,14 @@ impl<M: Memory> Memory for ExcludingMemory<'_, M> {
         self.inner.immediates_may_be_addresses()
     }
 
+    fn lowest_immediate_address(&self) -> Option<u64> {
+        self.inner.lowest_immediate_address()
+    }
+
+    fn crosses_regions(&self, from: u64, to: u64) -> bool {
+        self.inner.crosses_regions(from, to)
+    }
+
     fn code_address(&self, address: u64) -> u64 {
         self.inner.code_address(address)
     }

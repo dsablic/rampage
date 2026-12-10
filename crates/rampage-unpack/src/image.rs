@@ -24,6 +24,10 @@ pub enum Format {
     Ubifs,
     /// A ZIP archive: also APK, AAB and JAR files.
     Zip,
+    /// A flattened device tree (`.dtb`) or U-Boot FIT image: nodes as directories, properties as files.
+    DeviceTree,
+    /// An Inno Setup installer (a Windows setup program): the files it installs, by destination.
+    InnoSetup,
 }
 
 impl Format {
@@ -38,14 +42,24 @@ impl Format {
             Format::Ubi => "ubi",
             Format::Ubifs => "ubifs",
             Format::Zip => "zip",
+            Format::DeviceTree => "device_tree",
+            Format::InnoSetup => "inno_setup",
         }
     }
 }
 
-/// The format of the image at the start of `source`, from its magic numbers.
+/// The format of the image at the start of `source`, from its magic numbers, or an Inno Setup installer this crate
+/// reads (its loader's offset table and setup data banner check out and name 6.0 to 6.4).
 pub fn detect(source: &dyn ReadAt) -> Option<Format> {
     let head = read_prefix(source, 0, 1024 + 64).ok()?;
     detect_bytes(&head)
+        .or_else(|| (head.starts_with(b"MZ") && crate::inno::readable(source)).then_some(Format::InnoSetup))
+}
+
+/// [`detect`] on bytes in memory: the magic numbers at their start, or an Inno Setup installer whose offset table
+/// and setup data banner lie inside them.
+pub fn detect_slice(bytes: &[u8]) -> Option<Format> {
+    detect(&bytes)
 }
 
 /// [`detect`] on the first 1088 bytes of an image (fewer for a short one).
@@ -56,6 +70,12 @@ pub fn detect_bytes(head: &[u8]) -> Option<Format> {
     }
     if at(0, &0xed26_ff3au32.to_le_bytes()) {
         return Some(Format::AndroidSparse);
+    }
+    // Version 16 or later, as the reader takes; 17 is what dtc writes.
+    if at(0, &crate::fdt::MAGIC.to_be_bytes())
+        && head.get(20..24).is_some_and(|version| version[..3] == [0, 0, 0] && version[3] >= 16)
+    {
+        return Some(Format::DeviceTree);
     }
     if at(0, b"CrAU") {
         return Some(Format::OtaPayload);
@@ -147,6 +167,9 @@ pub trait Image {
     /// Streams the content of entry `index` to `sink`, refusing more than `budget`'s per-file limit and charging
     /// every byte handed to `sink` (and any rebuild written on the way) to `budget`.
     fn read(&self, index: usize, budget: &mut Budget, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+    /// Puts `indexes` (entries about to be read) in the order this image reads them best: an Inno Setup
+    /// installer's solid chunks front to back. The default keeps them as given.
+    fn read_order(&self, _indexes: &mut [usize]) {}
     /// Facts about the image as a whole, for the listing's layer record.
     fn notes(&self) -> Vec<String> {
         Vec::new()
@@ -179,8 +202,13 @@ pub fn open(source: Source, entry: Option<String>, limits: &Limits, depth: usize
     }
     let size = source.size();
     let format = detect(&*source).ok_or_else(|| {
+        // An Inno Setup installer that is not read says why (its release, a damaged table).
+        if let Some(refusal) = crate::inno::refusal(&*source) {
+            return refusal;
+        }
         UnpackError::Unsupported(
-            "no SquashFS, ext2/3/4, Android sparse, OTA payload, cpio, tar, ZIP, UBI or UBIFS image starts here"
+            "no SquashFS, ext2/3/4, Android sparse, OTA payload, cpio, tar, ZIP, UBI, UBIFS or device-tree image \
+             (nor an Inno Setup installer) starts here"
                 .to_owned(),
         )
     })?;
@@ -191,6 +219,8 @@ pub fn open(source: Source, entry: Option<String>, limits: &Limits, depth: usize
         Format::Cpio => Box::new(crate::cpio::Cpio::open(source, limits)?),
         Format::Tar => Box::new(crate::tar::Tar::open(source, limits)?),
         Format::Zip => Box::new(crate::zip::Zip::open(source, limits)?),
+        Format::DeviceTree => Box::new(crate::fdt::DeviceTree::open(source, limits)?),
+        Format::InnoSetup => Box::new(crate::inno::InnoSetup::open(source, limits)?),
         Format::Ubi => Box::new(crate::ubi::Ubi::open(source, limits)?),
         Format::Ubifs => Box::new(crate::ubifs::Ubifs::open(source, limits)?),
         Format::AndroidSparse => {
@@ -239,6 +269,19 @@ pub(crate) fn spool(image: &dyn Image, index: usize, budget: &mut Budget) -> Res
         spool.append(chunk).map_err(|error| UnpackError::io("write a temporary file", error))
     })?;
     Ok(spool.into_source())
+}
+
+/// Opens entry `index` of `image` as an image of its own, spooled once and charged to `budget`, as one step of
+/// [`open_chain`] does.
+pub fn open_entry(image: &dyn Image, index: usize, budget: &mut Budget) -> Result<Opened> {
+    let limits = budget.limits;
+    let entry = image.entries().get(index).ok_or_else(|| UnpackError::Invalid(format!("no entry {index}")))?;
+    if !entry.kind.has_content() {
+        return Err(UnpackError::Invalid(format!("entry `{}` is not a file or partition", entry.path)));
+    }
+    let path = entry.path.clone();
+    let nested = spool(image, index, budget)?;
+    open(nested, Some(path), &limits, 1)
 }
 
 /// Opens the image in `source` and descends through `inner`, a chain of entry paths each naming an image inside

@@ -1,8 +1,8 @@
 //! Carving: a bounded, read-only scan of a file for embedded executables (ELF, PE, Mach-O) and containers (zip,
-//! gzip, xz, zstd, LZMA, bzip2, LZ4, LZOP, squashfs, ext2/3/4, UBI, UBIFS, JFFS2, CramFS, FAT, Android sparse images,
+//! gzip, zlib, xz, zstd, LZMA, bzip2, LZ4, LZOP, squashfs, ext2/3/4, UBI, UBIFS, JFFS2, CramFS, FAT, Android sparse images,
 //! OTA payloads, cpio, tar, uImage, TRX, device trees, Android boot images, MBR and GPT disks, UEFI firmware volumes
-//! and capsules), found by magic and checked against their headers. Nothing is extracted, decompressed or executed:
-//! extents come from header tables alone.
+//! and capsules), found by magic and checked against their headers. Nothing is extracted or executed: extents come
+//! from header tables alone, and the only decompression is a zlib stream's trial inflate of its first 4 KiB.
 //!
 //! The ext, tar, bzip2, Android sparse, UBI, UBIFS, JFFS2, CramFS, TRX, device tree, LZ4, LZOP, MBR, GPT, FAT and
 //! UEFI header checks follow binwalk's signatures (MIT, Copyright (c) 2024 devttys0), adapted to the scan's bounds;
@@ -64,6 +64,8 @@ pub enum Kind {
     MachOFat,
     Zip,
     Gzip,
+    /// A zlib stream (RFC 1950), found by its header and a trial inflate.
+    Zlib,
     Xz,
     Zstd,
     Lzma,
@@ -105,6 +107,18 @@ pub enum Kind {
     EspImage,
     /// An ESP-IDF partition table (0xAA50 entries and their MD5 entry), on a 4 KiB boundary of a flash dump.
     EspPartitionTable,
+    /// An ARM Linux `zImage`: a decompressor around a compressed kernel, found by the magic word at 0x24.
+    ArmZimage,
+    /// An NXP i.MX boot image (U-Boot and other first-stage images), found by its Image Vector Table.
+    ImxBootImage,
+    /// A DfuSe (DFU 1.1a) update file: targets and their elements with load addresses, and the DFU suffix.
+    Dfuse,
+    /// The 16-byte DFU suffix at the end of a plain `.dfu` file, whose CRC-32 covers the whole file.
+    DfuSuffix,
+    /// An IFF-style chunked container (`FORM`, `RIFF` or `RIFX`): a form type, then tagged chunks.
+    Iff,
+    /// A run of MIDI System Exclusive messages (`F0 ... F7`), as MIDI device updates are shipped.
+    Sysex,
 }
 
 /// What the scan reports inside an image or container, once its extent is validated.
@@ -127,20 +141,33 @@ enum Inside {
 impl Kind {
     fn inside(self) -> Option<Inside> {
         match self {
-            Self::Squashfs | Self::AndroidSparse | Self::OtaPayload | Self::Ubifs | Self::Jffs2 | Self::Cramfs => {
-                Some(Inside::Executables)
-            }
-            Self::Ext | Self::Cpio | Self::Tar | Self::Zip | Self::Ubi => Some(Inside::Validated),
-            Self::Trx | Self::Dtb | Self::Mbr | Self::Gpt | Self::Fat | Self::UefiVolume | Self::UefiCapsule => {
-                Some(Inside::All)
-            }
+            // A SysEx run's 7-bit bytes are its own encoding, as a compressed image's blocks are.
+            Self::Squashfs
+            | Self::AndroidSparse
+            | Self::OtaPayload
+            | Self::Ubifs
+            | Self::Jffs2
+            | Self::Cramfs
+            | Self::Sysex => Some(Inside::Executables),
+            // An i.MX boot image is code: magic matches in it are constants, not containers.
+            Self::Ext | Self::Cpio | Self::Tar | Self::Zip | Self::Ubi | Self::ImxBootImage => Some(Inside::Validated),
+            Self::Trx
+            | Self::Dtb
+            | Self::Mbr
+            | Self::Gpt
+            | Self::Fat
+            | Self::UefiVolume
+            | Self::UefiCapsule
+            | Self::Dfuse
+            | Self::Iff => Some(Inside::All),
             _ => None,
         }
     }
 
     /// Whether `fs_list` lists this image's contents.
     fn listed_by_fs_list(self) -> bool {
-        !matches!(self, Self::Jffs2 | Self::Cramfs) && self.inside() != Some(Inside::All)
+        !matches!(self, Self::Jffs2 | Self::Cramfs | Self::ImxBootImage | Self::Sysex)
+            && self.inside() != Some(Inside::All)
     }
 
     fn is_executable(self) -> bool {
@@ -157,6 +184,7 @@ impl std::fmt::Display for Kind {
             Self::MachOFat => "mach_o_fat",
             Self::Zip => "zip",
             Self::Gzip => "gzip",
+            Self::Zlib => "zlib",
             Self::Xz => "xz",
             Self::Zstd => "zstd",
             Self::Lzma => "lzma",
@@ -184,6 +212,12 @@ impl std::fmt::Display for Kind {
             Self::UefiCapsule => "uefi_capsule",
             Self::EspImage => "esp_image",
             Self::EspPartitionTable => "esp_partition_table",
+            Self::ArmZimage => "arm_zimage",
+            Self::ImxBootImage => "imx_boot_image",
+            Self::Dfuse => "dfuse",
+            Self::DfuSuffix => "dfu_suffix",
+            Self::Iff => "iff",
+            Self::Sysex => "sysex",
         })
     }
 }
@@ -404,6 +438,8 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
     // Likewise UBI erase block headers and JFFS2 nodes inside an image already walked.
     let mut ubi_blocks_until = 0;
     let mut jffs2_nodes_until = 0;
+    // The messages of a SysEx run already reported are part of it.
+    let mut sysex_until = 0;
     // A FAT32 volume's backup boot sector is part of it, not another volume.
     let mut fat_backup_at = usize::MAX;
     // The images and containers that enclose the offset, outermost first; see `Inside` for what each reports.
@@ -413,6 +449,7 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
     // Each walked or checksummed format has its own budget, so that one long walk does not starve the others.
     let mut walks = [(); WALKS.len()].map(|()| Probe { left: limits.max_walk_bytes, exhausted: false });
     let mut walk_exhausted_at = [None; WALKS.len()];
+    let mut zlib_trial = ZlibTrial::new();
     // Candidates left out inside images so far, and where a scan past the cap of those resumes.
     let (mut left_out, mut left_out_capped, mut skip_until) = (0usize, false, 0usize);
     let mut next = 0;
@@ -438,6 +475,7 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
             gpt_sum,
             fv_sum,
             esp_sum,
+            zlib_budget,
         ] = &mut walks;
         let mut found = match bytes[0] {
             0x7f | b'M' | 0xfe | 0xce | 0xcf | 0xca => executable(bytes),
@@ -453,6 +491,10 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
                 found
             }
             0xfd => xz(bytes),
+            // zlib streams inside an image that reports only executables are its own blocks: not worth a trial.
+            0x78 if enclosing.last().is_none_or(|image| image.inside != Inside::Executables) => {
+                zlib(bytes, zlib_budget, &mut zlib_trial)
+            }
             0x28 => zstd(bytes).or_else(|| cramfs(bytes, cramfs_sum)),
             0x45 => cramfs(bytes, cramfs_sum),
             0x5d => lzma(bytes),
@@ -477,6 +519,14 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
             }),
             b'H' => trx(bytes, trx_sum),
             0xd0 => dtb(bytes),
+            0xd1 if offset.is_multiple_of(4) => imx_boot_image(bytes),
+            b'D' => dfuse(bytes, offset as u64),
+            b'F' | b'R' => iff(bytes, offset as u64),
+            0xf0 if offset >= sysex_until && (offset == 0 || data[offset - 1] == 0xf7) => sysex(bytes, offset as u64)
+                .map(|(candidate, length)| {
+                    sysex_until = offset.saturating_add(length);
+                    candidate
+                }),
             0x04 => lz4(bytes),
             0x89 => lzop(bytes),
             0xeb | 0xe9 if offset != fat_backup_at => fat_fs(bytes)
@@ -499,6 +549,9 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
         }
         if weak(&found) && bytes.get(FV_MAGIC_AT) == Some(&FV_MAGIC[0]) {
             prefer(&mut found, uefi_volume(bytes, fv_sum));
+        }
+        if weak(&found) && bytes.get(ZIMAGE_MAGIC_AT) == Some(&ZIMAGE_MAGIC[0]) {
+            prefer(&mut found, zimage(bytes));
         }
         if weak(&found) && offset % SECTOR == 0 && bytes.get(BOOT_SIGNATURE_AT) == Some(&BOOT_SIGNATURE[0]) {
             prefer(&mut found, disk(bytes, gpt_sum));
@@ -579,6 +632,14 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
     while let Some(image) = enclosing.pop() {
         image.finish(&mut candidates);
     }
+    // A plain DFU file is any payload with the suffix at its end; a DfuSe file's suffix is in its candidate.
+    if scanned == data.len()
+        && !candidate_cap_reached
+        && !candidates.iter().any(|candidate| candidate.kind == Kind::Dfuse)
+        && let Some(candidate) = dfu_suffix(data)
+    {
+        candidates.push(candidate);
+    }
     if scanned < data.len() {
         otherwise_truncated = true;
         limitations.push(format!("scanned only the first {scanned:#x} of {:#x} bytes", data.len()));
@@ -601,8 +662,9 @@ pub fn scan(data: &[u8], limits: &Limits) -> Carving {
         }
     }
     limitations.push(
-        "candidates are found by magic and header checks only: nothing is extracted, decompressed or executed, \
-         and compressed streams have no extent unless their header records one"
+        "candidates are found by magic and header checks only: nothing is extracted or executed, nothing is \
+         decompressed but a zlib stream's first 4 KiB (a trial inflate, which alone tells its header from chance \
+         bytes), and compressed streams have no extent unless their header records one or the trial reaches their end"
             .to_owned(),
     );
     limitations.push(
@@ -645,6 +707,7 @@ fn next_maybe(data: &[u8], from: usize, to: usize) -> Option<usize> {
             | (window[EXT_MAGIC_AT] == EXT_MAGIC[0])
             | (window[TAR_MAGIC_AT] == TAR_MAGIC[0])
             | (window[FV_MAGIC_AT] == FV_MAGIC[0])
+            | (window[ZIMAGE_MAGIC_AT] == ZIMAGE_MAGIC[0])
             | (offset.is_multiple_of(SECTOR) && window[BOOT_SIGNATURE_AT] == BOOT_SIGNATURE[0])
         {
             return Some(offset);
@@ -657,6 +720,7 @@ fn next_maybe(data: &[u8], from: usize, to: usize) -> Option<usize> {
             || bytes.get(EXT_MAGIC_AT) == Some(&EXT_MAGIC[0])
             || bytes.get(TAR_MAGIC_AT) == Some(&TAR_MAGIC[0])
             || bytes.get(FV_MAGIC_AT) == Some(&FV_MAGIC[0])
+            || bytes.get(ZIMAGE_MAGIC_AT) == Some(&ZIMAGE_MAGIC[0])
             || (offset.is_multiple_of(SECTOR) && bytes.get(BOOT_SIGNATURE_AT) == Some(&BOOT_SIGNATURE[0]))
     })
 }
@@ -691,7 +755,7 @@ pub fn executable(bytes: &[u8]) -> Option<Candidate> {
 /// The magics that start a header, as the scan's parsers check them: the scan dispatches only on their first two
 /// bytes (see `STARTS_A_MAGIC`). A FAT boot sector starts with a jump whose second byte is its target, so 0xeb and
 /// 0xe9 take any second byte.
-const MAGICS: [&[u8]; 36] = [
+const MAGICS: [&[u8]; 46] = [
     b"\x7fELF",
     b"MZ",
     b"\xfe\xed\xfa",
@@ -700,6 +764,11 @@ const MAGICS: [&[u8]; 36] = [
     b"\xca\xfe\xba\xbe",
     b"PK\x03\x04",
     b"\x1f\x8b\x08",
+    // The zlib headers with a 32 KiB window and no preset dictionary, one per compression level.
+    b"\x78\x01",
+    b"\x78\x5e",
+    b"\x78\x9c",
+    b"\x78\xda",
     b"\xfd7zXZ\0",
     b"\x28\xb5\x2f\xfd",
     b"\x28\xcd\x3d\x45",
@@ -728,6 +797,13 @@ const MAGICS: [&[u8]; 36] = [
     b"\xeb",
     b"\xe9",
     b"\xaa\x50",
+    b"\xd1\x00",
+    crate::dfu::DFUSE_MAGIC,
+    b"FORM",
+    b"RIFF",
+    b"RIFX",
+    // A SysEx message's manufacturer byte is below 0x80; the first byte alone dispatches.
+    b"\xf0",
 ];
 
 /// The first two bytes of `MAGICS`, as a bit set indexed by the two bytes.
@@ -1316,6 +1392,88 @@ fn xz(bytes: &[u8]) -> Option<Candidate> {
     Some(Candidate::new(Kind::Xz))
 }
 
+/// Compressed bytes one zlib trial inflate reads at most.
+const ZLIB_TRIAL_BYTES: usize = 4096;
+/// Decoded bytes one zlib trial inflate produces at most; a stream that gets this far goes on past the trial.
+const ZLIB_TRIAL_OUTPUT: u64 = 256 << 10;
+
+/// The inflater and output buffer every zlib trial of one scan reuses.
+struct ZlibTrial {
+    inflater: flate2::Decompress,
+    output: Vec<u8>,
+}
+
+impl ZlibTrial {
+    fn new() -> Self {
+        Self { inflater: flate2::Decompress::new(false), output: vec![0; 64 << 10] }
+    }
+}
+
+/// A zlib stream: one of the four common headers (32 KiB window, no preset dictionary; its check is in `MAGICS`),
+/// then a trial inflate of at most [`ZLIB_TRIAL_BYTES`] in and [`ZLIB_TRIAL_OUTPUT`] out. Two header bytes match by
+/// chance too often, so nothing is reported unless the trial reads its whole window (or reaches its output cap)
+/// without error, or the stream ends inside it with its Adler-32 trailer matching (which gives the extent and
+/// decoded size). The bytes the trial read and wrote are charged to `budget` afterwards; once less than a window is
+/// left, no trial runs.
+fn zlib(bytes: &[u8], budget: &mut Probe, trial: &mut ZlibTrial) -> Option<Candidate> {
+    if bytes.first() != Some(&0x78) || !matches!(bytes.get(1)?, 0x01 | 0x5e | 0x9c | 0xda) {
+        return None;
+    }
+    // A trial needs room for its whole window; what it read and wrote is charged after it.
+    if budget.left < 2 + ZLIB_TRIAL_BYTES as u64 {
+        budget.exhausted = true;
+        return None;
+    }
+    let window = &bytes[2..bytes.len().min(2 + ZLIB_TRIAL_BYTES)];
+    let ZlibTrial { inflater, output } = trial;
+    inflater.reset(false);
+    let mut adler = 1;
+    let outcome = loop {
+        let before = (inflater.total_in(), inflater.total_out());
+        let room = output.len().min((ZLIB_TRIAL_OUTPUT - before.1) as usize);
+        let Ok(status) =
+            inflater.decompress(&window[before.0 as usize..], &mut output[..room], flate2::FlushDecompress::None)
+        else {
+            break None;
+        };
+        let produced = (inflater.total_out() - before.1) as usize;
+        adler = adler32_update(adler, &output[..produced]);
+        if status == flate2::Status::StreamEnd {
+            break Some(true);
+        }
+        if inflater.total_out() >= ZLIB_TRIAL_OUTPUT {
+            break Some(false);
+        }
+        if (inflater.total_in(), inflater.total_out()) == before {
+            // A stream cut short by the end of the file is not reported; one that goes on past the window is.
+            break (inflater.total_in() >= ZLIB_TRIAL_BYTES as u64).then_some(false);
+        }
+    };
+    budget.left = budget.left.saturating_sub(2 + inflater.total_in() + inflater.total_out());
+    match outcome? {
+        true => {
+            let end = 2 + inflater.total_in();
+            if read_uint(bytes, end as usize, 4, true)? != u64::from(adler) {
+                return None;
+            }
+            let mut candidate = Candidate::new(Kind::Zlib).extent(end + 4, "zlib trial inflate to the stream end");
+            candidate.uncompressed_size = Some(inflater.total_out());
+            candidate.notes.push("decode_file_range with codec zlib decodes it".to_owned());
+            Some(candidate)
+        }
+        false => {
+            let mut candidate = Candidate::new(Kind::Zlib);
+            candidate.notes.push(format!(
+                "header checked and its first {} compressed bytes inflate; no extent: decode_file_range with codec \
+                 zlib finds the end (a length past it is reported as trailing input, a wrong expected_output_size is \
+                 refused with the decoded size)",
+                inflater.total_in()
+            ));
+            Some(candidate)
+        }
+    }
+}
+
 fn zstd(bytes: &[u8]) -> Option<Candidate> {
     if !bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         return None;
@@ -1586,6 +1744,160 @@ const EXT_MAGIC: [u8; 2] = [0x53, 0xef];
 /// Where the ustar magic lies in a tar header.
 const TAR_MAGIC_AT: usize = 257;
 const TAR_MAGIC: &[u8; 5] = b"ustar";
+
+/// An i.MX boot image whose IVT starts `bytes`: the header checks, boot data, DCD and HAB pointer of
+/// [`crate::imx::parse`].
+fn imx_boot_image(bytes: &[u8]) -> Option<Candidate> {
+    let image = crate::imx::parse(bytes, 0)?;
+    let mut candidate = Candidate::new(Kind::ImxBootImage).endian(false);
+    candidate.arch = Some(Arch::Arm.to_string());
+    candidate.bits = Some(32);
+    if let Some(length) = image.length_from_ivt() {
+        candidate = candidate.extent(length, "i.MX boot data start and length");
+    }
+    let dcd = image.dcd.as_ref().map_or_else(
+        || "no DCD".to_owned(),
+        |dcd| format!("DCD of {} writes to {} registers", dcd.writes, dcd.write_targets),
+    );
+    let hab = match (image.csf_address, image.csf_present) {
+        (0, _) => "unsigned (CSF pointer 0)".to_owned(),
+        (address, true) => format!("HAB-signed, CSF at {address:#x}"),
+        (address, false) => format!("CSF pointer {address:#x} with no CSF header in the file"),
+    };
+    candidate.notes.push(format!(
+        "IVT v{:#x}, loaded at {:#x} (IVT address), entry {:#x}, {dcd}, {hab}; file_layout's imx_boot_image hint gives \
+         the raw selector",
+        image.version, image.ivt_address, image.entry
+    ));
+    candidate.notes.extend(image.notes);
+    Some(candidate)
+}
+
+/// A DfuSe file whose prefix starts `bytes`, at file offset `offset`: its targets and elements, each with its load
+/// address, and the DFU suffix's IDs and CRC-32.
+fn dfuse(bytes: &[u8], offset: u64) -> Option<Candidate> {
+    let image = crate::dfu::parse_dfuse(bytes, offset)?;
+    let mut candidate = Candidate::new(Kind::Dfuse)
+        .endian(false)
+        .extent(u64::from(image.image_size) + image.suffix.as_ref().map_or(0, |_| 16), "DfuSe prefix image size");
+    candidate.declared_size = Some(u64::from(image.image_size));
+    for target in &image.targets {
+        let elements: Vec<String> = target
+            .elements
+            .iter()
+            .map(|element| {
+                format!(
+                    "{:#x} bytes at file offset {:#x} for address {:#x}",
+                    element.size, element.data_offset, element.address
+                )
+            })
+            .collect();
+        candidate.notes.push(format!(
+            "target at {:#x} (alternate setting {}{}): {} element{}: {}",
+            target.offset,
+            target.alternate_setting,
+            target.name.as_ref().map_or_else(String::new, |name| format!(", {name:?}")),
+            target.elements.len(),
+            if target.elements.len() == 1 { "" } else { "s" },
+            elements.join("; ")
+        ));
+    }
+    if let Some(suffix) = &image.suffix {
+        candidate.notes.push(suffix.note());
+    }
+    candidate.notes.push("file_layout's dfuse_image hint gives a raw selector per element".to_owned());
+    candidate.notes.extend(image.notes);
+    Some(candidate)
+}
+
+/// The DFU suffix ending `data`, when its CRC-32 over the rest of the file holds (a signature alone is too weak).
+fn dfu_suffix(data: &[u8]) -> Option<Candidate> {
+    let suffix = crate::dfu::suffix_at(data, data.len(), 0).filter(|suffix| suffix.crc_valid)?;
+    let mut candidate = Candidate::new(Kind::DfuSuffix).endian(false).extent(16, "DFU suffix length");
+    candidate.offset = suffix.offset;
+    candidate.notes.push(suffix.note());
+    candidate.notes.push(format!(
+        "the firmware is the {:#x} bytes before the suffix; a plain DFU file records no load address",
+        suffix.offset
+    ));
+    Some(candidate)
+}
+
+/// An IFF-style container whose header starts `bytes`: its form type and top-level chunks, walked to its end.
+fn iff(bytes: &[u8], offset: u64) -> Option<Candidate> {
+    let container = crate::iff::parse(bytes, offset)?;
+    // Without a chunk walk that reaches the recorded end, four letters and a length are chance bytes.
+    if !container.notes.is_empty() {
+        return None;
+    }
+    let mut candidate = Candidate::new(Kind::Iff)
+        .endian(container.byte_order == "big")
+        .extent(container.extent, "IFF header length and chunk walk");
+    candidate.declared_size = Some(u64::from(container.length));
+    let chunks: Vec<String> = container
+        .chunks
+        .iter()
+        .take(16)
+        .map(|chunk| {
+            format!("{} at {:#x} ({:#x} bytes from {:#x})", chunk.tag, chunk.offset, chunk.length, chunk.payload_offset)
+        })
+        .collect();
+    candidate.notes.push(format!(
+        "{} {:?}: {} chunk{}: {}{}; file_layout's iff_container hint names the codec a chunk payload starts with",
+        container.magic,
+        container.form_type,
+        container.chunk_count,
+        if container.chunk_count == 1 { "" } else { "s" },
+        chunks.join(", "),
+        if container.chunk_count > chunks.len() { ", ..." } else { "" }
+    ));
+    Some(candidate)
+}
+
+/// A run of SysEx messages starting `bytes`, and its length.
+fn sysex(bytes: &[u8], offset: u64) -> Option<(Candidate, usize)> {
+    let stream = crate::sysex::scan(bytes, offset)?;
+    let mut candidate = Candidate::new(Kind::Sysex).extent(stream.length, "SysEx message walk");
+    candidate.notes.push(format!(
+        "{} messages of {}..={} bytes sharing prefix {}; every payload byte is below 0x80 (7-bit packed){}; \
+         file_layout's sysex_stream hint gives decode_file_range arguments to unpack it",
+        stream.messages,
+        stream.min_length,
+        stream.max_length,
+        rampage_arch::hex::bytes(&stream.common_prefix),
+        stream.checksum.map_or_else(String::new, |checksum| format!(
+            "; a {} checksum from byte {} before each F7",
+            checksum.kind, checksum.from
+        ))
+    ));
+    Some((candidate, stream.length as usize))
+}
+
+const ZIMAGE_MAGIC_AT: usize = 0x24;
+const ZIMAGE_MAGIC: [u8; 4] = [0x18, 0x28, 0x6f, 0x01];
+/// A larger extent is not a kernel's.
+const MAX_ZIMAGE_BYTES: u32 = 64 << 20;
+
+/// An ARM Linux `zImage` whose header starts `bytes`: the magic word at 0x24, then the start and end words that
+/// give its size and, since Linux 3.x, an endianness word.
+fn zimage(bytes: &[u8]) -> Option<Candidate> {
+    if bytes.get(ZIMAGE_MAGIC_AT..ZIMAGE_MAGIC_AT + 4)? != ZIMAGE_MAGIC {
+        return None;
+    }
+    let word = |at: usize| bytes.get(at..at + 4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+    // The magic word also sits in boot loaders' `bootz` code: without a plausible extent it is no header.
+    let size = word(0x2c)?.checked_sub(word(0x28)?).filter(|&size| (0x31..=MAX_ZIMAGE_BYTES).contains(&size))?;
+    let big = word(0x30) == Some(0x0102_0304);
+    let mut candidate = Candidate::new(Kind::ArmZimage).endian(big).extent(u64::from(size), "zImage start/end words");
+    candidate.arch = Some("arm".to_owned());
+    candidate.bits = Some(32);
+    candidate.notes.push(
+        "file_layout's arm_zimage hint names the kernel's compression, size and version and gives decode_file_range \
+         arguments"
+            .to_owned(),
+    );
+    Some(candidate)
+}
 
 /// An ext2/3/4 file system, found by the superblock magic at 0x438. The checks follow binwalk's ext signature (MIT):
 /// the state and error-policy words beside the magic, creator OS, revision and block size; the group geometry must
@@ -2039,7 +2351,7 @@ fn ota_payload(bytes: &[u8], walk: &mut Probe) -> Option<Candidate> {
 }
 
 /// What running out of each walked or checksummed format's budget costs, in the order of the scan's budgets.
-const WALKS: [&str; 11] = [
+const WALKS: [&str; 12] = [
     "tar header walks ran out of their {budget}-byte budget at offset {offset}; tar archives from there on were not \
      reported",
     "Android sparse chunk walks ran out of their {budget}-byte budget at offset {offset}; sparse images from there on \
@@ -2061,6 +2373,8 @@ const WALKS: [&str; 11] = [
      there on are magic_only",
     "ESP image checksums ran out of their {budget}-byte budget at offset {offset}; ESP images from there on are \
      magic_only",
+    "zlib trial inflates ran out of their {budget}-byte budget (bytes read and written) at offset {offset}; zlib \
+     streams from there on were not reported",
 ];
 
 /// The string `bytes` holds up to its first NUL, for a note.
@@ -2567,7 +2881,12 @@ const LZOP_MAGIC: [u8; 9] = [0x89, b'L', b'Z', b'O', 0, 0x0d, 0x0a, 0x1a, 0x0a];
 const MAX_LZOP_VERSION: u64 = 0x1040;
 
 fn adler32(bytes: &[u8]) -> u32 {
-    let (mut low, mut high) = (1u32, 0u32);
+    adler32_update(1, bytes)
+}
+
+/// Adler-32 `state` (1 to start) carried over `bytes`.
+fn adler32_update(state: u32, bytes: &[u8]) -> u32 {
+    let (mut low, mut high) = (state & 0xffff, state >> 16);
     for chunk in bytes.chunks(5552) {
         for &byte in chunk {
             low += u32::from(byte);

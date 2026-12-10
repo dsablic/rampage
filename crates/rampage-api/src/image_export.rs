@@ -5,9 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rampage_loaders::raw_records::{
-    MAX_RAW_RECORD_TEXT_BYTES, RawRecordFormat, parse_raw_records, rewrite_raw_records,
-};
+use rampage_loaders::raw_records::{MAX_RAW_RECORD_TEXT_BYTES, parse_raw_records, rewrite_raw_records};
 use rampage_loaders::{Binary, Format, RawRegionInfo, RawRegionKind, RawRegionSource};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -329,33 +327,82 @@ impl Project {
                 let original = regions(&source.binary);
                 let effective = regions(&self.binary);
                 let record_format = original.iter().find_map(|(_, _, _, region)| match (*region)?.source {
-                    Some(RawRegionSource::Records { format }) => Some(format),
+                    Some(RawRegionSource::Records { format, offset }) => Some((format, offset.unwrap_or(0))),
                     _ => None,
                 });
                 match record_format {
-                    Some(format) => {
+                    Some((format, stream)) => {
+                        // Admission read at most the record budget from the stream's offset.
                         let file = RangeSource::open_sized(path, 0, |size| {
                             usize::try_from(size)
                                 .ok()
-                                .filter(|&size| (1..=MAX_RAW_RECORD_TEXT_BYTES).contains(&size))
+                                .filter(|&size| {
+                                    (1..=MAX_RAW_RECORD_TEXT_BYTES as u64 + stream).contains(&(size as u64))
+                                })
                                 .ok_or_else(|| invalid("record file size changed or exceeds the record budget"))
                         })?;
                         let text = file.read()?;
                         file.revalidate()?;
-                        // The file must still hold exactly the runs the project admitted.
-                        let runs = parse_raw_records(&text, format, usize::MAX)
+                        // A load stream starts at its offset; the bytes before it are copied as they are.
+                        let stream = usize::try_from(stream)
+                            .ok()
+                            .filter(|&stream| stream < text.len())
+                            .ok_or_else(|| invalid("the record file no longer reaches the load stream's offset"))?;
+                        let (head, body) = text.split_at(stream);
+                        // The file must still hold exactly the runs the project admitted: each record region is
+                        // its runs, any gap merged under the region cap zero-filled.
+                        // The admitted bytes bound the parse, so a changed file cannot make it allocate more.
+                        let max = source
+                            .binary
+                            .raw_code_image()
+                            .map_or(rampage_loaders::MAX_RAW_NATIVE_BYTES, |raw| raw.profile().max_bytes());
+                        let runs = parse_raw_records(body, format, max)
                             .map_err(|source| ApiError::Load { path: path.clone(), source })?
                             .runs;
-                        for (name, start, bytes, region) in &original {
-                            if matches!(
+                        for ((name, start, bytes, region), (_, _, patched, _)) in original.iter().zip(&effective) {
+                            if !matches!(
                                 region.and_then(|region| region.source.as_ref()),
                                 Some(RawRegionSource::Records { .. })
-                            ) && !runs.iter().any(|(run, run_bytes)| run == start && run_bytes.as_slice() == *bytes)
-                            {
+                            ) {
+                                continue;
+                            }
+                            let end = start + bytes.len() as u64;
+                            let mut expected = vec![0; bytes.len()];
+                            let mut covered = false;
+                            let mut record_ranges = Vec::new();
+                            for (run, run_bytes) in &runs {
+                                let run_end = run + run_bytes.len() as u64;
+                                if run_end <= *start || *run >= end {
+                                    continue;
+                                }
+                                if run < start || run_end > end {
+                                    covered = false;
+                                    break;
+                                }
+                                let at = (run - start) as usize;
+                                expected[at..at + run_bytes.len()].copy_from_slice(run_bytes);
+                                record_ranges.push(at..at + run_bytes.len());
+                                covered = true;
+                            }
+                            if !covered || expected.as_slice() != *bytes {
                                 return Err(invalid(format!(
                                     "{} no longer holds region {name} as admitted",
                                     path.display()
                                 )));
+                            }
+                            // Gaps zero-filled to merge runs are in no record: a patch there cannot be exported.
+                            let mut at = 0;
+                            for range in record_ranges.iter().cloned().chain(std::iter::once(bytes.len()..bytes.len()))
+                            {
+                                if let Some(offset) = (at..range.start).find(|&offset| patched[offset] != bytes[offset])
+                                {
+                                    return Err(invalid(format!(
+                                        "region {name} is patched at {:#x}, in a gap between record runs that the \
+                                         records do not hold; use format binary",
+                                        start + offset as u64
+                                    )));
+                                }
+                                at = range.end;
                             }
                         }
                         let current = |address: u64, length: usize| {
@@ -364,10 +411,12 @@ impl Project {
                                 bytes.get(offset..offset + length).map(<[u8]>::to_vec)
                             })
                         };
-                        let (text, count) = rewrite_raw_records(&text, format, current)
+                        let (body, count) = rewrite_raw_records(body, format, current)
                             .map_err(|source| ApiError::Load { path: path.clone(), source })?;
                         records_rewritten = Some(count);
-                        (if format == RawRecordFormat::Ihex { "ihex" } else { "srec" }, text)
+                        let mut text = head.to_vec();
+                        text.extend_from_slice(&body);
+                        (format.name(), text)
                     }
                     None => {
                         let file = RangeSource::open_sized(path, 0, |size| {

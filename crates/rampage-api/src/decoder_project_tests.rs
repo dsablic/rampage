@@ -67,7 +67,15 @@ fn project(profile: RawProfile, bytes: &[u8], base: u64, entry: Option<u64>, see
     Project::new(
         Binary::from_raw_code(
             bytes.to_vec(),
-            RawCodeOptions { profile, base, entry, seeds, vector_table: None, pointer_tables: false },
+            RawCodeOptions {
+                profile,
+                base,
+                entry,
+                seeds,
+                vector_table: None,
+                pointer_tables: false,
+                vector_table_search: false,
+            },
         )
         .unwrap(),
     )
@@ -88,6 +96,7 @@ fn actual_native_profile_metadata_matches_raw_admission() {
                 seeds: vec![],
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             },
         )
         .unwrap();
@@ -394,6 +403,7 @@ fn matching_profile_does_not_excuse_any_translator_fact_mismatch() {
                 seeds: vec![],
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             },
         )
         .unwrap();

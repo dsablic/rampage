@@ -4711,6 +4711,7 @@ version = "1.22.1"
 dependencies = [
  "flate2",
  "idna",
+ "lzma-rust2",
  "md-5 0.11.0",
  "memchr",
  "object 0.40.0",
@@ -4759,6 +4760,7 @@ dependencies = [
 name = "rampage-capabilities"
 version = "1.22.1"
 dependencies = [
+ "schemars",
  "serde",
  "serde_yaml_ng",
 ]
@@ -4814,6 +4816,9 @@ dependencies = [
 [[package]]
 name = "rampage-decode"
 version = "1.22.1"
+dependencies = [
+ "lzo",
+]
 
 [[package]]
 name = "rampage-decompiler"
@@ -4983,6 +4988,7 @@ version = "1.22.1"
 dependencies = [
  "backhand",
  "bzip2-rs",
+ "crc32fast",
  "ext4-view",
  "flate2",
  "lz4_flex",
@@ -4990,6 +4996,7 @@ dependencies = [
  "lzo",
  "ruzstd",
  "serde",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.21",

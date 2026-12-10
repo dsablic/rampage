@@ -21,6 +21,15 @@ permission granted to the triage-report WASM ABI.
 | `lzss-4k` | The classic 4096-byte ring: LSB-first flags, one means literal, 12-bit ring position (first byte, then the second byte's high nibble), length nibble plus three. Ring start default 4078 (`0xfee`), fill default zero. |
 | `lzss` | Every LZSS parameter explicit in an `lzss` object (below). `lzss-4k` is the `lzss` variant with window 12, minimum match 3, `lsb_first`, literal bit 1, `split_byte` and `ring_position`. |
 | `lz4-block` | The LZ4 block format: token, literals, 16-bit little-endian distance, match of at least four. No frame header, checksum or external dictionary. |
+| `lz4-frame` | An LZ4 frame (magic `0x184d2204`): header, block and content xxHash32 checksums and the content size are verified; linked and independent blocks; no dictionary ID; only the first frame. Also the legacy format (magic `0x184c2102`) that Linux `zImage` and initramfs builds use: it has no end mark, so it ends with the input or at a block size that does not fit what is left, such as the decoded-size word a kernel build appends. |
+| `lzo1x` | A raw LZO1X stream, any compression level (1, 1_15, 999), up to its end-of-stream marker. The run-length `lzo-rle` variant is refused. |
+| `gzip` | One gzip member: the header, the deflate stream, and the CRC-32 and size trailer, all verified; the input after the member is trailing. |
+| `zlib` | A zlib stream (RFC 1950): the CMF/FLG header check (deflate, a window of at most 32 KiB, no preset dictionary; one is refused), the deflate stream and the Adler-32 trailer, verified. |
+| `lzma` | The LZMA "alone" (`.lzma`) format: a 13-byte header (properties, dictionary size, 64-bit decoded size). A size of all ones means the stream ends with its end marker, as Linux kernel builds write it; a stated size ends it there. The receipt's `dictionary_size` is the header's. |
+| `lzma2` | A raw LZMA2 chunk stream with no header, ending at its end chunk. No header names a dictionary, so it is sized to the decode's output limit (the smaller of 16 MiB and 128 times the input range), which every back-reference of a valid stream fits in; the receipt reports that size. |
+| `xz` | One xz stream: the stream header, block headers, each block's CRC-32, CRC-64 or SHA-256 check, the index and the footer, verified. At most one BCJ or delta filter per block. A concatenated stream after the first is trailing input. The receipt's `dictionary_size` is 0: each block names its own. |
+| `sysex` | The payloads of a run of MIDI SysEx messages, unpacked from 7-bit bytes, with every parameter in a `sysex` object ([below](#sysex-payloads)). |
+| `lzop` | An `lzop` file, as `carve` tags it and a Linux `zImage` built with LZO holds: the header checksum and every Adler-32/CRC-32 the blocks carry are verified; stored blocks are copied; only the first member; filters are refused. |
 
 The `lzss` object:
 
@@ -34,11 +43,37 @@ The `lzss` object:
 | `offset_mode` | `ring_position`, `distance`, `distance_minus_one` | An absolute position in a ring (with `initial_write_offset` and `dictionary_fill`), or a distance back from the next output byte (optionally biased by one). Distances past the output start refuse. |
 
 `initial_write_offset` and `dictionary_fill` are top-level arguments, used only by ring offsets; they must be
-zero (their default for `lzss` and `lz4-block`) otherwise. `lzss` parameters are refused for the other codecs.
+zero (their default for every codec but `lzss-4k`) otherwise. `lzss` parameters are refused for the other codecs.
 
-No codec is guessed by the decoder. A reference that would exceed the expected output size refuses instead of
-being shortened to fit. Trailing encoded input is reported, not silently treated as padding or certified as part
+No codec is guessed by the decoder. `lzss-4k`, `lzss` and `lz4-block` stop at the expected output size, an analyst
+assertion; a reference that would exceed it refuses instead of being shortened to fit. `lz4-frame`, `lzo1x`,
+`lzop`, `gzip`, `zlib`, `lzma`, `lzma2` and `xz` stop at their own end, which must fall at the expected output size: a mismatch is refused with the size the
+stream decoded to, so a second call can pass it (the receipt's `completion` is then `stream_end_reached`). Trailing encoded input is reported, not silently treated as padding or certified as part
 of a complete stream.
+
+### SysEx payloads
+
+MIDI devices take firmware as System Exclusive messages (`F0`, a manufacturer ID, data bytes below 0x80, `F7`),
+whose payloads pack 8-bit data into 7-bit bytes. Codec `sysex` reads messages from the range start to the first
+byte that starts none (the rest is trailing input; a malformed message is refused) and unpacks each payload on its
+own. The `sysex` object (required for this codec, refused for the others; `--sysex` with JSON on the CLI):
+
+| Field | Meaning |
+| --- | --- |
+| `header_length` | Bytes from each message's `F0` (counted) to its payload: manufacturer ID, device, command, counters. At least 1. |
+| `trailer_length` | Bytes after the payload through `F7` (counted): 2 for a checksum and `F7`. At least 1. |
+| `unpack` | `eight_to_seven`: groups of 8 bytes, a byte of high bits (bit 6 for the first data byte) then 7 data bytes; a short last group gives one byte fewer than its length. `eight_to_seven_lsb`: the same with bit 0 for the first byte. `seven_bit_words`: groups of 5 bytes of 7 bits each, least significant first, give one little-endian 32-bit word (the top 3 of the 35 bits must be zero; a payload must be a whole number of groups). `none`: the payload bytes as they are. |
+| `message_prefix` | Optional hex bytes, at most 32, a message must start with (`F0` included) for its payload to count, e.g. the data command's messages only; default every message. |
+
+A message too short for `header_length` and `trailer_length` carries no payload and is skipped (an end-of-update
+message, say); both are at most 65,536. Per-message checksums are not checked. `file_layout`'s `sysex_stream` hint
+([file layout](file-layout.md)) names the framing and gives these arguments, with `expected_output_size` for each
+unpacking that fits. The field case, an effects unit's update of 10,004 data messages
+(`F0`, a 4-byte ID, command `7E`, a 2-byte counter, 640 payload bytes, an XOR checksum, `F7`), unpacks with
+`seven_bit_words` to 5,122,128 bytes whose CRC-32 is the one its last message carries. In the MCP schema `sysex`
+is an untyped object (its fields are listed here only, to keep the catalog small). Raw tools' `decode` lists the
+codec with the others but refuses it, as it takes no `sysex` object: write the output with `write_decoded_range` and open that file
+instead, so `open_as_raw` is left out of a `sysex` result.
 
 ## CLI
 
@@ -62,10 +97,10 @@ native loading or execution.
 
 | Argument | Meaning |
 | --- | --- |
-| `--codec` | Required; `lzss-4k`, `lzss` or `lz4-block` |
+| `--codec` | Required; `lzss-4k`, `lzss`, `lz4-block`, `lz4-frame`, `lzo1x`, `lzop`, `gzip`, `zlib`, `lzma`, `lzma2` or `xz` |
 | `--lzss` | Codec `lzss` only: the `lzss` object as JSON, as `probe-compression` prints it |
 | `--offset`, `--length` | Required original-file range |
-| `--expected-output-size` | Required analyst-supplied stopping size, not a discovered boundary |
+| `--expected-output-size` | Required analyst-supplied size: where LZSS and `lz4-block` stop, where the other codecs' own end must fall |
 | `--initial-write-offset` | Ring write position below the window; default 4078 for `lzss-4k`, zero otherwise |
 | `--dictionary-fill` | Ring initialization byte in 0 through 255, default zero |
 | `--timeout-ms` | Cooperative decode-phase timeout, default 3000, at most 10000 |
@@ -98,7 +133,8 @@ To analyse the decoded bytes as code, the MCP result's `open_as_raw` is a Raw pr
 and `decode` with these parameters) and `next` says what to add: a `profile` and the `base_address` the image
 loads at. Passed as `raw` with the same `path` to `binary_info`, `list_functions`, `decompile` and the other
 Raw-capable tools, it maps the decoded output as the project's code region
-([details](mcp.md#a-compressed-image-as-the-code-region)). A decoded size above 4 MiB has no selector.
+([details](mcp.md#a-compressed-image-as-the-code-region)). A decoded size above 64 MiB (the Raw cap) has no
+selector.
 
 The result also carries `base_candidates`, ranked load addresses for the decoded bytes as Cortex-M code with their
 evidence ([details](mcp.md#load-address-candidates-and-base_check)), and `next` names one when it is clearly the
@@ -147,6 +183,16 @@ MCP: `probe_compression` (core) with `path`, `offset`, `length` and optionally `
 `candidate_limit` (1..=16, default 5), `timeout_ms` (1..=30000, default 15000) and `preview_size` (0..=128, default
 48). A [file layout](file-layout.md) `compressed_component_candidate` hint supplies the payload range and
 decoded-size candidates.
+
+When the range starts with a gzip, xz, zlib (its header and a trial inflate of its first 4 KiB) or LZMA-alone header (a decoded size, when stated, of
+1 byte to 4 GiB), that stream is decoded first, whole, through
+`decode_file_range`'s provider and budgets (the expected size, when given, must match), and reported as
+`framed_stream`: `codec`, `verified`, `decode_check` (`verified`, or why not: `decode_file_range` would refuse it,
+the deadline passed, or an LZMA stream with a stated size decoded without its end marker and no supplied
+`expected_output_size` to match, since LZMA has no checksum), and when it decoded its `decode_arguments` (`length`
+is the input it consumed), `open_as_raw`, output size and SHA-256, consumed and trailing input and a preview. A
+verified framed stream skips the sweep: `candidates` is empty and `sweep.stopped_early` is
+`framed_stream_verified`. One that does not decode is reported and the sweep runs.
 
 The sweep, within 768 Mi work steps and the deadline:
 
@@ -199,7 +245,7 @@ the space was not fully tried: `work_budget`, `cancelled` (the deadline), `alloc
 `decoder_error`. Each candidate's `decode_check` reproduction shares a separate 10 s deadline per call; one that
 passes it says `not reproduced`.
 `not_tried` lists what is outside the sweep: other LZSS token shapes and end markers; variable-length LZ77 codes,
-LZO, LZMA, deflate, zstd, Brotli and LZ4 frames; streams not starting at the offset; and architecture-aware
+LZO, LZMA, deflate, zstd, Brotli and LZ4 frames (`decode_file_range` decodes LZO, lzop and LZ4 frames when named); streams not starting at the offset; and architecture-aware
 plausibility.
 
 Measured on owned inputs (`cargo run --release -p rampage-decode --example probe_sweep`, Apple silicon,

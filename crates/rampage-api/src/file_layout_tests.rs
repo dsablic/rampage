@@ -459,7 +459,7 @@ fn the_default_limits_fit_the_json_budget_in_the_worst_case() {
 }
 
 fn hint(kind: &'static str, offset: u64) -> LayoutHint {
-    LayoutHint { kind, offset, evidence: Vec::new(), cortex_m: None, container: None }
+    LayoutHint { kind, offset, evidence: Vec::new(), cortex_m: None, container: None, structure: None }
 }
 
 #[test]
@@ -481,4 +481,104 @@ fn container_hints_never_displace_vector_table_hints_and_next_offset_names_the_l
     merge_hints(&mut hints, &mut bound, vec![hint("compressed_component_candidate", 0x10)]);
     assert!(hints.iter().all(|hint| hint.kind == "cortex_m_vector_table_candidate"));
     assert_eq!((bound.total, bound.returned, bound.next_offset), (10, 8, Some(0x10)));
+}
+
+/// Field gap: on a 153 MB ext4 image the whole-file walk's continuation followed the 128-region list, which a
+/// filesystem's small blocks fill in its first 64 KiB, so the walk could not reach the end. The walk now moves on
+/// by the range; the cut list keeps its own next offset, and an explicit range keeps the earliest cut.
+#[test]
+fn a_whole_file_walk_moves_on_by_the_range_when_a_list_is_cut() {
+    // Alternating 64-byte occupied and fill runs: many more regions than the limit of 2.
+    let mut bytes = Vec::new();
+    for _ in 0..32 {
+        bytes.extend(noise(64, 7));
+        bytes.extend([0u8; 64]);
+    }
+    let parameters = parameters(FileLayoutRequest { region_limit: Some(2), ..Default::default() });
+    let report = layout(&bytes, 0, 10 * bytes.len() as u64, false, &parameters);
+    let continuation = report.continuation.as_ref().unwrap();
+    assert_eq!(continuation.offset, bytes.len() as u64);
+    assert!(continuation.truncated.contains(&"regions") && continuation.truncated.contains(&"range"));
+    let cut = report.bounds.regions.next_offset.unwrap();
+    assert!(cut < bytes.len() as u64);
+    let explicit = layout(&bytes, 0, 10 * bytes.len() as u64, true, &parameters);
+    assert_eq!(explicit.continuation.unwrap().offset, cut);
+}
+
+/// A filesystem image's magic at the start of the selection comes first among the hints, pointing at fs_list.
+#[test]
+fn a_filesystem_image_is_pointed_at_fs_list() {
+    let mut bytes = b"hsqs".to_vec();
+    bytes.extend(noise(4096, 3));
+    let report = layout(&bytes, 0x200, 0x2000, true, &defaults());
+    assert_eq!(report.hints[0].kind, "filesystem_image");
+    assert!(
+        report.hints[0].evidence[0].contains("squashfs") && report.hints[0].evidence[0].contains("image_offset 512")
+    );
+    assert!(
+        layout(&noise(4096, 3), 0, 4096, true, &defaults()).hints.iter().all(|hint| hint.kind != "filesystem_image")
+    );
+}
+
+fn dfuse_of(elements: &[(u32, &[u8])]) -> Vec<u8> {
+    rampage_loaders::dfu::build(elements)
+}
+
+/// Fifth field run: a DfuSe image was "unknown", and a compressed-component candidate 16 bytes off its payload was
+/// offered instead. The dfuse_image hint gives each element's raw selector at its load address.
+#[test]
+fn a_dfuse_image_gives_a_raw_selector_per_element() {
+    let mut firmware = noise(0x800, 3);
+    let mut table = vec![0x2000_8000u32, 0x0800_0101];
+    table.extend([0x0800_0103; 14]);
+    for (index, word) in table.iter().enumerate() {
+        firmware[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let data = [0x5au8; 64];
+    let file = dfuse_of(&[(0x0800_0000, &firmware), (0x0801_0000, &data)]);
+    let report = layout(&file, 0, file.len() as u64, false, &defaults());
+    let hint = report.hints.iter().find(|hint| hint.kind == "dfuse_image").expect("a dfuse_image hint");
+    let evidence = hint.evidence.join("\n");
+    assert!(
+        evidence.contains(
+            r#""raw":{"offset":"0x125","length":2048,"base_address":"0x8000000","profile":"cortex-m","vector_table":true}"#
+        ),
+        "{evidence}"
+    );
+    assert!(evidence.contains("load at 0x8010000") && evidence.contains("name the processor"), "{evidence}");
+    assert!(evidence.contains("CRC-32") && evidence.contains("valid"), "{evidence}");
+    assert!(
+        report.hints.iter().all(|hint| hint.container.as_ref().is_none_or(|c| c.payload_offset == 0x125)),
+        "{:#?}",
+        report.hints
+    );
+    let json = serde_json::to_value(hint).unwrap();
+    assert_eq!(json["structure"]["targets"][0]["elements"][1]["address"], 0x0801_0000);
+}
+
+/// Fifth field run: a chunked update container's tags were read as numbers. The iff_container hint lists its
+/// chunks and names the codec a payload starts with.
+#[test]
+fn an_iff_container_lists_its_chunks_and_payload_codecs() {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&noise(3000, 5)).unwrap();
+    let stream = encoder.finish().unwrap();
+    let mut file = b"FORM\0\0\0\0UPDTHEAD\0\0\0\x05\x01\x02\x03\x04\x05\0".to_vec();
+    file.extend(b"data");
+    file.extend((stream.len() as u32).to_be_bytes());
+    file.extend(&stream);
+    if stream.len() % 2 == 1 {
+        file.push(0);
+    }
+    let length = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&length.to_be_bytes());
+    let report = layout(&file, 0, file.len() as u64, false, &defaults());
+    let hint = report.hints.iter().find(|hint| hint.kind == "iff_container").expect("an iff_container hint");
+    let json = serde_json::to_value(hint).unwrap();
+    let chunks = &json["structure"]["chunks"];
+    assert_eq!((chunks[0]["tag"].as_str(), chunks[0]["length"].as_u64()), (Some("HEAD"), Some(5)));
+    assert_eq!((chunks[1]["tag"].as_str(), chunks[1]["payload_offset"].as_u64()), (Some("data"), Some(34)));
+    assert_eq!(chunks[1]["payload_codec"], "zlib");
+    assert!(hint.evidence.iter().any(|line| line.contains("codec zlib, offset 0x22")), "{:?}", hint.evidence);
 }

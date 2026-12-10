@@ -111,6 +111,16 @@ async fn headerless_files_and_unknown_profiles_say_what_to_use_instead() {
         assert!(!failed && text.contains("\"parsed_as_executable\":false"), "{tool}: {text}");
         assert!(text.contains("Unknown file magic") && text.contains("largest_occupied_regions"), "{tool}: {text}");
     }
+    // Field gap: a decompressed kernel's strings were out of reach (no header, and over the Raw size cap); its
+    // bytes are read instead, by file offset.
+    let (text, failed) = call(&client, "list_strings", json!({ "path": path, "limit": 2 })).await;
+    assert!(!failed && text.contains("\"source\":\"file_bytes\"") && text.contains("\"file_offset\""), "{text}");
+    assert!(text.contains("Unknown file magic. Read as the file's own bytes"), "{text}");
+    // Fourth field run: a 7-byte version file, shorter than any magic, was refused outright.
+    let tiny = fixture.file().with_file_name("release-version");
+    std::fs::write(&tiny, b"2.0.42\n").unwrap();
+    let (text, failed) = call(&client, "list_strings", json!({ "path": tiny, "min_len": 4 })).await;
+    assert!(!failed && text.contains("2.0.42"), "{text}");
 
     let mut selector = raw(&[]);
     for profile in ["cortex-m3", "thumb", "ARM:LE:32:Cortex", "armv7m", "cortex-m0+", "armv6m"] {
@@ -118,11 +128,17 @@ async fn headerless_files_and_unknown_profiles_say_what_to_use_instead() {
         let (text, failed) = call(&client, "binary_info", json!({ "path": path, "raw": selector })).await;
         assert!(!failed && text.contains("\"profile\":\"ARM:LE:32:Cortex\""), "{profile}: {text}");
     }
-    for profile in ["arm", "armv7a", "cortex-a53", "aarch64"] {
+    for profile in ["cortex-a53", "aarch64"] {
         selector["profile"] = json!(profile);
         let (text, failed) = call(&client, "disassemble", json!({ "path": path, "raw": selector })).await;
         assert!(failed && text.contains("with inspect_raw_code"), "{text}");
         assert!(text.contains("\"mode\":\"thumb\"") && text.contains("cortex-m"), "{text}");
+    }
+    // A-profile ARM in A32 state has its own profile.
+    for profile in ["arm", "armv7a"] {
+        selector["profile"] = json!(profile);
+        let (text, failed) = call(&client, "disassemble", json!({ "path": path, "raw": selector })).await;
+        assert!(!failed && text.contains("ldrmi r1, [r0], #-688"), "{profile}: {text}");
     }
     selector["profile"] = json!("msp431");
     let (text, failed) = call(&client, "disassemble", json!({ "path": path, "raw": selector })).await;
@@ -135,6 +151,58 @@ async fn headerless_files_and_unknown_profiles_say_what_to_use_instead() {
         assert!(text.contains("\"arch\":\"msp430\""), "{text}");
     }
     client.cancel().await.unwrap();
+}
+
+/// A u-boot.imx-shaped file: IVT version `version` at 0 for an image loaded at 0x877ff000 (IVT at 0x877ff400),
+/// boot data, an empty DCD, then A32 `push {r4, lr}; bx lr` at the entry 0x87800000.
+fn uboot_imx(version: u8) -> Vec<u8> {
+    let ivt_address = 0x877f_f400u32;
+    let mut file = vec![0xd1, 0x00, 0x20, version];
+    for word in [0x8780_0000u32, 0, 0, ivt_address + 0x20, ivt_address, 0, 0] {
+        file.extend(word.to_le_bytes());
+    }
+    for word in [0x877f_f000u32, 0x0000_2400, 0] {
+        file.extend(word.to_le_bytes());
+    }
+    file.resize(0xc00, 0);
+    file.extend([0xe92d_4010u32, 0xe12f_ff1e].iter().flat_map(|word| word.to_le_bytes()));
+    file.resize(0x2000, 0);
+    file
+}
+
+/// Field gap: lock_mechanisms and integrity_checks on a bare i.MX boot image refused with the exact selector to use.
+#[tokio::test]
+async fn a_bare_imx_boot_image_opens_with_the_selector_its_ivt_gives() {
+    let fixture = FixtureCopy::new();
+    let client = connect().await;
+    let path = fixture.0.join("u-boot.imx");
+    std::fs::write(&path, uboot_imx(0x40)).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let (text, failed) = call(&client, "binary_info", json!({ "path": path })).await;
+    assert!(!failed && text.contains("\"opened_with\"") && text.contains("NXP i.MX"), "{text}");
+    // Its boot facts, which the refusal used to carry: the HAB state among them.
+    assert!(text.contains("\"facts\"") && text.contains("HAB: unsigned"), "{text}");
+    assert!(text.contains("\"base_address\":\"0x877ff400\""), "{text}");
+    // Later calls name the session target the first recorded.
+    let (text, failed) = call(&client, "list_functions", json!({ "path": path })).await;
+    assert!(!failed && text.contains("session_target") && text.contains("0x87800000"), "{text}");
+    // Fourth field run: inspect_data on a new connection reads it with the same selector, unasked.
+    let fresh = connect().await;
+    let (text, failed) = call(&fresh, "inspect_data", json!({ "path": path, "at": "0x87800000" })).await;
+    assert!(!failed && !text.contains("native image required"), "{text}");
+    // Fifth field run: the same inside an image (`update.tar::u-boot.imx`), whose default ran before staging.
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", fixture.0.join("cache")) };
+    let tar = fixture.0.join("update.tar");
+    std::fs::write(&tar, ustar("u-boot.imx", &std::fs::read(&path).unwrap())).unwrap();
+    let member = format!("{}::u-boot.imx", tar.display());
+    let (text, failed) = call(&connect().await, "inspect_data", json!({ "path": member, "at": "0x87800000" })).await;
+    assert!(!failed && text.contains("member_of"), "{text}");
+    // IVT 0x41 is also i.MX 8M, whose code is AArch64: no A32 guess, the refusal stands.
+    let other = fixture.0.join("imx8m.bin");
+    std::fs::write(&other, uboot_imx(0x41)).unwrap();
+    let (text, failed) = call(&client, "list_functions", json!({ "path": other.to_string_lossy() })).await;
+    assert!(failed && text.contains("Unknown file magic") && text.contains("i.MX"), "{text}");
 }
 
 #[tokio::test]
@@ -230,10 +298,10 @@ async fn raw_projects_list_disassemble_annotate_and_refuse_explicitly() {
 
     let (text, failed) = call(&client, "triage", json!({ "path": path, "raw": seeded })).await;
     assert!(!failed && text.contains("Raw project (TI_MSP430"), "{text}");
-    // find_main models Cortex-M, MIPS and ESP-IDF startup only; on MSP430 it answers with a limitation and no
+    // find_main models Cortex-M, A/R-profile ARM, MIPS and ESP-IDF startup only; on MSP430 it answers with a limitation and no
     // candidate.
     let (text, failed) = call(&client, "find_main", json!({ "path": path, "raw": seeded })).await;
-    assert!(!failed && text.contains("model Cortex-M, MIPS and ESP-IDF startup only"), "{text}");
+    assert!(!failed && text.contains("model Cortex-M, A/R-profile ARM, MIPS and ESP-IDF startup only"), "{text}");
     let (text, failed) = call(&client, "inspect_sleigh", json!({ "path": path, "raw": seeded })).await;
     assert!(failed && text.contains("tool inspect_sleigh does not accept Raw projects"), "{text}");
 
@@ -379,11 +447,11 @@ async fn a_cortex_m_image_opens_with_its_vector_table_in_one_call() {
     assert_eq!(info["raw"]["vector_table"]["base_address_suggestion"]["base_address"], "0x8000000");
     assert_eq!(info["raw"]["vector_table"]["vectors"][1]["refused_reason"], "outside_image");
 
-    // The length bound holds at the MCP layer: 4 MiB for this profile.
+    // The length bound holds at the MCP layer: 64 MiB for this profile.
     let mut long = selector.clone();
-    long["length"] = json!(4 * 1024 * 1024 + 1);
+    long["length"] = json!(64 * 1024 * 1024 + 1);
     let (text, failed) = call(&client, "binary_info", json!({ "path": path, "raw": long })).await;
-    assert!(failed && text.contains("1..=4194304 bytes for ARM:LE:32:Cortex"), "{text}");
+    assert!(failed && text.contains("1..=67108864 bytes for ARM:LE:32:Cortex"), "{text}");
     assert_eq!(info["segments"][0]["address"], "0x0");
     client.cancel().await.unwrap();
 }
@@ -559,4 +627,25 @@ async fn lock_mechanisms_explain_a_cortex_m_raw_image_with_its_svd() {
     let (text, failed) = call(&client, "lock_mechanisms", unknown).await;
     assert!(failed && text.contains("signature_verification"), "{text}");
     client.cancel().await.unwrap();
+}
+
+/// A one-file ustar archive.
+fn ustar(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut archive = header.to_vec();
+    archive.extend_from_slice(data);
+    archive.resize(archive.len().div_ceil(512) * 512 + 1024, 0);
+    archive
 }

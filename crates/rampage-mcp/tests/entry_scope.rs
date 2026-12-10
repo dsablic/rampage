@@ -80,7 +80,9 @@ async fn exact_entry_is_optional_only_on_decompile_and_diagnostics_is_additively
 async fn decompile_flag_returns_flattened_exact_context_without_replacing_native_diagnostics_or_legacy_defaults() {
     let client = connect().await;
     let path = fixture("data/runtime-x64-bad-code.snapshot.json");
-    let exact = body(&call(&client, "decompile", json!({ "path": path, "at": "0x1000", "exact_entry": true })).await);
+    let exact = body(
+        &call(&client, "decompile", json!({ "path": path, "at": "0x1000", "exact_entry": true, "view": "full" })).await,
+    );
     assert!(exact.get("decompilation").is_none());
     assert_eq!(exact["address"], "0x1000");
     assert!(exact["code"].as_str().unwrap().contains("Bad instruction"), "{exact}");
@@ -100,9 +102,13 @@ async fn decompile_flag_returns_flattened_exact_context_without_replacing_native
     assert!(omitted.get("context").is_none());
     assert_eq!(omitted, explicit);
     assert_eq!(omitted["recovery_status"], exact["recovery_status"]);
+    // The default is the code view; the token array comes with view=full.
+    let explicit_code =
+        body(&call(&client, "decompile", json!({ "path": path, "at": "0x1000", "view": "code" })).await);
+    assert_eq!(explicit_code, omitted);
     let explicit_full =
         body(&call(&client, "decompile", json!({ "path": path, "at": "0x1000", "view": "full" })).await);
-    assert_eq!(explicit_full, omitted);
+    assert!(explicit_full["tokens"].is_array());
     for exact_entry in [false, true] {
         let compact = body(
             &call(
@@ -112,7 +118,7 @@ async fn decompile_flag_returns_flattened_exact_context_without_replacing_native
             )
             .await,
         );
-        let full = if exact_entry { &exact } else { &omitted };
+        let full = if exact_entry { &exact } else { &explicit_full };
         for field in ["address", "name", "code", "language_id", "recovery_status", "variables"] {
             assert_eq!(compact[field], full[field], "code view changed {field}");
         }

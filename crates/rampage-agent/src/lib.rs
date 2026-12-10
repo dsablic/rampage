@@ -228,9 +228,13 @@ impl Agent {
                 true
             },
             &mut || Ok(()),
-            &mut |tools, name, input| match tools::check_tool_arguments(tools, name, &input) {
-                Ok(()) => tools::call(tools, project, name, input),
-                Err(error) => (error, true),
+            &mut |tools, name, mut input| {
+                let renamed = tools::normalize_tool_arguments(tools, name, &mut input);
+                let (text, failed) = match tools::check_tool_arguments(tools, name, &input) {
+                    Ok(()) => tools::call(tools, project, name, input),
+                    Err(error) => (error, true),
+                };
+                (tools::with_arguments_note(text, &renamed), failed)
             },
         );
         if result.is_err() {
@@ -291,10 +295,12 @@ impl Agent {
                 *project.borrow_mut() = current;
                 Ok(())
             },
-            &mut |tools, name, input| {
-                // Unknown or missing arguments are refused, naming the tool's arguments, before admission.
+            &mut |tools, name, mut input| {
+                // Misnamed arguments with one meaning are renamed as MCP does; unknown or missing ones are refused,
+                // naming the tool's arguments, before admission.
+                let renamed = tools::normalize_tool_arguments(tools, name, &mut input);
                 if let Err(error) = tools::check_tool_arguments(tools, name, &input) {
-                    return (error, true);
+                    return (tools::with_arguments_note(error, &renamed), true);
                 }
                 let (result, stamp) = tools::call_shared_bound_revision(
                     tools,
@@ -312,7 +318,7 @@ impl Agent {
                         token.cancel_unattributable();
                     }
                 }
-                result
+                (tools::with_arguments_note(result.0, &renamed), result.1)
             },
         );
         if result.is_err() {
@@ -725,7 +731,8 @@ mod tests {
     }
 
     /// Benchmark v2: a call with `address`/`length` instead of `at`/`count` disassembled the entry point. The
-    /// assistant paths (ask, and ask_shared_cancellable, which the desktop UI uses) refuse it like MCP does.
+    /// assistant paths (ask, and ask_shared_cancellable, which the desktop UI uses) treat it like MCP does: `address`
+    /// is taken as `at` (one meaning), and `length`, which here could mean `count`, is refused.
     #[test]
     fn unknown_arguments_are_refused_on_both_assistant_paths() {
         let script = || Script {
@@ -745,7 +752,8 @@ mod tests {
             assert!(matches!(&events[0], Event::Tool { name, failed: true, .. } if name == "disassemble"));
             let requests = script.requests.lock().unwrap();
             let result = requests[1]["messages"][2]["content"][0]["content"].as_str().unwrap().to_owned();
-            assert!(result.contains("unknown fields `address` (did you mean `at`?)"), "{result}");
+            assert!(result.contains("unknown field `length` (did you mean `count`?)"), "{result}");
+            assert!(result.contains("arguments_note: `address` was read as `at`"), "{result}");
             assert!(result.contains("Arguments of disassemble:"), "{result}");
         };
         let project = project("hello-x64.elf");

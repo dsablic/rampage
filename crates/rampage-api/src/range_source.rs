@@ -38,6 +38,27 @@ mod platform {
         length: usize,
     }
 
+    /// Why a link at `path` was not opened, naming the file to pass instead: byte-range reads never follow a link,
+    /// whose target could change between the check and the read.
+    fn symlink_refusal(path: &Path) -> Option<String> {
+        let target = std::fs::read_link(path).ok()?;
+        let resolved = path.canonicalize().ok();
+        Some(match resolved {
+            Some(resolved) => format!(
+                "{} is a symbolic link to {}; byte-range tools do not follow links: pass the file itself, {}",
+                path.display(),
+                target.display(),
+                resolved.display()
+            ),
+            None => format!(
+                "{} is a symbolic link to {}, which does not resolve to a file here (a link extracted from an image \
+                 may point at a path inside it); byte-range tools do not follow links",
+                path.display(),
+                target.display()
+            ),
+        })
+    }
+
     impl RangeSource {
         pub(crate) fn open(path: &Path, offset: u64, length: usize) -> Result<Self, ApiError> {
             Self::open_sized(path, offset, |_| Ok(length))
@@ -54,7 +75,10 @@ mod platform {
                 OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
                 Mode::empty(),
             )
-            .map_err(|error| ApiError::Unavailable(format!("file-range source open: {error}")))?;
+            .map_err(|error| match symlink_refusal(path) {
+                Some(refusal) => ApiError::Invalid(refusal),
+                None => ApiError::Unavailable(format!("file-range source open: {error}")),
+            })?;
             let file = File::from(descriptor);
             let metadata = file.metadata().map_err(io_error)?;
             let stamp = stamp(&metadata)?;
@@ -137,3 +161,31 @@ mod platform {
 }
 
 pub(crate) use platform::RangeSource;
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// Field gap: `file_layout` on a firmware link extracted from an image said only "Too many levels of
+    /// symbolic links (os error 62)".
+    #[test]
+    fn a_link_is_refused_with_the_file_to_pass() {
+        let root = std::env::temp_dir().join(format!("rampage-range-link-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("firmware_14.bin"), [1, 2, 3, 4]).unwrap();
+        let link = root.join("firmware.bin");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("firmware_14.bin", &link).unwrap();
+        let Err(error) = super::RangeSource::open(&link, 0, 4) else { panic!("a link opened") };
+        let text = error.to_string();
+        assert!(
+            text.contains("is a symbolic link to firmware_14.bin") && text.contains("pass the file itself"),
+            "{text}"
+        );
+        assert!(text.contains(&root.canonicalize().unwrap().join("firmware_14.bin").display().to_string()), "{text}");
+        let dangling = root.join("dangling.bin");
+        let _ = std::fs::remove_file(&dangling);
+        std::os::unix::fs::symlink("/opt/app/missing.bin", &dangling).unwrap();
+        let Err(error) = super::RangeSource::open(&dangling, 0, 4) else { panic!("a dangling link opened") };
+        assert!(error.to_string().contains("does not resolve"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

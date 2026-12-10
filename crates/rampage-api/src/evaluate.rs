@@ -1170,8 +1170,9 @@ impl Project {
         let replay = probe.and_then(|probe| probe.replay);
         let entry = match replay {
             Some((start, _)) => start,
-            // On Cortex-M a function pointer's Thumb bit names the code at the even address.
-            None if binary.m_profile() => self.thumb_code_address(self.resolve(&request.at)?).0,
+            // On Cortex-M and Raw A/R-profile Thumb-2 a function pointer's Thumb bit names the code at the even
+            // address.
+            None if thumb_bit_names_code(binary) => self.thumb_code_address(self.resolve(&request.at)?).0,
             None => self.resolve(&request.at)?,
         };
         let max_steps = request.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
@@ -2131,4 +2132,10 @@ pub(crate) fn allocates_object(name: &str) -> bool {
     });
     let rest: Vec<&str> = arguments.collect();
     size && (rest.is_empty() || (rest.len() == 1 && rest[0].contains("nothrow_t")))
+}
+
+/// Whether an odd address argument is read as the Thumb code at the even one: Cortex-M, and a Raw project that
+/// starts in Thumb (`ARM:LE:32:v8T`).
+pub(crate) fn thumb_bit_names_code(binary: &rampage_loaders::Binary) -> bool {
+    binary.m_profile() || binary.raw_code_image().is_some_and(|raw| raw.profile().starts_in_thumb())
 }

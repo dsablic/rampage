@@ -1,10 +1,12 @@
-//! Opt-in function discovery from tables of Thumb code pointers for the `ARM:LE:32:Cortex` Raw profile. Each
-//! backed code region is scanned on its own (the primary one, and code that scatter-load or the request maps
+//! Opt-in function discovery from tables of code pointers for the ARM Raw profiles: Thumb pointers (bit 0 set) for
+//! `ARM:LE:32:Cortex` and `ARM:LE:32:v8T`, word-aligned A32 pointers for `ARM:LE:32:v7` (U-Boot's init sequences
+//! and driver tables).
+//! Each backed code region is scanned on its own (the primary one, and code that scatter-load or the request maps
 //! elsewhere), and a table's targets lie in the region that holds it.
 //!
-//! A word is a code pointer when bit 0 is set, its target lies inside the mapped range and the target decodes like
-//! code: a `push {…, lr}` in its first instructions, a `bl` elsewhere that calls it, or a straight-line decode that
-//! reaches a return or branch. A table is a run of at least three code pointers at one stride (empty slots allowed
+//! A word is a code pointer when it has the instruction set's shape, its target lies inside the mapped range and the
+//! target decodes like code: a `push {…, lr}` in its first instructions, a `bl` elsewhere that calls it, or a
+//! straight-line decode that reaches a return or branch. A table is a run of at least three code pointers at one stride (empty slots allowed
 //! between them), and it is accepted only when one target has strong evidence (the prologue or the call), which
 //! switch tables of case labels, string pointers and constants lack. Every table found is reported with its
 //! verdict and the evidence per entry; only accepted entries become seeds.
@@ -163,7 +165,29 @@ impl PointerTables {
     }
 }
 
-type MemoKey = ([u8; 32], u64, Option<Range<u64>>);
+type MemoKey = ([u8; 32], u64, Option<Range<u64>>, Isa);
+
+/// The instruction set a table's code pointers point into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Isa {
+    /// Thumb: a pointer has bit 0 set.
+    Thumb,
+    /// A/R-profile Thumb (`ARM:LE:32:v8T`): a pointer has bit 0 set, and targets decode with the A-profile
+    /// instruction set (`mrc`, `blx`, `cps`).
+    ThumbA,
+    /// A32: a pointer is word-aligned.
+    A32,
+}
+
+impl Isa {
+    /// The instruction `word` points at, when it has this instruction set's pointer shape.
+    fn target(self, word: u32) -> Option<u64> {
+        match self {
+            Isa::Thumb | Isa::ThumbA => (word & 1 == 1).then_some(u64::from(word & !1)),
+            Isa::A32 => (word & 3 == 0 && word != 0).then_some(u64::from(word)),
+        }
+    }
+}
 
 type Memo = Vec<(MemoKey, Arc<PointerTables>)>;
 
@@ -177,10 +201,10 @@ pub fn scans_run() -> usize {
     SCANS.with(Cell::get)
 }
 
-/// Scans `bytes` mapped at `base` for tables of Thumb code pointers, skipping the `skip` range (a vector table
+/// Scans `bytes` mapped at `base` for tables of `isa` code pointers, skipping the `skip` range (a vector table
 /// already read). The result is a function of exactly these inputs, so a recent identical scan is reused.
-pub(crate) fn scan(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> PointerTables {
-    let key: MemoKey = (Sha256::digest(bytes).into(), base, skip.clone());
+pub(crate) fn scan(bytes: &[u8], base: u64, skip: Option<Range<u64>>, isa: Isa) -> PointerTables {
+    let key: MemoKey = (Sha256::digest(bytes).into(), base, skip.clone(), isa);
     let memo = |action: &mut dyn FnMut(&mut Memo)| {
         let mut memo = MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         action(&mut memo);
@@ -197,7 +221,7 @@ pub(crate) fn scan(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> Pointer
         return PointerTables::clone(&found);
     }
     SCANS.with(|scans| scans.set(scans.get() + 1));
-    let tables = Arc::new(scan_uncached(bytes, base, skip));
+    let tables = Arc::new(scan_uncached(bytes, base, skip, isa));
     memo(&mut |memo| {
         memo.push((key.clone(), Arc::clone(&tables)));
         if memo.len() > MEMO_SCANS {
@@ -207,7 +231,7 @@ pub(crate) fn scan(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> Pointer
     PointerTables::clone(&tables)
 }
 
-fn scan_uncached(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> PointerTables {
+fn scan_uncached(bytes: &[u8], base: u64, skip: Option<Range<u64>>, isa: Isa) -> PointerTables {
     let end = base + bytes.len() as u64;
     let first = base.next_multiple_of(4);
     let count = usize::try_from(end.saturating_sub(first) / 4).unwrap_or(0);
@@ -221,15 +245,13 @@ fn scan_uncached(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> PointerTa
         .collect();
 
     // Judge every pointer-shaped word once per target.
-    let mut judge = Judge::new(bytes, base);
+    let mut judge = Judge::new(bytes, base, isa);
+    let pointer = |index: usize| isa.target(words[index]).filter(|target| (base..end).contains(target));
     let mut evidence: Vec<Option<Vec<Evidence>>> = vec![None; count];
     let mut without_evidence = 0;
     for index in 0..count {
-        let word = u64::from(words[index]);
-        if skipped(index) || word & 1 == 0 || words[index] == ERASED || !(base..end).contains(&(word & !1)) {
-            continue;
-        }
-        let found = judge.evidence(word & !1);
+        let Some(target) = pointer(index).filter(|_| !skipped(index) && words[index] != ERASED) else { continue };
+        let found = judge.evidence(target);
         if found.is_empty() {
             without_evidence += 1;
         } else {
@@ -278,7 +300,7 @@ fn scan_uncached(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> PointerTa
                     address: slot(index),
                     word: u64::from(words[index]),
                     status: if code(index) { EntryStatus::Accepted } else { EntryStatus::Empty },
-                    target: code(index).then_some(u64::from(words[index]) & !1),
+                    target: code(index).then(|| pointer(index)).flatten(),
                     evidence: evidence[index].clone().unwrap_or_default(),
                 })
                 .collect();
@@ -309,9 +331,9 @@ fn scan_uncached(bytes: &[u8], base: u64, skip: Option<Range<u64>>) -> PointerTa
         seeds: 0,
         walk_budget_exhausted: judge.remaining == 0,
         tables,
-        note: "a table is a run of at least three Thumb code pointers whose targets decode like code; it is accepted \
-               when two distinct targets open with push {..., lr} or are called by a decodable bl, and its targets \
-               become seeds",
+        note: "a table is a run of at least three code pointers (Thumb: bit 0 set; A32: word-aligned) whose targets \
+               decode like code; it is accepted when two distinct targets open with push {..., lr} or are called by a \
+               decodable bl, and its targets become seeds",
     };
     result.seeds = result.targets().collect::<BTreeSet<_>>().len();
     result
@@ -341,10 +363,11 @@ fn verdict(address: u64, stride: u8, mut entries: Vec<TableEntry>) -> PointerTab
     PointerTable { address, stride, status, refused_reason, entries }
 }
 
-/// Judges targets by decoding them in Thumb mode, with the image's `bl` targets as evidence.
+/// Judges targets by decoding them in Thumb or A32 state, with the image's `bl` targets as evidence.
 struct Judge<'a> {
     bytes: &'a [u8],
     base: u64,
+    isa: Isa,
     decoder: Box<dyn rampage_arch::Disassembler>,
     calls: BTreeSet<u64>,
     cache: BTreeMap<u64, Vec<Evidence>>,
@@ -353,18 +376,31 @@ struct Judge<'a> {
 }
 
 impl<'a> Judge<'a> {
-    fn new(bytes: &'a [u8], base: u64) -> Self {
+    fn new(bytes: &'a [u8], base: u64, isa: Isa) -> Self {
         let end = base + bytes.len() as u64;
-        let target = Target {
-            thumb: Arc::from(std::iter::once(base..end).collect::<Vec<_>>()),
-            m_profile: true,
-            mips16: false,
-            ..Target::new(Arch::Arm)
+        let target = match isa {
+            Isa::Thumb | Isa::ThumbA => Target {
+                thumb: Arc::from(std::iter::once(base..end).collect::<Vec<_>>()),
+                m_profile: isa == Isa::Thumb,
+                mips16: false,
+                ..Target::new(Arch::Arm)
+            },
+            Isa::A32 => Target::new(Arch::Arm),
         };
         let decoder = rampage_arch::decoder(&target).expect("the native ARM decoder is always available");
-        let mut judge =
-            Self { bytes, base, decoder, calls: BTreeSet::new(), cache: BTreeMap::new(), remaining: MAX_WALK_TOTAL };
-        let sites = bl_sites(bytes, base);
+        let mut judge = Self {
+            bytes,
+            base,
+            isa,
+            decoder,
+            calls: BTreeSet::new(),
+            cache: BTreeMap::new(),
+            remaining: MAX_WALK_TOTAL,
+        };
+        let sites = match isa {
+            Isa::Thumb | Isa::ThumbA => bl_sites(bytes, base),
+            Isa::A32 => a32_bl_sites(bytes, base),
+        };
         judge.calls = sites
             .into_iter()
             .filter(|&(site, target)| judge.real_call(site, target))
@@ -403,12 +439,24 @@ impl<'a> Judge<'a> {
     }
 
     fn walk(&mut self, target: u64) -> Vec<Evidence> {
+        // Nearly every word decodes in A32, but compiled code opens unconditionally (cond AL): text, small integers
+        // and pointers almost never have 0xE in their top nibble, so this keeps data out at no cost.
+        if self.isa == Isa::A32 && !self.halfword(target + 2).is_some_and(|high| high >> 12 == 0xe) {
+            return Vec::new();
+        }
         let mut evidence = BTreeSet::new();
+        // The evidence that costs no decoding is taken before the walk, so a spent budget cannot erase it.
+        if self.calls.contains(&target) {
+            evidence.insert(Evidence::CallTarget);
+        }
+        if self.pushes_lr(target) {
+            evidence.insert(Evidence::PushLr);
+        }
         let mut address = target;
         self.decoder.begin_run();
         for step in 0..MAX_WALK {
             if self.remaining == 0 {
-                return Vec::new();
+                break;
             }
             self.remaining -= 1;
             let offset = (address - self.base) as usize;
@@ -430,14 +478,17 @@ impl<'a> Judge<'a> {
             }
             address += u64::from(insn.len);
         }
-        if self.calls.contains(&target) {
-            evidence.insert(Evidence::CallTarget);
-        }
         evidence.into_iter().collect()
     }
 
-    /// `push {…, lr}` (T1), `push.w {…, lr}` (T2) or `str lr, [sp, #-4]!` (T3).
+    /// `push {…, lr}` (T1), `push.w {…, lr}` (T2) or `str lr, [sp, #-4]!` (T3); in A32, `push {…, lr}` (`stmdb
+    /// sp!`) or `str lr, [sp, #-4]!`.
     fn pushes_lr(&self, address: u64) -> bool {
+        if self.isa == Isa::A32 {
+            let (Some(low), Some(high)) = (self.halfword(address), self.halfword(address + 2)) else { return false };
+            let word = u32::from(low) | (u32::from(high) << 16);
+            return word & 0xffff_4000 == 0xe92d_4000 || word == 0xe52d_e004;
+        }
         let Some(first) = self.halfword(address) else { return false };
         if first & 0xff00 == 0xb500 {
             return true;
@@ -474,6 +525,29 @@ fn bl_sites(bytes: &[u8], base: u64) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// Sites and targets of every unconditional A32 `bl` at a word boundary, kept when they land inside the image.
+fn a32_bl_sites(bytes: &[u8], base: u64) -> Vec<(u64, u64)> {
+    let end = base + bytes.len() as u64;
+    let first = base.next_multiple_of(4);
+    let skip = usize::try_from(first - base).unwrap_or(0);
+    let words = bytes.get(skip..).unwrap_or_default().as_chunks::<4>().0;
+    words
+        .iter()
+        .enumerate()
+        .filter_map(|(index, word)| {
+            let word = u32::from_le_bytes(*word);
+            if word & 0xff00_0000 != 0xeb00_0000 {
+                return None;
+            }
+            // Sign-extend the 24-bit word offset; the pc reads two instructions ahead.
+            let offset = i64::from(((word << 8) as i32) >> 6);
+            let site = first + 4 * index as u64;
+            let target = (site + 8).checked_add_signed(offset)?;
+            (base..end).contains(&target).then_some((site, target))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,10 +571,13 @@ mod tests {
         bytes[0x104..0x108].copy_from_slice(&[0xff, 0xf7, 0x9c, 0xff]);
         let sites = bl_sites(&bytes, base);
         assert_eq!(sites, [(base + 0x100, base + 0x200), (base + 0x104, base + 0x40)]);
-        assert_eq!(Judge::new(&bytes, base).calls.into_iter().collect::<Vec<_>>(), [base + 0x40, base + 0x200]);
+        assert_eq!(
+            Judge::new(&bytes, base, Isa::Thumb).calls.into_iter().collect::<Vec<_>>(),
+            [base + 0x40, base + 0x200]
+        );
         // A bl-shaped pair followed by an undecodable instruction (0xe800 0x0000) is data, not a call.
         bytes[0x108..0x10c].copy_from_slice(&[0x00, 0xe8, 0x00, 0x00]);
-        assert_eq!(Judge::new(&bytes, base).calls.into_iter().collect::<Vec<_>>(), [base + 0x200]);
+        assert_eq!(Judge::new(&bytes, base, Isa::Thumb).calls.into_iter().collect::<Vec<_>>(), [base + 0x200]);
     }
 
     /// Three functions (push/pop, a leaf `bx lr`, push/pop) behind a table, and a run of case-label-like targets
@@ -527,7 +604,7 @@ mod tests {
         // Two pointers alone are not a table.
         put_word(&mut bytes, 0x380, base as u32 + 0x101);
         put_word(&mut bytes, 0x384, base as u32 + 0x111);
-        let tables = scan(&bytes, base, None);
+        let tables = scan(&bytes, base, None, Isa::Thumb);
         assert_eq!((tables.accepted_tables, tables.refused_tables, tables.isolated_pointers), (1, 1, 2), "{tables:#?}");
         let accepted = &tables.tables[0];
         assert_eq!((accepted.address, accepted.stride, accepted.status), (base + 0x200, 4, TableStatus::Accepted));
@@ -552,12 +629,12 @@ mod tests {
         for (index, target) in [0x101u32, 0x111, 0x121, 0x131].into_iter().enumerate() {
             put_word(&mut bytes, 0x180 + 4 * index, target);
         }
-        let tables = scan(&bytes, 0, None);
+        let tables = scan(&bytes, 0, None, Isa::Thumb);
         assert_eq!(tables.tables[0].refused_reason, Some(TableRefusedReason::NoStrongEvidence), "{tables:#?}");
         assert_eq!(tables.targets().count(), 0);
         // A second prologue makes it a table, leaves included.
         bytes[0x120..0x126].copy_from_slice(&[0x80, 0xb5, 0x01, 0x20, 0x80, 0xbd]);
-        assert_eq!(scan(&bytes, 0, None).targets().count(), 4);
+        assert_eq!(scan(&bytes, 0, None, Isa::Thumb).targets().count(), 4);
     }
 
     /// Entries are indexed past 65,535, and a repeated identical scan is served from the memo.
@@ -572,14 +649,14 @@ mod tests {
             put_word(&mut bytes, 0x100 + 4 * index, if index % 2 == 0 { 0x11 } else { 0x21 });
         }
         let before = scans_run();
-        let tables = scan(&bytes, 0, None);
+        let tables = scan(&bytes, 0, None, Isa::Thumb);
         assert_eq!(tables.tables[0].entries.last().unwrap().index, 69_999);
         assert_eq!(tables.seeds, 2);
         assert_eq!(scans_run(), before + 1);
-        assert_eq!(scan(&bytes, 0, None), tables);
+        assert_eq!(scan(&bytes, 0, None, Isa::Thumb), tables);
         assert_eq!(scans_run(), before + 1);
         // Another base or skipped range is another scan.
-        scan(&bytes, 0, Some(0..4));
+        scan(&bytes, 0, Some(0..4), Isa::Thumb);
         assert_eq!(scans_run(), before + 2);
     }
 
@@ -595,10 +672,10 @@ mod tests {
             put_word(&mut bytes, 0x200 + 8 * index, base as u32 + 0x300);
             put_word(&mut bytes, 0x204 + 8 * index, base as u32 + target);
         }
-        let tables = scan(&bytes, base, None);
+        let tables = scan(&bytes, base, None, Isa::Thumb);
         assert_eq!(tables.accepted_tables, 1);
         assert_eq!((tables.tables[0].address, tables.tables[0].stride), (base + 0x204, 8));
-        let skipped = scan(&bytes, base, Some(base + 0x200..base + 0x220));
+        let skipped = scan(&bytes, base, Some(base + 0x200..base + 0x220), Isa::Thumb);
         assert_eq!(skipped.tables.len(), 0);
         assert_eq!(skipped.words_scanned, 0x100 - 8);
     }
@@ -614,11 +691,61 @@ mod tests {
         for (index, target) in [0x101u32, 0x121, 0x111, 0x101].into_iter().enumerate() {
             put_word(&mut bytes, 0x180 + 4 * index, target);
         }
-        let tables = scan(&bytes, 0, None);
+        let tables = scan(&bytes, 0, None, Isa::Thumb);
         assert!(tables.tables.is_empty(), "{tables:#?}");
         assert_eq!((tables.pointers_without_evidence, tables.isolated_pointers), (1, 3));
         // Without the undecodable word the run is a table.
         put_word(&mut bytes, 0x184, 0x111);
-        assert_eq!(scan(&bytes, 0, None).accepted_tables, 1);
+        assert_eq!(scan(&bytes, 0, None, Isa::Thumb).accepted_tables, 1);
+    }
+
+    /// U-Boot reaches most of its A32 code through tables of word-aligned pointers (init sequences, driver ops).
+    #[test]
+    fn a32_tables_of_word_aligned_pointers_are_accepted() {
+        let base = 0x8780_0000u64;
+        let mut bytes = vec![0u8; 0x400];
+        let word = |bytes: &mut Vec<u8>, at: usize, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        // Three functions: push {r4, lr}; mov r0, #0; pop {r4, pc}.
+        for at in [0x100, 0x140, 0x180] {
+            word(&mut bytes, at, 0xe92d_4010);
+            word(&mut bytes, at + 4, 0xe3a0_0000);
+            word(&mut bytes, at + 8, 0xe8bd_8010);
+        }
+        // The table at 0x300; Thumb-shaped (odd) words do not count in A32.
+        for (slot, target) in [0x100u32, 0x140, 0x180].into_iter().enumerate() {
+            word(&mut bytes, 0x300 + 4 * slot, base as u32 + target);
+        }
+        let tables = scan_uncached(&bytes, base, None, Isa::A32);
+        assert_eq!(tables.accepted_tables, 1, "{tables:?}");
+        assert_eq!(tables.targets().collect::<Vec<_>>(), [base + 0x100, base + 0x140, base + 0x180]);
+        assert_eq!(tables.tables[0].entries[0].evidence[0], Evidence::PushLr);
+        // A bl at 0x200 to 0x140 is a call; read as Thumb the same table holds no pointers.
+        word(&mut bytes, 0x200, 0xeb00_0000 | ((0x140u32.wrapping_sub(0x208) >> 2) & 0x00ff_ffff));
+        assert!(a32_bl_sites(&bytes, base).contains(&(base + 0x200, base + 0x140)));
+        assert_eq!(scan_uncached(&bytes, base, None, Isa::Thumb).accepted_tables, 0);
+    }
+
+    /// Review finding: a struct array mixes code pointers with pointers to text and data, which nearly always
+    /// decode in A32 and often reach a branch; only the code pointers may become seeds.
+    #[test]
+    fn a32_pointers_to_text_and_data_in_a_code_table_are_not_seeds() {
+        let base = 0x8780_0000u64;
+        let mut bytes = vec![0u8; 0x400];
+        let word = |bytes: &mut Vec<u8>, at: usize, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        for at in [0x100, 0x140, 0x180] {
+            word(&mut bytes, at, 0xe92d_4010);
+            word(&mut bytes, at + 4, 0xe3a0_0000);
+            word(&mut bytes, at + 8, 0xe8bd_8010);
+        }
+        bytes[0x1c0..0x1c8].copy_from_slice(b"help me\0");
+        // Data: a small integer, then `b .` reached from it.
+        word(&mut bytes, 0x1e0, 7);
+        word(&mut bytes, 0x1e4, 0xeaff_fffe);
+        for (slot, target) in [0x100u32, 0x140, 0x180, 0x1c0, 0x1e0].into_iter().enumerate() {
+            word(&mut bytes, 0x300 + 4 * slot, base as u32 + target);
+        }
+        let tables = scan_uncached(&bytes, base, None, Isa::A32);
+        assert_eq!(tables.accepted_tables, 1, "{tables:?}");
+        assert_eq!(tables.targets().collect::<Vec<_>>(), [base + 0x100, base + 0x140, base + 0x180]);
     }
 }

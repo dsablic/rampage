@@ -194,6 +194,168 @@ pub fn lz4_block(data: &[u8]) -> Vec<u8> {
     output
 }
 
+/// A length beyond what its instruction field holds: zero bytes for 255 each, then the nonzero rest.
+fn lzo_extension(output: &mut Vec<u8>, mut rest: usize) {
+    while rest > 255 {
+        output.push(0);
+        rest -= 255;
+    }
+    output.push(rest as u8);
+}
+
+/// An LZO1X instruction field of `bits` bits holding `value`, or zero and an extension when it does not fit.
+fn lzo_field(output: &mut Vec<u8>, opcode: u8, value: usize, max: usize) {
+    if value <= max {
+        output.push(opcode | value as u8);
+    } else {
+        output.push(opcode);
+        lzo_extension(output, value - max);
+    }
+}
+
+fn lzo_match(output: &mut Vec<u8>, distance: usize, length: usize, next: usize) {
+    if length <= 8 && distance <= 0x800 {
+        let back = distance - 1;
+        output.push((((length - 1) << 5) | ((back & 7) << 2) | next) as u8);
+        output.push((back >> 3) as u8);
+    } else if distance <= 0x4000 {
+        lzo_field(output, 32, length - 2, 31);
+        output.extend(((((distance - 1) << 2) | next) as u16).to_le_bytes());
+    } else {
+        let back = distance - 0x4000;
+        lzo_field(output, 16 | ((back & 0x4000) >> 11) as u8, length - 2, 7);
+        output.extend(((((back & 0x3fff) << 2) | next) as u16).to_le_bytes());
+    }
+}
+
+/// Greedily encodes `data` as a raw LZO1X stream with its end-of-stream marker, using the first-literal-run
+/// shortcut, M2/M3/M4 matches, literal counts in match tails and length extensions.
+pub fn lzo1x(data: &[u8]) -> Vec<u8> {
+    let mut matcher = Matcher::new(3, data.len());
+    // Literal runs and the match after each: (literal start, literal end, Some((distance, length))).
+    let mut sequences = Vec::new();
+    let mut literal_start = 0;
+    let mut position = 0;
+    while position < data.len() {
+        let (source, length) =
+            if position == 0 { (0, 0) } else { matcher.longest(data, position, crate::LZO1X_WINDOW, 2048) };
+        if length >= 3 {
+            sequences.push((literal_start, position, Some((position - source, length))));
+            for covered in position..position + length {
+                matcher.insert(data, covered);
+            }
+            position += length;
+            literal_start = position;
+        } else {
+            matcher.insert(data, position);
+            position += 1;
+        }
+    }
+    sequences.push((literal_start, data.len(), None));
+    let mut output = Vec::new();
+    for (index, &(start, end, reference)) in sequences.iter().enumerate() {
+        let count = end - start;
+        if index == 0 && (1..=238).contains(&count) {
+            output.push(17 + count as u8);
+            output.extend_from_slice(&data[start..end]);
+        } else if count >= 4 {
+            lzo_field(&mut output, 0, count - 3, 15);
+            output.extend_from_slice(&data[start..end]);
+        }
+        // Runs of one to three literals after a match ride in its tail, written with the match below.
+        if let Some((distance, length)) = reference {
+            let (following, _, _) = sequences[index + 1];
+            let after = sequences[index + 1].1 - following;
+            let next = if (1..=3).contains(&after) { after } else { 0 };
+            lzo_match(&mut output, distance, length, next);
+            output.extend_from_slice(&data[following..following + next]);
+        }
+    }
+    output.extend([0x11, 0, 0]);
+    output
+}
+
+/// lzop header and block checksum flags for [`lzop`].
+pub const LZOP_ADLER32_D: u32 = 0x1;
+pub const LZOP_ADLER32_C: u32 = 0x2;
+pub const LZOP_CRC32_D: u32 = 0x100;
+pub const LZOP_CRC32_C: u32 = 0x200;
+pub const LZOP_H_CRC32: u32 = 0x1000;
+
+/// `data` as an lzop file (version 0x1030, method LZO1X-1) with `flags` and blocks of `block_size` bytes; a block
+/// that does not compress is stored.
+pub fn lzop(data: &[u8], block_size: usize, flags: u32) -> Vec<u8> {
+    let mut output = vec![0x89, b'L', b'Z', b'O', 0, 0x0d, 0x0a, 0x1a, 0x0a];
+    let checked = output.len();
+    output.extend(0x1030u16.to_be_bytes());
+    output.extend(0x20a0u16.to_be_bytes());
+    output.extend(0x0940u16.to_be_bytes());
+    output.extend([1, 5]);
+    output.extend(flags.to_be_bytes());
+    output.extend(0o100644u32.to_be_bytes());
+    output.extend([0; 8]);
+    output.extend([4, b'f', b'i', b'l', b'e']);
+    let header = &output[checked..];
+    let sum = if flags & LZOP_H_CRC32 != 0 { crate::checksum::crc32(header) } else { crate::checksum::adler32(header) };
+    output.extend(sum.to_be_bytes());
+    for block in data.chunks(block_size) {
+        let encoded = lzo1x(block);
+        let stored = encoded.len() >= block.len();
+        let body: &[u8] = if stored { block } else { &encoded };
+        output.extend((block.len() as u32).to_be_bytes());
+        output.extend((body.len() as u32).to_be_bytes());
+        if flags & LZOP_ADLER32_D != 0 {
+            output.extend(crate::checksum::adler32(block).to_be_bytes());
+        }
+        if flags & LZOP_CRC32_D != 0 {
+            output.extend(crate::checksum::crc32(block).to_be_bytes());
+        }
+        if !stored && flags & LZOP_ADLER32_C != 0 {
+            output.extend(crate::checksum::adler32(body).to_be_bytes());
+        }
+        if !stored && flags & LZOP_CRC32_C != 0 {
+            output.extend(crate::checksum::crc32(body).to_be_bytes());
+        }
+        output.extend_from_slice(body);
+    }
+    output.extend([0; 4]);
+    output
+}
+
+/// `data` as an LZ4 frame of independent 64 KiB blocks, with block and content checksums and the content size.
+pub fn lz4_frame(data: &[u8]) -> Vec<u8> {
+    let mut output = 0x184d_2204u32.to_le_bytes().to_vec();
+    let descriptor = output.len();
+    output.extend([0x40 | 0x20 | 0x10 | 0x08 | 0x04, 0x40]);
+    output.extend((data.len() as u64).to_le_bytes());
+    output.push((crate::checksum::xxh32(&output[descriptor..]) >> 8) as u8);
+    for block in data.chunks(65536) {
+        let encoded = lz4_block(block);
+        let (word, body) = if encoded.len() >= block.len() {
+            (block.len() as u32 | 0x8000_0000, block)
+        } else {
+            (encoded.len() as u32, &encoded[..])
+        };
+        output.extend(word.to_le_bytes());
+        output.extend_from_slice(body);
+        output.extend(crate::checksum::xxh32(body).to_le_bytes());
+    }
+    output.extend([0; 4]);
+    output.extend(crate::checksum::xxh32(data).to_le_bytes());
+    output
+}
+
+/// `data` in the legacy LZ4 format kernels use: the magic, then each 8 MiB chunk as a size word and an LZ4 block.
+pub fn lz4_legacy(data: &[u8]) -> Vec<u8> {
+    let mut output = 0x184c_2102u32.to_le_bytes().to_vec();
+    for chunk in data.chunks(8 * 1024 * 1024) {
+        let block = lz4_block(chunk);
+        output.extend((block.len() as u32).to_le_bytes());
+        output.extend(block);
+    }
+    output
+}
+
 const WORDS: [&str; 24] = [
     "error",
     "timeout",

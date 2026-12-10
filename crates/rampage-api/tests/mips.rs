@@ -263,6 +263,7 @@ fn boot_rom() -> Project {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     Project::new(Binary::from_raw_code(image, options).unwrap())
 }
@@ -375,6 +376,7 @@ fn raw_mips_find_main_follows_the_branch_over_the_exception_vectors() {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     let project = Project::new(Binary::from_raw_code(image, options).unwrap());
     let report = project.find_main(rampage_api::ReportLimits::default(), false).unwrap();

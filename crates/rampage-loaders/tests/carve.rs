@@ -1528,3 +1528,158 @@ fn a_magic_only_match_does_not_hide_a_tar_header_at_the_same_offset() {
     let archive = tar_of(&[(b"UBI#\x01 not an erase block", b"hi")]);
     assert_eq!(first(&archive), Some((Kind::Tar, Confidence::Validated, Some(archive.len() as u64))));
 }
+
+#[test]
+fn an_arm_zimage_is_tagged_by_its_header_word() {
+    let mut image = vec![0u8; 0x24];
+    image.extend(0x016f_2818u32.to_le_bytes());
+    image.extend(0u32.to_le_bytes());
+    image.extend(0x2000u32.to_le_bytes());
+    image.extend(0x0403_0201u32.to_le_bytes());
+    image.resize(0x2000, 0x11);
+    let mut file = vec![0xffu8; 0x100];
+    file.extend(&image);
+    let carving = carve::scan(&file, &Limits::default());
+    let found = carving.candidates.iter().find(|candidate| candidate.kind == Kind::ArmZimage).unwrap();
+    assert_eq!(summary(found), (0x100, Kind::ArmZimage, Confidence::Validated, Some("arm"), Some(0x2000)));
+    let mut empty = image.clone();
+    empty[0x2c..0x30].copy_from_slice(&0x10u32.to_le_bytes());
+    // Review: the magic word also sits in boot loaders' `bootz` code; without a plausible extent it is no header.
+    assert_eq!(first(&empty), None);
+    let mut huge = image.clone();
+    huge[0x2c..0x30].copy_from_slice(&0x0800_0000u32.to_le_bytes());
+    assert_eq!(first(&huge), None);
+}
+
+/// A u-boot.imx-shaped image: IVT, boot data (0x10000 bytes from 0x400 before the IVT), no DCD, unsigned, and a
+/// uImage magic among the code as U-Boot's own constant.
+fn imx_image() -> Vec<u8> {
+    let ivt = 0x877f_f400u32;
+    let mut file = vec![0xd1, 0x00, 0x20, 0x40];
+    for word in [0x8780_0000u32, 0, 0, ivt + 0x20, ivt, 0, 0, 0x877f_f000, 0x1_0000, 0] {
+        file.extend(word.to_le_bytes());
+    }
+    file.resize(0x1000, 0x5a);
+    file.extend([0x27, 0x05, 0x19, 0x56]);
+    file.resize(0xfc00, 0x5a);
+    file
+}
+
+#[test]
+fn an_imx_boot_image_is_tagged_and_magic_noise_inside_it_is_left_out() {
+    let file = imx_image();
+    let carving = carve::scan(&file, &Limits::default());
+    assert_eq!(carving.candidates.len(), 1, "{:?}", carving.candidates);
+    let image = &carving.candidates[0];
+    assert_eq!(summary(image), (0, Kind::ImxBootImage, Confidence::Validated, Some("arm"), Some(0xfc00)));
+    assert!(image.notes[0].contains("entry 0x87800000") && image.notes[0].contains("unsigned"), "{:?}", image.notes);
+    assert!(image.notes.iter().any(|note| note.contains("1 u_image")), "{:?}", image.notes);
+    let mut reserved = file.clone();
+    reserved[8] = 1;
+    assert!(carve::scan(&reserved, &Limits::default()).candidates.iter().all(|c| c.kind != Kind::ImxBootImage));
+}
+
+fn zlib_of(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Field gap: a 2.8 MB zlib stream after a chunk header was not reported.
+#[test]
+fn zlib_streams_are_reported_after_a_trial_inflate_and_chance_headers_are_not() {
+    let text: Vec<u8> = (0..400u32).flat_map(|line| format!("line {line}: some log text\n").into_bytes()).collect();
+    let small = zlib_of(&text);
+    // Junk compresses to a stream longer than the trial: it has no extent.
+    let large = zlib_of(&junk(20_000, 77));
+    let mut bytes = junk(301, 5);
+    let small_at = bytes.len() as u64;
+    bytes.extend(&small);
+    bytes.extend(junk(50, 6));
+    // Chance headers: the four common header pairs followed by junk.
+    for pair in [[0x78, 0x01], [0x78, 0x5e], [0x78, 0x9c], [0x78, 0xda]] {
+        bytes.extend(pair);
+        bytes.extend(junk(5000, u32::from(pair[1])));
+    }
+    let large_at = bytes.len() as u64;
+    bytes.extend(&large);
+    // A stream cut short by the end of the file.
+    bytes.extend(&large[..1000]);
+    let carving = carve::scan(&bytes, &Limits::default());
+    let zlib: Vec<&Candidate> = carving.candidates.iter().filter(|candidate| candidate.kind == Kind::Zlib).collect();
+    assert_eq!(zlib.len(), 2, "{zlib:#?}");
+    assert_eq!(
+        (zlib[0].offset, zlib[0].extent, zlib[0].uncompressed_size),
+        (small_at, Some(small.len() as u64), Some(text.len() as u64))
+    );
+    assert_eq!((zlib[1].offset, zlib[1].extent, zlib[1].confidence), (large_at, None, Confidence::Validated));
+    assert!(zlib[1].notes[0].contains("decode_file_range"), "{:?}", zlib[1].notes);
+    // The trials share one budget, charged with what each read and wrote, and reported when it runs out: room for
+    // about one and a half trial windows lets the first of two long streams through and drops the second.
+    let second = zlib_of(&junk(20_000, 78));
+    let mut two = junk(100, 7);
+    two.extend(&large);
+    two.extend(&second);
+    let tight = carve::scan(&two, &Limits { max_walk_bytes: 6000, ..Limits::default() });
+    let zlib: Vec<u64> = tight
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == Kind::Zlib)
+        .map(|candidate| candidate.offset)
+        .collect();
+    assert_eq!(zlib, [100]);
+    assert!(tight.limitations.iter().any(|text| text.contains("zlib trial inflates")), "{:?}", tight.limitations);
+}
+
+fn dfuse_of(elements: &[(u32, &[u8])]) -> Vec<u8> {
+    rampage_loaders::dfu::build(elements)
+}
+
+/// Fifth field run: a DfuSe image read as unknown bytes. It is a candidate with its elements' load addresses and
+/// a checked suffix; a plain DFU file is its suffix; an IFF container and a SysEx run are candidates too.
+#[test]
+fn dfuse_iff_and_sysex_containers_are_candidates() {
+    let firmware = junk(600, 9);
+    let file = dfuse_of(&[(0x0800_0000, &firmware)]);
+    let carving = carve::scan(&file, &Limits::default());
+    let dfuse = carving.candidates.iter().find(|candidate| candidate.kind == Kind::Dfuse).unwrap();
+    assert_eq!((dfuse.offset, dfuse.extent), (0, Some(file.len() as u64)));
+    let notes = dfuse.notes.join("\n");
+    assert!(notes.contains("0x258 bytes at file offset 0x125 for address 0x8000000"), "{notes}");
+    assert!(notes.contains("CRC-32") && notes.contains("valid"), "{notes}");
+
+    let mut plain = firmware.clone();
+    plain.extend([0xff, 0xff, 0x78, 0x56, 0x34, 0x12, 0x00, 0x01, b'U', b'F', b'D', 16]);
+    plain.extend((!crc32(&plain)).to_le_bytes());
+    let carving = carve::scan(&plain, &Limits::default());
+    let suffix = carving.candidates.last().unwrap();
+    assert_eq!((suffix.kind, suffix.offset), (Kind::DfuSuffix, 600));
+    let last = plain.len() - 1;
+    plain[last] ^= 1;
+    assert!(carve::scan(&plain, &Limits::default()).candidates.iter().all(|c| c.kind != Kind::DfuSuffix));
+
+    let mut iff = b"FORM\0\0\0\0UPDTHEAD\0\0\0\x04\x01\x02\x03\x04data".to_vec();
+    let stream = zlib_of(&[7; 4000]);
+    iff.extend((stream.len() as u32).to_be_bytes());
+    iff.extend(&stream);
+    if stream.len() % 2 == 1 {
+        iff.push(0);
+    }
+    let length = (iff.len() - 8) as u32;
+    iff[4..8].copy_from_slice(&length.to_be_bytes());
+    let mut bytes = junk(33, 3);
+    bytes.extend(&iff);
+    let carving = carve::scan(&bytes, &Limits::default());
+    let kinds: Vec<(u64, Kind)> = carving.candidates.iter().map(|c| (c.offset, c.kind)).collect();
+    assert_eq!(kinds, [(33, Kind::Iff), (33 + 32, Kind::Zlib)], "{:?}", carving.candidates);
+    assert!(carving.candidates[1].notes.iter().any(|note| note.contains("inside the iff at 0x21")));
+
+    let mut sysex = Vec::new();
+    for index in 0..5u8 {
+        sysex.extend([0xf0, 0x00, 0x01, 0x02, 0x7e, index, 0x10, 0x20, 0x30, 0xf7]);
+    }
+    let carving = carve::scan(&sysex, &Limits::default());
+    assert_eq!(carving.candidates.len(), 1, "{:?}", carving.candidates);
+    assert_eq!((carving.candidates[0].kind, carving.candidates[0].extent), (Kind::Sysex, Some(50)));
+}

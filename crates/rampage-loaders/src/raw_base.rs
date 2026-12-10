@@ -341,8 +341,16 @@ fn ram_like(sp: u64) -> bool {
 }
 
 /// The base a vector table at offset 0 implies: the suggestion of [`crate::raw_vectors`] when handlers fall outside
-/// the image at base 0, or 0 when they all fit there.
+/// the image at base 0, or 0 when they all fit there. An i.MX RT boot header in its place (FCFB, IVT at 0x1000)
+/// states the base: the IVT's own address less its offset, when its boot data starts there.
 fn vector_table_base(bytes: &[u8]) -> Option<u64> {
+    if let Some(header) = crate::raw_vectors::rt_boot_header(bytes).filter(|header| header.fcfb_offset.is_some())
+        && let Some(ivt) = crate::imx::parse(bytes, header.ivt_offset)
+        && let Some(base) = u64::from(ivt.ivt_address).checked_sub(header.ivt_offset as u64)
+        && header.start == Some(base)
+    {
+        return Some(base);
+    }
     let table = crate::raw_vectors::read(bytes, 0, 0).ok()?;
     let sp = table.vectors.first()?;
     if sp.status != crate::raw_vectors::VectorStatus::StackPointer || !ram_like(sp.word) {
@@ -1098,6 +1106,7 @@ mod tests {
             vector_table: None,
             vector_table_bytes: None,
             vector_table_refused: None,
+            copy_table: None,
             note: "",
         }
     }
@@ -1116,6 +1125,7 @@ mod tests {
             routine: None,
             executed: true,
             written_after_jump: false,
+            table_entry: None,
             status: crate::raw_scatter::CopyStatus::Mapped,
             region: None,
             not_mapped_reason: None,
@@ -1157,6 +1167,23 @@ mod tests {
     }
 
     /// A bootloader jumping to an application outside its image: the fetch is reported, no base is named.
+    /// Fifth field run: an i.MX RT flash image's pointers voted for a base 0x1ffc1000 off; its IVT states the base.
+    #[test]
+    fn an_i_mx_rt_boot_header_states_the_base() {
+        let base = 0x6000_0000u32;
+        let mut bytes = vec![0u8; 0x2000];
+        bytes[..4].copy_from_slice(b"FCFB");
+        bytes[0x1000..0x1004].copy_from_slice(&[0xd1, 0x00, 0x20, 0x41]);
+        let words = [base + 0x1801, 0, 0, base + 0x1020, base + 0x1000, 0, 0, base, 0x2000, 0];
+        for (index, word) in words.into_iter().enumerate() {
+            bytes[0x1004 + index * 4..0x1008 + index * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(vector_table_base(&bytes), Some(u64::from(base)));
+        // Boot data that starts elsewhere states nothing.
+        bytes[0x1020..0x1024].copy_from_slice(&(base + 0x400).to_le_bytes());
+        assert_eq!(vector_table_base(&bytes), None);
+    }
+
     #[test]
     fn a_bad_fetch_no_candidate_explains_names_no_base() {
         let bytes = image(0x0800_0000, 12);

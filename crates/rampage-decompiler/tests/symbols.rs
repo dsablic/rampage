@@ -1,5 +1,5 @@
 use rampage_arch::Arch;
-use rampage_decompiler::{Decompiler, MemoryRegion};
+use rampage_decompiler::{CalleeInference, Decompiler, MemoryRegion};
 
 #[test]
 fn indirect_import_slots_have_typed_calls_without_inventing_a_pointer_value() {
@@ -94,4 +94,72 @@ fn output_limit_errors_clear_tokens_and_allow_a_clean_retry() {
     let code = engine.decompile(0x1000, "recovered", false).unwrap();
     assert!(code.contains("recovered(void)"), "{code}");
     assert_eq!(code.matches("recovered").count(), 1);
+}
+
+/// `caller` passes 0x2345 (a string's start) and 0x2346 (inside it) to `sink` at 0x1020, whose body is `body`.
+fn string_engine(body: &[u8], writable: bool) -> Decompiler {
+    // mov edi, 0x2345; call sink; mov edi, 0x2346; call sink; xor eax, eax; ret; nops; sink: body
+    let mut code = vec![
+        0xbf, 0x45, 0x23, 0, 0, 0xe8, 0x16, 0, 0, 0, 0xbf, 0x46, 0x23, 0, 0, 0xe8, 0x0c, 0, 0, 0, 0x31, 0xc0, 0xc3,
+    ];
+    code.resize(0x20, 0x90);
+    code.extend_from_slice(body);
+    let text = b"\0\0\0\0\0hello\0";
+    let regions = [
+        MemoryRegion {
+            base: 0x1000,
+            bytes: &code,
+            size: code.len() as u64,
+            readable: true,
+            writable: false,
+            executable: true,
+        },
+        MemoryRegion { base: 0x2340, bytes: text, size: 12, readable: true, writable, executable: false },
+    ];
+    let mut engine = Decompiler::open_regions(Arch::X86_64, false, &regions).unwrap();
+    engine.add_symbol(0x1020, "sink");
+    engine.set_callee_inference(CalleeInference { register_effects: false, prototypes: true }).unwrap();
+    engine
+}
+
+/// `lea rax, [rdi + 1]; ret`: callee inference derives a pointer-sized integer parameter.
+const ADDS_ONE: [u8; 5] = [0x48, 0x8d, 0x47, 0x01, 0xc3];
+
+/// A known string's address passed where a derived prototype says pointer-sized integer reads as the literal while
+/// the bytes are read-only, and by the string's name where they are writable; an address inside the string stays
+/// the integer it is.
+#[test]
+fn known_strings_read_as_literals_through_derived_integer_parameters() {
+    for (writable, expected) in [(false, "\"hello\")"), (true, "s_hello_2345")] {
+        let mut engine = string_engine(&ADDS_ONE, writable);
+        let plain = engine.decompile(0x1000, "caller", false).unwrap();
+        assert!(plain.contains("sink(0x2345)"), "{plain}");
+        engine.add_strings(&[(0x2345, 6)], Some(0)).unwrap();
+        let code = engine.decompile(0x1000, "caller", false).unwrap();
+        assert!(code.contains(expected), "{code}");
+        assert!(code.contains("sink(0x2346)"), "{code}");
+    }
+}
+
+/// An integer stays an integer where the image's constants are no addresses (based at zero, `usleep(5000)`), below
+/// the floor, where the parameter is narrower than a pointer, and where the prototype was given rather than derived.
+#[test]
+fn integer_arguments_stay_integers_unless_derived_and_address_shaped() {
+    let integer = |engine: &mut Decompiler| {
+        let code = engine.decompile(0x1000, "caller", false).unwrap();
+        assert!(code.contains("sink(0x2345)") && !code.contains("hello"), "{code}");
+    };
+    for floor in [None, Some(0x10000)] {
+        let mut engine = string_engine(&ADDS_ONE, false);
+        engine.add_strings(&[(0x2345, 6)], floor).unwrap();
+        integer(&mut engine);
+    }
+    // lea eax, [rdi + 1]; ret: a 4-byte parameter on x86-64.
+    let mut engine = string_engine(&[0x8d, 0x47, 0x01, 0xc3], false);
+    engine.add_strings(&[(0x2345, 6)], Some(0)).unwrap();
+    integer(&mut engine);
+    let mut engine = string_engine(&[0xc3], false);
+    engine.apply_prototype(0x1020, false, "void sink(int8 value);").unwrap();
+    engine.add_strings(&[(0x2345, 6)], Some(0)).unwrap();
+    integer(&mut engine);
 }

@@ -167,6 +167,7 @@ fn dumps_cortex_m3_flash_and_opens_it_as_a_raw_project() {
         seeds: vec![],
         vector_table: Some(0),
         pointer_tables: false,
+        vector_table_search: false,
     };
     let project = rampage_api::Project::new(rampage_loaders::Binary::from_raw_code(bytes, options).unwrap());
     let (reset, _) = symbol("reset_handler");

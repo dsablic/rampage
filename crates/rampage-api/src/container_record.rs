@@ -141,7 +141,10 @@ pub fn find(
             } else if value == offset {
                 "payload_offset"
             } else if let Some(&(end, (sum, _))) =
-                sums.iter().find(|(_, (sum, crc))| value == u64::from(*sum) || value == u64::from(*crc))
+                // A zero word is a header's padding far more often than a checksum: no evidence.
+                sums.iter().find(|(_, (sum, crc))| {
+                    value != 0 && (value == u64::from(*sum) || value == u64::from(*crc))
+                })
             {
                 checksum_over = Some([offset, offset + end as u64]);
                 if value == u64::from(sum) { "byte_sum32" } else { "crc32" }

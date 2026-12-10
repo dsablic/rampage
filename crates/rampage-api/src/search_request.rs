@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::search::{
-    SearchBudget, SearchImmediate, SearchMode, SearchQuery, SearchRange, SearchReference, SearchStringEncoding,
-    SearchTextEncoding,
+    SearchBudget, SearchFieldAccess, SearchImmediate, SearchMode, SearchQuery, SearchRange, SearchReference,
+    SearchStringEncoding, SearchTextEncoding,
 };
 use crate::{ApiError, Project};
 
@@ -40,10 +40,105 @@ pub struct SearchRequestRange {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SearchRequestReference {
-    Address { target: SearchAddress },
-    String { text: String, encoding: SearchStringEncoding },
-    Import { name: String, library: Option<String> },
-    Constant { immediate: SearchImmediate },
+    Address {
+        target: SearchAddress,
+    },
+    String {
+        text: String,
+        #[serde(default)]
+        encoding: SearchStringEncoding,
+    },
+    Import {
+        name: String,
+        library: Option<String>,
+    },
+    Constant {
+        immediate: SearchImmediate,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SearchFieldOffset {
+    Number(i64),
+    Text(String),
+}
+
+impl SearchFieldOffset {
+    /// A stored value: as an offset, or an unsigned number past `i64::MAX` ("0xffffffffffffffff"); a negative
+    /// one in two's complement.
+    fn value(&self) -> Result<u64, ApiError> {
+        if let Self::Text(text) = self
+            && let Ok(Some(crate::search::SearchValue::Unsigned(value))) =
+                crate::search::bare_search_value(&Value::String(text.clone()))
+        {
+            return Ok(value);
+        }
+        self.offset().map(|value| value as u64)
+    }
+
+    /// A number, or a decimal, `0x` or negative string (never a name).
+    fn offset(&self) -> Result<i64, ApiError> {
+        let text = match self {
+            Self::Number(offset) => return Ok(*offset),
+            Self::Text(text) => text,
+        };
+        let refused = || ApiError::Invalid(format!("field {text:?} is not a number such as \"0x5c0\" or -8"));
+        let parsed = crate::search::bare_search_value(&Value::String(text.clone())).map_err(|_| refused())?;
+        match parsed.ok_or_else(refused)? {
+            crate::search::SearchValue::Unsigned(value) => i64::try_from(value).map_err(|_| refused()),
+            crate::search::SearchValue::Signed(value) => Ok(value),
+        }
+    }
+}
+
+/// A minimal `mode` of each kind, for an error that names a kind but misshapes it.
+const MODE_EXAMPLES: [(&str, &str); 7] = [
+    ("bytes", r#"{"kind": "bytes", "pattern": "00 00 7a 44"} (hex, ?? or nibble wildcards)"#),
+    ("text", r#"{"kind": "text", "pattern": "hello", "encoding": "ascii"} (or utf16_le, utf16_be; "regex": true)"#),
+    (
+        "immediate",
+        concat!(
+            r#"{"kind": "immediate", "immediate": "0x3e8"} or "#,
+            r#"{"kind": "immediate", "immediate": {"value": 1000, "width_bits": 32}}"#
+        ),
+    ),
+    ("instruction", r#"{"kind": "instruction", "mnemonic": "bl*", "operands": "*"}"#),
+    ("references", r#"{"kind": "references", "target": "0x1000"}"#),
+    (
+        "functions_referencing",
+        concat!(
+            r#"{"kind": "functions_referencing", "reference": {"kind": "string", "text": "hello"}} "#,
+            r#"(encoding utf8 by default; or utf16_le, utf16_be); reference kinds: address {"target"}, "#,
+            r#"string {"text", "encoding"?}, import {"name", "library"?}, constant {"immediate"}"#
+        ),
+    ),
+    (
+        "field",
+        concat!(
+            r#"{"kind": "field", "offset": "0x5c0", "access": "write"} (access any, read, write or address; "#,
+            r#""value": 1 keeps stores of 1)"#
+        ),
+    ),
+];
+
+/// `mode`, with a misshaped one refused naming a minimal example of its kind (or the kinds, when the kind is
+/// missing or unknown).
+fn mode_with_example<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SearchRequestMode, D::Error> {
+    use serde::de::Error;
+    let value = Value::deserialize(deserializer)?;
+    let kind = value.get("kind").and_then(Value::as_str).map(str::to_owned);
+    serde_json::from_value(value).map_err(|error| {
+        let example = MODE_EXAMPLES.iter().find(|(name, _)| Some(*name) == kind.as_deref());
+        match example {
+            Some((_, example)) => D::Error::custom(format!("mode: {error}; e.g. {example}")),
+            None => D::Error::custom(format!(
+                "mode: {error}; mode.kind is one of {}, e.g. {}",
+                MODE_EXAMPLES.map(|(name, _)| name).join(", "),
+                MODE_EXAMPLES[2].1
+            )),
+        }
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -71,22 +166,34 @@ pub enum SearchRequestMode {
     FunctionsReferencing {
         reference: SearchRequestReference,
     },
+    Field {
+        /// Bytes from the base register: a number or string, decimal unless 0x (-8, "0x5c0").
+        offset: SearchFieldOffset,
+        /// any (default), read, write (read-modify-write is both) or address (add/lea forming it).
+        #[serde(default)]
+        access: SearchFieldAccess,
+        /// Keep only stores of this constant.
+        #[serde(default)]
+        #[schemars(with = "SearchFieldOffset")]
+        value: Option<SearchFieldOffset>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRequest {
+    #[serde(deserialize_with = "mode_with_example")]
     pub mode: SearchRequestMode,
-    /// Half-open virtual address range. Each endpoint accepts a number, address string or resolvable name.
+    /// Half-open; endpoints are numbers, address strings or names.
     #[serde(default)]
     pub range: Option<SearchRequestRange>,
-    /// Hit rows to skip, never a scan limit. Continuation offsets only page already observed hits.
+    /// Hit rows to skip, not a scan limit.
     #[serde(default)]
     pub offset: usize,
     #[serde(default = "default_limit")]
     #[schemars(range(min = 1, max = 1000))]
     pub limit: usize,
-    /// Defaults true for transports; context names preserve native symbol provenance and truncation markers.
+    // Defaults true for transports; context names preserve native symbol provenance and truncation markers.
     #[serde(default = "default_context")]
     pub include_context: bool,
     #[serde(default)]
@@ -136,6 +243,11 @@ impl SearchRequest {
                 SearchMode::Instruction { mnemonic: mnemonic.clone(), operands: operands.clone() }
             }
             SearchRequestMode::References { target } => SearchMode::References { target: target.resolve(project)? },
+            SearchRequestMode::Field { offset, access, value } => SearchMode::Field {
+                offset: offset.offset()?,
+                access: *access,
+                value: value.as_ref().map(SearchFieldOffset::value).transpose()?,
+            },
             SearchRequestMode::FunctionsReferencing { reference } => SearchMode::FunctionsReferencing {
                 reference: match reference {
                     SearchRequestReference::Address { target } => {
@@ -178,5 +290,36 @@ impl Project {
     /// Resolve typed transport selectors and return a complete byte-bounded page from one native search.
     pub fn search_page(&self, request: &SearchRequest) -> Result<Value, ApiError> {
         crate::tools::search_page::page(self, request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_mode_takes_hex_decimal_or_negative_offsets_and_defaults_to_any_access() {
+        let request =
+            SearchRequest::from_json(br#"{"mode": {"kind": "field", "offset": "0x5c0", "access": "write"}}"#).unwrap();
+        let SearchRequestMode::Field { offset, access, .. } = &request.mode else { panic!("{request:?}") };
+        assert_eq!((offset.offset().unwrap(), *access), (0x5c0, SearchFieldAccess::Write));
+        let request = SearchRequest::from_json(br#"{"mode": {"kind": "field", "offset": 72}}"#).unwrap();
+        let SearchRequestMode::Field { offset, access, .. } = &request.mode else { panic!("{request:?}") };
+        assert_eq!((offset.offset().unwrap(), *access), (72, SearchFieldAccess::Any));
+        assert_eq!(SearchFieldOffset::Text("-8".into()).offset().unwrap(), -8);
+        assert_eq!(SearchFieldOffset::Text("16".into()).offset().unwrap(), 16);
+        assert!(SearchFieldOffset::Text("this".into()).offset().is_err());
+        let request = SearchRequest::from_json(br#"{"mode": {"kind": "field", "offset": -8}}"#).unwrap();
+        let SearchRequestMode::Field { offset, .. } = &request.mode else { panic!("{request:?}") };
+        assert_eq!(offset.offset().unwrap(), -8);
+        let refused = SearchRequest::from_json(br#"{"mode": {"kind": "field", "offset": 8, "access": "both"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(r#""kind": "field""#), "{refused}");
+        let request = SearchRequest::from_json(br#"{"mode": {"kind": "field", "offset": 0, "value": "0x1"}}"#).unwrap();
+        let SearchRequestMode::Field { value, .. } = &request.mode else { panic!("{request:?}") };
+        assert_eq!(value.as_ref().unwrap().value().unwrap(), 1);
+        assert_eq!(SearchFieldOffset::Text("0xffffffffffffffff".into()).value().unwrap(), u64::MAX);
+        assert_eq!(SearchFieldOffset::Number(-1).value().unwrap(), u64::MAX);
     }
 }

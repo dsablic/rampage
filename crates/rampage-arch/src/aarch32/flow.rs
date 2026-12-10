@@ -233,7 +233,7 @@ pub struct Aarch32Disassembler {
     /// The address last decoded and the IT state it was decoded in, for formatting it afterwards.
     decoded_in: Option<(u64, ItState, bool)>,
     registers: Registers,
-    modes: BTreeMap<u64, bool>,
+    modes: crate::code_modes::CodeModes,
     switches: BTreeMap<u64, bool>,
     sequential_mode: Option<(u64, bool)>,
     /// The base-relative access the instruction last decoded made, if any.
@@ -252,7 +252,7 @@ impl Aarch32Disassembler {
             it: None,
             decoded_in: None,
             registers: Registers::default(),
-            modes: BTreeMap::new(),
+            modes: crate::code_modes::CodeModes::default(),
             switches: BTreeMap::new(),
             sequential_mode: None,
         }
@@ -264,8 +264,7 @@ impl Aarch32Disassembler {
             return true;
         }
         self.modes
-            .get(&address)
-            .copied()
+            .get(address)
             .or_else(|| {
                 self.sequential_mode
                     .filter(|&(at, _)| {
@@ -677,7 +676,7 @@ impl Disassembler for Aarch32Disassembler {
         {
             flow = Kind::Jump(Some(pointer & !1)).flow(conditional(&decoded));
             conditional_transfer = false;
-            self.modes.entry(pointer & !1).or_insert(pointer & 1 != 0);
+            self.modes.learn(pointer & !1, pointer & 1 != 0);
             self.switches.insert(pointer & !1, pointer & 1 != 0);
         }
         if decoded.mnemonic() == "BL" && flow == Flow::Call(next) && self.reads_link(bytes, &decoded) {
@@ -687,7 +686,7 @@ impl Disassembler for Aarch32Disassembler {
         if let Flow::Call(target) | Flow::Jump(target) | Flow::ConditionalJump(target) = flow {
             let mode = if decoded.mnemonic() == "BLX" { !thumb } else { thumb };
             if !(decoded.mnemonic() == "LDR" && found.immediate.is_some()) {
-                self.modes.entry(target).or_insert(mode);
+                self.modes.learn(target, mode);
             }
             if !(decoded.mnemonic() == "LDR" && found.immediate.is_some()) {
                 self.switches.insert(target, mode);
@@ -699,7 +698,7 @@ impl Disassembler for Aarch32Disassembler {
             } else {
                 self.target.is_thumb(next)
             };
-            self.modes.entry(next).or_insert(mode);
+            self.modes.learn(next, mode);
             self.switches.insert(next, mode);
         }
         self.sequential_mode =
@@ -764,7 +763,12 @@ impl Disassembler for Aarch32Disassembler {
     }
 
     fn set_code_modes(&mut self, modes: &[(u64, bool)]) {
-        self.modes = modes.iter().copied().collect();
+        self.modes.set(modes);
+        self.switches.clear();
+    }
+
+    fn set_shared_code_modes(&mut self, modes: &std::sync::Arc<BTreeMap<u64, bool>>) {
+        self.modes.set_shared(modes);
         self.switches.clear();
     }
 

@@ -10,6 +10,7 @@ fn options() -> RawCodeOptions {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     }
 }
 
@@ -113,6 +114,7 @@ fn profile_highest_bytes_are_byte_scaled_and_inclusive() {
             seeds: vec![base],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let binary = Binary::from_raw_code(vec![0; 2], input.clone()).unwrap();
         assert_eq!(binary.read(base + 1, 1), Some([0].as_slice()));
@@ -125,6 +127,7 @@ fn profile_highest_bytes_are_byte_scaled_and_inclusive() {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     assert!(Binary::from_raw_code(vec![0x60], input).is_ok());
 }
@@ -157,13 +160,21 @@ fn only_exact_roster_languages_are_admitted() {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     assert!(Binary::from_raw_code(vec![0x08, 0x95], input.clone()).is_ok());
     let mut unaligned = input;
     unaligned.base += 1;
     assert!(Binary::from_raw_code(vec![0x08, 0x95], unaligned).is_err());
-    let full =
-        RawCodeOptions { profile, base: 0, entry: None, seeds: vec![], vector_table: None, pointer_tables: false };
+    let full = RawCodeOptions {
+        profile,
+        base: 0,
+        entry: None,
+        seeds: vec![],
+        vector_table: None,
+        pointer_tables: false,
+        vector_table_search: false,
+    };
     assert!(Binary::from_raw_code(vec![0; MAX_RAW_BYTES], full).is_ok());
 }
 
@@ -181,6 +192,7 @@ fn every_profile_admits_its_inclusive_highest_byte_and_alignment() {
             seeds: vec![base],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         if space.highest_byte == u64::MAX {
             // The exclusive end must still be representable, so the 64-bit top byte is never backed.
@@ -193,6 +205,7 @@ fn every_profile_admits_its_inclusive_highest_byte_and_alignment() {
                 seeds: vec![base],
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             };
             assert!(Binary::from_raw_code(vec![0; length as usize], input).is_ok(), "{profile:?}");
             continue;
@@ -209,6 +222,7 @@ fn every_profile_admits_its_inclusive_highest_byte_and_alignment() {
                 seeds: vec![],
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             };
             assert!(Binary::from_raw_code(vec![0; 4], input).is_err(), "{profile:?}");
         }
@@ -229,6 +243,7 @@ fn identities_separate_every_profile_and_include_byte_order() {
                     seeds: vec![],
                     vector_table: None,
                     pointer_tables: false,
+                    vector_table_search: false,
                 },
             )
         })
@@ -244,6 +259,7 @@ fn identities_separate_every_profile_and_include_byte_order() {
             seeds: vec![],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let binary = Binary::from_raw_code(vec![0; 4], input.clone()).unwrap();
         assert_eq!(binary.big_endian, profile.big_endian());
@@ -284,11 +300,17 @@ fn cortex(base: u64, vector_table: Option<u64>) -> RawCodeOptions {
         seeds: vec![],
         vector_table,
         pointer_tables: false,
+        vector_table_search: false,
     }
 }
 
+/// `"vector_table": true` at `base`: the table there, or one searched for behind a boot header.
+fn searching(base: u64) -> RawCodeOptions {
+    RawCodeOptions { vector_table_search: true, ..cortex(base, Some(base)) }
+}
+
 #[test]
-fn cortex_m_is_native_thumb_with_a_4_mib_cap() {
+fn cortex_m_is_native_thumb_with_a_64_mib_cap() {
     let profile = RawProfile::from_language_id("ARM:LE:32:Cortex").unwrap();
     assert_eq!(profile, RawProfile::CortexM);
     assert!(profile.native_decoder() && !profile.big_endian());
@@ -296,8 +318,8 @@ fn cortex_m_is_native_thumb_with_a_4_mib_cap() {
     assert_eq!(profile.max_bytes(), MAX_RAW_NATIVE_BYTES);
     let binary = Binary::from_raw_code(vec![0; MAX_RAW_NATIVE_BYTES], cortex(0x0800_0000, None)).unwrap();
     assert_eq!(binary.thumb.len(), 1);
-    assert_eq!(binary.thumb[0], 0x0800_0000..0x0840_0000);
-    assert!(binary.target().is_thumb(0x0800_0000) && binary.target().is_thumb(0x083f_fffe));
+    assert_eq!(binary.thumb[0], 0x0800_0000..0x0c00_0000);
+    assert!(binary.target().is_thumb(0x0800_0000) && binary.target().is_thumb(0x0bff_fffe));
     assert!(binary.raw_interpretation_identity().unwrap().is_some());
     assert!(Binary::from_raw_code(vec![0; MAX_RAW_NATIVE_BYTES + 1], cortex(0, None)).is_err());
     // Sleigh-decoded profiles keep the 128 KiB cap.
@@ -376,7 +398,7 @@ fn cortex_m_vector_table_with_a_wrong_base_seeds_nothing_and_suggests_one() {
 fn vector_tables_refuse_other_profiles_bad_places_and_change_the_identity() {
     let msp430 = RawCodeOptions { vector_table: Some(0x1000), ..options() };
     let error = Binary::from_raw_code(vec![0; 64], msp430).unwrap_err().to_string();
-    assert!(error.contains("only for ARM:LE:32:Cortex"), "{error}");
+    assert!(error.contains("only for the ARM profiles"), "{error}");
     for address in [0x0800_0002, 0x07ff_fffc, 0x0800_0320, 0x0800_031c] {
         assert!(Binary::from_raw_code(CORTEX_M.to_vec(), cortex(0x0800_0000, Some(address))).is_err(), "{address:#x}");
     }
@@ -461,7 +483,7 @@ fn cortex_m_pointer_tables_seed_handlers_and_refuse_decoys() {
     assert_ne!(identity(TABLES.to_vec(), tables(true)), identity(TABLES.to_vec(), tables(false)));
     let msp430 = RawCodeOptions { pointer_tables: true, ..options() };
     let error = Binary::from_raw_code(vec![0; 64], msp430).unwrap_err().to_string();
-    assert!(error.contains("pointer-table seeding is defined only for ARM:LE:32:Cortex"), "{error}");
+    assert!(error.contains("pointer-table seeding is defined only for the ARM profiles"), "{error}");
 }
 
 /// `count` functions (`push {r7, lr}; pop {r7, pc}`) from 0x100 and a table of `entries` pointers cycling over them.
@@ -651,4 +673,206 @@ fn further_regions_state_writable_code_and_refuse_contradicting_kinds() {
         let message = refusal(image(0x0800_0000, RawProfile::CortexM, None, regions));
         assert!(message.contains(expected), "{message}");
     }
+}
+
+fn put_words(bytes: &mut [u8], at: usize, words: &[u32]) {
+    for (index, word) in words.iter().enumerate() {
+        bytes[at + 4 * index..at + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// Fifth field run: an i.MX RT flash image (FlexSPI configuration block at the base, IVT at +0x1000, vector table
+/// at +0x1460) read only the base's words. `vector_table: true` now follows the boot header to the table.
+#[test]
+fn vector_table_true_finds_the_table_behind_an_i_mx_rt_boot_header() {
+    let base = 0x6000_0000u32;
+    let mut image = vec![0xffu8; 0x3000];
+    image[..4].copy_from_slice(b"FCFB");
+    image[0x1000..0x1004].copy_from_slice(&[0xd1, 0x00, 0x20, 0x41]);
+    let entry = base + 0x2001;
+    put_words(&mut image, 0x1004, &[entry, 0, 0, base + 0x1020, base + 0x1000, 0, 0]);
+    put_words(&mut image, 0x1020, &[base, 0x3000, 0]);
+    // SP in SRAM, Reset at the entry, NMI and HardFault in ITCM (outside the image), then empty slots.
+    put_words(&mut image, 0x1460, &[0x2005_0000, entry, 0x0000_1235, 0x0000_1235]);
+    put_words(&mut image, 0x1470, &[0; 12]);
+    image[0x2000..0x2002].copy_from_slice(&[0x70, 0x47]);
+    let binary = Binary::from_raw_code(image.clone(), searching(u64::from(base))).unwrap();
+    let raw = binary.raw_code_image().unwrap();
+    let table = raw.vector_table().unwrap();
+    assert_eq!(table.address, u64::from(base) + 0x1460);
+    assert!(table.refused_reason.is_none(), "{table:#?}");
+    assert_eq!(binary.entry, Some(u64::from(base) + 0x2000));
+    let located = table.located.join("\n");
+    assert!(located.contains("FCFB") && located.contains("its Reset equal to the IVT entry"), "{located}");
+    assert!(binary.warnings.is_empty(), "{:?}", binary.warnings);
+
+    // Without the table, the IVT's entry is still the entry.
+    put_words(&mut image, 0x1460, &[0, 0]);
+    let binary = Binary::from_raw_code(image, searching(u64::from(base))).unwrap();
+    assert_eq!(binary.entry, Some(u64::from(base) + 0x2000));
+    assert!(binary.raw_code_image().unwrap().vector_table().unwrap().refused_reason.is_some());
+
+    // Without a boot header, a table further in must be 128-byte aligned with its reserved slots empty and more
+    // than three handlers in the image.
+    let mut image = vec![0u8; 0x800];
+    put_words(&mut image, 0, &[0x1234_5679, 0x1234_5679]);
+    put_words(&mut image, 0x200, &[0x2000_8000, 0x0800_0401, 0x0800_0403, 0x0800_0403, 0x0800_0403]);
+    let binary = Binary::from_raw_code(image.clone(), searching(0x0800_0000)).unwrap();
+    let table = binary.raw_code_image().unwrap().vector_table().unwrap();
+    assert_eq!((table.address, binary.entry), (0x0800_0200, Some(0x0800_0400)));
+    // An address given explicitly, even the base, is read there only.
+    let binary = Binary::from_raw_code(image.clone(), cortex(0x0800_0000, Some(0x0800_0000))).unwrap();
+    assert_eq!(binary.raw_code_image().unwrap().vector_table().unwrap().address, 0x0800_0000);
+    assert_eq!(binary.entry, None);
+    // Unaligned, or with a reserved slot used, it is a pointer struct.
+    for (from, to) in [(0x200, 0x204), (0x200, 0x200)] {
+        let mut moved = image.clone();
+        let words: Vec<u8> = image[from..from + 20].to_vec();
+        moved[from..from + 20].fill(0);
+        moved[to..to + 20].copy_from_slice(&words);
+        if from == to {
+            put_words(&mut moved, 0x200 + 28, &[0x0800_0403]);
+        }
+        let binary = Binary::from_raw_code(moved, searching(0x0800_0000)).unwrap();
+        assert!(binary.raw_code_image().unwrap().vector_table().unwrap().refused_reason.is_some());
+    }
+}
+
+/// Review of the fifth run's search: code opened past its vector table (offsets 0x200, 0x400, 0x1000 of a Cortex-M0
+/// image) must not take a driver-operations struct in its data for the reset table.
+#[test]
+fn vector_table_true_takes_no_pointer_struct_for_a_table() {
+    let file =
+        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m0.bin"))
+            .unwrap();
+    for offset in [0x200, 0x400, 0x1000] {
+        let options = searching(0x0800_0000);
+        let binary = Binary::from_raw_code(file[offset..].to_vec(), options).unwrap();
+        let table = binary.raw_code_image().unwrap().vector_table().unwrap();
+        assert!(table.refused_reason.is_some(), "offset {offset:#x}: {table:#?}");
+        assert_eq!(table.address, 0x0800_0000, "offset {offset:#x}");
+    }
+}
+
+/// Fifth field run: Cortex-A Thumb-2 code read with the Cortex-M profile decoded without complaint. An `mrc p15`
+/// on the reset path now warns.
+#[test]
+fn a_profile_instructions_on_the_reset_path_warn() {
+    // mrc p15, 0, r0, c1, c0, 0; cpsid if, #0x13 would be A-only too; bx lr.
+    let code = [0x11, 0xee, 0x10, 0x0f, 0x70, 0x47];
+    let options = RawCodeOptions { entry: Some(0x1000), ..cortex(0x1000, None) };
+    let binary = Binary::from_raw_code(code.to_vec(), options.clone()).unwrap();
+    assert!(binary.warnings.iter().any(|warning| warning.contains("MRC at 0x1000") && warning.contains("Cortex-A/R")));
+    assert!(binary.raw_interpretation_identity().unwrap().is_some());
+    // M-profile code: no warning.
+    let binary = Binary::from_raw_code(vec![0x00, 0xbf, 0x70, 0x47], options).unwrap();
+    assert!(binary.warnings.is_empty(), "{:?}", binary.warnings);
+}
+
+/// A T32 `bl` (or `blx`, to A32) from `from` to `to`, as two little-endian halfwords.
+fn t32_call(from: u32, to: u32, exchange: bool) -> [u8; 4] {
+    let pc = if exchange { (from + 4) & !3 } else { from + 4 };
+    let offset = to.wrapping_sub(pc);
+    let sign = offset >> 31;
+    let j1 = !((offset >> 23) & 1 ^ sign) & 1;
+    let j2 = !((offset >> 22) & 1 ^ sign) & 1;
+    let first = 0xf000 | sign << 10 | (offset >> 12) & 0x3ff;
+    let second = if exchange { 0xc000 } else { 0xd000 } | j1 << 13 | j2 << 11 | (offset >> 1) & 0x7ff;
+    let [a, b] = (first as u16).to_le_bytes();
+    let [c, d] = (second as u16).to_le_bytes();
+    [a, b, c, d]
+}
+
+/// A Cortex-A image at 0: A32 exception vectors (`ldr pc` to a Thumb Reset at 0x100 and an A32 IRQ handler at
+/// 0x200, `b .` elsewhere); Thumb Reset (`mrc p15`, `cpsid i`, `bl` 0x180, `blx` 0x240, `wfi`, `b .`); a Thumb
+/// function at 0x180 (`dsb`, `isb`, `mcr p15`); the A32 IRQ handler (`srsdb`, `bl` 0x240, `rfeia`); and an A32
+/// function at 0x240 (`cps`, `wfi`, `mrc p15`, `bx lr`).
+fn a_profile_image() -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x300];
+    let mut put = |at: usize, data: &[u8]| bytes[at..at + data.len()].copy_from_slice(data);
+    let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+    let halves = |halves: &[u16]| halves.iter().flat_map(|half| half.to_le_bytes()).collect::<Vec<u8>>();
+    let stub = 0xeaff_fffe;
+    put(0, &words(&[0xe59f_f018, stub, stub, stub, stub, 0, 0xe59f_f018, stub, 0x101, 0, 0, 0, 0, 0, 0x200, 0]));
+    put(0x100, &halves(&[0xee11, 0x0f10, 0xb672]));
+    put(0x106, &t32_call(0x106, 0x180, false));
+    put(0x10a, &t32_call(0x10a, 0x240, true));
+    put(0x10e, &halves(&[0xbf30, 0xe7fe]));
+    put(0x180, &halves(&[0xb510, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0xee07, 0x0f15, 0xbd10]));
+    put(0x200, &words(&[0xf96d_0512, 0xe92d_500f, 0xeb00_000c, 0xe8bd_500f, 0xf8bd_0a00]));
+    put(0x240, &words(&[0xf102_0013, 0xe320_f003, 0xee11_0f10, 0xe12f_ff1e]));
+    bytes
+}
+
+fn a_profile(profile: RawProfile, entry: Option<u64>, vector_table: Option<u64>) -> RawCodeOptions {
+    RawCodeOptions { profile, base: 0, entry, vector_table, ..options() }
+}
+
+#[test]
+fn a_profile_vectors_seed_handlers_in_their_instruction_set() {
+    for profile in [RawProfile::ArmT32, RawProfile::ArmA32] {
+        let binary = Binary::from_raw_code(a_profile_image(), a_profile(profile, None, Some(0))).unwrap();
+        let raw = binary.raw_code_image().unwrap();
+        let table = raw.exception_vectors().unwrap();
+        assert_eq!(table.refused_reason, None, "{profile:?}");
+        assert_eq!(table.reset(), Some((0x100, true)));
+        assert_eq!(binary.entry, Some(0x100));
+        assert_eq!(binary.function_starts, [0x200]);
+        // The slots are A32, Reset Thumb up to the A32 IRQ handler, which runs to the end.
+        assert_eq!(binary.thumb, vec![0x100..0x200], "{profile:?}");
+        assert!(binary.warnings.is_empty(), "{:?}", binary.warnings);
+        let summary = serde_json::to_value(table).unwrap();
+        assert_eq!(summary["vectors"][0]["stub"], "load_pc");
+        assert_eq!(summary["vectors"][0]["thumb"], true);
+        assert_eq!(summary["vectors"][1]["status"], "unused");
+        assert_eq!(summary["vectors"][6]["target"], "0x200");
+    }
+    // The table request is part of the interpretation.
+    let plain = identity(a_profile_image(), a_profile(RawProfile::ArmT32, Some(0x101), None));
+    let seeded = identity(a_profile_image(), a_profile(RawProfile::ArmT32, Some(0x101), Some(0)));
+    assert_ne!(plain, seeded);
+}
+
+#[test]
+fn a_thumb_profile_without_vectors_reads_every_byte_as_thumb_from_its_entry() {
+    let binary = Binary::from_raw_code(a_profile_image(), a_profile(RawProfile::ArmT32, Some(0x101), None)).unwrap();
+    assert_eq!(binary.entry, Some(0x100));
+    assert_eq!(binary.thumb, vec![0..0x300]);
+    assert!(!binary.m_profile());
+    // Thumb code where the vectors would be: the table is refused, with what to do instead.
+    let mut thumb = a_profile_image();
+    thumb.copy_within(0x100..0x110, 0);
+    let binary = Binary::from_raw_code(thumb, a_profile(RawProfile::ArmT32, Some(0x101), Some(0))).unwrap();
+    let table = binary.raw_code_image().unwrap().exception_vectors().unwrap();
+    assert!(table.refused_reason.as_deref().unwrap().contains("not an A-profile exception vector table"));
+    assert_eq!(binary.thumb, vec![0..0x300]);
+    assert!(
+        binary.warnings.iter().any(|warning| warning.contains("the entry, 0x100, is used")),
+        "{:?}",
+        binary.warnings
+    );
+}
+
+#[test]
+fn the_a32_profile_refuses_a_thumb_entry_and_names_the_thumb_profile() {
+    let error = Binary::from_raw_code(a_profile_image(), a_profile(RawProfile::ArmA32, Some(0x101), None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("ARM:LE:32:v8T"), "{error}");
+    // With no Thumb start the A32 profile reads every byte as A32, as before.
+    let binary = Binary::from_raw_code(a_profile_image(), a_profile(RawProfile::ArmA32, Some(0x200), None)).unwrap();
+    assert!(binary.thumb.is_empty());
+}
+
+#[test]
+fn the_cortex_m_hint_names_the_a_profile_thumb_profile() {
+    let mut bytes = a_profile_image();
+    bytes.copy_within(0x100..0x110, 0);
+    let options = RawCodeOptions { profile: RawProfile::CortexM, base: 0, entry: Some(1), ..options() };
+    let binary = Binary::from_raw_code(bytes, options).unwrap();
+    assert!(
+        binary.warnings.iter().any(|warning| warning.contains("MRC") && warning.contains("ARM:LE:32:v8T")),
+        "{:?}",
+        binary.warnings
+    );
 }

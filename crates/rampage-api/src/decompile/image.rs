@@ -13,7 +13,8 @@ fn raw_regions(binary: &Binary) -> Result<Vec<MemoryRegion<'_>>, ApiError> {
         .filter(|_| identity.is_some())
         .ok_or_else(|| ApiError::Invalid("Raw native memory requires retained admission facts".into()))?;
     let profile = raw.profile();
-    // The native Thumb profile decompiles through ARM:LE:32:v8 with its reviewed `default` C model, like ARM ELF.
+    // The native ARM profiles (Cortex-M Thumb, A32) decompile through ARM:LE:32:v8 with its reviewed `default` C
+    // model, like ARM ELF.
     if !profile.native_decoder() && !has_reviewed_raw_c_model(profile.language_id()) {
         return Err(ApiError::Unavailable(format!("no reviewed C model for {}", profile.language_id())));
     }
@@ -113,6 +114,7 @@ mod raw_tests {
             seeds: vec![],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         Binary::from_raw_code(vec![0; 4], input).unwrap()
     }

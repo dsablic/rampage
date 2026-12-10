@@ -227,3 +227,179 @@ impl Project {
         })
     }
 }
+
+/// Rows each list of a brief function summary holds at most; the totals count every one.
+const BRIEF_ROWS: usize = 32;
+
+/// Mnemonics worth naming in a brief summary: system calls, traps, system-register and interrupt control, waits and
+/// barriers that order device access.
+fn notable_mnemonic(mnemonic: &str) -> bool {
+    const NOTABLE: [&str; 22] = [
+        "svc", "swi", "syscall", "sysenter", "int", "hvc", "smc", "bkpt", "brk", "mrs", "msr", "mcr", "mrc", "cpsid",
+        "cpsie", "wfi", "wfe", "dmb", "dsb", "isb", "rdtsc", "cpuid",
+    ];
+    let mnemonic = mnemonic.split('.').next().unwrap_or(mnemonic);
+    NOTABLE.contains(&mnemonic) || mnemonic == "in" || mnemonic == "out" || mnemonic == "ud2"
+}
+
+impl Project {
+    /// A function at a glance, without its block graph: size and shape, the functions and imports it calls (with
+    /// counts), the strings and other data it references, the constants it uses and its notable instructions
+    /// (indirect transfers, system calls, system registers, barriers).
+    pub fn function_brief(&self, address: u64) -> Result<serde_json::Value, ApiError> {
+        use serde_json::json;
+        let graph = self.function_graph(address)?;
+        let analysis = self.analysis()?;
+        let lines: Vec<&crate::listing::DisassemblyLine> = graph.blocks.iter().flat_map(|block| &block.lines).collect();
+        let bytes: usize = lines.iter().map(|line| line.bytes.len() / 2).sum();
+        // Each callee in first-call order, with its count (`call_index` finds its row).
+        let mut calls: Vec<(u64, usize)> = Vec::new();
+        let mut call_index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let mut targets = std::collections::HashSet::new();
+        let (mut indirect_calls, mut indirect_jumps, mut returns) = (0, 0, 0);
+        let mut notable = Vec::new();
+        let mut notable_total = 0;
+        for line in &lines {
+            match line.flow {
+                rampage_arch::Flow::Call(target) => {
+                    targets.insert(target);
+                    let row = *call_index.entry(target).or_insert_with(|| {
+                        calls.push((target, 0));
+                        calls.len() - 1
+                    });
+                    calls[row].1 += 1;
+                }
+                rampage_arch::Flow::IndirectCall => indirect_calls += 1,
+                rampage_arch::Flow::IndirectJump => indirect_jumps += 1,
+                rampage_arch::Flow::Return => returns += 1,
+                _ => {}
+            }
+            let mnemonic = line.text.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+            let indirect = matches!(line.flow, rampage_arch::Flow::IndirectCall | rampage_arch::Flow::IndirectJump);
+            if indirect || notable_mnemonic(&mnemonic) {
+                notable_total += 1;
+                if notable.len() < BRIEF_ROWS {
+                    notable.push(json!({"address": format!("{:#x}", line.address), "text": line.text}));
+                }
+            }
+        }
+        // Every callee counts toward the imports; only the listed rows are named.
+        let reached: Vec<_> = calls.iter().map(|&(target, _)| self.reached_import(analysis, target)).collect();
+        let imports: std::collections::BTreeSet<String> =
+            reached.iter().flatten().map(|(import, _)| import.to_string()).collect();
+        let calls_total = calls.len();
+        let calls: Vec<serde_json::Value> = calls
+            .iter()
+            .zip(reached)
+            .take(BRIEF_ROWS)
+            .map(|(&(target, count), reached)| {
+                let mut row =
+                    json!({"address": format!("{target:#x}"), "name": self.function_name(target), "calls": count});
+                if let Some((import, library)) = reached {
+                    row["import"] = json!(import);
+                    if let Some(library) = library {
+                        row["library"] = json!(library);
+                    }
+                }
+                row
+            })
+            .collect();
+        // Data references: strings by their text, the rest by address and name.
+        let references = self.xrefs(XrefQuery::From(graph.address), None, None)?;
+        let mut strings: Vec<String> = Vec::new();
+        let mut data: Vec<serde_json::Value> = Vec::new();
+        let (mut strings_total, mut data_total) = (0, 0);
+        let mut seen = std::collections::HashSet::new();
+        let mut texts = std::collections::HashSet::new();
+        let line_refs = lines.iter().filter_map(|line| line.data_ref);
+        let xref_targets = references
+            .items
+            .iter()
+            .filter(|row| row.kind == rampage_analysis::discover::XrefKind::Data)
+            .map(|row| row.to);
+        for target in line_refs.chain(xref_targets) {
+            if targets.contains(&target) || !seen.insert(target) {
+                continue;
+            }
+            if let Some(text) = crate::listing::string_at(&self.binary, target) {
+                if !texts.insert(text.clone()) {
+                    continue;
+                }
+                strings_total += 1;
+                if strings.len() < BRIEF_ROWS {
+                    strings.push(text);
+                }
+            } else {
+                data_total += 1;
+                if data.len() < BRIEF_ROWS {
+                    let mut row = json!({"address": format!("{target:#x}")});
+                    if let Some(name) = self.symbolic_name_at(target) {
+                        row["name"] = json!(name);
+                    }
+                    data.push(row);
+                }
+            }
+        }
+        // Constants: immediates of at least 0x100 that are not addresses in the image (those are references).
+        let mut constants: Vec<(u64, usize)> = Vec::new();
+        let mut constant_index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for line in &lines {
+            let mut values: Vec<u64> = line.immediate.into_iter().collect();
+            if let Some(hex) = &line.immediates_hex {
+                values.extend(
+                    hex.split(',')
+                        .filter_map(|value| u64::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok()),
+                );
+            }
+            values.dedup();
+            for value in values {
+                if value < 0x100
+                    || seen.contains(&value)
+                    || targets.contains(&value)
+                    || self.binary.read(value, 1).is_some()
+                {
+                    continue;
+                }
+                let row = *constant_index.entry(value).or_insert_with(|| {
+                    constants.push((value, 0));
+                    constants.len() - 1
+                });
+                constants[row].1 += 1;
+            }
+        }
+        let constants_total = constants.len();
+        let constants: Vec<serde_json::Value> = constants
+            .into_iter()
+            .take(BRIEF_ROWS)
+            .map(|(value, uses)| json!({"value": format!("{value:#x}"), "uses": uses}))
+            .collect();
+        let mut brief = json!({
+            "address": format!("{:#x}", graph.address),
+            "name": graph.name,
+            "bytes": bytes,
+            "blocks": graph.blocks.len(),
+            "instructions": lines.len(),
+            "edges": graph.edges.len(),
+            "returns": returns,
+            "calls": calls,
+            "calls_total": calls_total,
+            "imports": imports.into_iter().collect::<Vec<_>>(),
+            "indirect_calls": indirect_calls,
+            "indirect_jumps": indirect_jumps,
+            "strings": strings,
+            "strings_total": strings_total,
+            "data": data,
+            "data_total": data_total,
+            "constants": constants,
+            "constants_total": constants_total,
+            "notable": notable,
+            "notable_total": notable_total,
+            "next": "view summary, code or full gives the block graph (function_graph is the graph tool); decompile \
+                     gives C",
+        });
+        if lines.iter().any(|line| line.decode_gate.is_some()) {
+            brief["note"] = json!("some instructions have unknown successors: the graph may stop early there");
+        }
+        Ok(brief)
+    }
+}

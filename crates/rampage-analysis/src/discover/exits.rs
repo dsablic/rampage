@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How the paths through a function leave it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Exits {
     /// Some path returns, or leaves through something unknown that may.
     pub returns: bool,

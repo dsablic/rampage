@@ -28,6 +28,9 @@ pub struct ClassRecovery {
     pub vftables_next_offset: Option<usize>,
     /// All RTTI classes found; `rtti_classes` holds the page starting at `rtti_classes_offset`.
     pub rtti_classes_total: usize,
+    /// Of those, the classes whose primary vtable was found (a stripped image's vtables are counted here, not in
+    /// `classes`, which needs vtable symbols, or `vftables`, which is MSVC only).
+    pub rtti_vtables_total: usize,
     pub rtti_classes_offset: usize,
     /// Where the next page of `rtti_classes` starts, when more exist.
     pub rtti_classes_next_offset: Option<usize>,
@@ -36,8 +39,40 @@ pub struct ClassRecovery {
     /// exist, minus any class already named in the symbol-derived `classes` above. MSVC classes with a complete
     /// object locator come first (`source` `rtti_scan`), then classes seen only as bases (`rtti_base`).
     pub rtti_classes: Vec<crate::rtti::RttiClass>,
+    /// Compact listings only: the page of `rtti_classes` as name, vtable and slot count (`rtti_classes` then stays
+    /// empty).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtti_classes_compact: Option<Vec<CompactRttiClass>>,
     /// MSVC vftables of a PE image, each tied to its class by the complete object locator before slot 0.
     pub vftables: Vec<MsvcVftable>,
+}
+
+impl ClassRecovery {
+    /// Sets `rtti_classes_total` and `rtti_vtables_total` from `rtti_classes`.
+    pub fn recount_rtti(&mut self) {
+        self.rtti_classes_total = self.rtti_classes.len();
+        self.rtti_vtables_total = self.rtti_classes.iter().filter(|class| class.vtable.is_some()).count();
+    }
+}
+
+/// An RTTI class row without its type record, bases or slot list.
+#[derive(Debug, Serialize)]
+pub struct CompactRttiClass {
+    pub name: String,
+    #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
+    pub vtable: Option<u64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub slot_count: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl From<crate::rtti::RttiClass> for CompactRttiClass {
+    fn from(class: crate::rtti::RttiClass) -> Self {
+        Self { name: class.name, vtable: class.vtable, slot_count: class.slot_count }
+    }
 }
 
 /// An MSVC vftable found through its RTTI complete object locator.
@@ -184,16 +219,34 @@ fn normalized(name: &str) -> &str {
     if name.starts_with("__Z") { &name[1..] } else { name }
 }
 
+/// A `size`-byte word at `address` as stored in the file, in a range [`readonly_end`] admitted (whose relro part
+/// [`Binary::read_pointer`], which reads only non-writable segments, refuses).
+fn stored_pointer(binary: &Binary, address: u64, size: u8) -> Option<u64> {
+    let bytes = binary.read(address, u64::from(size))?;
+    let mut word = [0u8; 8];
+    match (size, binary.big_endian) {
+        (4 | 8, false) => word[..usize::from(size)].copy_from_slice(bytes),
+        (4 | 8, true) => word[8 - usize::from(size)..].copy_from_slice(bytes),
+        _ => return None,
+    }
+    Some(if binary.big_endian { u64::from_be_bytes(word) } else { u64::from_le_bytes(word) })
+}
+
+/// The end of the read-only data holding `address`: a read-only section in a read-only segment, or an ELF's
+/// `.data.rel.ro`, which sits in the writable segment only until the loader has relocated it and `PT_GNU_RELRO` makes
+/// it read-only (a position-independent image's vtables are there).
 fn readonly_end(binary: &Binary, address: u64) -> Option<u64> {
     let segment = binary.segment_containing(address)?;
-    if !segment.perms.read || segment.perms.write {
+    let relro = matches!(&binary.details, rampage_loaders::Details::Elf(elf) if elf.relro != "none");
+    let contains =
+        |section: &&rampage_loaders::Section| address >= section.address && address - section.address < section.size;
+    let section = if segment.perms.read && !segment.perms.write {
+        binary.sections.iter().filter(contains).find(|section| section.kind == SectionKind::ReadOnlyData)?
+    } else if segment.perms.read && relro {
+        binary.sections.iter().filter(contains).find(|section| section.name.starts_with(".data.rel.ro"))?
+    } else {
         return None;
-    }
-    let section = binary.sections.iter().find(|section| {
-        section.kind == SectionKind::ReadOnlyData
-            && address >= section.address
-            && address - section.address < section.size
-    })?;
+    };
     let section_end = section.address.checked_add(section.size.min(section.file_size))?;
     let segment_end = segment.address.checked_add(segment.size.min(segment.file_size))?;
     let end = section_end.min(segment_end);
@@ -218,14 +271,27 @@ fn rtti(binary: &Binary, address: u64, symbols: &BTreeMap<u64, &Symbol>, size: u
     }
 }
 
-fn code_target(binary: &Binary, target: &Target, raw: u64) -> Option<u64> {
+/// Whether a function symbol covers `address`: outside the loader's Thumb ranges such a function is ARM code.
+fn arm_function_covers(binary: &Binary, address: u64) -> bool {
+    binary.symbols.iter().any(|symbol| {
+        let start = symbol.address & !1;
+        symbol.kind == rampage_loaders::SymbolKind::Function
+            && start <= address
+            && address < start.saturating_add(symbol.size.max(1))
+    })
+}
+
+pub(crate) fn code_target(binary: &Binary, target: &Target, raw: u64) -> Option<u64> {
     let (address, alignment, minimum_bytes) = match target.arch {
         Arch::X86 | Arch::X86_64 => (raw, 1, 1),
         Arch::Aarch64 => (raw, 4, 4),
         Arch::Arm => {
             let address = raw & !1;
             let thumb = raw & 1 != 0;
-            if target.is_thumb(address) != thumb {
+            // A Thumb bit states the mode itself (interworking), so it stands where the loader knows no mode (a
+            // stripped library), though not inside a function it knows as ARM code; a word without it is ARM code
+            // only where the loader knows no Thumb code.
+            if target.is_thumb(address) != thumb && (!thumb || arm_function_covers(binary, address)) {
                 return None;
             }
             (address, if thumb { 2 } else { 4 }, if thumb { 2 } else { 4 })
@@ -278,8 +344,13 @@ fn evidence(
     if start > end {
         return Err("vtable header exceeds the symbol or mapped section bound");
     }
-    let offset = binary.read_pointer(symbol.address, size).ok_or("unreadable vtable offset-to-top")?;
-    let rtti_address = binary.read_pointer(symbol.address + width, size).ok_or("unreadable vtable RTTI pointer")?;
+    let offset = stored_pointer(binary, symbol.address, size).ok_or("unreadable vtable offset-to-top")?;
+    let rtti_address = stored_pointer(binary, symbol.address + width, size).ok_or("unreadable vtable RTTI pointer")?;
+    // lld leaves RELA-relocated words in `.data.rel.ro` zero: the loader fills them, and the file holds nothing.
+    let relro = binary.segment_containing(symbol.address).is_some_and(|segment| segment.perms.write);
+    if relro && rtti_address == 0 && stored_pointer(binary, start, size).unwrap_or(0) == 0 {
+        return Err("relro vtable whose words the loader fills from relocations; the file stores none");
+    }
     let demangled = crate::language::demangle(&symbol.name).ok_or("invalid Itanium vtable name")?;
     let name = demangled
         .strip_prefix("vtable for ")
@@ -297,7 +368,7 @@ fn evidence(
     let mut stop = if available > max_slots { ScanStop::SlotLimit } else { ScanStop::Bound };
     for index in 0..count {
         let address = start + index * width;
-        let Some(raw_value) = binary.read_pointer(address, size) else {
+        let Some(raw_value) = stored_pointer(binary, address, size) else {
             stop = ScanStop::Unreadable;
             break;
         };
@@ -363,6 +434,8 @@ pub fn recover_named_bounded(binary: &Binary, max_tables: usize, max_slots: u64)
         rtti_classes_total: 0,
         rtti_classes_offset: 0,
         rtti_classes_next_offset: None,
+        rtti_vtables_total: 0,
+        rtti_classes_compact: None,
         warnings: Vec::new(),
         limitations: vec![
             format!(
@@ -392,6 +465,8 @@ pub fn recover(binary: &Binary) -> ClassRecovery {
         rtti_classes_total: 0,
         rtti_classes_offset: 0,
         rtti_classes_next_offset: None,
+        rtti_vtables_total: 0,
+        rtti_classes_compact: None,
         warnings: Vec::new(),
         limitations: vec![
             "`classes` is named Itanium vtable evidence only; no automatic type insertion, complete class \
@@ -423,19 +498,56 @@ pub fn recover(binary: &Binary) -> ClassRecovery {
              type identity in the second word; \
              otherwise prefix words and slot positions remain uninterpreted candidates, not header facts."
                 .to_owned(),
-            "Direct code targets are supported only for x86, x86-64, ARM and AArch64; ARM Thumb tag clearing \
-             requires the target's mapped Thumb mode."
-                .to_owned(),
-            "MIPS64 ELFCLASS32/N32 images are unsupported: architecture pointer width does not describe \
-             their 32-bit ABI pointers."
-                .to_owned(),
             "Metadata is limited to 16384 combined sections, segments and Thumb ranges; conservative \
              per-table reservations cap linear metadata lookup work at eight million visited items."
                 .to_owned(),
         ],
     };
+    // Facts about other formats and architectures only lengthen the default answer. A PE has no named Itanium
+    // vtables, so the limitations of named recovery (and its candidate, symbol and metadata budgets) do not apply;
+    // only the RTTI one does, and its MSVC tables add their own below.
+    if binary.format == Format::Pe {
+        result.limitations.retain(|limitation| limitation.starts_with("`rtti_classes`"));
+    }
+    match binary.arch {
+        Arch::X86 | Arch::X86_64 | Arch::Aarch64 => {}
+        Arch::Arm => result.limitations.push(
+            "ARM code targets: a slot with the Thumb bit is Thumb code; one without it is ARM code only outside \
+                 the loader's known Thumb ranges."
+                .to_owned(),
+        ),
+        _ => result
+            .limitations
+            .push("Direct code targets are supported only for x86, x86-64, ARM and AArch64.".to_owned()),
+    }
+    if binary.arch == Arch::Mips64 {
+        result.limitations.push(
+            "MIPS64 ELFCLASS32/N32 images are unsupported: architecture pointer width does not describe \
+             their 32-bit ABI pointers."
+                .to_owned(),
+        );
+    }
     match crate::rtti::recover(binary) {
-        Ok(classes) => result.rtti_classes = classes,
+        Ok(classes) => {
+            result.rtti_classes = classes;
+            // Fourth field run: a stripped ARM Linux binary's 1388 classes had no vtables or methods, so which class
+            // owned a function was found by byte-searching its typeinfo pointer.
+            let target = binary.target();
+            let code = |raw: u64| code_target(binary, &target, raw);
+            let tables = crate::rtti::itanium_vtables(binary, &result.rtti_classes, &code);
+            let mut by_type_info: BTreeMap<u64, &crate::rtti::ItaniumVtable> = BTreeMap::new();
+            for table in &tables {
+                by_type_info.entry(table.type_info).or_insert(table);
+            }
+            for class in &mut result.rtti_classes {
+                if let Some(table) = by_type_info.get(&class.type_info) {
+                    class.vtable = Some(table.address);
+                    class.slots = table.slots.clone();
+                    class.slot_count = table.slots.len();
+                    class.detail.numbered_slots = table.numbered.clone();
+                }
+            }
+        }
         Err(limitation) => result.warnings.push(format!("Symbol-independent RTTI not inspected: {limitation}.")),
     }
     if binary.format == Format::Pe {
@@ -453,11 +565,18 @@ pub fn recover(binary: &Binary) -> ClassRecovery {
              are code addresses, not proven function starts; adjustor thunks appear as their own targets."
                 .to_owned(),
         );
+        // Not a fault: MSVC tables are found without symbols, so they are `vftables`, not `classes`.
+        result.limitations.push(
+            "`classes` (named Itanium vtables) come from ELF and Mach-O symbols; a PE's MSVC tables are reported as \
+             `vftables` with their slots, and its classes as `rtti_classes`."
+                .to_owned(),
+        );
+    } else {
+        recover_named_into(binary, &mut result, MAX_CLASSES, MAX_SLOTS, None);
     }
-    recover_named_into(binary, &mut result, MAX_CLASSES, MAX_SLOTS, None);
     let named: std::collections::BTreeSet<&str> = result.classes.iter().map(|class| class.name.as_str()).collect();
     result.rtti_classes.retain(|class| !named.contains(class.name.as_str()));
-    result.rtti_classes_total = result.rtti_classes.len();
+    result.recount_rtti();
     result
 }
 
@@ -538,6 +657,9 @@ fn recover_named_into(
     let table_work = binary.sections.len() * 2 + binary.segments.len() * (max_slots as usize * 5 + 8);
     let mut lookup_work = MAX_LOOKUP_WORK;
     let target = binary.target();
+    // Why tables were skipped, each reason with its count and first addresses: one stripped C++ application skipped
+    // hundreds for the same reason, which listed one by one buried the rest of the answer.
+    let mut skipped: Vec<(&str, usize, Vec<u64>)> = Vec::new();
     for symbol in candidates {
         let Some(remaining) = lookup_work.checked_sub(table_work) else {
             result.warnings.push("Class evidence exhausted its metadata lookup work budget.".to_owned());
@@ -553,7 +675,29 @@ fn recover_named_into(
                 }
                 result.classes.push(evidence);
             }
-            Err(reason) => result.warnings.push(format!("Skipped named vtable at {:#x}: {reason}.", symbol.address)),
+            Err(reason) => match skipped.iter_mut().find(|(known, ..)| *known == reason) {
+                Some((_, count, examples)) => {
+                    // The lowest addresses, whatever order the symbols come in.
+                    *count += 1;
+                    examples.push(symbol.address);
+                    examples.sort_unstable();
+                    examples.truncate(SKIP_EXAMPLES);
+                }
+                None => skipped.push((reason, 1, vec![symbol.address])),
+            },
         }
     }
+    for (reason, count, examples) in skipped {
+        let at = examples.iter().map(|address| format!("{address:#x}")).collect::<Vec<_>>().join(", ");
+        result.warnings.push(if count == 1 {
+            format!("Skipped named vtable at {at}: {reason}.")
+        } else if count <= SKIP_EXAMPLES {
+            format!("Skipped {count} named vtables (at {at}): {reason}.")
+        } else {
+            format!("Skipped {count} named vtables (first at {at}): {reason}.")
+        });
+    }
 }
+
+/// Addresses a skipped-vtable warning names for one reason.
+const SKIP_EXAMPLES: usize = 3;

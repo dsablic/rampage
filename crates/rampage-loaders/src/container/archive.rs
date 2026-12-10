@@ -140,6 +140,21 @@ fn stamp(metadata: &Metadata) -> Result<Stamp, LoadError> {
     })
 }
 
+/// A refused symbolic link, said as one: archive reads never follow a link (its target could change between the
+/// check and the read), and the OS says only "too many levels of symbolic links".
+fn link_refusal(path: &Path, error: io::Error) -> io::Error {
+    let Ok(target) = std::fs::read_link(path) else { return error };
+    let message = match path.canonicalize() {
+        Ok(resolved) => format!(
+            "is a symbolic link to {}; archive tools do not follow links: pass the file itself, {}",
+            target.display(),
+            resolved.display()
+        ),
+        Err(_) => format!("is a symbolic link to {}, which does not resolve to a file here", target.display()),
+    };
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -405,7 +420,8 @@ impl<'a> NameFilter<'a> {
 /// `contains` is a case-sensitive raw-name byte substring using the query's UTF-8 bytes, before name truncation.
 pub fn inventory(path: &Path, contains: Option<&str>) -> Result<ArchiveInventory, LoadError> {
     let mut name_filter = NameFilter::new(contains)?;
-    let file = open_file(path).map_err(|source| LoadError::Io { path: path.to_owned(), source })?;
+    let file = open_file(path)
+        .map_err(|source| LoadError::Io { path: path.to_owned(), source: link_refusal(path, source) })?;
     let before = stamp(&file.metadata().map_err(|source| LoadError::Io { path: path.to_owned(), source })?)?;
     if before.size < 22 || before.size > u64::from(u32::MAX) {
         return Err(unsupported("requires a complete ZIP32 file of 22 bytes through 4 GiB minus one"));
@@ -612,5 +628,25 @@ mod tests {
         let eocd = find_eocd(&tail, 0).unwrap().0;
         std::fs::write(&input.0, b"changed length and metadata").unwrap();
         assert!(revalidate(&mut reader, &before, &tail[..4], &tail, 0, eocd, &[]).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    /// Fourth field run: an archive passed through a link said only "Too many levels of symbolic links".
+    #[test]
+    fn a_link_is_refused_with_the_file_to_pass() {
+        let dir = std::env::temp_dir().join(format!("rampage-archive-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("update.zip");
+        std::fs::write(&file, b"PK\x05\x06").unwrap();
+        let link = dir.join("link.zip");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let error = open_file(&link).map_err(|error| link_refusal(&link, error)).unwrap_err().to_string();
+        assert!(error.contains("pass the file itself") && error.contains("update.zip"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -44,11 +44,24 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   derived class linked by a call share one structure; with it they stay apart, and a derived class takes its
   base's pointer fields only under single inheritance (a virtual base, not at offset 0, is not told apart). Classes without RTTI, those whose names hold template arguments, operators
   or anonymous namespaces, and the smaller of two groups one name would fit are named `aclass_<entry>_<register>`; fields are typed as pointers, pointers to a class (only when their value is passed to a
-  grouped parameter, so rarely: 13 of 3,298 on the eval) and the vtable pointer, but not as integers, floats or nested structures, and the class size
+  grouped parameter, so rarely: 13 of 3,298 on the eval), the vtable pointer, and floats or doubles where a member's
+  decompilation reads or writes the field as one (and none as a pointer), but not as integers or nested
+  structures, and the class size
   comes from scalar `operator new` only where the allocator is named and called for the class's objects (rare in
   code with its own allocators), otherwise from the furthest field; a decompilation
   that ran past five seconds, or over 1,000 instructions, gives no evidence
   ([type propagation](type-propagation.md#shared-class-types)).
+- **String literals need a reference to the string's first byte.** A constant reads as a string literal only
+  where it is the address of a NUL-terminated string (UTF-8, tabs and line breaks allowed, two characters or more,
+  at most 4,096 bytes) that some instruction references at its first byte, in read-only memory (a Raw image's
+  copied RAM regions read by name instead). A string reached only at an offset, through a computed address, or in
+  a headered image's writable data stays an address, and UTF-16 strings are not covered. Constant data whose first
+  field is a short string (a `.rodata` table of `{"on", 1}` entries) reads as that string. A Go image registers
+  none, so a program that embeds a C-shared Go library loses its C strings' literals too. A string passed where a
+  prototype callee inference derived says integer reads with a cast, `f((uint4)"text")`, only at its first byte,
+  and only where the image's constants may be addresses (not in one based at zero, a PIE or a shared library
+  among them, where `usleep(5000)` could equal a string's address); a prototype you or a library gave keeps the
+  integer.
 - **Library prototypes need identification applied.** A stripped binary's `strlen` gets its prototype only after
   `identify_functions` with `apply` names it; decompiling never identifies on its own
   ([type propagation](type-propagation.md#library-prototypes-from-identification)).
@@ -61,7 +74,36 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   a wildcard pattern whose fixed runs are short or common still covers less of a large image than an exact
   search, and a stopped search says so. On 32-bit ARM and Thumb an immediate search matches only constants
   loaded from a literal pool or built by a MOVW/MOVT pair in one block (`loaded_constant`), so its total is always
-  a lower bound; see [search](search.md).
+  a lower bound; see [search](search.md). An instruction search stops at 1,000,000 instructions (about 4 MB of
+  ARM code) and gives `resume_at` to continue in another call; one call does not scan a larger image whole. The
+  `data_words` an immediate search with no instruction hit lists are aligned words only, values of at least 0x100
+  and not all ones, and only after a finished instruction scan.
+- `search` `field` mode does not track the base register: every function using the offset from any register
+  (except the stack pointer and PC) is listed, so unrelated structures with a field at the same offset come too,
+  and a member of an embedded sub-object is found at the sub-object's offset plus its own only where the code
+  addresses it from the outer object. 32-bit ARM and AArch64 read the rendering (immediate offsets only); x86 and
+  MIPS read typed memory operands without an index register; other architectures give a lower bound. Not matched:
+  the second word of a pair (`ldrd`, `ldp` at offset + 4 or + 8), register-offset forms, `ldm`/`stm`/`push`/`pop`,
+  and a field written through a pointer loaded from it. Frame-pointer locals and arguments (x86 `[rbp - 8]`,
+  `[ebp + 8]`; ARM `[r11, #-8]`; Thumb `[r7, #8]`) can appear; AArch64 `x29` and MIPS `$gp` bases are skipped.
+  Read/write comes from the mnemonic (x86: the destination of a move is written, of arithmetic or an exchange read
+  and written, of a compare, `div` or one-operand `mul` read). A `value` filter keeps a store only when the
+  instructions before it in its block fix the stored constant (no value carried across blocks, from an argument
+  or through memory); the rest are counted, not listed, and a target without p-code refuses the filter. A value
+  set by an earlier conditional instruction (`movne r3, #1; strne r3, [r0]`) is not known, nor which word of a
+  pair or store-multiple lies at the offset (those stores are counted as unknown).
+- `function_summary`'s brief (its default) lists direct calls only (indirect ones are counted), strings at the
+  addresses the function references (a string built from immediates is not one), and as `constants` only
+  immediates of at least 0x100 that are no address in the image, so small flags and masks are left out; `notable`
+  instructions are chosen by mnemonic. `decompile` with a list of addresses decompiles them one after another
+  (at most 16 a call); after 60 seconds it starts no further function and names the rest in `next`, but a
+  function already being decompiled runs to its own limit, and cancelling the MCP request does not stop it.
+- `function_graph` `reach_depth` follows direct calls, tail jumps and calls through import slots only: virtual
+  calls and function pointers the analysis did not resolve are not followed, so the reach is a lower bound.
+- `read_data`'s `runtime_writers` (on zero-fill bytes, and on initialised writable data with its
+  `initial_value_note`) come from recorded references into the window; a store through a pointer
+  computed at run time (an index, a pointer passed in) is not listed, and a stored value is given only when the
+  instructions before the store in its block fix it (a value set in an earlier block or passed in is not).
 - MIPS: the global pointer is the image's `_gp` (or the GOT plus 0x7ff0), one per image; multi-GOT objects
   (very large shared libraries with several GOTs) resolve only through their primary GOT. `$t9` is known only in
   runs that start at a function's entry, so `disassemble` from an arbitrary address shows no GOT references a
@@ -75,20 +117,52 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   their encoded offsets. MIPS16e functions reached only through data are found from tables of at least four distinct odd
   code pointers (busybox's applet table) and from odd pointers the code forms or loads; a lone pointer stored in
   data is not followed, and a pointer to the end of a string (an empty string merged into another) can still seed a
-  short false function in read-only data (3 of about 1,450 starts in OpenWrt's `busybox`). A function that only spins (`j .`) is not inferred to never return, so a decompiled caller can run on
-  into the data after its last call (`halt_baddata`). Constant search on MIPS matches typed immediates and
-  `lui` pairs completed in one block (`loaded_constant`); other sequences are not matched. `integrity_checks`
-  takes a 16-bit CRC polynomial immediate as evidence only in a function that also shifts by one bit and XORs, so
-  a table-driven CRC-16 without a table in the image is not found. Position-independent switch tables (`.gpword`
-  entries added to `$gp`) are not recovered, so case blocks reached only through them, and functions called only
-  from those blocks, are missed.
+  short false function in read-only data (3 of about 1,450 starts in OpenWrt's `busybox`). A function that only spins
+  (`j .`) is not inferred to never return, so a decompiled caller can run on into the data after its last call
+  (`halt_baddata`). Constant search on MIPS matches typed immediates and `lui` pairs completed in one block
+  (`loaded_constant`); other sequences are not matched. `integrity_checks` takes a 16-bit CRC polynomial immediate as
+  evidence only in a function that also shifts by one bit and XORs, so a table-driven CRC-16 without a table in the
+  image is not found. Position-independent switch tables (`.gpword` entries added to `$gp`) are not recovered, so case
+  blocks reached only through them, and functions called only from those blocks, are missed. MIPS16e code copies the
+  global pointer into a callee-saved register (`move $s0, $gp`); that copy stays known in the function's later blocks
+  past `restore` and past a load through it into itself (`lw $s0, %call16(f)($s0)`) when the next read of the register
+  is the call through it, so GOT calls in blocks discovery decodes after an epilogue are references to their imports.
+  When such a load is followed by any other read (the register now holds data), later blocks no longer take it for the
+  global pointer, even where another path still holds it there.
 - ELF files without section headers (OpenWrt strips every program with `sstrip`) have their dynamic symbols,
   imports, exports and import slots read through `PT_DYNAMIC`. The symbol count comes from `DT_MIPS_SYMTABNO`,
   `DT_HASH` or `DT_GNU_HASH`; a file with none of them lists no dynamic symbols (the count is not guessed), and on
   64-bit MIPS import slots come only from the GOT, not from relocations. Without sections, `.MIPS.stubs` lazy-binding
   stubs stay unnamed and symbols of the static symbol table are gone. Functions reached only through function
-  pointers in relocated data are not seeded on any architecture (except MIPS16e pointer tables, above); `DT_INIT`,
-  `DT_FINI`, the init and fini arrays and musl's MIPS `_start_c` are.
+  pointers in relocated data are not seeded on any architecture (except MIPS16e pointer tables, above, and the
+  slots of C++ vtables RTTI names, on every ELF and Mach-O image, a slot with the Thumb bit as Thumb code unless a
+  function symbol outside the Thumb ranges covers it; past one or two zero words (pure virtual or imported methods,
+  not yet relocated) a table's slots are read only up to the next vtable header or typeinfo reference, for
+  seeding: their slot numbers are not kept and `class_evidence` lists only the slots before the zero word; on
+  32-bit ARM, code in an undiscovered gap that loads such a vtable's address point from a literal pool is seeded
+  at the `push {…, lr}` it follows, when that push follows a branch, return, padding, pool or discovered code,
+  straight-line code runs from it to the load, no earlier branch in the gap targets it and no `.ARM.exidx` range
+  of one function holds it: a constructor reached only indirectly; leaf constructors without a `push`, PIC loads
+  (`ldr` then `add rN, pc`) and other architectures are not; the starts it finds are explored on top of the
+  finished discovery, together with the functions their code touches, and only when that could differ from
+  discovering everything again does discovery run a second time: a mode the new code gives an address the rest
+  decoded in the other mode, mode assignments that cycle, a callee newly inferred never to return that an
+  untouched function reaches, a function inferred never to return whose paths change, or a shared tail left with
+  one jumper);
+  `DT_INIT`, `DT_FINI`, the init and fini arrays and musl's MIPS `_start_c` are.
+  Without sections nothing marks which part of the R-X segment is code, so its strings are found as in a Raw image:
+  NUL-terminated runs that overlap no instruction discovery decoded (a run of 16 or more characters is kept
+  anyway). ELF records the libraries it needs (`DT_NEEDED`), not which one defines each import, so reports name an
+  import's library as "one of" them unless only one is needed.
+- 32-bit ARM ELF `.ARM.exidx`: every range with an `.ARM.extab` entry of its own starts a function, whatever its
+  personality (the loader's `function_starts` still admit only the compact ones), and a constant or formed address
+  pointing strictly inside such a range is not taken for a function start (it is a number, or a label inside the
+  one function the range holds). Exception landing pads are not explored: a function called only from cleanup code
+  that only the LSDA names (`__cxa_end_cleanup` in a static C++ runtime) is missed, where before a constant that
+  happened to point at the pad could seed it. A start a branch or call reaches strictly inside such a range is
+  still kept (a noreturn call's fall-through, or a branch from misdecoded code).
+- Decompiling 32-bit ARM ELF folds loads from read-only mappings too, so a literal-pool float or address reads as
+  its value; the same `mprotect` caveat applies.
 - Decompiling MIPS position-independent code folds loads from read-only mappings, as on Cortex-M, besides the
   local GOT entries it marks read-only: Ghidra prints `.rodata` text as string literals only with that property,
   and one switch governs both. A program that writes its own read-only segment (through `mprotect`) would read as
@@ -96,11 +170,27 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - The MIPS32 Raw profiles (`MIPS:BE:32:default`, `MIPS:LE:32:default`) are experimental: no vector-table,
   pointer-table or scatter-load support, and the exception vectors at the base plus 0x200 and 0x380 are not seeded.
   Raw MIPS decompilation shows string arguments as addresses unless a callee prototype types them.
-- The Cortex-M Raw profile (`ARM:LE:32:Cortex`) is experimental. Its backed regions hold at most 4 MiB in all
+- The A/R-profile Raw profiles (`ARM:LE:32:v7`, starting in A32, and `ARM:LE:32:v8T`, starting in Thumb) are
+  experimental: no scatter-load following and no `exact_entry` decompilation. Exception vectors are read only as A32
+  `b`/`ldr pc` slots (not the Thumb vectors of `SCTLR.TE`, nor `mov pc`/`subs pc` forms); `bx`/`blx` through a
+  register is followed only when the address is a constant the code loads. A start's state reaches the next known
+  start, so an undiscovered A32 routine after Thumb code lists as Thumb until something calls it. `ARM:LE:32:v8T`
+  has run on one Cortex-A firmware image and its own fixtures. i.MX 8M boot images (AArch64) are not A32.
+- The Cortex-M Raw profile (`ARM:LE:32:Cortex`) is experimental. Its backed regions hold at most 64 MiB in all
   (a compressed primary region at most 8 MiB encoded), with up to 15 regions beside the primary one, listed by the
   analyst or mapped from the startup copies the reset-code follow finds. The base address is the analyst's
-  assertion: `base_candidates` and `raw.base_check` suggest and check one, never set it. A-profile ARM code has no
-  Raw profile; `inspect_raw_code` reads it, without functions, cross-references or decompilation.
+  assertion: `base_candidates` and `raw.base_check` suggest and check one, never set it. A-profile ARM code
+  opens with `ARM:LE:32:v7` (A32) or `ARM:LE:32:v8T` (Thumb-2), not this profile. The 64 MiB cap
+  (4 MiB before this release) bounds memory; analyses keep their own budgets (the base vote reads at most 1 Mi words,
+  pointer-table and discovery caps), so on a large image they cover only what those budgets reach. A session keeps
+  64 MiB of Raw input bytes, so one image of that size evicts every other Raw project. The Cortex-M profile warns
+  when the reset path holds A/R-profile instructions, but A-profile Thumb-2 code still has no Raw profile.
+- The `sysex` codec does not check per-message checksums, its `sysex` argument's fields are not spelled out in the
+  MCP schema (file_layout's `sysex_stream` hint gives them), and a Raw `decode` cannot use it. IFF containers are
+  walked at the top level only. DfuSe, IFF and SysEx structures are recognised at the start of a `file_layout`
+  range only; `carve` finds DfuSe and IFF anywhere, but a SysEx run only at the file's start or right after an
+  `F7` (a run behind a header is found by giving `file_layout` the range from its first `F0`). A DfuSe file over
+  65 MiB is not opened or recognised by path (`carve` and `file_layout` still read it).
 - The reset-code follow on Cortex-M models the integer Thumb instructions startup code uses. A call through an
   instruction it does not model (long multiplies, saturating and SIMD-within-register arithmetic, LDREX/STREX,
   SVC) or a branch on a peripheral's value is skipped, and a copy that call made is not mapped. Other Raw profiles
@@ -123,9 +213,24 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   IRAM, 60% in flash-mapped IROM), against over 99% on ESP32 builds. A flash dump is read from flash 0x1000 only when
   it starts with an ESP32 or ESP32-S2 bootloader or its partition table at file 0x7000 points at application images
   0x1000 bytes early; other dumps that start part-way into flash are read as if they started at flash 0.
+- `find_main`'s static initializers come from ELF `DT_PREINIT_ARRAY`/`DT_INIT`/`.ctors`/`DT_INIT_ARRAY` (the
+  sections when there is no dynamic section; relative relocations fill a position-independent image's slots) and
+  Mach-O `__mod_init_func` (chained rebases followed) and `__init_offsets`, at most 4,096 entries a table (the rest
+  counted). PE TLS callbacks, CRT initializer tables (`__xc_a`..`__xc_z`) and initializers registered at run time
+  are not listed. Strings are those referenced by literal address in the function and its direct callees (at most
+  64 functions, 64 strings); strings built from immediates show only in `decompile`, and the listed order within an
+  initializer is code order, not proven execution order. An initializer with no discovered function is counted as
+  not analysed.
+- `capabilities` `device-shell-control` and `device-files` pair a runner or opener import with path strings; they
+  do not show that the string reaches the call, and commands assembled at run time (`sprintf` then `system`) show
+  only their constant parts. sysfs counts only under `/sys/class`, `/sys/bus`, `/sys/devices` (not
+  `devices/system/cpu`), `/sys/block` and `/sys/firmware`.
 - On Raw projects `find_main` models Cortex-M reset code, and finds a main that never returns, and MIPS reset
   code: it follows jumps taken before `$sp` is set (`b reset` over the exception vectors) and takes the first
-  forward jump after it, or a kseg1-to-kseg0 jump, as the C entry; a C entry reached by a call is not found. `decompile`
+  forward jump after it, or a kseg1-to-kseg0 jump, as the C entry; a C entry reached by a call is not found. On
+  A/R-profile ARM it takes the entry's last unconditional call before an endless loop, or one that never returns
+  (or the call whose result that one takes, `exit(main(...))`);
+  an entry that jumps to its C code, or a main called before further unconditional calls, is not found. `decompile`
   with `exact_entry` takes Raw Cortex-M Thumb code but refuses other ARM code (A32, Thumb in ELF, PE or Mach-O);
   plain `decompile` takes any code address there.
 - Code that only a function pointer or a computed address reaches stays undiscovered on Raw Cortex-M unless a
@@ -136,12 +241,30 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   when the bounded reset-code follow sees the stores that fill it; one filled later (by a driver registering its
   handlers, or by the code that loads the image) is not: `raw.scatter_load.vector_table_refused` says so, and its
   interrupt handlers are not seeded.
+- The automatic pointer-table scan runs only on a sparse Raw discovery (under one function per 16 KiB, or bodies
+  covering under a quarter of the code-like bytes); between a quarter and a half, `next` suggests
+  `pointer_tables: true` instead. Firmware whose code runs at another address than the one mapped (copied to
+  external RAM or a tightly coupled memory) is mapped there when the reset-code follow sees a copy or finds a copy
+  table that lists one it saw; code copied any other way (a loop the follow does not reach with no table, an
+  earlier boot stage, a boot ROM) stays sparse: the scan finds no table, and the note names the vector table's
+  handlers outside the mapped regions; mapping that code (`regions`, or `from` on a record run) is up to the caller,
+  and no base is guessed from where the handlers and literal-pool pointers would land. Copy-table entries no store
+  was seen for map as code only when a reset-table handler or the jump lands in one, so code reached only by calls
+  from other copies maps as writable RAM (discovery still follows it). Coverage leaves out fill runs and, for ARM
+  profiles, 4 KiB chunks at least half 0x00/0xff that no discovered block starts in; data denser than that (compressed assets, fonts, text) still counts as unreached code unless a
+  `regions` entry states its kind as `data`.
+- Record files with more runs than the 16-region cap admits are merged across gaps of at most 256 KiB (zero-filled,
+  reported in `raw.records`); runs further apart are refused, and a patch inside a filled gap cannot be exported
+  in the original format. `load_records` reads one block-header stream format
+  (16-byte headers whose bytes XOR to zero); other boot-stream layouts need flattening by hand. A stream's
+  processor is not detected: a stream for a DSP or other non-ARM core is flagged only when its entry lies outside
+  its own runs.
 - Raw Cortex-M discovery's record pass and pointer-table scan stop at work budgets (1,000,000 record words and
   decodes; 2,000,000 decodes per region scanned), and say so in `raw.record_seeds.truncated` and
   `walk_budget_exhausted`; `find_main` and the starting points follow at most 50,000 startup instructions.
 - An ARM code address with the Thumb bit set is read as Thumb only where the code is known to be Thumb (an
-  M-profile image, a Thumb range, or a mode discovery learned there); elsewhere the odd address is used as given,
-  with a note.
+  M-profile image, a Thumb range, a mode discovery learned there, or a C++ vtable slot); elsewhere the odd address
+  is used as given, with a note.
 - A Raw selector with `decode` decodes its input again on every call before the session finds the project, and
   `inspect_data` opens Raw images outside the session, so analyst names do not resolve in its `at` and its 16 KiB
   input budget refuses large selectors.
@@ -149,6 +272,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   table that checks out; any other processor needs the `raw` selector with its profile, and nothing is guessed.
 - The MCP session target (a call without `path`) is per connection and kept in memory only: a new connection, or
   more than one opened binary, needs `path` again. File tools default `path` from it but never record one.
+- `decode_file_range`'s `xz` decodes one stream with at most one BCJ or delta filter per block (a chain of filters
+  is refused); `lzma` with an unknown size (all ones) needs its end marker, so a stream cut short by its container
+  is refused as truncated. LZMA has no checksum: a stream with a stated size that decodes to it is not evidence
+  alone, so `probe_compression` verifies one only at a supplied `expected_output_size`, and the `zImage` path
+  decodes only kernels whose size is unknown. `carve` decodes a uImage payload only when its header names gzip or
+  LZMA. zstd, bzip2 and Brotli streams are not decoded.
 - Container records (the words before a compressed stream naming its length, decoded size, checksum and address)
   are reported by `probe_compression`, `decode_file_range` and `integrity_checks`, not by `carve` or `file_layout`;
   their roles are inferred from values.
@@ -185,11 +314,30 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `image_offset`), and TRX, device tree, MBR/GPT, FAT and UEFI containers, but not YAFFS2 (no checksum to tell it
   from data) or vendor headers (TP-Link, CFE, Seama, JBOOT). MBR and GPT disks are found only at 512-byte-aligned
   offsets with 512-byte sectors, FAT volumes only with the "FAT" type string in their boot sector, UBI images only
-  with power-of-two erase blocks, and LZ4 and lzop streams have no extent. Inside a SquashFS, UBIFS, JFFS2,
+  with power-of-two erase blocks, and LZ4 and lzop streams, and zlib streams longer than the 4 KiB trial inflate
+  (or 256 KiB of its output), have no extent; the trials share the walk budget, charged with what each read and
+  wrote. zlib streams are found only by the four common headers (a 32 KiB window, no preset dictionary),
+  and not inside SquashFS, UBIFS, JFFS2, CramFS, Android sparse or OTA images, whose blocks they are. A member path
+  (`image::member`) on a file that does not start with a filesystem follows `carve`'s validated filesystems only
+  (the first 8), and refuses when the member is in more than one; `fs_list` and `fs_extract` without
+  `image_offset` follow the one validated top-level filesystem only (with an extent inside the file; not in
+  executables), and name the offsets when there are several. Without a cache directory the carve runs on every
+  call. A missing
+  member's "did you mean" looks at most three levels of nested images deep, breadth first, eight images of at most 256 MiB
+  and 128 file heads in all, so a member deeper or behind larger images gets only the refusal. Inside a SquashFS, UBIFS, JFFS2,
   CramFS, Android sparse or OTA payload image it reports only executables, and inside an ext, UBI, tar, cpio or ZIP
   image only candidates whose headers validate; each image's notes count the rest. Past 65,536 candidates left out
   inside images, the rest of the image being scanned is skipped (a limitation says where). `fs_list` does not read
-  JFFS2, CramFS or the containers.
+  JFFS2, CramFS or the containers. Its `read` returns at most 16 files of at most 4 MiB each per call; a file is
+  judged binary from its first 8 KiB only, so text after a binary header is refused and a mostly-text binary is
+  shown as text; text in UTF-16 or another non-UTF-8 encoding is shown lossily.
+- `fs_list` reads Inno Setup installers from 6.0 to 6.4 only; older releases, a newer loader table revision,
+  encrypted file data and external `setup-N.bin` slices are refused by name. The setup header is matched against a
+  few candidate 6.x record layouts (set widths moved between releases); only 6.3 was checked on a real installer.
+  `[Dirs]`, registry, icon and run entries, the compiled `[Code]` script, the uninstaller and the embedded wizard
+  images are not listed. A tool that reads files of a solid chunk out of order (or only their first bytes)
+  restarts the chunk each time, until the per-installer decompression cap refuses. `diff_firmware` compares a
+  readable installer as its files plus its setup program (component `stub`).
 - `diff_firmware` (experimental) analyses only changed programs: added and removed ones are listed (with the
   endpoints they name), not analysed. It finds headerless code by itself only for Cortex-M (a vector table, or an
   LZSS or LZ4-block payload behind a header that describes it) and ESP images; MIPS, Xtensa without an ESP header
@@ -255,7 +403,7 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   unnamed when the metadata names them differently) ([plan](plans/2026-12-05-swift-metadata.md)).
 - ELF import names with a symbol version or `@plt` suffix (`foo@GLIBC_2.2.5`, `foo@plt`) stay mangled, C++ and
   Swift alike.
-- Not built yet: C++ scalar field types (integers, floats, nested structures), ARM64 MSVC and Itanium
+- Not built yet: C++ scalar field types beyond floats (integers, nested structures), ARM64 MSVC and Itanium
   exception tables, and per-function (rather than
   per-binary) invalidation of stored decompilations after edits.
 

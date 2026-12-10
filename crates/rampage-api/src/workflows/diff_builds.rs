@@ -171,7 +171,7 @@ impl Workflow for DiffBuilds {
             (None, None) => None,
         };
         Ok(WorkflowOptions {
-            limits: ReportLimits::new(args.max_per_section),
+            limits: ReportLimits::checked(args.max_per_section)?,
             other: Some(args.other.into()),
             other_image,
             ..WorkflowOptions::default()

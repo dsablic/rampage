@@ -100,6 +100,11 @@ impl RootCommand {
             Self::Binary(BinaryCommand::Audit(args)) => Command::Audit(args),
             Self::Binary(BinaryCommand::PeripheralMap(args)) => Command::PeripheralMap(args),
             Self::Binary(BinaryCommand::Carve(args)) => Command::Carve(args),
+            Self::Binary(BinaryCommand::FsList(args)) => Command::FsList(args),
+            Self::Binary(BinaryCommand::FsExtract(args)) => Command::FsExtract(args),
+            Self::Binary(BinaryCommand::Endpoints(args)) => Command::Endpoints(args),
+            Self::Binary(BinaryCommand::LockMechanisms(args)) => Command::LockMechanisms(args),
+            Self::Binary(BinaryCommand::IntegrityChecks(args)) => Command::IntegrityChecks(args),
             Self::Binary(BinaryCommand::Inventory(args)) => Command::Inventory(args),
             Self::Binary(BinaryCommand::ArchiveInventory(args)) => Command::ArchiveInventory(args),
             Self::Binary(BinaryCommand::PyinstallerArchive(args)) => Command::PyInstallerArchive(args),
@@ -144,7 +149,7 @@ impl RootCommand {
             Self::Runtime(RuntimeCommand::Debugger(DebuggerCommand::Query(args))) => Command::QueryDebugger(args),
             Self::Pack(action) => Command::Packs { action },
             Self::Workflow(WorkflowCommand::Run(args)) => Command::Report(args),
-            Self::Server(ServerCommand::Serve(args)) => Command::Mcp(args),
+            Self::Server(ServerCommand::Serve(args)) => Command::Mcp(*args),
             Self::Server(ServerCommand::Store(args)) => Command::Store(args),
             Self::Managed(ManagedCommand::Inspect(args)) => {
                 if args.il.is_some() {
@@ -214,6 +219,16 @@ pub(crate) enum BinaryCommand {
     PeripheralMap(crate::args::PeripheralMapArgs),
     /// Scan any file for embedded executables and containers by validated header, without extracting anything
     Carve(CarveArgs),
+    /// List a filesystem image's or archive's entries (ext4, SquashFS, UBIFS, cpio, tar, ZIP, OTA payloads, ...)
+    FsList(crate::args::FsListArgs),
+    /// Write a filesystem image's or archive's entries to a new directory, within byte, file and ratio limits
+    FsExtract(crate::args::FsExtractArgs),
+    /// Network endpoints in a binary, a directory or a filesystem image, grouped by domain and file
+    Endpoints(crate::args::EndpointsArgs),
+    /// Signature, MAC, challenge-response, device-binding, anti-rollback, debug and feature locks, with evidence
+    LockMechanisms(crate::args::LockMechanismsArgs),
+    /// CRC and checksum fields over the image's own bytes, with whether each still matches (report only)
+    IntegrityChecks(crate::args::IntegrityChecksArgs),
     /// Inventory binaries in a bundle or already-extracted package without executing it
     Inventory(DirectoryArgs),
     /// Inventory standalone single-disk ZIP32 metadata, or a static (ar) library's members and index symbols
@@ -385,7 +400,7 @@ pub(crate) enum ManagedCommand {
 pub(crate) enum ServerCommand {
     /// Serve the Model Context Protocol over stdin/stdout for AI agents. Lists the core tools and enable_tools,
     /// which adds the other groups; RAMPAGE_MCP_TOOLS=all or a comma-separated list of groups serves more at once
-    Serve(McpArgs),
+    Serve(Box<McpArgs>),
     /// Show what the persistent analysis store (RAMPAGE_ANALYSIS_CACHE) holds by kind (discovery, decompile), its
     /// size and bound; --clear deletes it
     Store(StoreArgs),

@@ -217,7 +217,7 @@ fn code_targets_require_supported_alignment_mode_and_complete_backing() {
         (Arch::X86_64, false, 0x1001, Some(0x1001)),
         (Arch::Arm, true, 0x1001, Some(0x1000)),
         (Arch::Arm, true, 0x1000, None),
-        (Arch::Arm, false, 0x1001, None),
+        (Arch::Arm, false, 0x1001, Some(0x1000)),
         (Arch::Arm, false, 0x1002, None),
         (Arch::PowerPc64, false, 0x1000, None),
     ] {
@@ -418,8 +418,39 @@ fn malformed_mutable_unreadable_and_nonstatic_tables_are_excluded() {
         }
         let result = recover(&binary);
         assert!(result.classes.is_empty(), "case {case}");
-        assert!(!result.warnings.is_empty(), "case {case}");
+        if case == 1 {
+            // Not a fault on PE, whose MSVC tables are `vftables`: a limitation says so.
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            assert!(result.limitations.iter().any(|limitation| limitation.contains("reported as `vftables`")));
+        } else {
+            assert!(!result.warnings.is_empty(), "case {case}");
+        }
     }
+}
+
+/// Tables skipped for one reason are one warning with a count and the first addresses, not one warning each.
+#[test]
+fn tables_skipped_for_one_reason_are_counted_in_one_warning() {
+    let mut binary = fixture(Arch::X86_64, false, &[0, 0x4000, 0x1000], false);
+    let table = binary.symbols[0].clone();
+    // Symbols out of address order: the warning names the lowest addresses.
+    binary.symbols = [4, 2, 0, 3, 1]
+        .into_iter()
+        .map(|index| Symbol {
+            name: format!("_ZTV3Foo{index}"),
+            address: table.address + 1 + index * 8,
+            ..table.clone()
+        })
+        .collect();
+    let result = recover(&binary);
+    assert!(result.classes.is_empty());
+    let skipped: Vec<&String> = result.warnings.iter().filter(|warning| warning.starts_with("Skipped")).collect();
+    assert_eq!(
+        skipped,
+        ["Skipped 5 named vtables (first at 0x3001, 0x3009, 0x3011): unaligned vtable header."],
+        "{:?}",
+        result.warnings
+    );
 }
 
 #[test]

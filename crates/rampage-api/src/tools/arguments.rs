@@ -95,8 +95,11 @@ const TOOL_ALIASES: [(&str, &str, &str); 4] = [
 /// only numbers, and a string holding a JSON list becomes that list where the schema admits only lists. Booleans
 /// stay strict: they gate writes (`apply`, `force`). Aliases add nothing to the schema.
 /// inspect_data's `count` counts words of `word_size` bytes when that is a width it reads (4 or 8), bytes otherwise.
-pub fn normalize_arguments(name: &str, schema: &Value, arguments: &mut Map<String, Value>) {
+/// Returns what it renamed, one "`alias` was read as `argument`" line each, so a result can say so: a caller
+/// should not think an argument it misnamed was ignored.
+pub fn normalize_arguments(name: &str, schema: &Value, arguments: &mut Map<String, Value>) -> Vec<String> {
     let words = name == "inspect_data" && arguments.contains_key("count") && !arguments.contains_key("size");
+    let mut renamed = Vec::new();
     if let Some(admitted) = admitted_arguments(schema) {
         let tool_aliases =
             TOOL_ALIASES.iter().filter(|(tool, ..)| *tool == name).map(|&(_, alias, meant)| (alias, meant));
@@ -107,10 +110,11 @@ pub fn normalize_arguments(name: &str, schema: &Value, arguments: &mut Map<Strin
                 && let Some(value) = arguments.remove(alias)
             {
                 arguments.insert(meant.to_owned(), value);
+                renamed.push(format!("`{alias}` was read as `{meant}`"));
             }
         }
     }
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else { return };
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else { return renamed };
     for (key, value) in arguments.iter_mut() {
         let Some(text) = value.as_str() else { continue };
         let types: Vec<&str> = match properties.get(key).and_then(|property| property.get("type")) {
@@ -147,11 +151,47 @@ pub fn normalize_arguments(name: &str, schema: &Value, arguments: &mut Map<Strin
     {
         arguments.insert("size".to_owned(), Value::from(count.saturating_mul(word_size)));
     }
+    renamed
+}
+
+/// `text` (a tool's result) saying which argument names [`normalize_arguments`] read as another (`renamed`): an
+/// `arguments_note` field in a JSON object, or a line after other text.
+pub fn with_arguments_note(text: String, renamed: &[String]) -> String {
+    if renamed.is_empty() {
+        return text;
+    }
+    let note = renamed.join("; ");
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(mut object)) => {
+            object.insert("arguments_note".to_owned(), Value::from(note));
+            Value::Object(object).to_string()
+        }
+        _ => format!("{text}\narguments_note: {note}"),
+    }
+}
+
+/// [`normalize_arguments`] for the tool `name` among `tools`, as the agent and UI assistant send its input; an
+/// unknown tool or a non-object input is left as it is.
+pub fn normalize_tool_arguments(tools: &[Tool], name: &str, input: &mut Value) -> Vec<String> {
+    match (tools.iter().find(|tool| tool.name == name), input.as_object_mut()) {
+        (Some(tool), Some(arguments)) => normalize_arguments(name, &tool.input_schema, arguments),
+        _ => Vec::new(),
+    }
 }
 
 /// The admitted argument an unknown `name` most likely meant, from the names agents reach for out of habit.
-fn likely_argument(name: &str, admitted: &BTreeSet<String>) -> Option<&'static str> {
-    let candidates: &[&'static str] = match name.to_ascii_lowercase().as_str() {
+fn likely_argument(tool: &str, name: &str, admitted: &BTreeSet<String>) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    // A tool with a `from`..`to` address range (not xrefs, whose `from` and `to` are directions) takes its bounds
+    // there.
+    if tool != "xrefs" && admitted.contains("from") && admitted.contains("to") {
+        match lower.as_str() {
+            "start" | "begin" | "start_address" => return Some("from"),
+            "end" | "stop" | "end_address" => return Some("to"),
+            _ => {}
+        }
+    }
+    let candidates: &[&'static str] = match lower.as_str() {
         // xrefs takes `to` (references to an address) and `from`; `to` is what an address argument usually means.
         "address" | "addr" | "ea" | "va" | "location" | "function" | "func" | "start" | "name" | "target" | "at" => {
             &["at", "address", "target", "to"]
@@ -202,7 +242,7 @@ pub fn check_arguments(name: &str, schema: &Value, arguments: &Map<String, Value
             let mut described: Vec<String> = unknown
                 .iter()
                 .take(MAX_LISTED_UNKNOWN)
-                .map(|key| match likely_argument(key, admitted) {
+                .map(|key| match likely_argument(name, key, admitted) {
                     Some(meant) => format!("`{}` (did you mean `{meant}`?)", shorten(key)),
                     None => format!("`{}`", shorten(key)),
                 })
@@ -210,8 +250,14 @@ pub fn check_arguments(name: &str, schema: &Value, arguments: &Map<String, Value
             if unknown.len() > MAX_LISTED_UNKNOWN {
                 described.push(format!("and {} more", unknown.len() - MAX_LISTED_UNKNOWN));
             }
-            let hints: String =
-                unknown.iter().filter_map(|key| unknown_hint(name, key)).map(|hint| format!(" {hint}")).collect();
+            // Several unknown arguments can share one hint (`start` and `end`); it is given once.
+            let mut hints: Vec<&str> = Vec::new();
+            for hint in unknown.iter().filter_map(|key| unknown_hint(name, key)) {
+                if !hints.contains(&hint) {
+                    hints.push(hint);
+                }
+            }
+            let hints: String = hints.iter().map(|hint| format!(" {hint}")).collect();
             return Err(format!(
                 "invalid arguments: unknown field{} {}; nothing was run.{hints}{}",
                 if unknown.len() == 1 { "" } else { "s" },
@@ -243,9 +289,33 @@ fn unknown_hint(name: &str, argument: &str) -> Option<&'static str> {
             "peripheral_access reads the peripherals import_svd stored: run import_svd with svd=<the .svd file> and \
              apply=true on the same path (and raw) first, then peripheral_access with peripheral=<name or address>."
         }
-        ("class_evidence", "class_name" | "class" | "name") => {
-            "class_evidence has no class filter: it lists every class, paged with rtti_class_offset/rtti_class_limit \
-             and vftable_offset/vftable_limit; find the class in its rtti_classes and vftables."
+        ("xrefs", "to_import" | "import" | "to_name" | "function" | "name") => {
+            "`to` takes a name as well as an address: an import (`system`, or its stub `system@plt`), an export or a \
+             symbol; `from` takes one too."
+        }
+        (_, "inner" | "member") => {
+            "a file inside a filesystem image is named in `path` itself: `image::member`, with the nested images \
+             `inner` would list between them (`update.zip::rootfs.ext4::usr/bin/app`); fs_list gives the paths."
+        }
+        ("list_functions", "start" | "end" | "begin" | "stop" | "range") => {
+            "list_functions takes an address range as `from` (inclusive) and `to` (exclusive): {\"from\": \"0x1000\", \
+             \"to\": \"0x2000\"}."
+        }
+        ("search", "kind" | "pattern" | "immediate" | "value" | "reference" | "text" | "target" | "mnemonic") => {
+            "search takes the query in `mode`: {\"mode\": {\"kind\": \"immediate\", \"immediate\": \"0x3e8\"}}, \
+             {\"mode\": {\"kind\": \"bytes\", \"pattern\": \"00 00 7a 44\"}} or {\"mode\": {\"kind\": \
+             \"functions_referencing\", \"reference\": {\"kind\": \"string\", \"text\": \"hello\"}}}."
+        }
+        ("class_evidence", "class_name" | "class" | "name" | "query" | "filter") => {
+            "class_evidence filters with `contains` (a substring of the class name or a base's, case ignored)."
+        }
+        ("class_evidence", "limit" | "offset") => {
+            "class_evidence pages each list itself: rtti_class_offset/rtti_class_limit and \
+             vftable_offset/vftable_limit."
+        }
+        ("class_evidence", "view" | "brief" | "summary" | "detail") => {
+            "class_evidence has no view argument: `compact: true` drops every slot list and pages RTTI classes as \
+             name, vtable and slot_count rows."
         }
         _ => return None,
     })

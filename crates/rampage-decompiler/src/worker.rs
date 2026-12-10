@@ -36,7 +36,38 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
+
+/// Packs `(address, length)` pairs sorted by address for [`WorkerOperation::Strings`]: addresses as distances from
+/// the previous one, so a few hundred thousand strings stay small on the wire.
+pub fn pack_strings(strings: &[(u64, u64)]) -> Vec<u64> {
+    let mut previous = 0;
+    strings
+        .iter()
+        .flat_map(|&(address, length)| {
+            let delta = address.wrapping_sub(previous);
+            previous = address;
+            [delta, length]
+        })
+        .collect()
+}
+
+/// Inverse of [`pack_strings`].
+pub fn unpack_strings(packed: &[u64]) -> Result<Vec<(u64, u64)>, crate::Error> {
+    if !packed.len().is_multiple_of(2) {
+        return Err(crate::Error::Ghidra("packed strings hold an odd number of words".to_owned()));
+    }
+    let mut previous = 0u64;
+    Ok(packed
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[delta, length]| {
+            previous = previous.wrapping_add(delta);
+            (previous, length)
+        })
+        .collect())
+}
 
 /// Parent-owned cleanup proof, independent of result category and diagnostic metrics. Confirmed covers
 /// the supported owned group and direct-root reap, not descendants outside the supervisor's group boundary.
@@ -423,6 +454,12 @@ pub enum WorkerOperation {
     DataName {
         address: u64,
         name: String,
+    },
+    /// Known strings (see `Decompiler::add_strings`), packed by [`pack_strings`]: each string's address as the
+    /// distance from the previous one's, then its length with the terminator; since protocol 21.
+    Strings {
+        packed: Vec<u64>,
+        integer_floor: Option<u64>,
     },
     /// Name unnamed globals in `first..=last` by region (see `Decompiler::add_data_region`).
     DataRegion {
@@ -1394,6 +1431,9 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::TailCall { site } => engine.add_tail_call(site),
             WorkerOperation::DataName { address, name } => engine.set_data_name(address, &name),
             WorkerOperation::DataRegion { first, last, prefix } => engine.add_data_region(first, last, &prefix),
+            WorkerOperation::Strings { packed, integer_floor } => {
+                unpack_strings(&packed).and_then(|strings| engine.add_strings(&strings, integer_floor))
+            }
             WorkerOperation::VolatileRange { first, last } => engine.add_volatile_range(first, last),
             WorkerOperation::ReadOnlyRange { first, last, read_only } => {
                 engine.set_read_only_range(first, last, read_only)
@@ -2413,8 +2453,23 @@ mod unix {
         eof: bool,
     }
 
+    /// Waits until `fd` is ready for `events` (`POLLIN` or `POLLOUT`), at most [`POLL_INTERVAL`], so a pipe moves
+    /// as fast as its peer drains or fills it while the stop flag is still checked every interval. Without a
+    /// descriptor (a test's in-memory pipe) it just sleeps the interval.
+    fn wait_ready(fd: Option<RawFd>, events: libc::c_short) {
+        let Some(fd) = fd else {
+            thread::park_timeout(POLL_INTERVAL);
+            return;
+        };
+        let mut entry = libc::pollfd { fd, events, revents: 0 };
+        let timeout = libc::c_int::try_from(POLL_INTERVAL.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: one valid pollfd for a descriptor the caller keeps open for the call.
+        unsafe { libc::poll(&mut entry, 1, timeout) };
+    }
+
     fn read_pipe(
         mut pipe: impl Read,
+        fd: Option<RawFd>,
         limit: usize,
         stream: &'static str,
         stop: &AtomicBool,
@@ -2456,7 +2511,7 @@ mod unix {
                             }
                             return Ok(PipeRead { bytes, eof: false });
                         }
-                        thread::park_timeout(POLL_INTERVAL);
+                        wait_ready(fd, libc::POLLIN);
                     }
                     Err(error) => return Err(io_error("read pipe", error)),
                 }
@@ -2475,6 +2530,7 @@ mod unix {
 
     fn write_pipe(
         mut pipe: impl Write,
+        fd: Option<RawFd>,
         bytes: &[u8],
         stop: &AtomicBool,
         measurement: &Measurement,
@@ -2503,7 +2559,7 @@ mod unix {
                         remaining = &remaining[count..];
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL_INTERVAL),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait_ready(fd, libc::POLLOUT),
                     // Preserve existing success/error precedence, but never label this full delivery.
                     Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                         if let Some(observation) = &mut observation {
@@ -2610,7 +2666,8 @@ mod unix {
             thread::Builder::new()
                 .name("decompiler-worker-stdin".to_owned())
                 .spawn_scoped(scope, move || {
-                    let result = write_pipe(stdin, &bytes, &input_stop, measurement);
+                    let fd = stdin.as_raw_fd();
+                    let result = write_pipe(stdin, Some(fd), &bytes, &input_stop, measurement);
                     let _ = input_sender.send(PipeResult::Input(result));
                 })
                 .map_err(|error| io_error("spawn stdin thread", error))?;
@@ -2620,7 +2677,8 @@ mod unix {
             thread::Builder::new()
                 .name("decompiler-worker-stdout".to_owned())
                 .spawn_scoped(scope, move || {
-                    let result = read_pipe(stdout, stdout_limit, "stdout", &output_stop, measurement);
+                    let fd = stdout.as_raw_fd();
+                    let result = read_pipe(stdout, Some(fd), stdout_limit, "stdout", &output_stop, measurement);
                     let _ = output_sender.send(PipeResult::Stdout(result));
                 })
                 .map_err(|error| io_error("spawn stdout thread", error))?;
@@ -2629,7 +2687,8 @@ mod unix {
             thread::Builder::new()
                 .name("decompiler-worker-stderr".to_owned())
                 .spawn_scoped(scope, move || {
-                    let result = read_pipe(stderr, stderr_limit, "stderr", &error_stop, measurement);
+                    let fd = stderr.as_raw_fd();
+                    let result = read_pipe(stderr, Some(fd), stderr_limit, "stderr", &error_stop, measurement);
                     let _ = sender.send(PipeResult::Stderr(result));
                 })
                 .map_err(|error| io_error("spawn stderr thread", error))?;
@@ -3104,7 +3163,9 @@ mod unix {
         #[test]
         fn partial_broken_and_stopped_writers_never_claim_full_delivery() {
             let measurement = Measurement::new(Instant::now(), true);
-            assert!(!write_pipe(PartialBrokenWriter(false), b"abcd", &AtomicBool::new(false), &measurement).unwrap());
+            assert!(
+                !write_pipe(PartialBrokenWriter(false), None, b"abcd", &AtomicBool::new(false), &measurement).unwrap()
+            );
             let metrics = measurement.finish().unwrap();
             assert_eq!(metrics.input.written_bytes, 2);
             assert_eq!(metrics.input.requested_bytes, Some(4));
@@ -3112,7 +3173,7 @@ mod unix {
             assert!(metrics.input.first_write_us.is_some());
 
             let measurement = Measurement::new(Instant::now(), true);
-            assert!(!write_pipe(Vec::new(), b"abcd", &AtomicBool::new(true), &measurement).unwrap());
+            assert!(!write_pipe(Vec::new(), None, b"abcd", &AtomicBool::new(true), &measurement).unwrap());
             let metrics = measurement.finish().unwrap();
             assert_eq!(metrics.input.written_bytes, 0);
             assert_eq!(metrics.input.outcome, Some(SupervisedInputOutcome::Stopped));
@@ -3123,12 +3184,12 @@ mod unix {
         fn full_writes_eof_and_output_limits_record_actual_pipe_observations() {
             let measurement = Measurement::new(Instant::now(), true);
             let stop = AtomicBool::new(false);
-            assert!(write_pipe(Vec::new(), b"abcd", &stop, &measurement).unwrap());
-            let output = read_pipe(&b"abc"[..], 8, "stdout", &stop, &measurement).unwrap();
+            assert!(write_pipe(Vec::new(), None, b"abcd", &stop, &measurement).unwrap());
+            let output = read_pipe(&b"abc"[..], None, 8, "stdout", &stop, &measurement).unwrap();
             assert_eq!(output.bytes, b"abc");
             assert!(output.eof);
             assert!(matches!(
-                read_pipe(&b"toolong"[..], 2, "stderr", &stop, &measurement),
+                read_pipe(&b"toolong"[..], None, 2, "stderr", &stop, &measurement),
                 Err(WorkerError::OutputTooLarge { stream: "stderr", .. })
             ));
             let metrics = measurement.finish().unwrap();
@@ -3147,7 +3208,7 @@ mod unix {
         #[test]
         fn stopped_readers_do_not_invent_eof_or_first_byte_timestamps() {
             let measurement = Measurement::new(Instant::now(), true);
-            let output = read_pipe(BlockedReader, 8, "stdout", &AtomicBool::new(true), &measurement).unwrap();
+            let output = read_pipe(BlockedReader, None, 8, "stdout", &AtomicBool::new(true), &measurement).unwrap();
             assert!(output.bytes.is_empty());
             assert!(!output.eof);
             let metrics = measurement.finish().unwrap();

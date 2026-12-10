@@ -447,6 +447,11 @@
           "repeated": false,
           "required": false
         },
+        "--at": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
         "--contains": {
           "type": "value",
           "repeated": false,
@@ -523,6 +528,11 @@
           "required": false
         },
         "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--at": {
           "type": "value",
           "repeated": false,
           "required": false
@@ -1497,6 +1507,11 @@
           "repeated": false,
           "required": false
         },
+        "--sysex": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
         "--timeout-ms": {
           "type": "value",
           "repeated": false,
@@ -1560,6 +1575,91 @@
       },
       "subcommand_required": false
     },
+    "rampage binary endpoints": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--cursor": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--decode": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--inner": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--kind": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--limit": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--max-files": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--timeout-ms": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--xrefs": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "<1>": {
+          "type": "value",
+          "repeated": false,
+          "required": true
+        }
+      },
+      "subcommand_required": false
+    },
     "rampage binary export-patched": {
       "arguments": {
         "--arch": {
@@ -1611,6 +1711,156 @@
           "type": "value",
           "repeated": false,
           "required": true
+        },
+        "<1>": {
+          "type": "value",
+          "repeated": false,
+          "required": true
+        }
+      },
+      "subcommand_required": false
+    },
+    "rampage binary fs-extract": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--inner": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--max-bytes": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--max-file-bytes": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--max-files": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--max-ratio": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--output-dir": {
+          "type": "value",
+          "repeated": false,
+          "required": true
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--path": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "<1>": {
+          "type": "value",
+          "repeated": false,
+          "required": true
+        }
+      },
+      "subcommand_required": false
+    },
+    "rampage binary fs-list": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--inner": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--limit": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--prefix": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--summary": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
         },
         "<1>": {
           "type": "value",
@@ -1828,6 +2078,56 @@
           "required": false
         },
         "--request-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "<1>": {
+          "type": "value",
+          "repeated": false,
+          "required": true
+        }
+      },
+      "subcommand_required": false
+    },
+    "rampage binary integrity-checks": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--no-emulate": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
           "type": "value",
           "repeated": false,
           "required": false
@@ -2093,6 +2393,66 @@
     "rampage binary list-patches": {
       "arguments": {
         "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--limit": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "<1>": {
+          "type": "value",
+          "repeated": false,
+          "required": true
+        }
+      },
+      "subcommand_required": false
+    },
+    "rampage binary lock-mechanisms": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--category": {
           "type": "value",
           "repeated": false,
           "required": false
@@ -3482,6 +3842,11 @@
           "repeated": false,
           "required": false
         },
+        "--sysex": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
         "--timeout-ms": {
           "type": "value",
           "repeated": false,
@@ -4767,6 +5132,11 @@
           "repeated": false,
           "required": false
         },
+        "--at": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
         "--from": {
           "type": "value",
           "repeated": false,
@@ -5824,6 +6194,56 @@
         },
         "--require-worker": {
           "type": "flag",
+          "repeated": false,
+          "required": false
+        }
+      },
+      "subcommand_required": false
+    },
+    "rampage mcp tools": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--group": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "<1>": {
+          "type": "value",
           "repeated": false,
           "required": false
         }
@@ -7725,6 +8145,56 @@
       },
       "subcommand_required": false
     },
+    "rampage server serve tools": {
+      "arguments": {
+        "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--group": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-length": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--image-offset": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--json": {
+          "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--pack": {
+          "type": "value",
+          "repeated": true,
+          "required": false
+        },
+        "--raw-json": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--raw-request": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "<1>": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        }
+      },
+      "subcommand_required": false
+    },
     "rampage server store": {
       "arguments": {
         "--arch": {
@@ -7892,6 +8362,11 @@
           "repeated": false,
           "required": false
         },
+        "--kind": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
         "--min-len": {
           "type": "value",
           "repeated": false,
@@ -7944,6 +8419,11 @@
         },
         "--json": {
           "type": "flag",
+          "repeated": false,
+          "required": false
+        },
+        "--kind": {
+          "type": "value",
           "repeated": false,
           "required": false
         },
@@ -8503,6 +8983,11 @@
     "rampage xrefs": {
       "arguments": {
         "--arch": {
+          "type": "value",
+          "repeated": false,
+          "required": false
+        },
+        "--at": {
           "type": "value",
           "repeated": false,
           "required": false

@@ -70,7 +70,7 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result
     Ok(())
 }
 
-impl ReadAt for Vec<u8> {
+impl ReadAt for &[u8] {
     fn size(&self) -> u64 {
         self.len() as u64
     }
@@ -82,6 +82,16 @@ impl ReadAt for Vec<u8> {
         let start = offset as usize;
         buf.copy_from_slice(&self[start..start + buf.len()]);
         Ok(())
+    }
+}
+
+impl ReadAt for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.as_slice().size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.as_slice().read_at(offset, buf)
     }
 }
 

@@ -166,6 +166,7 @@ fn a_raw_loader_in_front_of_a_random_stage_keeps_its_functions() {
         seeds: vec![],
         vector_table: Some(FLASH),
         pointer_tables: false,
+        vector_table_search: false,
     };
     let loader = std::fs::read(fixtures_root().join("firmware/raw-cortex-m.bin")).unwrap();
     let clear = Binary::from_raw_code(loader.clone(), options()).unwrap();

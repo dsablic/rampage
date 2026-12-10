@@ -80,6 +80,9 @@ pub(crate) struct Tracker {
     /// other of `$sp` and `$fp` may have overwritten them. Another block's run trusts them again, since the
     /// function keeps its frame registers fixed between prologue and epilogue.
     run_killed: Vec<(u16, i64)>,
+    /// A function-wide value whose register a load through it just replaced, kept again if the next read of the
+    /// register is a call or jump through it (see [`Tracker::step`]); dropped at the end of the run.
+    pending_last_use: Option<(u16, Value)>,
 }
 
 fn native_register_width(arch: Arch) -> Option<TargetWidth> {
@@ -159,11 +162,13 @@ impl Tracker {
             stepped: 0,
             gp_slots: Vec::new(),
             run_killed: Vec::new(),
+            pending_last_use: None,
         }
     }
 
     /// Forgets what the straight-line run proved; values that hold for the whole function stay.
     pub(crate) fn reset(&mut self) {
+        self.pending_last_use = None;
         self.run_killed.clear();
         self.known.clear();
         self.slots.clear();
@@ -210,6 +215,25 @@ impl Tracker {
                 self.sticky.push((register, value));
             }
         }
+    }
+
+    /// [`Tracker::step`] for an epilogue that reloads callee-saved registers with the caller's values (MIPS16e
+    /// `restore`). The rest of this run sees them changed, but discovery may decode an epilogue before the blocks it
+    /// ends (a fall-through is followed first), and those still hold the function's own values: the function-wide
+    /// ones stay for later runs.
+    pub(crate) fn step_epilogue(
+        &mut self,
+        mnemonic: &str,
+        operands: &[Operand],
+        writes: &[u16],
+        address: u64,
+        is_call: bool,
+    ) -> Found {
+        let kept: Vec<(u16, Value)> =
+            self.sticky.iter().filter(|(register, _)| writes.contains(register)).copied().collect();
+        let found = self.step(mnemonic, operands, writes, address, is_call);
+        self.sticky.extend(kept);
+        found
     }
 
     /// A call without a delay slot (MIPS16e `jalrc`) has returned: caller-saved registers have changed already.
@@ -308,8 +332,43 @@ impl Tracker {
             Some(reload) => Some(reload),
             None => self.result(mnemonic, operands, address, &mut found),
         };
+        // A function-wide value whose register a load replaced through itself (`lw $s0, %call16(f)($s0)`) stays
+        // function-wide only if the next read of that register is the call or jump through it: then the load was the
+        // value's last use on this path (MIPS16e code ends a path so), and other paths, which discovery may decode
+        // later, still hold it. Any other read first (a loop's `lw $a0, 4($s0)` after `lw $s0, %got(x)($s0)`) means
+        // the register now holds data, so it is dropped.
+        if let Some((register, value)) = self.pending_last_use {
+            let read = operands.iter().any(|operand| match *operand {
+                Operand::Register(read) => read == register,
+                Operand::Memory { base, index, .. } => base == register || index == register,
+                _ => false,
+            });
+            let through = matches!(mnemonic, "jalr" | "jr" | "jalrc" | "jrc")
+                && operands.first() == Some(&Operand::Register(register));
+            if through {
+                self.sticky.push((register, value));
+            }
+            if through || read || writes.contains(&register) {
+                self.pending_last_use = None;
+            }
+        }
+        let last_use = LOADS
+            .contains(&mnemonic)
+            .then(|| {
+                operands.iter().find_map(|operand| match *operand {
+                    Operand::Memory { base, .. } => Some(base),
+                    _ => None,
+                })
+            })
+            .flatten()
+            .filter(|base| operands.first() == Some(&Operand::Register(*base)));
         for &register in writes {
             self.clear(register);
+            if last_use == Some(register)
+                && let Some(&kept) = self.sticky.iter().find(|(sticky, _)| *sticky == register)
+            {
+                self.pending_last_use = Some(kept);
+            }
             self.sticky.retain(|(sticky, _)| *sticky != register);
             self.slots.retain(|(slot, _)| *slot != register);
             // A slot is addressed from its base register: once that changes, the offset means another place.
@@ -698,6 +757,7 @@ mod width_tests {
             stepped: 0,
             gp_slots: Vec::new(),
             run_killed: Vec::new(),
+            pending_last_use: None,
         };
         assert!(tracker.get(1).is_none());
         assert!(tracker.get(2).is_none());
@@ -726,6 +786,7 @@ mod width_tests {
             stepped: 0,
             gp_slots: Vec::new(),
             run_killed: Vec::new(),
+            pending_last_use: None,
         };
         assert_eq!(tracker.get(2).unwrap().value, u64::MAX);
         assert_eq!(tracker.wrap(u64::MAX), Some(u64::from(u32::MAX)));

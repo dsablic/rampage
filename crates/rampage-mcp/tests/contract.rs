@@ -188,7 +188,11 @@ async fn contract_mcp_core_results() {
     exercise(c, o, "list_imports", json!({"path": pe, "limit": 3})).await;
     exercise(c, o, "list_exports", json!({"path": fixture("hello-x64.dylib"), "limit": 3})).await;
     exercise(c, o, "list_strings", json!({"path": elf, "limit": 3})).await;
-    exercise(c, o, "decompile", json!({"path": elf, "at": "main"})).await;
+    // view=full keeps the token array and structure rows. The default (the code view) is recorded apart, so the
+    // token array coming back into it shows as a change.
+    exercise(c, o, "decompile", json!({"path": elf, "at": "main", "view": "full"})).await;
+    let default = json_of("decompile", &call(c, "decompile", json!({"path": elf, "at": "main"})).await);
+    observe(o, "decompile (default view)", &default);
     // evaluate_function: a result with a buffer, and a stop with the instruction, function and calls behind it.
     let thumb = fixture("hello-thumb.elf");
     let buffer = json!([{"buffer": {"size": 8}}, 65, 4]);
@@ -207,7 +211,10 @@ async fn contract_mcp_core_results() {
     exercise(c, o, "check_claim", json!({"path": elf, "claims": claims})).await;
     exercise(c, o, "disassemble", json!({"path": elf, "at": "main", "count": 4})).await;
     exercise(c, o, "function_graph", json!({"path": elf, "at": "main"})).await;
-    exercise(c, o, "function_summary", json!({"path": elf, "at": "main"})).await;
+    // view=full keeps the block graph; the default (the brief summary) is recorded apart.
+    exercise(c, o, "function_summary", json!({"path": elf, "at": "main", "view": "full"})).await;
+    let brief = json_of("function_summary", &call(c, "function_summary", json!({"path": elf, "at": "main"})).await);
+    observe(o, "function_summary (default view)", &brief);
     exercise(c, o, "xrefs", json!({"path": elf, "from": "main"})).await;
     exercise(c, o, "inspect_data", json!({"path": elf, "at": "main", "size": 16})).await;
     exercise(c, o, "language_metadata", json!({"path": fixture("classes-arm64.macho")})).await;

@@ -8,7 +8,8 @@ use rampage_arch::bytes::read_uint;
 use crate::Binary;
 
 mod arm_exidx;
-pub(crate) use arm_exidx::{arm_exidx, arm_exidx_tables};
+pub use arm_exidx::{ARM_EHABI_WARNING_PREFIX, ExidxRange, exidx_allows};
+pub(crate) use arm_exidx::{arm_exidx, arm_exidx_ranges, arm_exidx_tables};
 
 /// Decodes `LC_FUNCTION_STARTS`: ULEB128 deltas starting from `text_address`, ended by a zero delta.
 pub(crate) fn macho(parsed: &object::File, image: &[u8], text_address: u64) -> Vec<u64> {

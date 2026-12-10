@@ -286,6 +286,7 @@ fn every_raw_capable_tool_answers_on_a_reviewed_msp430_project() {
         ("triage", json!({})),
         ("triage_report", json!({})),
         ("find_main", json!({})),
+        ("network_surface", json!({})),
     ];
     assert_eq!(inputs.each_ref().map(|(name, _)| *name), RAW_CAPABLE_TOOLS);
     let export = owned.0.join("export.bin");
@@ -478,7 +479,7 @@ fn a_compressed_image_opens_as_the_primary_raw_region() {
     // The decoded size obeys the profile's cap; the encoded length the decoder's input cap; a wrong size is the
     // provider's refusal.
     let text = refusal(&path, selector(rampage_loaders::MAX_RAW_NATIVE_BYTES + 1));
-    assert!(text.contains("decode.expected_output_size must be 1..=4194304"), "{text}");
+    assert!(text.contains("decode.expected_output_size must be 1..=67108864"), "{text}");
     let mut long = selector(decoded);
     long["length"] = json!(8 * 1024 * 1024 + 1);
     assert!(refusal(&path, long).contains("encoded bytes with decode"));
@@ -552,6 +553,7 @@ fn cortex_m_raw_projects_serve_every_raw_capable_tool_with_native_evidence() {
         ("triage", json!({})),
         ("triage_report", json!({})),
         ("find_main", json!({})),
+        ("network_surface", json!({})),
     ];
     assert_eq!(inputs.each_ref().map(|(name, _)| *name), RAW_CAPABLE_TOOLS);
     let export = owned.0.join("export.bin");
@@ -643,16 +645,16 @@ fn cortex_m_requests_bound_size_and_refuse_vector_tables_elsewhere() {
         "profile": "cortex-m", "offset": 0, "length": rampage_loaders::MAX_RAW_NATIVE_BYTES, "base_address": "0x8000000"
     }));
     let project = Session::default().open_raw(&big, &full).unwrap();
-    assert_eq!(project.binary.image_bytes().len(), 4 * 1024 * 1024);
+    assert_eq!(project.binary.image_bytes().len(), 64 * 1024 * 1024);
     let text =
-        refusal(&big, json!({ "profile": "cortex-m", "offset": 0, "length": 4 * 1024 * 1024 + 1, "base_address": 0 }));
-    assert!(text.contains("1..=4194304 bytes for ARM:LE:32:Cortex"), "{text}");
+        refusal(&big, json!({ "profile": "cortex-m", "offset": 0, "length": 64 * 1024 * 1024 + 1, "base_address": 0 }));
+    assert!(text.contains("1..=67108864 bytes for ARM:LE:32:Cortex"), "{text}");
     let path = owned.file("code.bin", MSP430);
     let text = refusal(
         &path,
         json!({ "profile": "msp430", "offset": 0, "length": MSP430.len(), "base_address": "0x4400", "vector_table": true }),
     );
-    assert!(text.contains("only for ARM:LE:32:Cortex"), "{text}");
+    assert!(text.contains("only for the ARM profiles (ARM:LE:32:Cortex"), "{text}");
     let error = serde_json::from_value::<RawProjectRequest>(json!({
         "profile": "cortex-m", "offset": 0, "length": 2, "base_address": 0, "vector_table": "nowhere"
     }))
@@ -674,7 +676,7 @@ fn cortex_m_requests_bound_size_and_refuse_vector_tables_elsewhere() {
         &path,
         json!({ "profile": "msp430", "offset": 0, "length": MSP430.len(), "base_address": "0x4400", "pointer_tables": true }),
     );
-    assert!(text.contains("pointer-table seeding is defined only for ARM:LE:32:Cortex"), "{text}");
+    assert!(text.contains("pointer-table seeding is defined only for the ARM profiles"), "{text}");
 }
 
 /// Thumb `movs rN, #imm` reads as a character and a register byte, and `movs r0, #0` as a NUL: a function of such
@@ -758,6 +760,83 @@ fn cortex_m_odd_string_literals_are_not_function_starts() {
     assert_eq!(found, truth);
 }
 
+/// Decompiled Raw code passed string pointers as integers (`sub_8001234(0x8004560)`) though `list_strings` knew the
+/// strings. A string in flash that the code references reads as its literal where the use is a char, and as a
+/// symbol named for its text where the use is a byte pointer (uart_puts reads `uint1 *` here).
+#[test]
+fn cortex_m_string_arguments_decompile_as_literals() {
+    let owned = OwnedDirectory::new();
+    let path = owned.file("firmware.bin", CORTEX_M);
+    let request = request(json!({
+        "profile": "cortex-m3", "offset": 0, "length": CORTEX_M.len(), "base_address": "0x8000000",
+        "vector_table": true,
+    }));
+    let project = Session::default().open_raw(&path, &request).unwrap();
+    let functions = project.functions(&rampage_api::FunctionsQuery::default()).unwrap();
+    let code: Vec<String> =
+        functions.items.iter().map(|function| project.decompile(function.address).unwrap().code).collect();
+    let code = code.join("\n");
+    assert!(code.contains("= \"0123456789abcdef\"[param_1 & 0xf];"), "{code}");
+    assert!(code.contains("((uint1 *)s_hard_fault_"), "{code}");
+    assert!(code.contains("(uint1 *)s_unknown_command_"), "{code}");
+    // The analyst's name for a string wins over the generated one.
+    let elf = rampage_loaders::Binary::open(CORTEX_M_ELF).unwrap();
+    let hard_fault = elf.symbol_by_name("hardfault_handler").unwrap().address & !1;
+    project.rename(0x0800_028e, Some("fault_text")).unwrap();
+    let code = project.decompile(hard_fault).unwrap().code;
+    assert!(code.contains("((uint1 *)fault_text)"), "{code}");
+    assert!(!code.contains("s_hard_fault_"), "{code}");
+}
+
+/// An image based high whose startup copies code below 64 KiB (a vector table copied to zero, ITCM code) is no image
+/// based at zero: its literal pools still point at its strings, so the references are kept. Before, one low copy
+/// cost every pool-loaded address its xref.
+#[test]
+fn a_low_code_copy_keeps_the_references_of_an_image_based_high() {
+    let owned = OwnedDirectory::new();
+    let path = owned.file("firmware.bin", CORTEX_M);
+    let copied = request(json!({
+        "profile": "cortex-m3", "offset": 0, "length": CORTEX_M.len(), "base_address": "0x8000000",
+        "vector_table": true,
+        "regions": [{ "kind": "code", "base_address": "0x0", "length": 256, "from": { "region": 0, "offset": 0 } }],
+    }));
+    let banner = format!("{:#x}", truth("BANNER"));
+    let registry = tools();
+    let mut references = Vec::new();
+    for request in [cortex("cortex-m3"), copied] {
+        let mut project = Session::default().open_raw(&path, &request).unwrap();
+        let (text, failed) = call_shared(&registry, &mut project, "xrefs", json!({ "to": banner }));
+        assert!(!failed, "{text}");
+        let page: Value = serde_json::from_str(&text).unwrap();
+        references.push(page["total"].as_u64().unwrap());
+    }
+    assert!(references[0] > 0, "{references:?}");
+    assert_eq!(references[0], references[1]);
+}
+
+/// A literal-pool word whose bytes spell a short NUL-terminated string (0x00636261, "abc") that code loads as a
+/// value stays the integer it is: only a string code points at reads as a literal.
+#[test]
+fn a_pool_constant_that_spells_a_short_string_stays_an_integer() {
+    let image: Vec<u8> = [
+        &[0x00, 0x10, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08][..], // stack top, reset handler (Thumb)
+        &[0x02, 0x48, 0x03, 0x49, 0x08, 0x60, 0xfe, 0xe7],     // ldr r0, [pc, #8]; ldr r1, [pc, #12]; str r0, [r1]; b .
+        &[0x00, 0xbf, 0x00, 0xbf],                             // nop; nop
+        b"abc\0",                                              // 0x8000014: the constant
+        &[0x00, 0x00, 0x00, 0x40],                             // 0x8000018: a peripheral register
+    ]
+    .concat();
+    let owned = OwnedDirectory::new();
+    let path = owned.file("constant.bin", &image);
+    let request = request(json!({
+        "profile": "cortex-m3", "offset": 0, "length": image.len(), "base_address": "0x8000000",
+        "vector_table": true,
+    }));
+    let project = Session::default().open_raw(&path, &request).unwrap();
+    let code = project.decompile(0x0800_0008).unwrap().code;
+    assert!(code.contains("periph_40000000 = 0x636261;"), "{code}");
+}
+
 const CORTEX_M_TABLES: &[u8] = include_bytes!("../../../tests/fixtures/firmware/raw-cortex-m-tables.bin");
 const CORTEX_M_TABLES_ELF: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/raw-cortex-m-tables.elf");
@@ -817,12 +896,12 @@ fn cortex_m_pointer_tables_recover_table_only_functions() {
     assert_eq!(summary["raw"]["seed_count"], 13);
 }
 
-/// Four 4 MiB Cortex-M images would pin 16 MiB each time; the cache also bounds total input bytes, evicting the least
-/// recently used.
+/// Large Cortex-M images would pin their bytes each time; the cache also bounds total input bytes, evicting the
+/// least recently used.
 #[test]
 fn the_raw_cache_is_bounded_by_total_input_bytes() {
     let owned = OwnedDirectory::new();
-    let size = rampage_loaders::MAX_RAW_NATIVE_BYTES;
+    let size = rampage_api::MAX_RAW_PROJECT_BYTES / 4;
     let session = Session::default();
     let count = rampage_api::MAX_RAW_PROJECT_BYTES / size;
     let paths: Vec<PathBuf> =
@@ -978,6 +1057,25 @@ fn cortex_m_find_main_takes_the_code_scatter_load_jumps_into() {
     assert_eq!(candidate["address"], format!("{:#x}", elf_symbol(elf, "ram_main")), "{report:#}");
     assert_eq!(candidate["confidence"], "medium", "{report:#}");
     assert!(candidate["evidence"].to_string().contains("scatter-load follows the reset code"), "{report:#}");
+}
+
+/// Field gap: opened without `vector_table`, a project has no entry and find_main found nothing; it names the table
+/// at the image's start and the selector change.
+#[test]
+fn cortex_m_find_main_without_an_entry_names_the_vector_table() {
+    let owned = OwnedDirectory::new();
+    let bytes = include_bytes!("../../../tests/fixtures/firmware/raw-cortex-m-scatter-gcc.bin");
+    let path = owned.file("scatter.bin", bytes);
+    let request = request(json!({
+        "profile": "cortex-m4", "offset": 0, "length": bytes.len(), "base_address": "0x8000000",
+    }));
+    let mut project = Session::default().open_raw(&path, &request).unwrap();
+    let report = find_main(&mut project);
+    let summary = report["summary"].to_string();
+    assert!(
+        summary.contains("vector table whose Reset handler is 0x80") && summary.contains("vector_table"),
+        "{report:#}"
+    );
 }
 
 /// A reset handler that calls a few functions and then loops itself, with no runtime init, has no main to claim.
@@ -1408,4 +1506,329 @@ fn cortex_m_record_pass_work_is_bounded() {
     let functions_found = project.functions(&rampage_api::FunctionsQuery::default()).unwrap().total;
     assert!((3..=6).contains(&functions_found), "{functions_found}");
     assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+}
+
+/// A32 words: a caller (push, mov, bl, add, pop) and a leaf it calls (add, bx lr).
+fn a32_program() -> Vec<u8> {
+    [0xe92d_4010u32, 0xe3a0_0005, 0xeb00_0001, 0xe280_0003, 0xe8bd_8010, 0xe080_0000, 0xe12f_ff1e]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn a32_code_opens_as_the_arm_profile_and_decompiles() {
+    let owned = OwnedDirectory::new();
+    let registry = tools();
+    let session = Session::default();
+    let code = a32_program();
+    let path = owned.file("u-boot.bin", &code);
+    let selector = request(json!({
+        "profile": "arm",
+        "offset": 0,
+        "length": code.len(),
+        "base_address": "0x87800000",
+        "entry": "0x87800000",
+    }));
+    let mut project = session.open_raw(&path, &selector).unwrap();
+    let (text, failed) = call_shared(&registry, &mut project, "binary_info", json!({}));
+    assert!(!failed && text.contains("\"profile\":\"ARM:LE:32:v7\""), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "list_functions", json!({}));
+    assert!(!failed && text.contains("0x87800000") && text.contains("0x87800014"), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "disassemble", json!({ "at": "0x87800000" }));
+    assert!(!failed && text.contains("push") && text.contains("bl"), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "decompile", json!({ "at": "0x87800000" }));
+    assert!(!failed && text.contains("87800014(5)") && text.contains("+ 3"), "{text}");
+}
+
+/// A T32 `bl` (or `blx`, to A32) from `from` to `to`, as two little-endian halfwords.
+fn t32_call(from: u32, to: u32, exchange: bool) -> [u8; 4] {
+    let pc = if exchange { (from + 4) & !3 } else { from + 4 };
+    let offset = to.wrapping_sub(pc);
+    let sign = offset >> 31;
+    let j1 = !((offset >> 23) & 1 ^ sign) & 1;
+    let j2 = !((offset >> 22) & 1 ^ sign) & 1;
+    let first = 0xf000 | sign << 10 | (offset >> 12) & 0x3ff;
+    let second = if exchange { 0xc000 } else { 0xd000 } | j1 << 13 | j2 << 11 | (offset >> 1) & 0x7ff;
+    let [a, b] = (first as u16).to_le_bytes();
+    let [c, d] = (second as u16).to_le_bytes();
+    [a, b, c, d]
+}
+
+/// A Cortex-A image at 0x80000000: A32 exception vectors (`ldr pc` to a Thumb Reset at +0x100 and an A32 IRQ
+/// handler at +0x200, `b .` elsewhere); Thumb Reset (`mrc p15`, `cpsid i`, `bl` +0x180, `blx` +0x240, `wfi`,
+/// `b .`); a Thumb function at +0x180 (`push`, `dsb`, `isb`, `mcr p15`, `pop`); the A32 IRQ handler (`srsdb`,
+/// `bl` +0x240, `rfeia`); and an A32 function at +0x240 (`cps`, `wfi`, `mrc p15`, `bx lr`).
+fn a_profile_image() -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x300];
+    let mut put = |at: usize, data: &[u8]| bytes[at..at + data.len()].copy_from_slice(data);
+    let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+    let halves = |halves: &[u16]| halves.iter().flat_map(|half| half.to_le_bytes()).collect::<Vec<u8>>();
+    let stub = 0xeaff_fffe;
+    let base = 0x8000_0000u32;
+    put(0, &words(&[0xe59f_f018, stub, stub, stub, stub, 0, 0xe59f_f018, stub]));
+    put(0x20, &words(&[base + 0x101, 0, 0, 0, 0, 0, base + 0x200, 0]));
+    put(0x100, &halves(&[0xee11, 0x0f10, 0xb672]));
+    put(0x106, &t32_call(0x106, 0x180, false));
+    put(0x10a, &t32_call(0x10a, 0x240, true));
+    put(0x10e, &halves(&[0xbf30, 0xe7fe]));
+    put(0x180, &halves(&[0xb510, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0xee07, 0x0f15, 0xbd10]));
+    put(0x200, &words(&[0xf96d_0512, 0xe92d_500f, 0xeb00_000c, 0xe8bd_500f, 0xf8bd_0a00]));
+    put(0x240, &words(&[0xf102_0013, 0xe320_f003, 0xee11_0f10, 0xe12f_ff1e]));
+    bytes
+}
+
+/// A Cortex-A image opens with the Thumb profile: the vectors seed a Thumb Reset and an A32 IRQ handler, calls
+/// switch state both ways, the system instructions decode without ending discovery, and both states decompile.
+#[test]
+fn a_profile_thumb_code_is_discovered_across_both_states() {
+    let owned = OwnedDirectory::new();
+    let registry = tools();
+    let session = Session::default();
+    let code = a_profile_image();
+    let path = owned.file("stage.bin", &code);
+    let selector = request(json!({
+        "profile": "cortex-a-thumb",
+        "length": code.len(),
+        "base_address": "0x80000000",
+        "vector_table": true,
+    }));
+    let mut project = session.open_raw(&path, &selector).unwrap();
+    let (text, failed) = call_shared(&registry, &mut project, "binary_info", json!({}));
+    assert!(
+        !failed && text.contains("\"profile\":\"ARM:LE:32:v8T\"") && text.contains("\"exception_vectors\""),
+        "{text}"
+    );
+    assert!(text.contains("\"entry\":\"0x80000100\""), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "list_functions", json!({}));
+    assert!(!failed, "{text}");
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    let starts: Vec<&str> =
+        listed["items"].as_array().unwrap().iter().map(|item| item["address"].as_str().unwrap()).collect();
+    assert_eq!(starts, ["0x80000100", "0x80000180", "0x80000200", "0x80000240"], "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "disassemble", json!({ "at": "0x80000100", "count": 6 }));
+    assert!(!failed, "{text}");
+    for mnemonic in ["mrc p15", "cpsid", "blx 0x80000240", "wfi"] {
+        assert!(text.contains(mnemonic), "{mnemonic}: {text}");
+    }
+    let (text, failed) = call_shared(&registry, &mut project, "disassemble", json!({ "at": "0x80000180", "count": 5 }));
+    assert!(!failed && text.contains("dsb") && text.contains("isb") && text.contains("mcr p15"), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "disassemble", json!({ "at": "0x80000200", "count": 5 }));
+    assert!(!failed && text.contains("srsdb") && text.contains("rfeia"), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "disassemble", json!({ "at": "0x80000240", "count": 4 }));
+    assert!(!failed && text.contains("cps") && text.contains("mrc p15") && text.contains("bx lr"), "{text}");
+    for at in ["0x80000180", "0x80000240"] {
+        let (text, failed) = call_shared(&registry, &mut project, "decompile", json!({ "at": at }));
+        assert!(!failed && (text.contains("void") || text.contains("int")), "{at}: {text}");
+    }
+}
+
+/// Eighth run: find_main had no A/R startup model. The entry sets up the system, calls, and parks in `wfi; b .`:
+/// its last call before that loop (the A32 function it reaches by `blx`) is the candidate. Without `vector_table`,
+/// binary_info says no exception vectors were read.
+#[test]
+fn a_profile_find_main_takes_the_entry_s_last_call_before_its_endless_loop() {
+    let owned = OwnedDirectory::new();
+    let code = a_profile_image();
+    let path = owned.file("stage.bin", &code);
+    let selector = |vectors: bool| {
+        let mut selector = json!({ "profile": "cortex-a-thumb", "length": code.len(), "base_address": "0x80000000" });
+        if vectors {
+            selector["vector_table"] = json!(true);
+        } else {
+            selector["entry"] = json!("0x80000101");
+        }
+        request(selector)
+    };
+    for vectors in [true, false] {
+        let mut project = Session::default().open_raw(&path, &selector(vectors)).unwrap();
+        let report = find_main(&mut project);
+        let candidate = &report["sections"][0]["findings"][0];
+        assert_eq!(candidate["address"], "0x80000240", "{report:#}");
+        assert_eq!(candidate["confidence"], "medium", "{report:#}");
+        let evidence = candidate["evidence"].to_string();
+        assert!(evidence.contains("coprocessor") && evidence.contains("loops forever"), "{evidence}");
+        assert!(report["limitations"].to_string().contains("Raw A/R-profile ARM"), "{report:#}");
+        let (text, failed) = call_shared(&tools(), &mut project, "binary_info", json!({}));
+        let info: Value = serde_json::from_str(&text).unwrap();
+        let raw = &info["raw"];
+        assert!(!failed && raw["exception_vectors"].is_object() == vectors, "{vectors}: {raw}");
+        let note = raw.get("exception_vectors_note").and_then(Value::as_str);
+        assert_eq!(note.is_some_and(|note| note.contains("vector_table")), !vectors, "{raw}");
+    }
+}
+
+/// A32 `bl` (`cond` 0xe) or `blne` (0x1) from `from` to `to`.
+fn a32_call(from: u32, to: u32, cond: u32) -> u32 {
+    cond << 28 | 0x0b00_0000 | (to.wrapping_sub(from + 8) >> 2) & 0x00ff_ffff
+}
+
+/// An A32 image at 0x80000000 with its entry there, `functions` placed at their offsets after the entry's words.
+fn a32_image(entry: &[u32], functions: &[(u32, &[u32])]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x400];
+    let mut put = |at: u32, words: &[u32]| {
+        for (index, word) in words.iter().enumerate() {
+            let at = at as usize + 4 * index;
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    put(0, entry);
+    for (at, words) in functions {
+        put(*at, words);
+    }
+    bytes
+}
+
+fn a32_find_main(code: &[u8]) -> Value {
+    let owned = OwnedDirectory::new();
+    let path = owned.file("stage.bin", code);
+    let selector = request(json!({
+        "profile": "arm", "length": code.len(), "base_address": "0x80000000", "entry": "0x80000000",
+    }));
+    let mut project = Session::default().open_raw(&path, &selector).unwrap();
+    find_main(&mut project)
+}
+
+const MCR_SCTLR: u32 = 0xee01_0f10;
+const MSR_CPSR_C: u32 = 0xe321_f0d3;
+const PUSH: u32 = 0xe92d_4010;
+const POP: u32 = 0xe8bd_8010;
+const BX_LR: u32 = 0xe12f_ff1e;
+const NOP: u32 = 0xe1a0_1001; // mov r1, r1
+const SPIN: u32 = 0xeaff_fffe;
+const BASE: u32 = 0x8000_0000;
+
+/// Review: an early init whose error path calls a spinning `fatal` reads as never returning; the entry's last call
+/// before its loop still wins, and a conditional `blne` to the fatal handler is not taken as a call to follow.
+#[test]
+fn a_profile_find_main_passes_an_init_with_a_fatal_path_and_skips_conditional_calls() {
+    let fatal = [NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP, SPIN];
+    let entry = [
+        MCR_SCTLR,
+        MSR_CPSR_C,
+        0xe3a0_0001, // mov r0, #1
+        a32_call(BASE + 0xc, BASE + 0x100, 0xe),
+        0xe350_0000, // cmp r0, #0
+        a32_call(BASE + 0x14, BASE + 0x300, 0x1),
+        0xe3a0_0002, // mov r0, #2
+        0xe351_0000, // cmp r1, #0 (names r1 without writing it)
+        a32_call(BASE + 0x20, BASE + 0x200, 0xe),
+        SPIN,
+    ];
+    let mmu_init = [PUSH, 0xe350_0000, 0x1a00_0000, a32_call(BASE + 0x10c, BASE + 0x300, 0xe), 0xe3a0_0000, POP];
+    let main = [PUSH, 0xe3a0_0000, 0xe3a0_1000, POP];
+    let report = a32_find_main(&a32_image(&entry, &[(0x100, &mmu_init), (0x200, &main), (0x300, &fatal)]));
+    let candidate = &report["sections"][0]["findings"][0];
+    assert_eq!(candidate["address"], "0x80000200", "{report:#}");
+    assert_eq!(candidate["confidence"], "medium", "{report:#}");
+    let evidence = candidate["evidence"].to_string();
+    assert!(evidence.contains("2 coprocessor or mode instructions"), "{evidence}");
+    assert!(evidence.contains("after setting r0 (arguments)"), "{evidence}");
+}
+
+/// The entry's last call never returns (main loops) and the entry has no loop of its own: medium. With neither, the
+/// largest function the entry calls once is a low-confidence candidate.
+#[test]
+fn a_profile_find_main_takes_a_last_call_that_never_returns_else_the_largest_callee() {
+    let looping_main = [NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP, 0xeaff_fff5]; // b to its first nop
+    let entry = [MCR_SCTLR, a32_call(BASE + 4, BASE + 0x100, 0xe), a32_call(BASE + 8, BASE + 0x200, 0xe), BX_LR];
+    let report = a32_find_main(&a32_image(&entry, &[(0x100, &[BX_LR]), (0x200, &looping_main)]));
+    let candidate = &report["sections"][0]["findings"][0];
+    assert_eq!(candidate["address"], "0x80000200", "{report:#}");
+    assert_eq!(candidate["confidence"], "medium", "{report:#}");
+    assert!(candidate["evidence"].to_string().contains("never returns"), "{report:#}");
+
+    // `exit(main(0, argv))`: the final call never returns and takes the result of the call before it.
+    let exit = [0xe1a0_4000, NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP, 0xeaff_fff5]; // mov r4, r0; ...; b back
+    let main = [PUSH, 0xe3a0_0000, POP];
+    let entry = [
+        MCR_SCTLR,
+        0xe3a0_0000, // mov r0, #0
+        0xe3a0_1004, // mov r1, #4
+        a32_call(BASE + 0xc, BASE + 0x100, 0xe),
+        a32_call(BASE + 0x10, BASE + 0x200, 0xe),
+        BX_LR,
+    ];
+    let report = a32_find_main(&a32_image(&entry, &[(0x100, &main), (0x200, &exit)]));
+    let candidate = &report["sections"][0]["findings"][0];
+    assert_eq!(candidate["address"], "0x80000100", "{report:#}");
+    assert_eq!(candidate["confidence"], "medium", "{report:#}");
+    assert!(candidate["evidence"].to_string().contains("exit(main(...))"), "{report:#}");
+
+    let big = [PUSH, NOP, NOP, NOP, NOP, POP];
+    let entry = [
+        a32_call(BASE, BASE + 0x100, 0xe),
+        a32_call(BASE + 4, BASE + 0x200, 0xe),
+        a32_call(BASE + 8, BASE + 0x100, 0xe),
+        BX_LR,
+    ];
+    let report = a32_find_main(&a32_image(&entry, &[(0x100, &[BX_LR]), (0x200, &big)]));
+    let candidate = &report["sections"][0]["findings"][0];
+    assert_eq!(candidate["address"], "0x80000200", "{report:#}");
+    assert_eq!(candidate["confidence"], "low", "{report:#}");
+}
+
+/// Review: an even pointer to a Thumb routine whose first word looks like conditional-AL A32 (`push {r4, lr}` then
+/// `ldrd`, 0xe9d0b510) must not flip it to A32, least of all when a Thumb `bl` calls it.
+#[test]
+fn an_even_pointer_does_not_flip_a_called_thumb_routine_to_a32() {
+    let owned = OwnedDirectory::new();
+    let registry = tools();
+    let session = Session::default();
+    let mut code = vec![0u8; 0x80];
+    let halves = |halves: &[u16]| halves.iter().flat_map(|half| half.to_le_bytes()).collect::<Vec<u8>>();
+    // 0x00: ldr r0, [pc, #8] (the word at 0x0c, 0x80000040: even); 0x02: bl 0x40; 0x06: b .
+    code[0..2].copy_from_slice(&halves(&[0x4802]));
+    code[2..6].copy_from_slice(&t32_call(2, 0x40, false));
+    code[6..8].copy_from_slice(&halves(&[0xe7fe]));
+    code[0x0c..0x10].copy_from_slice(&0x8000_0040u32.to_le_bytes());
+    // 0x40: push {r4, lr}; ldrd r2, r3, [r0]; adds r0, r2, r3; pop {r4, pc}
+    code[0x40..0x4a].copy_from_slice(&halves(&[0xb510, 0xe9d0, 0x2300, 0x18d0, 0xbd10]));
+    let path = owned.file("stage.bin", &code);
+    let selector = request(json!({
+        "profile": "cortex-a-thumb", "length": code.len(), "base_address": "0x80000000", "entry": "0x80000001",
+    }));
+    let mut project = session.open_raw(&path, &selector).unwrap();
+    let (text, failed) = call_shared(&registry, &mut project, "disassemble", json!({ "at": "0x80000040", "count": 4 }));
+    assert!(!failed && text.contains("push {r4, lr}") && text.contains("ldrd r2, r3, [r0]"), "{text}");
+    let (text, failed) = call_shared(&registry, &mut project, "list_functions", json!({}));
+    assert!(!failed && text.contains("0x80000040"), "{text}");
+}
+
+/// Review: "arm" is said loosely of Cortex-M firmware, whose Thumb code A32 decoding would garble.
+#[test]
+fn the_arm_alias_refuses_a_cortex_m_vector_table() {
+    let owned = OwnedDirectory::new();
+    let session = Session::default();
+    let mut flash = Vec::new();
+    for word in [0x2000_4000u32, 0x0800_0009] {
+        flash.extend(word.to_le_bytes());
+    }
+    flash.resize(0x100, 0);
+    let path = owned.file("flash.bin", &flash);
+    let selector = |profile: &str| {
+        request(json!({ "profile": profile, "offset": 0, "length": flash.len(), "base_address": "0x8000000" }))
+    };
+    let error = session.open_raw(&path, &selector("arm")).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("Cortex-M vector table") && error.contains("cortex-m"), "{error}");
+    assert!(session.open_raw(&path, &selector("ARM:LE:32:v7")).is_ok());
+}
+
+/// A Raw project has no imports: `network_surface` finds networking APIs by the user's function names, so a
+/// function renamed (or identified) as `socket` counts, with its callers.
+#[test]
+fn network_surface_on_a_raw_project_counts_renamed_functions() {
+    let owned = OwnedDirectory::new();
+    let path = owned.file("firmware.bin", CORTEX_M);
+    let session = Session::default();
+    let project = session.open_raw(&path, &cortex("cortex-m")).unwrap();
+    let puts = truth("uart_puts");
+    project.rename(puts, Some("socket")).unwrap();
+    let report = serde_json::to_value(project.network_surface(rampage_api::ReportLimits::default()).unwrap()).unwrap();
+    let apis = &report["sections"][0];
+    assert_eq!(apis["title"], "Networking APIs");
+    let finding = &apis["findings"][0];
+    assert_eq!(finding["address"], format!("{puts:#x}"), "{report:#}");
+    assert!(finding["observation"].as_str().unwrap().contains("function `socket`"), "{report:#}");
+    assert!(!finding["evidence"][0].as_str().unwrap().starts_with("0 references"), "{report:#}");
 }

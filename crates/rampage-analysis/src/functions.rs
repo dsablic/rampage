@@ -6,7 +6,7 @@ use rampage_loaders::{Binary, Format, SectionKind, SymbolKind};
 use serde::Serialize;
 
 use crate::code_integrity;
-use crate::discover::{Program, try_discover_with_noreturn};
+use crate::discover::{Program, try_discover_extensible, try_discover_with_noreturn, try_extend};
 use crate::noreturn::return_facts_with_stub_names;
 use crate::record_pointers;
 
@@ -97,18 +97,73 @@ where
     seeds.extend(&binary.function_starts);
     seeds.extend(stub_seeds(binary, &stubs));
     seeds.extend(thunk_seeds(binary));
-    let facts = return_facts_with_stub_names(binary, stubs);
+    seeds.extend(own_exidx_starts(binary));
+    let (virtual_methods, seed_modes, address_points) = vtable_seeds(binary);
+    seeds.extend(virtual_methods);
+    let mut facts = return_facts_with_stub_names(binary, stubs);
+    facts.seed_modes = seed_modes;
+    // An `.ARM.exidx` range address with the Thumb bit starts Thumb code, which a stripped image's loader may not
+    // know without mapping symbols.
+    let target = binary.target();
+    for range in binary.arm_exidx_ranges.iter().filter(|range| range.thumb && !target.is_thumb(range.start)) {
+        facts.seed_modes.entry(range.start).or_insert(true);
+    }
     // Code regions judged encrypted or packed are not explored: what they decode to is noise, not functions.
     let excluded = code_integrity::flagged_ranges(&code_integrity::assess(binary, &new_decoder));
     let memory = code_integrity::ExcludingMemory { inner: binary, excluded: &excluded };
-    let discover = |seeds: &[u64]| {
+    let discover_with = |seeds: &[u64], facts: &crate::discover::ReturnFacts| {
         if excluded.is_empty() {
-            try_discover_with_noreturn(binary, &new_decoder, seeds, &facts)
+            try_discover_with_noreturn(binary, &new_decoder, seeds, facts)
         } else {
-            try_discover_with_noreturn(&memory, &new_decoder, seeds, &facts)
+            try_discover_with_noreturn(&memory, &new_decoder, seeds, facts)
         }
     };
-    let mut program = discover(&seeds)?;
+    // Only 32-bit ARM with vtables can seed constructors later; keep what extending the discovery needs.
+    let extensible = binary.arch == Arch::Arm && !address_points.is_empty();
+    let (mut program, base) = if !extensible {
+        (discover_with(&seeds, &facts)?, None)
+    } else if excluded.is_empty() {
+        let (program, base) = try_discover_extensible(binary, &new_decoder, &seeds, &facts)?;
+        (program, Some(base))
+    } else {
+        let (program, base) = try_discover_extensible(&memory, &new_decoder, &seeds, &facts)?;
+        (program, Some(base))
+    };
+    // 32-bit ARM: code in undiscovered gaps that loads a vtable's address point from a literal pool (a constructor
+    // or destructor reached only indirectly) is offered as a function start, once.
+    let writers = {
+        let mut decoder = new_decoder()?;
+        crate::vtable_writers::gap_seeds(binary, &program, &address_points, decoder.as_mut())
+    };
+    let pools_truncated = writers.pools_truncated;
+    let writers: Vec<(u64, bool)> =
+        writers.seeds.into_iter().filter(|(start, _)| excluded.iter().all(|range| !range.contains(start))).collect();
+    #[cfg(test)]
+    tests_support::WRITER_SEEDS.set(writers.len());
+    if !writers.is_empty() {
+        for &(start, thumb) in &writers {
+            seeds.push(start);
+            if thumb && !target.is_thumb(start) {
+                facts.seed_modes.insert(start, true);
+            }
+        }
+        let new: Vec<u64> = writers.iter().map(|&(start, _)| start).collect();
+        // Only the new starts and what they touch are explored; a full discovery when that cannot match one.
+        let extended = match &base {
+            #[cfg(test)]
+            Some(_) if tests_support::FULL_REDISCOVERY.get() => None,
+            Some(base) if excluded.is_empty() => try_extend(binary, &new_decoder, base, &new, &facts)?,
+            Some(base) => try_extend(&memory, &new_decoder, base, &new, &facts)?,
+            None => None,
+        };
+        #[cfg(test)]
+        tests_support::EXTENDED.set(extended.is_some());
+        program = match extended {
+            Some(program) => program,
+            None => discover_with(&seeds, &facts)?,
+        };
+    }
+    let discover = |seeds: &[u64]| discover_with(seeds, &facts);
     // Xtensa: prologue matches seed further passes, less those inside a block another function holds (instruction
     // bytes that happen to spell `entry`), until the set they leave holds still.
     let prologues = crate::xtensa_starts::prologue_seeds(binary);
@@ -160,6 +215,7 @@ where
         }
         program.record_seeds = pass.report();
     }
+    program.vtable_writer_pools_truncated = pools_truncated;
     Ok(program)
 }
 
@@ -177,8 +233,35 @@ fn stub_seeds(binary: &Binary, stubs: &[(u64, String)]) -> Vec<u64> {
     seeds
 }
 
+/// 32-bit ARM: the start of every `.ARM.exidx` range with an `.ARM.extab` entry of its own, whatever its
+/// personality. Linkers merge only adjacent ranges with equal inline descriptors, so such a range is exactly one
+/// function (or one cold part of one); the loader admits only the compact personalities to `function_starts`, which
+/// leaves the functions of C++ code that unwinds through a personality routine (`__gxx_personality_v0`) unseeded.
+fn own_exidx_starts(binary: &Binary) -> impl Iterator<Item = u64> + '_ {
+    binary.arm_exidx_ranges.iter().filter(|range| range.own_entry).map(|range| range.start)
+}
+
+#[cfg(test)]
+mod tests_support {
+    thread_local! {
+        /// Discover everything again after the constructor seeds rather than extending the discovery.
+        pub(super) static FULL_REDISCOVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether the last analysis extended its discovery by constructor seeds.
+        pub(super) static EXTENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// How many constructor seeds the last analysis found in gaps.
+        pub(super) static WRITER_SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+}
+
 /// Sections that hold one small jump-through-a-slot stub per import.
 const STUB_SECTIONS: [&str; 6] = ["__stubs", "__auth_stubs", ".plt", ".plt.sec", ".plt.got", ".iplt"];
+
+/// Whether the 32-bit ARM word at a stub's start is a literal, not its first instruction: the header (PLT0) ends
+/// with `ldr pc, [lr, #8]!` and then the GOT offset as data, which would otherwise start the first stub and take its
+/// name 4 bytes early. Every ARM stub opens with an instruction on r12 (ip), pc or lr, or a `push`.
+fn arm_plt_literal(arch: Arch, text: &str) -> bool {
+    arch == Arch::Arm && !["r12", "ip", "pc", "lr", "push"].iter().any(|word| text.contains(word))
+}
 
 /// Padding before a stub: a nop (s390x spells it `bcr 0, %r0`), or fill of one repeated byte (lld's 0xd4 traps on
 /// ARM, int3, zeros).
@@ -215,7 +298,8 @@ where
             }
             let next = address + u64::from(insn.len.max(1));
             if stub_start == address
-                && is_padding(&bytes[..usize::from(insn.len).min(bytes.len())], &decoder.format(bytes, address))
+                && (is_padding(&bytes[..usize::from(insn.len).min(bytes.len())], &decoder.format(bytes, address))
+                    || arm_plt_literal(binary.arch, &decoder.format(bytes, address)))
             {
                 stub_start = next;
             } else if let Some(name) = insn
@@ -320,6 +404,43 @@ pub fn thunk_names(binary: &Binary) -> Vec<(u64, String)> {
     names
 }
 
+/// The slot targets of the Itanium vtables RTTI names (a word holding a recovered typeinfo's address after a zero
+/// offset-to-top): virtual methods are reached only through their vtable, so recursive descent from code never
+/// finds one. Field gap: a stripped ARM Linux C++ application's classes had their processing methods missing from
+/// the function list. Slot targets must be executable and aligned; on ARM a slot with the Thumb bit is Thumb code
+/// (a stripped library's loader knows no Thumb ranges), returned in the seed modes so discovery decodes it so.
+/// Also returns every vtable's address point (slot 0), for [`crate::vtable_writers::gap_seeds`].
+fn vtable_seeds(binary: &Binary) -> (Vec<u64>, BTreeMap<u64, bool>, BTreeSet<u64>) {
+    if binary.format == Format::Pe {
+        return Default::default();
+    }
+    let Ok(classes) = crate::rtti::recover(binary) else { return Default::default() };
+    if classes.is_empty() {
+        return Default::default();
+    }
+    let target = binary.target();
+    // Slots keep the Thumb bit of their word here, so each seed's mode is read from it below.
+    let arm = binary.arch == Arch::Arm;
+    let code = |raw: u64| {
+        let address = crate::classes::code_target(binary, &target, raw)?;
+        Some(if arm { address | (raw & 1) } else { address })
+    };
+    let tables = crate::rtti::itanium_vtables(binary, &classes, &code);
+    let address_points: BTreeSet<u64> = tables.iter().map(|table| table.address).collect();
+    let words: BTreeSet<u64> =
+        tables.into_iter().flat_map(|table| table.slots.into_iter().chain(table.later_slots)).collect();
+    let mut seeds: Vec<u64> = words.iter().map(|&word| if arm { word & !1 } else { word }).collect();
+    seeds.dedup();
+    // Only Thumb seeds the loader does not already decode as Thumb need a mode of their own; a target both a Thumb
+    // and an ARM word name gets none.
+    let modes = words
+        .iter()
+        .filter(|&&word| arm && word & 1 == 1 && !words.contains(&(word & !1)) && !target.is_thumb(word & !1))
+        .map(|&word| (word & !1, true))
+        .collect();
+    (seeds, modes, address_points)
+}
+
 /// The PE import thunks that are functions of their own, so a jump to one is a tail call to the import rather than
 /// a block of the one function that jumps there. A thunk follows padding (`int3`, `nop`), another thunk or the
 /// start of its section; a `jmp [slot]` right after other code ends that code's function instead.
@@ -420,5 +541,104 @@ impl Names {
     /// Resolves a name back to its address.
     pub fn address_of(&self, name: &str) -> Option<u64> {
         self.addresses.get(name).copied()
+    }
+}
+
+#[cfg(test)]
+mod plt_tests {
+    use super::*;
+
+    /// Field gap: on armhf the first `@plt` name sat on PLT0's trailing GOT-offset word, 4 bytes before the stub its
+    /// callers reach, so xrefs to that import found no call.
+    #[test]
+    fn the_arm_plt_header_literal_starts_no_stub() {
+        assert!(arm_plt_literal(Arch::Arm, "rscseq r4, sp, r0, asr #27"));
+        for first in ["adr r12, 0xf1524c", "add ip, pc, #0", "push {lr}", "bx pc", "movw r12, #0x1234"] {
+            assert!(!arm_plt_literal(Arch::Arm, first), "{first}");
+        }
+        assert!(!arm_plt_literal(Arch::X86_64, "jmp qword ptr [rip + 0x2fe2]"));
+    }
+}
+
+#[cfg(test)]
+mod exidx_tests {
+    use super::*;
+
+    /// A32 code at 0x10000: a leaf nothing reaches, then a function whose literal pool holds 0x10010, an address
+    /// inside its own body.
+    fn image() -> Binary {
+        let words: [u32; 7] = [
+            0xE3A0_0001, // 0x10000 mov r0, #1
+            0xE12F_FF1E, // 0x10004 bx lr
+            0xE92D_4010, // 0x10008 push {r4, lr}
+            0xE59F_0004, // 0x1000c ldr r0, [pc, #4] -> 0x10018
+            0xE3A0_1000, // 0x10010 mov r1, #0
+            0xE8BD_8010, // 0x10014 pop {r4, pc}
+            0x0001_0010, // 0x10018 pool: 0x10010
+        ];
+        let hex: String = words.iter().flat_map(|word| word.to_le_bytes()).map(|byte| format!("{byte:02x}")).collect();
+        let snapshot = format!(
+            r#"{{"format": "rampage-snapshot-v1", "arch": "arm", "big_endian": false,
+                "provenance": "owned synthetic exidx fixture",
+                "regions": [{{"name": "text", "address": "0x10000", "permissions": "r-x", "bytes": "{hex}"}}]}}"#
+        );
+        Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap()
+    }
+
+    /// Seeding constructors found in gaps extends the first discovery; the program is the one a full discovery
+    /// from every seed gives.
+    #[test]
+    fn extending_by_constructor_seeds_matches_a_full_rediscovery() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/ctor-classes-arm.elf");
+        let binary = Binary::open(path).unwrap();
+        let extended = analyze(&binary).unwrap();
+        assert!(super::tests_support::WRITER_SEEDS.get() > 0, "the fixture has constructors only gaps hold");
+        assert!(super::tests_support::EXTENDED.get(), "the discovery was extended, not redone");
+        super::tests_support::FULL_REDISCOVERY.set(true);
+        let full = analyze(&binary).unwrap();
+        assert!(extended == full, "extending by constructor seeds differs from a full discovery");
+    }
+
+    /// A Thumb leaf (`movs r0, #1; bx lr`) at 0x10000 in an image whose loader knows no Thumb ranges: the range's
+    /// Thumb bit makes discovery decode it as Thumb.
+    #[test]
+    fn a_thumb_unwind_range_is_decoded_as_thumb() {
+        let hex = "0120704700000000";
+        let snapshot = format!(
+            r#"{{"format": "rampage-snapshot-v1", "arch": "arm", "big_endian": false,
+                "provenance": "owned synthetic exidx fixture",
+                "regions": [{{"name": "text", "address": "0x10000", "permissions": "r-x", "bytes": "{hex}"}}]}}"#
+        );
+        let mut binary = Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap();
+        binary.arm_exidx_ranges = vec![
+            rampage_loaders::ExidxRange { start: 0x10000, own_entry: true, thumb: true },
+            rampage_loaders::ExidxRange { start: 0x10008, own_entry: false, thumb: false },
+        ];
+        let program = analyze(&binary).unwrap();
+        let function = program.function_at(0x10000).unwrap();
+        assert_eq!((function.instruction_count, function.end()), (2, 0x10004));
+        assert!(program.code_modes.contains(&(0x10000, true)), "{:?}", program.code_modes);
+    }
+
+    fn starts(binary: &Binary) -> Vec<u64> {
+        analyze(binary).unwrap().functions.iter().map(|function| function.address).collect()
+    }
+
+    /// Without unwind ranges the pool word seeds a start inside the function; with `.ARM.exidx` ranges that have
+    /// entries of their own, both ranges start functions and the interior word seeds nothing. A range with an inline
+    /// descriptor may be several functions, so the word still seeds a start there.
+    #[test]
+    fn own_unwind_ranges_start_functions_and_refuse_interior_constants() {
+        let mut binary = image();
+        binary.function_starts = vec![0x10008];
+        assert_eq!(starts(&binary), [0x10008, 0x10010]);
+        binary.function_starts.clear();
+        let range = |start, own_entry| rampage_loaders::ExidxRange { start, own_entry, thumb: false };
+        binary.arm_exidx_ranges = vec![range(0x10000, true), range(0x10008, true), range(0x1001c, false)];
+        assert_eq!(starts(&binary), [0x10000, 0x10008]);
+        binary.arm_exidx_ranges = vec![range(0x10000, true), range(0x10008, false)];
+        binary.function_starts = vec![0x10008];
+        assert_eq!(starts(&binary), [0x10000, 0x10008, 0x10010]);
     }
 }

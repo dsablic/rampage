@@ -69,6 +69,108 @@ pub struct RttiClass {
     pub type_info: u64,
     pub bases: Vec<String>,
     pub source: &'static str,
+    /// An Itanium class's primary vtable: its address point (slot 0, where an object's vptr points), found by the
+    /// word holding this typeinfo's address after a zero offset-to-top.
+    #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
+    pub vtable: Option<u64>,
+    /// That vtable's slot targets, in order (the class's virtual methods, inherited ones included); a listing may
+    /// keep only the first [`MAX_LISTED_SLOTS`], with `slot_count` saying how many there are.
+    #[serde(serialize_with = "rampage_arch::hex::addresses", skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<u64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub slot_count: usize,
+    /// What a listing adds about the class's code; empty until one does.
+    #[serde(flatten)]
+    pub detail: ClassDetail,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// Slots of a class's vtable an [`RttiClass`] row lists.
+pub const MAX_LISTED_SLOTS: usize = 64;
+
+/// A listed class's code: the functions that store its vptr and what each vtable slot is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ClassDetail {
+    /// Slots past [`MAX_LISTED_SLOTS`] the row leaves out.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub slots_cut: usize,
+    /// Functions outside every vtable that store this class's vtable address point at offset 0 of an object (when
+    /// a more-derived class's vptr is stored there too, the function counts for that class only).
+    #[serde(serialize_with = "rampage_arch::hex::addresses", skip_serializing_if = "Vec::is_empty")]
+    pub constructors: Vec<u64>,
+    /// This class's slots that store its vptr at offset 0, or that the complete/deleting pair names.
+    #[serde(serialize_with = "rampage_arch::hex::addresses", skip_serializing_if = "Vec::is_empty")]
+    pub destructors: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_roles: Option<SlotRoles>,
+    /// Every slot of the vtable by number, `None` for a zero word (a pure virtual or imported method the dynamic
+    /// linker fills); not listed.
+    #[serde(skip)]
+    pub numbered_slots: Vec<Option<u64>>,
+    /// Itanium: the direct bases' typeinfo addresses (names can repeat across a program's classes); not listed.
+    #[serde(skip)]
+    pub base_type_infos: Vec<u64>,
+    /// Itanium: the primary base's typeinfo address (the single base, or the non-virtual base at offset 0, whose
+    /// vtable this class's extends); not listed.
+    #[serde(skip)]
+    pub primary_base: Option<u64>,
+}
+
+/// Slot numbers by role, as ranges (`"0-2,5"`); a role no slot has is left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SlotRoles {
+    /// The primary base whose vtable the slots are compared with (the first direct base with a known vtable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Same target as the base's slot at that number.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub inherited: String,
+    /// A different target than the base's slot at that number.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub overrides: String,
+    /// Past the base's last slot: virtual methods this class adds.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub added: String,
+    /// The complete-object (D1) destructor: the slot before the deleting one, which calls it or also stores the
+    /// vptr.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete_destructor: Option<usize>,
+    /// The deleting (D0) destructor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleting_destructor: Option<usize>,
+    /// `this`-adjusting thunks: an add or subtract on the first argument, then a branch.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub thunks: String,
+    /// A zero word in the file (a pure virtual method, filled by the dynamic linker), or the C++ runtime's
+    /// pure-virtual handler by name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pure: String,
+    /// Functions that return at once.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub empty: String,
+}
+
+/// `indices` (ascending) as ranges: `[0, 1, 2, 5]` is `"0-2,5"`.
+pub fn index_ranges(indices: &[usize]) -> String {
+    let mut text = String::new();
+    let mut index = 0;
+    while index < indices.len() {
+        let start = indices[index];
+        let mut end = start;
+        while index + 1 < indices.len() && indices[index + 1] == end + 1 {
+            index += 1;
+            end += 1;
+        }
+        if !text.is_empty() {
+            text.push(',');
+        }
+        text.push_str(&if start == end { start.to_string() } else { format!("{start}-{end}") });
+        index += 1;
+    }
+    text
 }
 
 /// A read-only mapped byte range at a virtual address.
@@ -301,12 +403,52 @@ fn itanium_bases(image: &Image, address: u64, accepted: &BTreeMap<u64, ItaniumCa
     }
 }
 
+/// Direct bases' typeinfo addresses, and the primary base's: the single base of a `__si` record, or a `__vmi`
+/// record's non-virtual base at offset 0 (whose vtable the class's own extends).
+fn itanium_base_links(
+    image: &Image,
+    address: u64,
+    accepted: &BTreeMap<u64, ItaniumCandidate>,
+) -> (Vec<u64>, Option<u64>) {
+    let width = image.pointer_width();
+    let single =
+        va_at(address, 2 * width).and_then(|va| image.read_pointer(va)).filter(|base| accepted.contains_key(base));
+    if let Some(single) = single {
+        return (vec![single], Some(single));
+    }
+    let Some(count) = va_at(address, 2 * width + 4).and_then(|va| image.read_u32(va)) else {
+        return Default::default();
+    };
+    let Some(array) = va_at(address, 2 * width + 8) else { return Default::default() };
+    if count == 0 || count as usize > MAX_BASES {
+        return Default::default();
+    }
+    let mut bases = Vec::new();
+    let mut primary = None;
+    for index in 0..u64::from(count) {
+        let Some(entry) = index.checked_mul(2 * width).and_then(|offset| array.checked_add(offset)) else { break };
+        let Some(base) = image.read_pointer(entry).filter(|base| accepted.contains_key(base)) else {
+            return Default::default();
+        };
+        let Some(flags) = va_at(entry, width).and_then(|va| image.read_pointer(va)) else { return Default::default() };
+        // `__offset_flags`: bit 0 virtual, the offset from bit 8 up.
+        if primary.is_none() && flags & 1 == 0 && flags >> 8 == 0 {
+            primary = Some(base);
+        }
+        bases.push(base);
+    }
+    (bases, primary)
+}
+
 /// Recovers Itanium (ELF/Mach-O) classes from a mapped image.
 pub fn recover_itanium(image: &Image) -> Vec<RttiClass> {
     let accepted = accept_itanium(image, itanium_candidates(image));
     let mut classes = Vec::new();
     for (&address, candidate) in &accepted {
         let bases = itanium_bases(image, address, &accepted, &candidate.name);
+        let (base_type_infos, primary_base) = itanium_base_links(image, address, &accepted);
+        let primary_base = primary_base.filter(|&base| base != address);
+        let base_type_infos = base_type_infos.into_iter().filter(|&base| base != address).collect();
         classes.push(RttiClass {
             name: candidate.name.clone(),
             mangled: candidate.mangled.clone(),
@@ -314,6 +456,10 @@ pub fn recover_itanium(image: &Image) -> Vec<RttiClass> {
             type_info: address,
             bases,
             source: "rtti_scan",
+            vtable: None,
+            slots: Vec::new(),
+            slot_count: 0,
+            detail: ClassDetail { base_type_infos, primary_base, ..ClassDetail::default() },
         });
         if classes.len() >= MAX_RECORDS {
             break;
@@ -426,7 +572,18 @@ fn msvc_locator_classes(image: &Image, address: u64) -> Option<Vec<RttiClass>> {
     let record = |entry: &HierarchyEntry, mangled: String, name: String, type_info: u64, source| {
         let bases = entry.bases.iter().map(|&index| entries[index].name.clone()).collect();
         let bases = dedup_bases(bases, &name);
-        RttiClass { name, mangled, abi: "msvc", type_info, bases, source }
+        RttiClass {
+            name,
+            mangled,
+            abi: "msvc",
+            type_info,
+            bases,
+            source,
+            vtable: None,
+            slots: Vec::new(),
+            slot_count: 0,
+            detail: ClassDetail::default(),
+        }
     };
     let mut classes = vec![record(&entries[0], mangled, name, type_descriptor, "rtti_scan")];
     for entry in &entries[1..] {
@@ -540,7 +697,20 @@ pub struct ItaniumVtable {
     /// Slot targets as `code` maps them (a Thumb pointer to its entry), up to the first word it rejects.
     #[serde(serialize_with = "rampage_arch::hex::addresses")]
     pub slots: Vec<u64>,
+    /// Slot targets `code` accepts after a zero word (a pure virtual or imported method, not relocated until the
+    /// dynamic linker runs), read only up to the next vtable header or typeinfo reference, so the table's end is
+    /// known, and up to the first other word `code` rejects. Their slot numbers are not kept.
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "rampage_arch::hex::addresses")]
+    pub later_slots: Vec<u64>,
+    /// Every slot read, by number: `slots`, then a `None` for each zero word passed over, then `later_slots`.
+    #[serde(skip)]
+    pub numbered: Vec<Option<u64>>,
 }
+
+/// Zero slot words in a row a vtable may hold between methods: an abstract class's pure virtual methods, adjacent
+/// and each zero until `__cxa_pure_virtual` is relocated. On a stripped ARM C++ application two find 32 tables one
+/// misses; four or a thousand find no more than two.
+const MAX_ZERO_SLOTS: usize = 2;
 
 /// Primary vtables of `classes` in `image`: a word holding a class's typeinfo address, preceded by an offset-to-top
 /// of zero and followed by at least one slot `code` accepts. Secondary tables (a non-zero offset-to-top), whose
@@ -557,6 +727,15 @@ pub fn itanium_vtables_in(
         return Vec::new();
     }
     let width = image.pointer_width();
+    // Words holding a typeinfo's address: every vtable header's (primary and secondary) and a typeinfo's base
+    // references. A word before one is the latest a table that holds it can end at.
+    let mut references = Vec::new();
+    image.for_each_aligned(width, width, |position| {
+        if image.read_pointer(position).is_some_and(|value| by_type_info.contains_key(&value)) {
+            references.push(position);
+        }
+    });
+    references.sort_unstable();
     let mut found = Vec::new();
     image.for_each_aligned(width, 3 * width, |position| {
         if found.len() >= MAX_VTABLES {
@@ -568,21 +747,61 @@ pub fn itanium_vtables_in(
             return;
         }
         let Some(address) = va_at(position, width) else { return };
+        // The next header's offset-to-top word (or the next typeinfo reference) bounds the table.
+        let bound = references
+            .get(references.partition_point(|&reference| reference <= position))
+            .and_then(|&next| next.checked_sub(width))
+            .filter(|&end| end.saturating_sub(address) / width <= MAX_VTABLE_SLOTS as u64);
         let mut slots = Vec::new();
+        let mut later_slots = Vec::new();
+        let mut numbered = Vec::new();
+        let mut refused = false;
+        let mut zero_before = 0usize;
         let mut at = address;
-        while slots.len() < MAX_VTABLE_SLOTS {
-            match image.read_pointer(at) {
-                Some(word) => match code(word) {
-                    Some(target) => slots.push(target),
-                    None => break,
-                },
+        for _ in 0..MAX_VTABLE_SLOTS {
+            if bound.is_some_and(|end| at >= end) {
+                break;
+            }
+            let Some(word) = image.read_pointer(at) else { break };
+            match code(word) {
+                Some(target) if refused => {
+                    later_slots.push(target);
+                    numbered.push(Some(target));
+                }
+                Some(target) => {
+                    slots.push(target);
+                    numbered.push(Some(target));
+                }
+                // Only a short run of zero words between methods (pure virtual or imported methods, not
+                // relocated yet) is passed over: a longer one, or any other word that is no code pointer, is data
+                // past the table's end.
+                None if bound.is_some() && word == 0 && zero_before < MAX_ZERO_SLOTS => {
+                    refused = true;
+                    zero_before += 1;
+                    numbered.push(None);
+                    let Some(next) = va_at(at, width) else { break };
+                    at = next;
+                    continue;
+                }
                 None => break,
             }
+            zero_before = 0;
             let Some(next) = va_at(at, width) else { break };
             at = next;
         }
-        if !slots.is_empty() {
-            found.push(ItaniumVtable { class: class.name.clone(), type_info: class.type_info, address, slots });
+        // Zero words after the last method are past the table, or slots nothing tells from it.
+        while numbered.last() == Some(&None) {
+            numbered.pop();
+        }
+        if !slots.is_empty() || !later_slots.is_empty() {
+            found.push(ItaniumVtable {
+                class: class.name.clone(),
+                type_info: class.type_info,
+                address,
+                slots,
+                later_slots,
+                numbered,
+            });
         }
     });
     found
@@ -647,6 +866,10 @@ mod admission_tests {
             type_info: 0x2000,
             bases: Vec::new(),
             source: "rtti_scan",
+            vtable: None,
+            slots: Vec::new(),
+            slot_count: 0,
+            detail: ClassDetail::default(),
         };
         let code = |address: u64| (0x5000..0x6000).contains(&address).then_some(address);
         let tables = itanium_vtables_in(&image, &[class], &code);
@@ -654,6 +877,87 @@ mod admission_tests {
         assert_eq!(tables[0].address, 0x1010);
         assert_eq!(tables[0].slots, vec![0x5000, 0x5010]);
         assert_eq!(tables[0].class, "ns::Node");
+    }
+
+    /// Fourth field run: a stripped ARM library's slots stopped at the first word not yet relocated (a pure virtual
+    /// or imported method), so the virtual methods after it were never seeded.
+    #[test]
+    fn slots_after_a_refused_word_are_read_up_to_the_next_header() {
+        let words: [u32; 14] = [
+            0,      // 0x1000 offset-to-top
+            0x2000, // 0x1004 typeinfo
+            0x5001, // 0x1008 slot 0
+            0,      // 0x100c slot 1: zero until relocated
+            0x5021, // 0x1010 slot 2
+            0x5040, // 0x1014 slot 3
+            0,      // 0x1018 next table's offset-to-top: the bound
+            0x3000, // 0x101c its typeinfo
+            0x5061, // 0x1020 slot 0
+            0x7777, // 0x1024 a nonzero word that is no code pointer: data, ending the table
+            0x5081, // 0x1028
+            0,      // 0x102c
+            0,      // 0x1030 a later table's offset-to-top
+            0x2000, // 0x1034 its typeinfo, bounding B's table
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let image = Image::new(vec![MappedRange { vaddr: 0x1000, bytes: &bytes }], 4, false);
+        let class = |name: &str, type_info| RttiClass {
+            name: name.to_owned(),
+            mangled: name.to_owned(),
+            abi: "itanium",
+            type_info,
+            bases: Vec::new(),
+            source: "rtti_scan",
+            vtable: None,
+            slots: Vec::new(),
+            slot_count: 0,
+            detail: ClassDetail::default(),
+        };
+        let code = |raw: u64| (0x5000..0x6000).contains(&raw).then_some(raw & !1);
+        let tables = itanium_vtables_in(&image, &[class("A", 0x2000), class("B", 0x3000)], &code);
+        assert_eq!(tables.len(), 2, "{tables:?}");
+        assert_eq!(
+            (tables[0].slots.as_slice(), tables[0].later_slots.as_slice()),
+            (&[0x5000][..], &[0x5020, 0x5040][..])
+        );
+        assert_eq!((tables[1].slots.as_slice(), tables[1].later_slots.as_slice()), (&[0x5060][..], &[][..]));
+    }
+
+    #[test]
+    fn three_zero_slots_or_a_zero_with_no_bound_end_the_table() {
+        let words: [u32; 12] = [
+            0,      // 0x1000 offset-to-top
+            0x2000, // 0x1004 typeinfo
+            0x5001, // 0x1008 slot 0
+            0,      // 0x100c
+            0,      // 0x1010
+            0,      // 0x1014 a third zero in a row: data, ending the table
+            0x5021, // 0x1018
+            0,      // 0x101c next table's offset-to-top
+            0x3000, // 0x1020 its typeinfo; no reference follows, so B's table has no bound
+            0x5061, // 0x1024 slot 0
+            0,      // 0x1028 a zero with no bound ends the table
+            0x5081, // 0x102c
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let image = Image::new(vec![MappedRange { vaddr: 0x1000, bytes: &bytes }], 4, false);
+        let class = |name: &str, type_info| RttiClass {
+            name: name.to_owned(),
+            mangled: name.to_owned(),
+            abi: "itanium",
+            type_info,
+            bases: Vec::new(),
+            source: "rtti_scan",
+            vtable: None,
+            slots: Vec::new(),
+            slot_count: 0,
+            detail: ClassDetail::default(),
+        };
+        let code = |raw: u64| (0x5000..0x6000).contains(&raw).then_some(raw & !1);
+        let tables = itanium_vtables_in(&image, &[class("A", 0x2000), class("B", 0x3000)], &code);
+        assert_eq!(tables.len(), 2, "{tables:?}");
+        assert_eq!((tables[0].slots.as_slice(), tables[0].later_slots.as_slice()), (&[0x5000][..], &[][..]));
+        assert_eq!((tables[1].slots.as_slice(), tables[1].later_slots.as_slice()), (&[0x5060][..], &[][..]));
     }
 
     #[test]

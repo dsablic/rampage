@@ -66,6 +66,8 @@ pub enum Noise {
     Netmask,
     /// A dotted identifier (`Settings.Builder`, `obj.method(`, a word under a TLD that doubles as one).
     Identifier,
+    /// A Go or protobuf import path with no scheme (`github.com/org/repo`, a descriptor's `go_package`).
+    ImportPath,
 }
 
 impl Noise {
@@ -77,6 +79,7 @@ impl Noise {
             Self::License => "license",
             Self::Netmask => "netmask",
             Self::Identifier => "identifier",
+            Self::ImportPath => "import_path",
         }
     }
 }
@@ -112,8 +115,11 @@ const SCHEMES: [&str; 16] = [
     "rtmps", "tftp",
 ];
 
-/// Hosts that serve XML namespaces and schemas, not device traffic.
-const NAMESPACE_HOSTS: [&str; 12] = [
+/// Hosts that name XML namespaces, schemas and message types, not device traffic.
+const NAMESPACE_HOSTS: [&str; 14] = [
+    // The prefixes of protobuf `Any` type URLs, which name a message type.
+    "type.googleapis.com",
+    "type.googleprod.com",
     "w3.org",
     "www.w3.org",
     "schemas.android.com",
@@ -219,6 +225,20 @@ const FILE_EXTENSIONS: [&str; 78] = [
     "pid",
     "sock",
     "service",
+];
+
+/// Hosts that begin Go module import paths (`github.com/org/repo`): followed by `/` and no scheme, they name code,
+/// not a peer.
+const IMPORT_PATH_HOSTS: [&str; 9] = [
+    "github.com",
+    "golang.org",
+    "google.golang.org",
+    "gopkg.in",
+    "go.uber.org",
+    "gitlab.com",
+    "bitbucket.org",
+    "k8s.io",
+    "go.opentelemetry.io",
 ];
 
 /// First labels of reversed-DNS package and class names (`com.example.app`).
@@ -452,6 +472,15 @@ fn token(raw: &str, before: Option<char>, after: Option<char>, prefix: &str, ext
     let token = raw.trim_end_matches(['.', '-']);
     let token = if token.starts_with("::") { token } else { token.trim_end_matches(':') };
     let token = token.trim_start_matches(['.', '-']);
+    // A protobuf descriptor's `go_package` whose length byte is a token character (`%` is 37, `-` 45, `.` 46).
+    let lower = token.to_ascii_lowercase();
+    if after == Some('/')
+        && lower.starts_with('z')
+        && lower.get(2..).is_some_and(|host| IMPORT_PATH_HOSTS.contains(&host))
+    {
+        extracted.noise.push((Noise::ImportPath, token.to_owned()));
+        return;
+    }
     if token.is_empty() || token.contains('%') {
         return;
     }
@@ -477,6 +506,7 @@ fn token(raw: &str, before: Option<char>, after: Option<char>, prefix: &str, ext
         if let Ok(address) = bare.parse::<Ipv6Addr>()
             && bare.matches(':').count() >= 2
             && bare.bytes().any(|byte| byte.is_ascii_digit())
+            && written_like_an_address(bare)
         {
             push_ip(IpAddr::V6(address), bare, extracted);
             return;
@@ -492,9 +522,26 @@ fn token(raw: &str, before: Option<char>, after: Option<char>, prefix: &str, ext
     host_token(token, before, after, extracted);
 }
 
+/// Whether IPv6 text reads as an address someone wrote rather than a scrap of binary data (`7C::7`): three or more
+/// groups, a group of three or more digits (`fe80::1`), or `::` and `::1`.
+fn written_like_an_address(text: &str) -> bool {
+    let groups: Vec<&str> = text.split(':').filter(|group| !group.is_empty()).collect();
+    groups.len() >= 3 || groups.iter().any(|group| group.len() >= 3) || matches!(text, "::" | "::1")
+}
+
 fn host_token(token: &str, before: Option<char>, after: Option<char>, extracted: &mut Extracted) {
     if token.contains('_') || !token.contains('.') {
         return;
+    }
+    // A Go import path, bare or as a protobuf descriptor's `go_package` (the field's `Z` tag and a length byte
+    // before it).
+    if after == Some('/') {
+        let lower = token.to_ascii_lowercase();
+        let tagged = lower.strip_prefix('z').and_then(|rest| rest.get(1..)).unwrap_or("");
+        if IMPORT_PATH_HOSTS.contains(&lower.as_str()) || IMPORT_PATH_HOSTS.contains(&tagged) {
+            extracted.noise.push((Noise::ImportPath, token.to_owned()));
+            return;
+        }
     }
     let labels: Vec<&str> = token.split('.').collect();
     if labels.iter().any(|label| label.is_empty()) {
@@ -511,9 +558,15 @@ fn host_token(token: &str, before: Option<char>, after: Option<char>, extracted:
         if lower_labels[0] == "net" && SYSCTL_GROUPS.contains(&lower_labels[1]) {
             return;
         }
+        // In a protobuf descriptor `java_package` runs into the next field's tag, `java_outer_classname`'s `B`.
+        let last = labels[labels.len() - 1];
+        let tagged = last.len() > 2
+            && last.ends_with('B')
+            && last[..last.len() - 1].bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        let value = if tagged { &token[..token.len() - 1] } else { token };
         extracted.found.push(Candidate {
             kind: Kind::Package,
-            value: token.to_owned(),
+            value: value.to_owned(),
             form: None,
             host: None,
             domain: None,
@@ -531,7 +584,20 @@ fn host_token(token: &str, before: Option<char>, after: Option<char>, extracted:
     let original_last = labels.last().expect("split yields one label");
     let mixed_last = original_last.bytes().any(|byte| byte.is_ascii_uppercase())
         && original_last.bytes().any(|byte| byte.is_ascii_lowercase());
-    if mixed_last || after == Some('(') {
+    // So is a lowercase name under a type name under a dotted package (`google.protobuf.Api.name`, a protobuf
+    // field's full name), unless it ends in a classic TLD or a country code, where a capitalised label is more
+    // likely a host written with capitals (`www.MyCompany.de`); a type name has no `-`.
+    let member = labels.len() >= 4
+        && labels[..labels.len() - 1].iter().enumerate().skip(2).any(|(at, label)| {
+            label.as_bytes()[0].is_ascii_uppercase()
+                && label.bytes().any(|byte| byte.is_ascii_lowercase())
+                && !label.contains('-')
+                && labels[..at].iter().all(|label| !label.bytes().any(|byte| byte.is_ascii_uppercase()))
+        })
+        && !original_last.bytes().any(|byte| byte.is_ascii_uppercase())
+        && !CLASSIC_TLDS.contains(&last)
+        && last.len() != 2;
+    if mixed_last || member || after == Some('(') {
         extracted.noise.push((Noise::Identifier, token.to_owned()));
         return;
     }
@@ -857,6 +923,36 @@ mod tests {
             }
             assert!(extract(text).found.is_empty(), "{text}: {:?}", extract(text).found);
         }
+    }
+
+    /// Field gap: a protobuf runtime's descriptors listed field names (`.name` is a TLD), go_package import paths and
+    /// two-group IPv6 scraps as endpoints.
+    #[test]
+    fn protobuf_descriptor_fragments_are_noise() {
+        for text in ["google.protobuf.Api.name", "google.protobuf.EnumValue.name", "pkg.v1.Message.field.dev"] {
+            assert_eq!((kinds(text), noise(text)), (vec![], vec![Noise::Identifier]), "{text}");
+        }
+        for text in ["Z9google.golang.org/genproto/x", "Z%github.com/golang/protobuf/", "github.com/org/repo"] {
+            assert_eq!(kinds(text), [], "{text}");
+        }
+        assert_eq!(noise("Z1github.com/org/repo"), [Noise::ImportPath]);
+        assert_eq!(noise("Z%github.com/golang/protobuf/ptypes/any"), [Noise::ImportPath]);
+        assert_eq!(kinds("x 7C::7 y"), []);
+        assert_eq!(kinds("x ::7 y"), []);
+        assert_eq!(kinds("\x13com.google.protobufB\x08AnyProto"), [(Kind::Package, "com.google.protobuf".to_owned())]);
+        // Real ones stay.
+        assert_eq!(kinds("Api.Vendor-Cloud.com"), [(Kind::Host, "api.vendor-cloud.com".to_owned())]);
+        for (text, host) in [
+            ("www.MyCompany.de", "www.mycompany.de"),
+            ("api.TP-Link.cloud", "api.tp-link.cloud"),
+            ("mail.corp.MyCompany.de", "mail.corp.mycompany.de"),
+        ] {
+            assert_eq!(kinds(text), [(Kind::Host, host.to_owned())], "{text}");
+        }
+        assert_eq!(kinds("see https://github.com/org/repo"), [(Kind::Url, "https://github.com/org/repo".to_owned())]);
+        assert_eq!(kinds("addr 2001:4860:4860::8888").len(), 1);
+        assert_eq!(kinds("addr fe80::1").len(), 1);
+        assert_eq!(kinds("addr ::1").len(), 1);
     }
 
     #[test]

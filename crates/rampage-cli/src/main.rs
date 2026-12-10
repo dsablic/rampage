@@ -149,6 +149,16 @@ enum Command {
     FileLayout(args::LayoutArgs),
     #[command(skip)]
     ProbeCompression(args::ProbeCompressionArgs),
+    #[command(skip)]
+    FsList(args::FsListArgs),
+    #[command(skip)]
+    FsExtract(args::FsExtractArgs),
+    #[command(skip)]
+    Endpoints(args::EndpointsArgs),
+    #[command(skip)]
+    LockMechanisms(args::LockMechanismsArgs),
+    #[command(skip)]
+    IntegrityChecks(args::IntegrityChecksArgs),
     #[command(hide = true)]
     QueryDebugger(QueryDebuggerArgs),
     /// Run bounded workflows and selected decompilations as one multi-architecture analysis report
@@ -314,7 +324,13 @@ fn parse_arch(text: &str) -> Result<Arch, String> {
 }
 
 fn main() -> ExitCode {
-    let mut parser = hierarchy::with_pack_arguments(Cli::command());
+    let mut parser = hierarchy::with_pack_arguments(Cli::command()).mut_arg("raw_json", |arg| {
+        let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+        arg.long_help(format!(
+            "{help}\n\nProfiles (\"profile\", any case; the aliases in parentheses also work): {}",
+            rampage_api::raw_profile_names().join(", ")
+        ))
+    });
     parser.build();
     let args = names::rewrite(&parser, std::env::args_os().collect());
     let matches = match parser.try_get_matches_from_mut(&args) {
@@ -357,6 +373,7 @@ fn main() -> ExitCode {
             | Command::WasmModule(..)
             | Command::FileLayout(..)
             | Command::ProbeCompression(..)
+            | Command::Endpoints(..)
     ) && (cli.arch.is_some() || cli.image_offset.is_some() || cli.image_length.is_some())
     {
         let name = match &command {
@@ -366,9 +383,14 @@ fn main() -> ExitCode {
             Command::WasmModule(..) => "wasm-module",
             Command::FileLayout(..) => "layout",
             Command::ProbeCompression(..) => "probe-compression",
+            Command::Endpoints(..) => "endpoints",
             _ => "archive-inventory",
         };
         eprintln!("rampage: binary {name} does not accept --arch, --image-offset or --image-length");
+        return ExitCode::FAILURE;
+    }
+    if matches!(&command, Command::FsList(..) | Command::FsExtract(..)) && cli.arch.is_some() {
+        eprintln!("rampage: binary fs-list and fs-extract do not accept --arch");
         return ExitCode::FAILURE;
     }
     if matches!(
@@ -405,8 +427,18 @@ fn main() -> ExitCode {
     // Loaded on first use, so that commands which consult no heuristic database do not read any pack.
     let packs = Arc::new(Packs::lazy_with_env(&cli.packs));
     let warn = !matches!(command, Command::Packs { .. });
-    if let Command::Mcp(McpArgs { all_tools, debug_endpoints, debug_writes, debug_kill, require_worker, flywheel }) =
-        command
+    if let Command::Mcp(McpArgs { command: Some(args::McpCommand::Tools(args)), .. }) = command {
+        return mcp_tools(&args, cli.json);
+    }
+    if let Command::Mcp(McpArgs {
+        all_tools,
+        debug_endpoints,
+        debug_writes,
+        debug_kill,
+        require_worker,
+        flywheel,
+        command: None,
+    }) = command
     {
         return serve_mcp(all_tools, &debug_endpoints, (debug_writes, debug_kill), require_worker, packs, flywheel);
     }
@@ -430,14 +462,50 @@ fn main() -> ExitCode {
         }
         Command::FileLayout(args) => commands::file_layout(&mut out, &args.file, &args.request(), &options),
         Command::ProbeCompression(args) => commands::probe_compression(&mut out, &args.file, &args.request(), &options),
+        Command::FsList(args) => image_arguments(&args.file, &args.inner, &options).and_then(|mut input| {
+            input["prefix"] = serde_json::json!(args.prefix);
+            input["offset"] = serde_json::json!(args.offset);
+            input["limit"] = serde_json::json!(args.limit);
+            input["summary"] = serde_json::json!(args.summary);
+            commands::file_tool(&mut out, "fs_list", input, &options)
+        }),
+        Command::FsExtract(args) => image_arguments(&args.file, &args.inner, &options).and_then(|mut input| {
+            input["output_dir"] = serde_json::json!(utf8(&args.output_dir)?);
+            input["paths"] = serde_json::json!((!args.paths.is_empty()).then_some(&args.paths));
+            input["max_bytes"] = serde_json::json!(args.max_bytes);
+            input["max_files"] = serde_json::json!(args.max_files);
+            input["max_file_bytes"] = serde_json::json!(args.max_file_bytes);
+            input["max_ratio"] = serde_json::json!(args.max_ratio);
+            commands::file_tool(&mut out, "fs_extract", input, &options)
+        }),
+        Command::Endpoints(args) => image_arguments(&args.file, &args.inner, &options).and_then(|mut input| {
+            input["cursor"] = serde_json::json!(args.cursor);
+            input["max_files"] = serde_json::json!(args.max_files);
+            input["timeout_ms"] = serde_json::json!(args.timeout_ms);
+            input["xrefs"] = serde_json::json!(args.xrefs);
+            input["decode"] = serde_json::json!(args.decode);
+            input["kinds"] = serde_json::json!((!args.kinds.is_empty()).then_some(&args.kinds));
+            input["limit"] = serde_json::json!(args.limit);
+            commands::file_tool(&mut out, "endpoint_inventory", input, &options)
+        }),
+        Command::LockMechanisms(args) => {
+            let input = serde_json::json!({ "category": args.category, "offset": args.offset, "limit": args.limit });
+            commands::patch_tool(&mut out, &args.file, "lock_mechanisms", input, &options)
+        }
+        Command::IntegrityChecks(args) => {
+            let input = serde_json::json!({ "emulate": !args.no_emulate });
+            commands::patch_tool(&mut out, &args.file, "integrity_checks", input, &options)
+        }
         Command::QueryDebugger(args) => debugger_query(&mut out, args),
         Command::Analyze(args) => analyze::analyze(&mut out, &args, &options),
         Command::Info(args::ViewedFileArgs { file, view }) => commands::info(&mut out, &file, view, &options),
         Command::Disasm(DisasmArgs { file, at, count, view }) => {
             commands::disasm(&mut out, &file, at.as_deref(), count, view, &options)
         }
-        Command::Strings(StringsArgs { file, min_len, contains }) => {
-            let query = StringsQuery { min_len: Some(min_len), contains, ..StringsQuery::default() };
+        Command::Strings(StringsArgs { file, min_len, contains, kind }) => {
+            // The parser admits only the kind names, which deserialize.
+            let kind = kind.and_then(|kind| serde_json::from_value(serde_json::Value::String(kind)).ok());
+            let query = StringsQuery { min_len: Some(min_len), contains, kind, ..StringsQuery::default() };
             commands::strings(&mut out, &file, &query, &options)
         }
         Command::Funcs(FuncsArgs { file, symbols_only, name }) => {
@@ -698,6 +766,7 @@ fn without_one_image(command: &Command) -> Option<&'static str> {
         Command::WasmModule(..) => "binary wasm-module",
         Command::FileLayout(..) => "binary layout",
         Command::ProbeCompression(..) => "binary probe-compression",
+        Command::Endpoints(..) => "binary endpoints (scans files, not one embedded image)",
         Command::DecodeFile(..) => "binary decode",
         Command::InspectRaw(..) => "binary inspect-raw",
         Command::Packs { .. } => "packs",
@@ -711,13 +780,33 @@ fn without_one_image(command: &Command) -> Option<&'static str> {
     })
 }
 
+/// The `path`, embedded-image and nested-image arguments of the filesystem tools.
+fn image_arguments(
+    file: &std::path::Path,
+    inner: &[String],
+    options: &commands::Options,
+) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "path": utf8(file)?,
+        "image_offset": options.image.map(rampage_loaders::ImageAt::offset),
+        "image_length": options.image.and_then(rampage_loaders::ImageAt::length),
+        "inner": (!inner.is_empty()).then_some(inner),
+    }))
+}
+
+/// `path` as the UTF-8 text a tool's JSON arguments carry.
+fn utf8(path: &std::path::Path) -> anyhow::Result<&str> {
+    path.to_str().ok_or_else(|| anyhow::anyhow!("{} is not UTF-8, which these commands need", path.display()))
+}
+
 /// The largest --raw-json or --raw-request input; a request with the full 8192 seeds is far smaller.
 const MAX_RAW_REQUEST_BYTES: u64 = 1024 * 1024;
 
 /// The commands [`raw_tool`] admits, as `--help` names them.
 const RAW_COMMANDS: &str = "binary inspect, binary audit, binary capabilities, binary peripheral-map, binary \
-                            search, function list, function disassemble, function graph, function xrefs, function \
-                            decompile, function evaluate and function identify";
+                            search, binary lock-mechanisms, binary integrity-checks, function list, function \
+                            disassemble, function graph, function xrefs, function decompile, function evaluate and \
+                            function identify";
 
 fn raw_request(json: Option<&str>, path: Option<&std::path::Path>) -> anyhow::Result<Option<RawProjectRequest>> {
     let text = match (json, path) {
@@ -752,6 +841,8 @@ fn raw_tool(command: &Command) -> Option<&'static str> {
         Command::Decompile(..) => "decompile",
         Command::Evaluate(..) => "evaluate_function",
         Command::Identify(..) => "identify_functions",
+        Command::LockMechanisms(..) => "lock_mechanisms",
+        Command::IntegrityChecks(..) => "integrity_checks",
         _ => return None,
     };
     debug_assert!(rampage_api::tools::raw_capable(tool), "{tool} is not raw-capable");
@@ -816,6 +907,123 @@ fn flywheel_context(flywheel: args::FlywheelArgs) -> Result<Flywheel, String> {
         Arc::new(ObservationStore::new(directory).refusing(flywheel.into_iter().collect()))
     });
     Ok((None, store))
+}
+
+/// `rampage mcp tools`: the tools an all-groups server lists, or one tool's arguments.
+fn mcp_tools(args: &args::McpToolsArgs, json: bool) -> ExitCode {
+    let server = rampage_mcp::RampageServer::with_groups(rampage_api::tools::Group::ALL);
+    let catalog: Vec<_> = server
+        .tool_catalog()
+        .into_iter()
+        .filter(|(group, _)| args.group.as_deref().is_none_or(|wanted| wanted.eq_ignore_ascii_case(group)))
+        .collect();
+    let first_sentence = |text: &str| -> String {
+        let end = text.find(". ").map_or(text.len(), |at| at + 1);
+        text[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let Some(name) = &args.name else {
+        if catalog.is_empty() {
+            eprintln!("rampage: no tool in group `{}`", args.group.as_deref().unwrap_or_default());
+            return ExitCode::FAILURE;
+        }
+        if json {
+            let rows: Vec<serde_json::Value> = catalog
+                .iter()
+                .map(|(group, tool)| {
+                    serde_json::json!({
+                        "name": tool.name, "group": group, "description": tool.description,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+        } else {
+            for (group, tool) in &catalog {
+                let description = tool.description.as_deref().unwrap_or_default();
+                println!("{:<28} {:<12} {}", tool.name, group, first_sentence(description));
+            }
+            println!("\n`rampage mcp tools NAME` prints a tool's arguments.");
+        }
+        return ExitCode::SUCCESS;
+    };
+    let Some((group, tool)) = catalog.iter().find(|(_, tool)| tool.name == name.as_str()) else {
+        match server.tool_catalog().into_iter().find(|(_, tool)| tool.name == name.as_str()) {
+            Some((group, _)) => {
+                eprintln!("rampage: MCP tool `{name}` is in group `{group}`, not the one --group names")
+            }
+            None => eprintln!("rampage: no MCP tool named `{name}`; `rampage mcp tools` lists them"),
+        }
+        return ExitCode::FAILURE;
+    };
+    let schema = serde_json::Value::Object((*tool.input_schema).clone());
+    if json {
+        let row = serde_json::json!({
+            "name": tool.name, "group": group, "description": tool.description, "input_schema": schema,
+        });
+        println!("{}", serde_json::to_string_pretty(&row).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    println!("{} ({group})\n\n{}\n\nArguments:", tool.name, tool.description.as_deref().unwrap_or_default());
+    let required: Vec<&str> =
+        schema["required"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    for (argument, property) in schema["properties"].as_object().into_iter().flatten() {
+        let kind = match &property["type"] {
+            serde_json::Value::String(kind) => kind.clone(),
+            serde_json::Value::Array(kinds) => kinds
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|kind| *kind != "null")
+                .collect::<Vec<_>>()
+                .join("|"),
+            _ => "object".to_owned(),
+        };
+        let marker = if required.contains(&argument.as_str()) { " (required)" } else { "" };
+        let description =
+            property["description"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        println!("  {argument}: {kind}{marker}\n      {description}");
+        for line in argument_shapes(&schema, property) {
+            println!("      {line}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// For an object argument, its fields; for one of several object shapes (`search`'s `mode`), one line per shape
+/// with its `kind` and fields, required ones marked `*`. Field runs read `mode: object` and guessed the field names.
+fn argument_shapes(schema: &serde_json::Value, property: &serde_json::Value) -> Vec<String> {
+    let resolve = |value: &serde_json::Value| -> serde_json::Value {
+        let reference = value["$ref"].as_str().and_then(|reference| reference.strip_prefix("#/$defs/"));
+        reference.map_or_else(|| value.clone(), |name| schema["$defs"][name].clone())
+    };
+    let fields = |shape: &serde_json::Value| -> String {
+        let required: Vec<&str> =
+            shape["required"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+        shape["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.as_str() != "kind")
+            .map(|(name, _)| if required.contains(&name.as_str()) { format!("{name}*") } else { name.clone() })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let property = resolve(property);
+    let shapes = property["oneOf"].as_array().or_else(|| property["anyOf"].as_array());
+    match shapes {
+        Some(shapes) => {
+            let objects: Vec<serde_json::Value> =
+                shapes.iter().map(resolve).filter(|shape| shape["properties"].is_object()).collect();
+            objects
+                .iter()
+                .map(|shape| match shape["properties"]["kind"]["const"].as_str() {
+                    Some(kind) => format!("{{\"kind\": \"{kind}\"}}: {}", fields(shape)),
+                    None if objects.len() == 1 => format!("fields: {}", fields(shape)),
+                    None => format!("or: {}", fields(shape)),
+                })
+                .collect()
+        }
+        None if property["properties"].is_object() => vec![format!("fields: {}", fields(&property))],
+        None => Vec::new(),
+    }
 }
 
 fn serve_mcp(

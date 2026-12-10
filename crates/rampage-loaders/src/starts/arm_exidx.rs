@@ -12,6 +12,10 @@ const MAX_TABLES: usize = 64;
 const MAX_RECORDS: usize = 1_048_576;
 const MAX_WARNINGS: usize = 16;
 
+/// What every `.ARM.exidx` warning starts with: they describe unwind entries of code, so a reader of data words
+/// (`read_data`) can tell them from warnings about the image's data.
+pub const ARM_EHABI_WARNING_PREFIX: &str = "ARM EHABI: ";
+
 pub(crate) struct ArmExidxTables {
     tables: Vec<Table>,
     storage: Vec<Storage>,
@@ -114,7 +118,48 @@ pub(crate) fn arm_exidx(binary: &Binary, tables: &ArmExidxTables) -> (Vec<u64>, 
     read_tables(binary, tables, MAX_RECORDS)
 }
 
-fn read_tables(binary: &Binary, tables: &ArmExidxTables, mut remaining: usize) -> (Vec<u64>, Vec<String>) {
+/// One `.ARM.exidx` range, from its start to the next range's (or to the end of the code its table covers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExidxRange {
+    pub start: u64,
+    /// Its descriptor points to an `.ARM.extab` entry of its own. Linkers merge only adjacent ranges whose inline
+    /// descriptors are equal, so such a range holds a single function (or one cold part of one).
+    pub own_entry: bool,
+    /// The range's code is Thumb: the address carries the Thumb bit.
+    pub thumb: bool,
+}
+
+/// Whether `.ARM.exidx` allows a function to start at `start`: no table, a range starting there, or a range that
+/// may be several merged ranges (an inline descriptor, `CantUnwind`, or the end of a table's code) rather than one
+/// function's. `ranges` is sorted by start, as [`crate::Binary::arm_exidx_ranges`] is.
+pub fn exidx_allows(ranges: &[ExidxRange], start: u64) -> bool {
+    let index = ranges.partition_point(|range| range.start <= start);
+    index.checked_sub(1).is_none_or(|index| ranges[index].start == start || !ranges[index].own_entry)
+}
+
+/// Every range start in readable linked code, whatever its descriptor (`CantUnwind` and unsupported personalities
+/// included), sorted, each with whether its descriptor points to a readable table entry of its own (`.ARM.extab`)
+/// and whether it is Thumb code; each table's last range ends at the end of the code it covers, recorded as a
+/// range of no single function there.
+pub(crate) fn arm_exidx_ranges(binary: &Binary, tables: &ArmExidxTables) -> Vec<ExidxRange> {
+    let mut ranges = Vec::new();
+    read_records(binary, tables, MAX_RECORDS, Some(&mut ranges));
+    // A range starting where another table's code ends is kept over that end.
+    ranges.sort_unstable_by_key(|range| (range.start, !range.own_entry, !range.thumb));
+    ranges.dedup_by_key(|range| range.start);
+    ranges
+}
+
+fn read_tables(binary: &Binary, tables: &ArmExidxTables, remaining: usize) -> (Vec<u64>, Vec<String>) {
+    read_records(binary, tables, remaining, None)
+}
+
+fn read_records(
+    binary: &Binary,
+    tables: &ArmExidxTables,
+    mut remaining: usize,
+    mut ranges: Option<&mut Vec<ExidxRange>>,
+) -> (Vec<u64>, Vec<String>) {
     let mut starts = Vec::new();
     let mut warnings = Vec::new();
     for table in &tables.tables {
@@ -134,6 +179,7 @@ fn read_tables(binary: &Binary, tables: &ArmExidxTables, mut remaining: usize) -
                 warn(&mut warnings, format!("malformed code PREL31 at {field:#x}; later entries ignored"));
                 break;
             };
+            let marked_thumb = address & 1 == 1;
             let address = address & !1;
             if previous.is_some_and(|previous| address <= previous) {
                 warn(&mut warnings, format!("non-increasing code address at {field:#x}; later entries ignored"));
@@ -141,18 +187,22 @@ fn read_tables(binary: &Binary, tables: &ArmExidxTables, mut remaining: usize) -
             }
             previous = Some(address);
             let unwind = word(&record[4..], binary.big_endian);
+            // The linked section's end is commonly an EHABI sentinel, never an instruction address.
+            let mode_index = binary.thumb.partition_point(|range| range.end <= address);
+            let thumb = marked_thumb || binary.thumb.get(mode_index).is_some_and(|range| range.contains(&address));
+            let alignment = if thumb { 2 } else { 4 };
+            let in_code = address % alignment == 0
+                && binary.is_code(address)
+                && binary.segment_containing(address).is_some_and(|segment| segment.perms.execute)
+                && mapped_storage(binary, &table.code, address, 1).is_some();
+            if in_code && let Some(ranges) = ranges.as_deref_mut() {
+                let own_entry = unwind != 1 && extab_entry(binary, tables, unwind, field + 4).is_some();
+                ranges.push(ExidxRange { start: address, own_entry, thumb });
+            }
             if unwind == 1 {
                 continue;
             }
-            // The linked section's end is commonly an EHABI sentinel, never an instruction address.
-            let mode_index = binary.thumb.partition_point(|range| range.end <= address);
-            let thumb = binary.thumb.get(mode_index).is_some_and(|range| range.contains(&address));
-            let alignment = if thumb { 2 } else { 4 };
-            if address % alignment != 0
-                || !binary.is_code(address)
-                || !binary.segment_containing(address).is_some_and(|segment| segment.perms.execute)
-                || mapped_storage(binary, &table.code, address, 1).is_none()
-            {
+            if !in_code {
                 warn(
                     &mut warnings,
                     format!("code candidate {address:#x} is outside readable linked code or misaligned"),
@@ -171,6 +221,10 @@ fn read_tables(binary: &Binary, tables: &ArmExidxTables, mut remaining: usize) -
                 warn(&mut warnings, format!("unsupported inline unwind descriptor at {:#x}", field + 4));
             }
         }
+        if let Some(ranges) = ranges.as_deref_mut() {
+            let end = table.code.address.saturating_add(table.code.size);
+            ranges.push(ExidxRange { start: end, own_entry: false, thumb: false });
+        }
         if remaining == 0 {
             warn(&mut warnings, "record budget exhausted; later entries ignored".into());
             break;
@@ -180,18 +234,29 @@ fn read_tables(binary: &Binary, tables: &ArmExidxTables, mut remaining: usize) -
         warnings.truncate(MAX_WARNINGS - 1);
         warnings.insert(
             0,
-            "ARM EHABI: range starts are candidates, not proven function boundaries; \
-            fragments and coalesced ranges are possible"
-                .into(),
+            format!(
+                "{ARM_EHABI_WARNING_PREFIX}range starts are candidates, not proven function boundaries; \
+                fragments and coalesced ranges are possible"
+            ),
         );
     }
     (starts, warnings)
 }
 
-fn supported_extab(binary: &Binary, tables: &ArmExidxTables, unwind: u32, field: u64) -> bool {
-    let Some(address) = prel31(unwind, field).filter(|address| address % 4 == 0) else { return false };
+/// The `.ARM.extab` entry a descriptor word (not inline, not `CantUnwind`) at `field` points to, with the storage
+/// area holding it, when it lies word-aligned in a readable extab area.
+fn extab_entry<'a>(binary: &Binary, tables: &'a ArmExidxTables, unwind: u32, field: u64) -> Option<(u64, &'a Storage)> {
+    if unwind & 0x8000_0000 != 0 {
+        return None;
+    }
+    let address = prel31(unwind, field).filter(|address| address % 4 == 0)?;
     let index = tables.storage.partition_point(|area| area.address <= address);
-    let Some(area) = index.checked_sub(1).and_then(|index| tables.storage.get(index)) else { return false };
+    let area = index.checked_sub(1).and_then(|index| tables.storage.get(index))?;
+    mapped_storage(binary, area, address, 4).map(|_| (address, area))
+}
+
+fn supported_extab(binary: &Binary, tables: &ArmExidxTables, unwind: u32, field: u64) -> bool {
+    let Some((address, area)) = extab_entry(binary, tables, unwind, field) else { return false };
     let Some(header) = mapped_storage(binary, area, address, 4) else { return false };
     let header = word(header, binary.big_endian);
     let size = match header >> 24 {
@@ -237,7 +302,7 @@ fn mapped_storage<'a>(binary: &'a Binary, area: &Storage, address: u64, size: u6
 
 fn warn(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
-        warnings.push(format!("ARM EHABI: {message}"));
+        warnings.push(format!("{ARM_EHABI_WARNING_PREFIX}{message}"));
     }
 }
 
@@ -332,6 +397,17 @@ mod tests {
             let (binary, tables) = fixture(&records, &[0x80b0_b0b0, 0x8101_b0b0, 0xb0b0_b0b0], big_endian, true);
             let (starts, warnings) = arm_exidx(&binary, &tables);
             assert_eq!(starts, [0x1000, 0x1002, 0x1004]);
+            // Only the ranges whose descriptors point to entries of their own are single functions.
+            let range = |start, own_entry, thumb| ExidxRange { start, own_entry, thumb };
+            assert_eq!(
+                arm_exidx_ranges(&binary, &tables),
+                [
+                    range(0x1000, false, true),
+                    range(0x1002, true, true),
+                    range(0x1004, true, true),
+                    range(0x1040, false, false)
+                ]
+            );
             assert_eq!(warnings.len(), 1);
             assert!(warnings[0].contains("not proven function boundaries"));
             assert!(!binary.target().big_endian);
@@ -356,6 +432,46 @@ mod tests {
         let (binary, tables) = fixture(&[(0x1000, 1), (0x1004, 0x80b0_b0b0), (0x1040, 0x80b0_b0b0)], &[], false, true);
         let (starts, _) = arm_exidx(&binary, &tables);
         assert_eq!(starts, [0x1004]);
+        // They are still range boundaries; the sentinel past the code is not, but the table's code ends there.
+        let ranges = arm_exidx_ranges(&binary, &tables);
+        let starts: Vec<(u64, bool)> = ranges.iter().map(|range| (range.start, range.own_entry)).collect();
+        assert_eq!(starts, [(0x1000, false), (0x1004, false), (0x1040, false)]);
+    }
+
+    /// An own entry is one whose descriptor lands in a readable extab area; any other prel31 word is not.
+    #[test]
+    fn an_own_entry_must_point_into_extab() {
+        let records = [(0x1000, encoded(0x1100, 0x1084)), (0x1004, encoded(0x1180, 0x108c))];
+        let (binary, tables) = fixture(&records, &[0x80b0_b0b0], false, false);
+        let ranges = arm_exidx_ranges(&binary, &tables);
+        let own: Vec<(u64, bool)> = ranges.iter().map(|range| (range.start, range.own_entry)).collect();
+        assert_eq!(own, [(0x1000, true), (0x1004, false), (0x1040, false)]);
+    }
+
+    /// Without Thumb ranges from mapping symbols, a range address with the Thumb bit names Thumb code: a 2-aligned
+    /// start is kept, and the range says it is Thumb.
+    #[test]
+    fn the_thumb_bit_of_a_range_address_marks_thumb_code() {
+        let records = [(0x1000, 0x80b0_b0b0), (0x1003, 0x80b0_b0b0), (0x1009, encoded(0x1100, 0x1094))];
+        let (binary, tables) = fixture(&records, &[0x80b0_b0b0], false, false);
+        assert_eq!(arm_exidx(&binary, &tables).0, [0x1000, 0x1002, 0x1008]);
+        let ranges = arm_exidx_ranges(&binary, &tables);
+        let thumb: Vec<(u64, bool)> = ranges.iter().map(|range| (range.start, range.thumb)).collect();
+        assert_eq!(thumb, [(0x1000, false), (0x1002, true), (0x1008, true), (0x1040, false)]);
+    }
+
+    /// The last range ends with its table's code: a start past it (a PLT or `.fini` linked after `.text`) is allowed
+    /// even when the last range has an entry of its own; one inside that range is not.
+    #[test]
+    fn the_last_range_ends_with_the_tables_code() {
+        let records = [(0x1000, 0x80b0_b0b0), (0x1010, encoded(0x1100, 0x108c))];
+        let (binary, tables) = fixture(&records, &[0x80b0_b0b0], false, false);
+        let ranges = arm_exidx_ranges(&binary, &tables);
+        assert!(!exidx_allows(&ranges, 0x1020));
+        assert!(exidx_allows(&ranges, 0x1010));
+        assert!(exidx_allows(&ranges, 0x1040));
+        assert!(exidx_allows(&ranges, 0x1100));
+        assert!(exidx_allows(&[], 0x1000));
     }
 
     #[test]
@@ -369,6 +485,8 @@ mod tests {
             let (starts, warnings) = arm_exidx(&binary, &tables);
             assert_eq!(starts, [0x1010]);
             assert_eq!(warnings.len(), 5);
+            // `read_data` tells these from data warnings by the prefix.
+            assert!(warnings.iter().all(|warning| warning.starts_with(ARM_EHABI_WARNING_PREFIX)), "{warnings:?}");
         }
     }
 
@@ -384,15 +502,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reserved_code_pointer_and_preserves_existing_thumb_mode() {
+    fn rejects_reserved_code_pointer_and_keeps_the_thumb_bit_without_changing_thumb_ranges() {
         let (binary, tables) = fixture_with_data(&[(0x1000, 0x80b0_b0b0)], &[], false, true, |data| {
             put_word(data, 0x80, 0xffff_ff80, false);
         });
         let (starts, warnings) = arm_exidx(&binary, &tables);
         assert!(starts.is_empty());
         assert!(warnings.iter().any(|warning| warning.contains("malformed code PREL31")));
+        // The Thumb bit makes a 2-aligned start Thumb code even where no mapping symbol says so.
         let (mut binary, tables) = fixture(&[(0x1003, 0x80b0_b0b0)], &[], false, false);
-        assert!(arm_exidx(&binary, &tables).0.is_empty());
+        assert_eq!(arm_exidx(&binary, &tables).0, [0x1002]);
         binary.thumb.push(0x1000..0x1040);
         let before = binary.thumb.clone();
         assert_eq!(arm_exidx(&binary, &tables).0, [0x1002]);

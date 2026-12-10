@@ -244,6 +244,30 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
     ("connect", "int4 connect(int4 fd, void *addr, uint4 addrlen)"),
     ("send", "{ssize_t} send(int4 fd, void *buf, {size_t} n, int4 flags)"),
     ("recv", "{ssize_t} recv(int4 fd, void *buf, {size_t} n, int4 flags)"),
+    // sockets (more): a callee without a prototype takes whatever its argument registers held, so `listen(fd, 64)`
+    // read `listen(fd, 0x40, 0x281b0)` from a leftover third register
+    ("bind", "int4 bind(int4 fd, void *addr, uint4 addrlen)"),
+    ("listen", "int4 listen(int4 fd, int4 backlog)"),
+    ("accept", "int4 accept(int4 fd, void *addr, uint4 *addrlen)"),
+    ("accept4", "int4 accept4(int4 fd, void *addr, uint4 *addrlen, int4 flags)"),
+    ("shutdown", "int4 shutdown(int4 fd, int4 how)"),
+    ("setsockopt", "int4 setsockopt(int4 fd, int4 level, int4 name, void *value, uint4 length)"),
+    ("getsockopt", "int4 getsockopt(int4 fd, int4 level, int4 name, void *value, uint4 *length)"),
+    ("getsockname", "int4 getsockname(int4 fd, void *addr, uint4 *addrlen)"),
+    ("getpeername", "int4 getpeername(int4 fd, void *addr, uint4 *addrlen)"),
+    ("socketpair", "int4 socketpair(int4 domain, int4 type, int4 protocol, int4 *fds)"),
+    ("sendto", "{ssize_t} sendto(int4 fd, void *buf, {size_t} n, int4 flags, void *addr, uint4 addrlen)"),
+    ("recvfrom", "{ssize_t} recvfrom(int4 fd, void *buf, {size_t} n, int4 flags, void *addr, uint4 *addrlen)"),
+    ("sendmsg", "{ssize_t} sendmsg(int4 fd, void *msg, int4 flags)"),
+    ("recvmsg", "{ssize_t} recvmsg(int4 fd, void *msg, int4 flags)"),
+    // Not getaddrinfo/freeaddrinfo: an untyped `void *` list reads as casts on every field access, and their
+    // argument counts come out right without one.
+    ("gai_strerror", "char * gai_strerror(int4 code)"),
+    ("inet_ntop", "char * inet_ntop(int4 af, void *src, char *dst, uint4 size)"),
+    ("inet_pton", "int4 inet_pton(int4 af, char *src, void *dst)"),
+    ("inet_addr", "uint4 inet_addr(char *cp)"),
+    ("poll", "int4 poll(void *fds, {ulong} nfds, int4 timeout)"),
+    ("select", "int4 select(int4 nfds, void *readfds, void *writefds, void *exceptfds, void *timeout)"),
     // POSIX typedef-sized I/O and time (off_t/time_t/mode_t/pid_t widths via placeholders)
     ("lseek", "{off_t} lseek(int4 fd, {off_t} offset, int4 whence)"),
     ("pread", "{ssize_t} pread(int4 fd, void *buf, {size_t} n, {off_t} offset)"),
@@ -291,6 +315,38 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
 /// This legacy helper assumes LP64. Use `Decompiler::c_prototype` for the selected target's widths.
 pub fn c_prototype(name: &str) -> Option<String> {
     render_prototype(name, DataOrganization { pointer: 8, int: 4, long: 8 }, false, false)
+}
+
+/// The BSD socket calls in `C_PROTOTYPES`. Winsock exports the same names as `WSAAPI` (`__stdcall`) with a
+/// pointer-sized `SOCKET` and `int` lengths, so the POSIX spellings would mistype them on Windows.
+fn is_socket_call(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('_'),
+        "socket"
+            | "connect"
+            | "send"
+            | "recv"
+            | "bind"
+            | "listen"
+            | "accept"
+            | "accept4"
+            | "shutdown"
+            | "setsockopt"
+            | "getsockopt"
+            | "getsockname"
+            | "getpeername"
+            | "socketpair"
+            | "sendto"
+            | "recvfrom"
+            | "sendmsg"
+            | "recvmsg"
+            | "gai_strerror"
+            | "inet_ntop"
+            | "inet_pton"
+            | "inet_addr"
+            | "poll"
+            | "select"
+    )
 }
 
 fn render_prototype(name: &str, sizes: DataOrganization, cdecl: bool, darwin: bool) -> Option<String> {
@@ -353,6 +409,13 @@ unsafe extern "C" {
     fn rampage_decomp_noreturn(handle: *mut Opaque, addr: u64, indirect: u8) -> *const c_char;
     fn rampage_decomp_tail_call(handle: *mut Opaque, site: u64) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
+    fn rampage_decomp_strings(
+        handle: *mut Opaque,
+        pairs: *const u64,
+        count: usize,
+        integers: u8,
+        integer_floor: u64,
+    ) -> *const c_char;
     fn rampage_decomp_data_region(handle: *mut Opaque, first: u64, last: u64, prefix: *const c_char) -> *const c_char;
     fn rampage_decomp_volatile_range(handle: *mut Opaque, first: u64, last: u64) -> *const c_char;
     fn rampage_decomp_read_only_range(handle: *mut Opaque, first: u64, last: u64, read_only: u8) -> *const c_char;
@@ -708,6 +771,29 @@ impl Decompiler {
         ffi_result(unsafe { rampage_decomp_data_name(self.handle, address, name.as_ptr()) })
     }
 
+    /// Registers known strings, `(address, length)` with the terminator counted and at most 4096 bytes, in one
+    /// change: a constant pointing into one prints as the string literal (`f("ready")`) rather than as an integer,
+    /// as an argument to a callee without a prototype, a variadic argument or a stored value, while the string's
+    /// bytes are read-only; in writable memory it prints as the string's name (`s_ready_20000100`). With
+    /// `integer_floor`, a constant from that value up passed where a derived prototype (callee inference) says
+    /// pointer-sized integer reads so too, at a string's exact start (`f((uint4)"ready")`); `None` for an image whose
+    /// constants are no addresses (one based at zero, where `usleep(5000)` could equal a string's address).
+    pub fn add_strings(&mut self, strings: &[(u64, u64)], integer_floor: Option<u64>) -> Result<(), Error> {
+        let pairs: Vec<u64> = strings.iter().flat_map(|&(address, length)| [address, length]).collect();
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle; `pairs` holds `strings.len()` live pairs for the call; the native side
+        // checks each range; the returned error belongs to the handle.
+        ffi_result(unsafe {
+            rampage_decomp_strings(
+                self.handle,
+                pairs.as_ptr(),
+                strings.len(),
+                u8::from(integer_floor.is_some()),
+                integer_floor.unwrap_or(0),
+            )
+        })
+    }
+
     /// Names unnamed globals in `first..=last` as `<prefix>_<hex address>` (`ram_20000004`). Regions must not overlap.
     pub fn add_data_region(&mut self, first: u64, last: u64, prefix: &str) -> Result<(), Error> {
         let prefix = CString::new(prefix).map_err(|_| Error::Ghidra("region prefix contains NUL".to_owned()))?;
@@ -771,9 +857,18 @@ impl Decompiler {
         let name = text(&record.class.name)?;
         let offsets: Vec<u32> = record.class.fields.iter().map(|field| field.offset).collect();
         let sizes: Vec<u32> = record.class.fields.iter().map(|field| field.size).collect();
-        // rampage::ClassField::Kind: plain 0, pointer 1, vtable 2.
-        let kinds: Vec<u32> =
-            record.class.fields.iter().map(|field| if field.vtable { 2 } else { u32::from(field.pointer) }).collect();
+        // rampage::ClassField::Kind: plain 0, pointer 1, vtable 2, floating 3.
+        let kinds: Vec<u32> = record
+            .class
+            .fields
+            .iter()
+            .map(|field| match (field.vtable, field.pointer, field.floating) {
+                (true, ..) => 2,
+                (false, true, _) => 1,
+                (false, false, true) => 3,
+                (false, false, false) => 0,
+            })
+            .collect();
         let target_names: Vec<Option<CString>> = record
             .class
             .fields
@@ -1015,7 +1110,9 @@ impl Decompiler {
             return None;
         }
         let cdecl = self.arch == Arch::X86 && abi::is_windows(compiler);
-        if abi::is_windows(compiler) && matches!(name.trim_start_matches('_'), "read" | "write" | "getcwd") {
+        if abi::is_windows(compiler)
+            && (matches!(name.trim_start_matches('_'), "read" | "write" | "getcwd") || is_socket_call(name))
+        {
             return None;
         }
         render_prototype(name, self.data_organization, cdecl, abi::is_darwin(compiler))

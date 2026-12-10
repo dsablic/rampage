@@ -147,8 +147,10 @@ from that table and from how callers use results; see the
 [decompiler reference](../crates/rampage-decompiler/README.md).
 
 ARM ELF32 [EHABI unwind metadata](arm-unwind-starts.md) supplies checked discovery candidates from compact
-EXIDX/extab records. Limits: metadata is not boundary proof; no unwinding, interior-range expansion or ARM32
-exact-entry architecture expansion is implied. Unsupported descriptors and malformed prefixes retain warnings.
+EXIDX/extab records; discovery also starts a function at every range with an extab entry of its own (linkers
+never merge those) and takes no constant pointing strictly inside one for a start. Limits: metadata is not
+boundary proof; no unwinding, interior-range expansion or ARM32 exact-entry architecture expansion is implied.
+Unsupported descriptors and malformed prefixes retain warnings.
 
 On AArch64, ADRP+ADD and ADRP+LDR pairs provide data references. Known ADR/ADRP/ADD/MOV/LDR values can resolve
 BR/BLR targets through readable, non-writable pointers. This does not resolve authenticated pointers or prove
@@ -159,7 +161,8 @@ helpers, Rust and Go panics) terminate a block without fall-through. Discovery c
 functions when every path ends in a qualifying call or trap. `function_graph` and the hidden `export-cfg`
 command mark these calls `listed` or `inferred`; the decompiler receives the same callee information.
 
-`function_summary` reports the decoded graph, paginated references and partial typed AArch64 IR, not recovered
+`function_summary` gives a brief by default (size, calls with imports marked, strings, data, constants and notable
+instructions); `view=full` reports the decoded graph, paginated references and partial typed AArch64 IR, not recovered
 source. Bounded register/memory SSA exposes predecessor-indexed phi nodes and 32-bit result truncation.
 Unsupported instruction semantics are explicit barriers, not inferred no-ops. Partial ARM64 SSA pseudocode
 also retains explicit unknowns. See the [ARM64 development track](arm64-development.md) for validation and limits.
@@ -424,7 +427,14 @@ rename functions. Exact signatures and existing analyst names retain priority.
 `string_decoding` and `diff_builds` (in `core`), `find_crypto` (in the `detection` group) and `privacy_surface` (in
 `carve`) compose primitives into bounded reports. Each finding retains evidence, source tool and confidence; reports
 state limitations and end with concrete next tool calls.
-These are MCP tools or CLI workflows.
+`find_main` also shows startup: the static initializers (ELF `.init_array`, `.preinit_array` and `.ctors`, Mach-O
+`__mod_init_func`) with the strings each and its callees reference, those naming device nodes, paths or URLs first,
+and for each of main's calls the strings its callee reaches.
+These are MCP tools or CLI workflows. A URL found on its own in a string is high confidence; one quoted in a
+message is medium (a shell command's `wget`/`curl` URL is not a message), and low as a `documentation URL quoted
+in a message` (docs, wiki, help, RFC and similar pages, but not file hosts such as Google Drive),
+which `network_surface` lists without counting it as networking evidence of the function quoting it; so is a
+protobuf type-URL prefix (`type.googleapis.com`), which names a message type.
 
 `binary analyze` (legacy `analyze`) composes workflows and explicitly selected supervised decompilations across
 supported architecture slices into one bounded report, retaining task failures and recovery diagnostics. It
@@ -507,7 +517,7 @@ file, dnsmasq or unbound configuration, a domain list or an IP list. See
 ## Privacy surface
 
 `privacy_surface` (MCP `carve` group) reports what one binary, APK or DEX file can capture and where it can send it:
-microphone, camera, screen and input-device sources (by API name, by a capture-selecting constant argument or ioctl
+audio-input, camera, screen and input-device sources (by API name, by a capture-selecting constant argument or ioctl
 request code at the call, and by device-path and Android class-name strings), network and file sinks with the
 endpoints they name, capture-to-send call paths ranked by evidence, and what reaches each capture: program start, a
 timer, a network command or user input, with `no_user_trigger` when no input or UI handling was found on the way. On

@@ -21,6 +21,7 @@ fn firmware(svd: bool) -> Project {
         seeds: vec![],
         vector_table: Some(0x0800_0000),
         pointer_tables: false,
+        vector_table_search: false,
     };
     let project = Project::new(Binary::from_raw_code(image, options).unwrap());
     if svd {

@@ -78,7 +78,8 @@ impl RecordPass {
     }
 
     /// Of `carried` (starts an earlier interpretation's record pass found), those still outside every function of
-    /// `program`; each is judged again, within the budget.
+    /// `program`; each is judged again, within the budget, by the round's test: it opens with `push {..., lr}` or
+    /// follows a function's end (a leaf that saves nothing).
     pub(crate) fn carried(
         &mut self,
         binary: &Binary,
@@ -95,7 +96,7 @@ impl RecordPass {
             if binary.is_code(target)
                 && !functions.starts.contains(&target)
                 && !functions.inside(target)
-                && pushes_lr(binary, target)
+                && (pushes_lr(binary, target) || follows_function_end(binary, target))
                 && self.decodes_like_code(binary, decoder, target)
             {
                 kept.push(target);
@@ -264,6 +265,7 @@ mod tests {
             seeds: vec![],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         Binary::from_raw_code(bytes, options).unwrap()
     }
@@ -319,6 +321,22 @@ mod tests {
         // A record already read is not read again in a later round.
         let again = pass.round(&binary, &program(&[BASE + 0x200]), decoder(&binary).as_mut());
         assert!(again.is_empty());
+    }
+
+    /// A carried start is judged by the round's test: a leaf that follows a function's end (`bx lr`) and saves
+    /// nothing is kept like one opening with `push {..., lr}`; one after neither, or already a start, is not.
+    #[test]
+    fn carried_starts_keep_leaves_that_follow_a_function_end() {
+        let mut bytes = vec![0xffu8; 0x400];
+        put(&mut bytes, BASE, &[0x70, 0x47, 0x00, 0xbf]); // bx lr; nop
+        put(&mut bytes, BASE + 0x100, &[0x80, 0xb5, 0x80, 0xbd]); // push {r7, lr}; pop {r7, pc}
+        put(&mut bytes, BASE + 0x200, &[0x70, 0x47, 0x00, 0x20, 0x70, 0x47]); // bx lr; movs r0, #0; bx lr
+        put(&mut bytes, BASE + 0x300, &[0x00, 0x20, 0x00, 0x20, 0x70, 0x47]); // movs r0, #0; movs r0, #0; bx lr
+        let binary = binary(bytes);
+        let mut pass = RecordPass::new();
+        let carried = [BASE, BASE + 0x100, BASE + 0x202, BASE + 0x302];
+        let kept = pass.carried(&binary, &program(&[]), decoder(&binary).as_mut(), &carried);
+        assert_eq!(kept, [BASE + 0x100, BASE + 0x202]);
     }
 
     /// Many records of pointers into a run of `nop`s (each decodes, none reaches an exit) stop at the budget, and

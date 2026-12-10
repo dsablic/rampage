@@ -513,6 +513,10 @@
     }
   },
   "excluded": {
+    "../../../crates/rampage-api/tests/fixtures/arm-start": "the sources and build script of start-arm*.elf",
+    "../../../crates/rampage-api/tests/fixtures/start-arm.elf": "a find_main fixture whose hand-written _start mimics glibc's ARM start.S, built with clang and ld.lld against a stub libc and no runtime, so it carries no toolchain's own startup code to score",
+    "../../../crates/rampage-api/tests/fixtures/start-arm-stripped.elf": "a find_main fixture whose hand-written _start mimics glibc's ARM start.S, built with clang and ld.lld against a stub libc and no runtime, so it carries no toolchain's own startup code to score",
+    "../../../crates/rampage-api/tests/fixtures/start-thumb-stripped.elf": "a find_main fixture whose hand-written _start mimics glibc's ARM start.S, built with clang and ld.lld against a stub libc and no runtime, so it carries no toolchain's own startup code to score",
     "../../../crates/rampage-api/tests/fixtures/evaluate-float-x64.elf": "an evaluate_function fixture built with zig cc and stripped of the runtime's debug info, from which zig is identified; that toolchain is scored through decode-alloc-*",
     "../../../crates/rampage-api/tests/fixtures/evaluate-float-x86.elf": "an evaluate_function fixture built with zig cc and stripped of the runtime's debug info, from which zig is identified; that toolchain is scored through decode-alloc-*",
     "../../../crates/rampage-api/tests/fixtures/evaluate-float-armhf.elf": "an evaluate_function fixture built with zig cc and stripped of the runtime's debug info, from which zig is identified; that toolchain is scored through decode-alloc-*",
@@ -523,6 +527,9 @@
     "../../../crates/rampage-api/tests/fixtures/evaluate-variadic-arm64.macho": "an evaluate_function fixture built with zig cc for macOS; Mach-O toolchains are scored through hello-*.macho",
     "../../../crates/rampage-api/tests/fixtures/evaluate-models-x64.elf": "an evaluate_function fixture built with zig cc and stripped of the runtime's debug info, from which zig is identified; that toolchain is scored through decode-alloc-*",
     "../../../crates/rampage-api/tests/fixtures/endpoint-blocklists": "a directory of golden blocklist files for endpoint_blocklist, not a binary",
+    "../bin/ctor-classes-arm.elf": "a stripped A32 C++ executable for constructor discovery, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
+    "../bin/startup-init-thumb.elf": "a Thumb executable with .init_array constructors for find_main's startup view, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
+    "../bin/startup-init-x64-pie.elf": "the x86-64 PIE build of startup-init-thumb.elf, whose .init_array slots are filled by relative relocations, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/objc-dispatch-arm64.macho": "an Objective-C message-dispatch fixture built with Apple clang; that toolchain is scored through hello-*.macho",
     "../bin/objc-dispatch-arm64-stripped.macho": "an Objective-C message-dispatch fixture built with Apple clang; that toolchain is scored through hello-*.macho",
     "../bin/objc-dispatch-x64.macho": "an Objective-C message-dispatch fixture built with Apple clang; that toolchain is scored through hello-*.macho",
@@ -544,6 +551,7 @@
     "../bin/Microsoft.Bcl.HashCode.dll.LICENSE.txt": "not a binary",
     "../bin/pe-metadata-x64.exe": "same zig-cc-windows-gnu toolchain as ../bin/hello-x64.exe (scored); built by build-pe-metadata.sh for resource and load config coverage",
     "../bin/pe-metadata-x86.exe": "same zig-cc-windows-gnu toolchain as ../bin/hello-x64.exe (scored); built by build-pe-metadata.sh for resource and load config coverage",
+    "../bin/thumb-classes-arm.so": "a stripped Thumb C++ shared library for vtable seeding, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../malformed/badimport.exe": "craft.py patches ../bin/hello-x64.exe (scored) into a loader regression",
     "../malformed/bigcert.exe": "craft.py patches ../bin/hello-x64.exe (scored) into a loader regression",
     "../malformed/bigpdata.exe": "craft.py patches ../bin/hello-x64.exe (scored) into a loader regression",

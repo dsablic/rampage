@@ -77,7 +77,7 @@ pub(super) fn report_schema() -> Value {
 /// The options [`ReportArgs`] in `input` ask for.
 pub(super) fn report_options(input: Value) -> Result<WorkflowOptions, String> {
     let args: ReportArgs = crate::tools::arguments(input)?;
-    Ok(WorkflowOptions { limits: ReportLimits::new(args.max_per_section), ..WorkflowOptions::default() })
+    Ok(WorkflowOptions { limits: ReportLimits::checked(args.max_per_section)?, ..WorkflowOptions::default() })
 }
 
 #[cfg(test)]

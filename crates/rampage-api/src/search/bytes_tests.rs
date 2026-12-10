@@ -785,6 +785,36 @@ fn public_json_contract_preserves_full_width_values_and_rejects_unknown_fields()
 }
 
 #[test]
+fn an_immediate_given_bare_is_its_value_and_a_wrong_shape_names_the_fields() {
+    let immediate = |value: serde_json::Value| {
+        serde_json::from_value::<SearchQuery>(json!({"mode": {"kind": "immediate", "immediate": value}})).map(|query| {
+            match query.mode {
+                SearchMode::Immediate { immediate } => immediate,
+                _ => panic!("wrong mode"),
+            }
+        })
+    };
+    assert!(matches!(immediate(json!("0x3e8")).unwrap().value, SearchValue::Unsigned(1000)));
+    assert!(matches!(immediate(json!("1000")).unwrap().value, SearchValue::Unsigned(1000)));
+    assert!(matches!(immediate(json!(1000)).unwrap().value, SearchValue::Unsigned(1000)));
+    assert!(matches!(immediate(json!(-1)).unwrap().value, SearchValue::Signed(-1)));
+    assert!(matches!(immediate(json!("-0x10")).unwrap().value, SearchValue::Signed(-16)));
+    assert!(matches!(immediate(json!("-0x8000000000000000")).unwrap().value, SearchValue::Signed(i64::MIN)));
+    assert!(matches!(immediate(json!({"kind": "signed", "value": -5})).unwrap().value, SearchValue::Signed(-5)));
+    for huge in [json!("0x10000000000000000"), json!("-9223372036854775809"), json!(1e30)] {
+        let error = immediate(huge.clone()).unwrap_err().to_string();
+        assert!(error.contains("out of range for 64 bits"), "{huge}: {error}");
+    }
+    let given = immediate(json!({"value": "0x10", "width_bits": 16})).unwrap();
+    assert!(matches!(given.value, SearchValue::Unsigned(16)));
+    assert_eq!(given.width_bits, Some(16));
+    for wrong in [json!("float"), json!({"value": true}), json!({"value": 1, "width": 32}), json!([1])] {
+        let error = immediate(wrong.clone()).unwrap_err().to_string();
+        assert!(error.contains("width_bits") && error.contains("\"kind\": \"unsigned\""), "{wrong}: {error}");
+    }
+}
+
+#[test]
 fn native_names_are_utf8_safely_bounded_in_shared_and_direct_reports() {
     let mut project = native_project();
     project.binary.symbols.push(rampage_loaders::Symbol {
@@ -853,4 +883,108 @@ fn owned_repository_elf_byte_results_use_real_offsets_and_opt_in_native_context(
     assert!(report.source.backing_path.is_some());
     assert!(report.source.mapped_source_checked);
     assert!(report.hits[0].file_offset.is_some());
+}
+
+/// Fourth field run: a float constant's byte-search hits were literal-pool words outside every function, so none
+/// said which function used it.
+#[test]
+fn a_literal_pool_hit_names_the_function_that_loads_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/hello-arm.elf");
+    let project = crate::Session::default().open(std::path::Path::new(path), None).unwrap();
+    let analysis = project.analysis().unwrap();
+    // A word a function reads that lies in no function: a literal pool after its code.
+    let (pool, reader) = analysis
+        .program
+        .xrefs
+        .iter()
+        .filter(|xref| xref.kind == rampage_analysis::discover::XrefKind::Data)
+        .filter(|xref| analysis.function_containing(xref.to).is_none() && xref.to % 4 == 0)
+        .find_map(|xref| Some((xref.to, analysis.function_containing(xref.from)?)))
+        .expect("hello-arm.elf loads a literal-pool word");
+    let word = project.binary.read(pool, 4).unwrap().to_vec();
+    let mut query = bytes(&word.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    query.include_context = true;
+    query.range = Some(SearchRange { start: pool, end: pool + 4 });
+    let report = project.search(&query).unwrap();
+    let hit = report.hits.iter().find(|hit| hit.address == pool).unwrap();
+    assert!(hit.function.is_none());
+    assert_eq!(hit.loaded_by.as_ref().map(|owner| owner.address), Some(reader));
+}
+
+/// Ninth field run: an immediate search for a float constant found nothing on Cortex-M, where the constant sits in
+/// a literal pool and is loaded, not encoded. With no instruction hit, the aligned data words holding it are named.
+#[test]
+fn an_immediate_no_instruction_encodes_names_the_aligned_data_words_holding_it() {
+    // 1000.0f twice on word boundaries, and once more unaligned (not a word, so not counted).
+    let data = [0, 0, 0x7a, 0x44, 1, 2, 3, 4, 0, 0, 0x7a, 0x44, 9, 0, 0, 0x7a, 0x44, 0, 0, 0];
+    let project = Project::new(snapshot(&[(0x4000, &data)]));
+    let query =
+        SearchQuery::new(SearchMode::Immediate { immediate: serde_json::from_value(json!("0x447a0000")).unwrap() });
+    let report = project.search(&query).unwrap();
+    assert_eq!(report.total, 0);
+    let words = report.data_words.expect("the value's data words are named");
+    assert_eq!((words.width, words.pattern.as_str(), words.total, words.loaded), (4, "00007a44", 2, 0));
+    assert_eq!(words.words.iter().map(|word| word.address).collect::<Vec<_>>(), [0x4000, 0x4008]);
+    assert!(words.note.contains("\"kind\": \"bytes\"") && words.note.contains("loaded_by"), "{}", words.note);
+    // A tiny value fills data everywhere, and all-ones fills erased flash: neither says anything about a constant.
+    let query = SearchQuery::new(SearchMode::Immediate { immediate: serde_json::from_value(json!(9)).unwrap() });
+    assert!(project.search(&query).unwrap().data_words.is_none());
+    let erased = Project::new(snapshot(&[(0x4000, &[0xff; 16])]));
+    let query =
+        SearchQuery::new(SearchMode::Immediate { immediate: serde_json::from_value(json!("0xffffffff")).unwrap() });
+    assert!(erased.search(&query).unwrap().data_words.is_none());
+    // A scan that did not finish does not show that no instruction encodes the value.
+    let query =
+        SearchQuery::new(SearchMode::Immediate { immediate: serde_json::from_value(json!("0x447a0000")).unwrap() });
+    let cancel = AtomicBool::new(true);
+    let stopped = project.search_controlled(&query, &SearchControl { cancel: Some(&cancel) }).unwrap();
+    assert!(stopped.stop_reason == SearchStopReason::Cancelled && stopped.data_words.is_none(), "{stopped:?}");
+}
+
+/// Review of the ninth-run fix: unloaded words filled the listed slots before a loaded one was seen, and the list
+/// then came back empty beside `loaded: 1`.
+#[test]
+fn data_words_list_loaded_words_however_many_unloaded_ones_come_first() {
+    let owner = || SearchFunctionContext {
+        address: 0x1000,
+        name: "f".into(),
+        name_truncated: false,
+        symbol_source: SearchSymbolSource::Synthetic,
+    };
+    let mut checked: Vec<DataWord> = (0..20).map(|index| DataWord { address: index * 4, loaded_by: None }).collect();
+    checked.push(DataWord { address: 0x100, loaded_by: Some(owner()) });
+    let (loaded, words) = listed_words(checked);
+    assert_eq!((loaded, words.iter().map(|word| word.address).collect::<Vec<_>>()), (1, vec![0x100]));
+    let unloaded: Vec<DataWord> = (0..20).map(|index| DataWord { address: index * 4, loaded_by: None }).collect();
+    let (loaded, words) = listed_words(unloaded);
+    assert_eq!((loaded, words.len()), (0, MAX_DATA_WORDS_LISTED));
+}
+
+/// Eleventh field run: an ARM immediate scan that reached its end reported `truncated: true` with no `resume_at`,
+/// because some instructions had no typed operand evidence. Finished with evidence missing is not stopped early.
+#[test]
+fn a_finished_scan_missing_operand_evidence_is_not_truncated() {
+    // mov r0, #42; bx lr
+    let project = Project::new(
+        Binary::from_snapshot_bytes(
+            serde_json::to_vec(&json!({
+                "format": "rampage-snapshot-v1", "arch": "arm",
+                "provenance": "Owned search fixture; inspected, never executed",
+                "regions": [{"name": "code", "address": "0x1000", "permissions": "r-x", "bytes": "2a00a0e31eff2fe1"}],
+                "entry": "0x1000", "seeds": ["0x1000"],
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let query = SearchQuery::new(SearchMode::Immediate { immediate: semantic(SearchValue::Unsigned(42)) });
+    let report = project.search(&query).unwrap();
+    assert_eq!(report.stop_reason, SearchStopReason::IncompleteEvidence, "{report:?}");
+    assert!(!report.truncated && report.resume_at.is_none() && !report.total_is_exact, "{report:?}");
+    assert!(report.limitations.iter().any(|text| text.contains("The scan finished")), "{report:?}");
+    // A scan stopped by its budget is truncated and says where to continue.
+    let mut query = SearchQuery::new(SearchMode::Instruction { mnemonic: Some("*".into()), operands: None });
+    query.budget.instructions = 1;
+    let stopped = project.search(&query).unwrap();
+    assert!(stopped.truncated && stopped.resume_at.is_some(), "{stopped:?}");
 }

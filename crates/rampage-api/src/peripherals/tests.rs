@@ -145,6 +145,7 @@ fn cortex_project(name: &str) -> Project {
         seeds: vec![],
         vector_table: Some(0x0800_0000),
         pointer_tables: false,
+        vector_table_search: false,
     };
     Project::new(rampage_loaders::Binary::from_raw_code(std::fs::read(path).unwrap(), options).unwrap())
 }
@@ -224,4 +225,28 @@ fn immediates_are_named_only_where_used_as_register_addresses() {
     project.set_peripheral_annotations(&[(Field::Peripheral, 0x40, Some(encode(&low).unwrap()))]).unwrap();
     assert_eq!(project.peripheral_name(0x40).as_deref(), Some("LOW.R"));
     assert_eq!(project.immediate_register_name(0x0800_0046, 0x40), None);
+}
+
+/// Review of the ninth-run fix: a store-multiple kept only its last store, and each site decoded its block again.
+#[test]
+fn store_values_keep_every_store_of_an_instruction_in_order() {
+    // movz x0, #0x4000; movz x1, #5; movz x2, #7; stp x1, x2, [x0]; str x1, [x0, #16]; ret
+    let code = "000088d2a10080d2e20080d2010800a9010800f9c0035fd6";
+    let snapshot = serde_json::json!({
+        "format": "rampage-snapshot-v1", "arch": "aarch64", "big_endian": false,
+        "provenance": "Owned store test bytes; never executed",
+        "regions": [
+            {"name": "code", "address": "0x1000", "permissions": "r-x", "bytes": code},
+            {"name": "data", "address": "0x4000", "permissions": "rw-", "bytes": "00".repeat(32)},
+        ],
+        "entry": "0x1000", "seeds": ["0x1000"],
+    });
+    let binary = rampage_loaders::Binary::from_snapshot_bytes(serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let project = Project::new(binary);
+    let found = project.store_values(&[0x100c, 0x1010, 0x1014]).unwrap();
+    let pair: Vec<_> = found[&0x100c].iter().map(|store| (store.address, store.width, store.value)).collect();
+    assert_eq!(pair, [(Some(0x4000), 8, Some(5)), (Some(0x4008), 8, Some(7))]);
+    let single: Vec<_> = found[&0x1010].iter().map(|store| (store.address, store.value)).collect();
+    assert_eq!(single, [(Some(0x4010), Some(5))]);
+    assert!(!found.contains_key(&0x1014), "ret stores nothing");
 }

@@ -115,7 +115,27 @@ tables reveal, so they also become function starts.
   paged with `rtti_class_offset`/`rtti_class_limit` and bounded to 16,000 JSON bytes): each class with a complete
   object locator (`source` `rtti_scan`), then each class that appears only as a base in those classes' hierarchies
   (`rtti_base`): an interface, an abstract class or any base whose vftable was never emitted. Each row lists the
-  class's direct bases.
+  class's direct bases and, for an Itanium class, its primary `vtable` (the word after its typeinfo pointer, behind
+  a zero offset-to-top), its first 64 `slots`, `slot_count` and, past 64, `slots_cut`. An Itanium row with a vtable
+  also names its `constructors` (functions outside every vtable that store the vtable's address point at offset 0
+  of an object; a function storing a derived class's vptr too counts for the derived class) and `destructors` (its
+  own slots that store it, and the destructor pair), and `slot_roles`: slot numbers as ranges (`"0-2,5"`) that are
+  `inherited` from or `overrides` of the primary base's slot at the same number (the single base, or the
+  non-virtual base at offset 0, found by typeinfo address and named in `base`), `added` past the base's last slot, the `complete_destructor` (D1) and
+  `deleting_destructor` (D0) pair (the deleting one calls the complete one and then tail-calls, calls `operator
+  delete`, or makes its last call before returning; or both store the vptr), `thunks` (an add or subtract on the first argument, then a branch), `pure` (a zero word the
+  dynamic linker fills, or the runtime's pure-virtual handler by name) and `empty` (an immediate return). Slot
+  numbers count a table's zero words too, so they can run past the listed `slots`. A constructor's vtable may be
+  loaded as the table's start and then offset to the address point (Clang's `ldr` then `add #8`). Roles are read
+  for the listed rows only, from a few decoded instructions each; named `classes` rows and secondary vtables get
+  none. `contains` narrows the lists to classes whose name
+  or a base's holds the text; `method` to the classes whose vtable holds a function (which class a virtual method
+  belongs to). Those slot targets also seed function discovery: virtual methods are reached only through their
+  vtable, so recursive descent from code alone misses them. `rtti_vtables_total` counts the rows with a vtable: in
+  a stripped image these are the vtables, with `classes` (named vtable symbols) and `vftables` (MSVC) empty.
+  `compact: true` returns `rtti_classes_compact` instead, rows of name, `vtable` and `slot_count` only, 200 a page
+  by default (24,000 JSON bytes), with no slot lists anywhere (vftables, 100 a page by default, and named
+  `classes` keep their other fields). A limit above the maximum (200 RTTI classes, 100 vftables) is refused.
 - **Virtual calls in decompilation**: a call through a vfptr, `(**(code **)(*this + 0x10))(this)`, whose object is
   known to point at some of these vftables gets a comment naming the slot and its possible targets
   (`Virtual call: vftable slot 2 (+0x10) -> geo::Rect::perimeter, geo::Circle::perimeter`), never the

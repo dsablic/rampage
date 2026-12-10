@@ -26,6 +26,32 @@ and you open it with `entry` instead; `binary_info` warns, and `list_functions` 
 leaves the project without an entry. A table with an SP in external SDRAM is kept, its SP word flagged
 `sp_outside_ram`; map that RAM as a `ram` region to accept it.
 
+When the words at the base are no reset table, `true` looks further in. An i.MX RT boot header is read first: a
+FlexSPI configuration block (`FCFB` at the base or 0x400) and an IVT at 0x1000 (tag 0xd1, version 0x4x), whose
+entry is the Reset handler and whose boot data gives the image's start and length. Then the first 64 KiB are
+searched for a reset table: an initial SP in RAM, a Reset handler in the image, and either Reset equal to the
+IVT's entry (at any word: firmware may copy its table before setting VTOR) or, as VTOR requires, 128-byte aligned
+with the reserved slots 7 to 10 empty (0 or erased) and more than three handlers in the image, so a struct of
+function pointers in data is not taken for one. The one with Reset equal to the entry, then the most handlers,
+then the lowest address, is used. `raw.vector_table.address` is where it was found and
+`raw.vector_table.located` says how (the boot header's facts, and what the base's words were). With no table
+found, an i.MX RT IVT's entry still becomes the entry. A `vector_table` given as an address is read there only.
+
+On an image read with the Cortex-M profile, the straight-line code at the entry (to the first unconditional branch
+or return, at most 64 instructions) is checked for instructions only A/R-profile processors have: MRC/MCR to CP15,
+CPS with a mode, SRS, RFE, banked-register MRS/MSR, ERET, SMC and the like. `binary_info` then warns that the image
+looks like Cortex-A/R code: A32 (ARM-state) code opens with the `arm` profile; A-profile Thumb-2 code has no Raw
+profile, and `inspect_raw_code` (arch `arm`, mode `thumb`) reads it.
+
+An accepted table's initial SP also sizes the SRAM: from the start of the 16 MiB block holding the SP (0x20000000
+on an STM32) up to the SP is mapped as unbacked, writable RAM wherever no other region maps it, so `.bss`, the
+heap and the stack are memory the analysis knows. Those regions report `source: {"type": "initial_sp",
+"initial_sp": ...}`. On an STM32F0 with an SP of 0x20002000 the 8 KiB of SRAM is mapped around the data the reset
+code copies. Nothing is added when a `ram` region you map holds the stack top, or when the span is over 4 MiB. The
+gaps take region slots (16 in all), the one under the SP first; any past that stay unmapped. A part whose RAM does
+not start at its block (an i.MX RT with its SP in OCRAM at 0x20200000) gets the hole below mapped too, harmlessly:
+those regions hold no bytes.
+
 ```json
 {
   "path": "tests/fixtures/firmware/raw-cortex-m.bin",
@@ -45,14 +71,77 @@ Only MSP430, AVR8, Cortex-M, MIPS32 and Xtensa decompile; the other Sleigh profi
 `"exact_entry": true` decompiles from an address you assert (an odd address is read as the Thumb code at the even
 one, with a `note`), discovered or not, with its context
 counts and omissions; plain `decompile` also takes any code address. Multiple regions, decoded
-regions, scatter-load and pointer tables are Cortex-M only, except a decoded primary region, which any profile
-takes, and further regions, which MIPS32 and Xtensa take too.
+regions and scatter-load are Cortex-M only, except a decoded primary region, which any profile takes, and further
+regions, which A32, MIPS32 and Xtensa take too; pointer tables are for both ARM profiles. A constant pointing at a
+NUL-terminated string the code references (two characters or more, in read-only memory) reads as the literal in
+decompiled C, `f("LED")` rather than `f(0x8004560)`, also where the callee has no prototype, takes the string as a
+variadic argument, or takes it as an integer by a prototype callee inference derived (`f((uint4)"LED")`, the
+string's first byte only). Where the use is a byte pointer rather than a char pointer (a callee typed `uint1 *`),
+it reads as the name you gave the string, else as a symbol named for its text,
+`puts((uint1 *)s_hard_fault_800028e)`; so does a string in a copied RAM region, whose bytes the program may
+change. A literal-pool word that only spells a short string (`0x00636261`, "abc") and is loaded as a value stays
+an integer. An image based high keeps the addresses its literal pools hold even when startup copies code below
+64 KiB (a vector table copied to zero, ITCM code): constants up to the end of those low copies stay numbers. An
+unconditional jump from one region into another, non-adjacent one (a veneer into copied code) is a tail call to a
+function there.
+
+## A-profile ARM (A32) bootloaders
+
+U-Boot and other bare-metal code for ARM application processors (Cortex-A5 to A17, ARMv5 to ARMv7-A) in ARM (A32)
+state opens with the `ARM:LE:32:v7` profile (aliases `arm`, `armv7`, `armv7a`, `cortex-a9`, `cortex-r5`, `armv7r`,
+...), decoded natively as ARM ELF code is: up to 64 MiB, further `regions`, typed operands and data references,
+and `decompile`.
+Code is read in A32 state except where discovery follows a switch to Thumb (`blx`, a Thumb vector literal). U-Boot for
+64-bit boards (i.MX 8M and most newer) is AArch64, for `inspect_raw_code`. Because "arm"
+is often said of Cortex-M firmware, an alias refuses bytes that start with a Cortex-M vector table (an SRAM stack
+pointer, then an odd reset handler inside the range) and points at `cortex-m`; the exact name `ARM:LE:32:v7` reads
+them as A32 anyway. An i.MX boot image (`u-boot.imx`, or a boot-media dump with the IVT at 0x400) tells its own load address
+and entry: `binary_info` on the file, a `file_layout` `imx_boot_image` hint and `carve`'s `imx_boot_image`
+candidate give a ready selector, such as
+
+```json
+{"profile": "arm", "offset": "0x0", "length": 482304, "base_address": "0x877ff400", "entry": "0x87800000"}
+```
+
+Over MCP, a raw-capable tool given such a file with no `raw` opens it with that selector unasked when the IVT is
+sure: version 0x40 (an IVT of 0x41 or later may be i.MX 8M AArch64), with a length that fills the file. The result's
+`opened_with` gives the selector, why, and the image's `facts` (IVT, DCD, HAB state); later calls on the path name it as `session_target`. A boot-media dump,
+where partitions follow the image, keeps its refusal and the selector it names.
+
+U-Boot reaches most of its code through tables of function pointers, so with `pointer_tables` unset the scan for
+[pointer tables](#pointer-tables) runs automatically when discovery from the entry is sparse.
+
+## A/R-profile Thumb-2 (Cortex-A, Cortex-R)
+
+Cortex-A and Cortex-R firmware built for Thumb-2 (startup with `mrc p15`, `cps` and banked stack pointers, C code in
+Thumb, a few A32 routines) opens with the `ARM:LE:32:v8T` profile (aliases `cortex-a-thumb`, `cortex-r-thumb`,
+`armv7a-thumb`, `thumb2a`, `v8t`; Ghidra's name for AArch32 starting in Thumb, which decodes ARMv7-A/R Thumb-2 too).
+Everything `ARM:LE:32:v7` offers applies; code not known to be A32 is read as Thumb, an `entry` or seed with bit 0
+set names the Thumb code at the even address, `bl`/`blx` and `ldr pc` literals switch state as on ARM ELF, and the
+pointer-table scan looks for Thumb (odd) pointers, decoded with the A-profile instruction set. `ARM:LE:32:v7` refuses
+an odd entry and points here.
+
+On both A/R profiles `vector_table` (`true` for the base, which is 0xFFFF0000 for high vectors, or an address such as
+VBAR's) reads the eight A32 exception vectors: each slot's `b <handler>` (an A32 handler) or `ldr pc, [pc, #n]`
+(the literal word's bit 0 selects Thumb) seeds its handler in its state, Reset becoming the entry when none is given.
+`b .` and the reserved slot are unused. The table is refused, seeding nothing and warning, unless Reset branches into
+the code and at least six slots are branches; `binary_info` `raw.exception_vectors` lists each slot with its verdict,
+and without `vector_table` `raw.exception_vectors_note` says that none were read. A later stage loaded mid-RAM has no
+vectors: give its `entry`.
+
+```json
+{"profile": "cortex-a-thumb", "offset": "0x1000", "length": 262144, "base_address": "0x80008000", "entry": "0x80008001"}
+```
+
+Each known start (the entry, seeds, handlers) sets the state up to the next start, as ELF function symbols do, so
+the listing and decompiler read undiscovered code in the state of the start before it. The Cortex-M profile's
+warning about A/R-profile instructions on its reset path names this profile.
 
 ## MIPS boot ROMs and bare-metal MIPS
 
 A MIPS32 boot ROM, bootloader or bare-metal image (router and camera SoCs, PIC32 in MIPS32 mode) opens with the
 `MIPS:BE:32:default` profile (aliases `mips`, `mips32`, `mipseb`) or `MIPS:LE:32:default` (`mipsel`), decoded
-natively like Cortex-M: up to 4 MiB, further `regions` (a second stage at its RAM address, for example), typed
+natively like Cortex-M: up to 64 MiB, further `regions` (a second stage at its RAM address, for example), typed
 operands and data references, `decompile` with the MIPS o32 C model and `evaluate_function`. Without `entry` the
 entry is `base_address`: a MIPS32 boot ROM starts at the reset vector, 0xbfc00000 (uncached kseg1), and copies or
 jumps to code in cached kseg0 (0x80000000 up). Map the image where it runs:
@@ -77,7 +166,7 @@ it, as OpenWrt's programs do). An ELF whose header marks microMIPS code gets a `
 
 Espressif firmware is Xtensa code: the ESP32, ESP32-S2 and ESP32-S3 (LX6/LX7 cores, windowed register ABI) and
 the ESP8266 (LX106, call0 ABI). The `Xtensa:LE:32:default` profile (aliases `xtensa`, `esp32`, `esp8266`, `lx6`,
-`lx7`, `lx106`) is decoded natively, as Cortex-M and MIPS are: up to 4 MiB, further regions, typed operands and
+`lx7`, `lx106`) is decoded natively, as Cortex-M and MIPS are: up to 64 MiB, further regions, typed operands and
 data references, `decompile` and `evaluate_function`. An app image (the `.bin` a build writes, magic 0xE9) opens
 with `"format": "esp"`, which takes every address from its segment headers: give the image's file `offset`
 (default 0) and no `length` or `base_address`.
@@ -100,7 +189,7 @@ checksum and appended SHA-256 (each with `valid`), and `esp_app_desc` (project n
 build date and time, secure version, the ELF's SHA-256). An ESP8266 image at the start of a flash dump also maps
 the rest of the flash as IROM at 0x40200000 plus its offset, as the cache does, so its flash code (NONOS SDK
 `irom0` at flash 0x10000, 0x40210000) is in the project; the cache maps only the first 1 MiB, and `raw.esp.notes`
-says when flash past it (or past the profile's 4 MiB) is left out. Plain `binary` bytes of Xtensa code with no
+says when flash past it (or past the profile's 64 MiB) is left out. Plain `binary` bytes of Xtensa code with no
 image header are taken as call0 when their 4-byte aligned frame allocations outnumber `entry` prologues four to
 one, else as windowed. ESP32-family chips without Xtensa cores (C2, C3, C6, H2,
 P4: RISC-V) are refused.
@@ -193,9 +282,34 @@ stage or RAM is analysed at the address it runs from. A region takes its bytes f
   address to its run address. `"region": "primary"` slices the primary region, decoded bytes included;
 - nothing: a `ram` region without `offset` is zero-filled or uninitialised RAM, or memory-mapped I/O.
 
-Backed regions together hold at most 4 MiB. A patch to a slice goes to its source region.
+Backed regions together hold at most 64 MiB. A patch to a slice goes to its source region.
 [Multiple regions](mcp.md#multiple-regions-intel-hex-and-s-records) has the fields; Intel HEX and S-record files
-(`"format": "ihex"` or `"srec"`) map their record runs as regions instead.
+(`"format": "ihex"` or `"srec"`) map their record runs as regions instead, and so does a binary load-record stream
+(`"format": "load_records"`, see below). With record input, `from: {region: n, offset}` slices the record run
+`binary_info` lists as `raw.<kind>.n` (0 for the first), so a run linked to execute elsewhere (external RAM, a
+TCM) is mapped there too. A file whose runs and added `regions` (a statement of a run's kind adds none) pass the
+16-region cap opens with its closest runs merged, gaps of at most 256 KiB zero-filled, down to eight; a gap holding
+a stated region is not filled, the merged bytes must fit the profile's byte cap, and `raw.records` reports
+`gaps_filled` and `gap_bytes`. A merged region takes a stated kind only when every run in it states the same one.
+`export_image` with the original format refuses a patch inside a filled gap, which no record holds.
+
+### Load-record streams
+
+Some boot ROMs load a stream of blocks rather than an image: a 16-byte header per block (a flags word whose top
+byte is a signature and whose second byte makes the header's sixteen bytes XOR to zero, the block's address, its
+byte count and an argument), each followed by its data. A first block (flag `0x4000`) gives the entry as its
+address and the stream's length after it as its argument; fill blocks (`0x100`) repeat their argument word over
+their count with no data bytes; ignored blocks (`0x1000`) are skipped; a final block (`0x8000`), where a stream has one, comes last (not every stream has one). An
+update may hold one stream per core, one after another. `file_layout` lists each stream it can walk exactly (every
+checksum, at least three blocks, the blocks ending at the stated length) as a `load_record_stream` hint with the
+selector, and `"format": "load_records", "offset": <stream>` maps its runs as regions with the header's entry
+(an odd entry is Thumb, and the run holding it is the primary region); gaps of up to 64 alignment bytes between
+blocks are merged. On an effects unit's decoded update this opened the main core's code at its run addresses
+without hand-flattening the blocks: 745 functions with `cortex-a-thumb`. The other streams of an update can be for
+another processor (a DSP core beside the ARM one), so the selector leaves the profile to fill in. A stream whose
+entry lies in none of its runs is marked so in the hint, and opening it warns that the start address was not used,
+lists the runs, and says the stream may hold another instruction set; the project then has no entry (give `entry`
+when the code is for the profile chosen).
 
 ## Let scatter-load map the startup copies
 
@@ -211,10 +325,19 @@ A copy is mapped only when it is safe to:
   `incomplete`), and nothing overwrote it;
 - its source lies wholly in one backed region and its destination is unmapped (a region you state yourself always
   wins);
-- the 16-region and 4 MiB caps hold.
+- the 16-region and 64 MiB caps hold.
 
 Copied code that ran and was not stored into afterwards maps as `code`; other copies map as writable `ram` with
-their initial bytes; zero fills map as unbacked `ram`. Every copy, mapped or not, is listed in
+their initial bytes; zero fills map as unbacked `ram`.
+
+Startup code often copies from a table of `(load, start, end)`, `(load, start, size)` or `(load, start, words)` words, and the follow may
+stop before the loop reaches every entry (it has to call code it cannot follow first, such as an external-memory
+controller's setup). When a copy the follow saw complete is listed exactly in such a table in the mapped bytes, the
+table's other entries are copies too: each is mapped, as `code` when a reset-table handler or the jump into copied
+code lands in it and as writable `ram` otherwise, listed with the address of its `table_entry`; an entry whose
+destination is peripheral or system space ends the table,
+and `raw.scatter_load.copy_table` gives the table. On a Cortex-M7 Intel HEX image with a boot header whose
+handlers run from ITCM and external RAM, this took discovery from 29 functions to 866. Every copy, mapped or not, is listed in
 `raw.scatter_load` with its source, destination, store sites and routine, and an unmapped one says why in
 `not_mapped_reason`. A patch inside a mapped copy is refused with the load address to patch instead.
 
@@ -246,14 +369,23 @@ rounds; `binary_info`'s `raw.record_seeds` says what was seeded and whether the 
 ## Pointer tables
 
 Handlers reached only through tables of function pointers (command tables, callback arrays) are not found from
-the entry. On Cortex-M, `pointer_tables` controls a scan for such tables in every code region (the primary one,
-startup copies and your `regions`), each table's targets in the region holding it:
+the entry. On the ARM profiles, `pointer_tables` controls a scan for such tables in every code region (the primary
+one, startup copies and your `regions`), each table's targets in the region holding it. Cortex-M tables hold Thumb
+pointers (bit 0 set); A32 tables hold word-aligned pointers, such as U-Boot's init sequences and driver operations:
+on one i.MX6 U-Boot, discovery from the entry found 102 functions and the automatic scan seeded 339 more from 36
+tables, for 1,676 in all. A32 targets must open with an unconditional instruction, so pointers to text and data
+next to code pointers are not seeds; handlers whose address is only loaded from a literal pool are not found.
 
 - unset (the default): automatic. The scan runs only when discovery from the entry, seeds, vector table,
   scatter-load jump and data records finds fewer than one function per 16 KiB of code, or functions covering less
-  than an eighth of its code-like bytes (runs of one repeated byte, such as erased flash, do not count), and
+  than a quarter of its code-like bytes (runs of one repeated byte, such as erased flash, and 4 KiB chunks at
+  least half 0x00 or 0xff bytes that no discovered block starts in, such as a record run of tables, do not count;
+the chunk rule applies to ARM profiles only, whose code holds few such bytes), and
   `binary_info` reports what happened under `raw.pointer_tables.automatic` (`applied`,
-  `found_none` or `refused`, with `covered_bytes`); `list_functions` adds a `note`;
+  `found_none` or `refused`, with `covered_bytes`); `list_functions` adds a `note`. A Cortex-M discovery that is
+  not that sparse but covers under half of the code-like bytes gets a `next` suggesting `true`, with the coverage;
+  a scan that accepted no table, on an image whose vector table names handlers outside every mapped region, says
+  the code may run from where it is copied or linked;
 - `true`: always scan;
 - `false`: never scan.
 
@@ -335,13 +467,26 @@ infinite loop, a scheduler start by `svc` or by pending PendSV through ICSR, or 
 the C runtime init (copies and zero fills, a loop of indirect calls over an init table) that call is the candidate
 at medium confidence. When the startup jumps into copied code that itself calls the scheduler start, that copied
 function is main. Each candidate lists the instructions it rests on; a reset handler that only calls a few
-functions and loops gets no candidate. A main that returns, or a scheduler started another way, is not found.
+functions and loops gets no candidate. A main that returns, or a scheduler started another way, is not found. A
+project opened without `vector_table` has no entry to follow: when the image starts with a vector table that
+checks out, the summary gives its Reset handler and says to reopen with `"vector_table": true`.
 
 On a MIPS project `find_main` follows the reset code at the entry. The usual `b reset` at the vector, which jumps
 over the exception vectors, and other jumps taken before the stack pointer is set are followed (up to three); the
 first forward jump after `$sp` is set, or one from uncached kseg1 into cached kseg0 (`la $t0, f; jr $t0`), is the
 boot ROM's C entry, at medium confidence when discovery found a function there. Reset code that reaches its C code
 by a call, sets the stack after its last jump, or jumps through a table is not followed.
+
+On an A/R-profile project (`cortex-a-thumb`, `arm`) `find_main` reads the entry, which typically sets up the system
+(`mcr`/`mrc p15`, `msr`, `vmsr`, `cps`), zeroes BSS, calls its init or main with arguments and parks in an endless
+loop should that return: the candidate is the entry's last unconditional call before that loop (or before the entry
+ends), at medium confidence when the loop follows it or the call never returns, else (no loop) the largest function
+the entry calls once, at low confidence. When that last call never returns, reads r0 first and follows another call
+with nothing writing r0 between (`exit(main(argc, argv))`), the earlier call is the candidate. Conditional calls
+(`blne`, a call in an `it` block) are skipped, and only the last call is asked whether it never returns: an earlier
+init whose error path calls a spinning `fatal` would read so too. The evidence names the system setup, the call with the argument registers written before it, and the
+loop. An entry that reaches its C code by a jump or through a register, or startup run by an earlier boot stage,
+is not followed.
 
 On Xtensa (an ESP image or an Xtensa ELF) `find_main` takes `app_main` from ESP-IDF's `main_task`, the function
 that logs "Returned from app_main()": the call between that line and "Calling app_main()" whose callee
@@ -363,7 +508,7 @@ These tools take the `raw` selector:
 | Execution | `evaluate_function` (processors the interpreter supports, Cortex-M, MIPS32 and Xtensa among them) |
 | Peripherals | `import_svd`, `peripheral_access`, `peripheral_map` |
 | Patching | `patch_bytes`, `revert_patch`, `list_patches`, `integrity_checks`, `export_image` |
-| Detection | `identify_functions`, `find_crypto`, `lock_mechanisms` |
+| Detection | `identify_functions`, `find_crypto`, `lock_mechanisms`, `network_surface` (strings, capability tags, and functions by the names `rename` or `identify_functions` gave them; a Raw project has no imports) |
 
 Other tools refuse a `raw` selector by name. Annotations on a Raw project live in the session only: no sidecar or
 log is written. On a Raw project `triage` and `triage_report` say which file-format facts (imports, build time,

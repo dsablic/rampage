@@ -16,6 +16,7 @@ mod capabilities;
 mod carve;
 pub mod claims;
 mod class_recovery;
+mod class_roles;
 mod compression_probe;
 mod container_record;
 mod correlation;
@@ -31,18 +32,31 @@ mod debugger;
 mod debugger_capture;
 mod decode_codecs;
 mod decode_content;
+mod decode_gzip;
+mod decode_lzma;
+mod decode_sysex;
 mod decoder;
 mod decompile;
 mod decompile_cache;
+mod imx_boot;
+mod zimage;
 pub use decompile_cache::DECOMPILE_CACHE_VERSION;
 pub mod derived_cache;
 mod detect;
 mod diagnostics;
 mod dotnet;
 pub mod endpoints;
+mod member_path;
+mod uboot_env;
+mod unreachable_blocks;
+pub use member_path::{
+    EmbeddedAt, MEMBER_SEPARATOR, MemberPath, embedded_filesystem, member_directory, member_offset, parse_member,
+    stage_member,
+};
 pub mod evaluate;
 mod fid_signatures;
 pub mod file_layout;
+mod file_strings;
 mod files;
 mod findings;
 mod firmware_diff;
@@ -56,10 +70,12 @@ mod headerless_triage;
 mod image_export;
 mod import_types;
 mod init_services;
+mod inline_strings;
 pub mod integrity;
 mod jumptable;
 mod language_page;
 pub mod layout_containers;
+pub mod layout_formats;
 mod list_dir;
 mod listing;
 mod locks;
@@ -177,7 +193,7 @@ pub use debugger_capture::{
 pub use decode_content::{
     ContentCodec, DecodeFileRequest, DecodePreview, DecodeReceipt, DecodedContent, LzssFlagOrder, LzssOffsetMode,
     LzssParameters, LzssReferenceLayout, MAX_DECODE_INPUT_BYTES, MAX_DECODE_OUTPUT_BYTES, MAX_DECODE_PREVIEW_BYTES,
-    WrittenDecode, decode_file_range, default_initial_write_offset, write_decoded_range,
+    SysexParameters, SysexUnpack, WrittenDecode, decode_file_range, default_initial_write_offset, write_decoded_range,
 };
 pub use decoder::DecoderInitializationError;
 pub use decompile::{
@@ -193,6 +209,7 @@ pub use fid_signatures::{
     MAX_FID_REPORT_BYTES,
 };
 pub use file_layout::{FileLayoutReport, FileLayoutRequest, MAX_LAYOUT_BYTES, file_layout};
+pub use file_strings::{MAX_FILE_STRINGS_BYTES, file_strings, reads_file_bytes};
 pub use files::{
     MAX_CONSTANTS_BYTES, MAX_PACK_MANIFEST_BYTES, MAX_PEID_BYTES, MAX_RULE_FILE_BYTES, MAX_SIGNATURE_DB_BYTES,
     read_bounded,
@@ -207,7 +224,9 @@ pub use frame::{
     FrameCategory, FrameCoordinate, FrameLocation, FrameQuery, FrameRow, FrameSource, FrameTrackerSlot,
     FunctionFrameReport, MAX_FRAME_PAGE, MAX_FRAME_WORK, NativeFrameEvidence, TrackerFrameEvidence,
 };
-pub use fs_image::{FsExtractQuery, FsListQuery, MAX_FS_PAGE, filesystem_guidance, fs_extract, fs_list};
+pub use fs_image::{
+    FsExtractQuery, FsListQuery, FsReadQuery, MAX_FS_PAGE, filesystem_guidance, fs_extract, fs_list, fs_read,
+};
 pub use fuzzy_signatures::{
     FuzzyBuildReport, FuzzyBuildRequest, FuzzyExactEvidence, FuzzyFeatureRejection, FuzzySuggestRequest,
     FuzzySuggestion, FuzzySuggestionStatus, FuzzySuggestions, FuzzyTarget, MAX_FUZZY_BUILD_FUNCTIONS,
@@ -293,8 +312,9 @@ pub use raw_code::{
 };
 pub use raw_file::{RawByteOrder, RawContinuation, RawFileReport, RawFileRequest, inspect_raw_file};
 pub use raw_project::{
-    RawProjectRequest, headerless_format_known, headerless_guidance, headerless_guidance_for, open_raw_binary,
-    record_file_request, record_file_selector, resolve_raw_profile, sniff_record_format,
+    RawProjectRequest, container_file_selector, dfuse_file_selector, headerless_format_known, headerless_guidance,
+    headerless_guidance_for, imx_file_selector, open_raw_binary, raw_profile_names, record_file_request,
+    record_file_selector, resolve_raw_profile, sniff_record_format,
 };
 pub use rows::{
     Annotation, AnnotationList, EditResult, FittedPage, FunctionRow, FunctionsQuery, ImportRow, ListQuery, Page,

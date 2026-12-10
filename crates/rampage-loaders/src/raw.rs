@@ -9,9 +9,10 @@ use crate::{LoadError, Perms, Section, SectionKind, Segment};
 
 /// Input cap for Sleigh-decoded profiles (every profile except the natively decoded Cortex-M and MIPS ones).
 pub const MAX_RAW_BYTES: usize = 128 * 1024;
-/// Input cap for the natively decoded profiles: Cortex-M flash images are typically 256 KiB to 2 MiB, MIPS boot
-/// ROMs and bootloaders 64 KiB to 1 MiB.
-pub const MAX_RAW_NATIVE_BYTES: usize = 4 * 1024 * 1024;
+/// Input cap for the natively decoded profiles. Cortex-M flash images are typically 256 KiB to 2 MiB, but external
+/// flash images (QSPI/FlexSPI, DSP updates) run to tens of MiB; the analyses over the image keep their own work
+/// budgets (the base vote reads at most 1 Mi words, pointer-table and discovery caps), so the cap bounds memory.
+pub const MAX_RAW_NATIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_RAW_SEEDS: usize = 8192;
 /// Regions one Raw project maps, the primary one included.
 pub const MAX_RAW_REGIONS: usize = 16;
@@ -45,6 +46,14 @@ pub enum RawProfile {
     Mips32Be,
     /// Little-endian MIPS32 (o32), decoded natively, as [`RawProfile::Mips32Be`].
     Mips32Le,
+    /// Little-endian A-profile ARM (ARMv7-A and earlier) in A32 (ARM) state, decoded by rampage's native ARM
+    /// decoder as ARM ELF code is: bootloaders such as U-Boot and other bare-metal application-processor code.
+    /// Code reached through a mode switch (`blx`, a Thumb handler literal) is read as Thumb.
+    ArmA32,
+    /// Little-endian A/R-profile ARM (ARMv7-A/R, ARMv8 AArch32) starting in Thumb state: Thumb-2 builds of
+    /// application-processor and Cortex-R firmware, which use `mrc p15`, `cps` and banked registers and switch to
+    /// A32 through `blx` and the exception vectors. Every byte not known to be A32 is read as Thumb; decoded natively.
+    ArmT32,
 }
 
 /// Which decoder serves a Raw profile's discovery, listing and search.
@@ -103,7 +112,7 @@ const HEXAGON_PARALLEL_HELPER: &str = "ghidra.app.util.viewer.field.HexagonParal
 // Indexed by discriminant. Encoded address size and word units are not C-pointer defaults or cross-translator
 // space IDs; alignments are the SLA's declared instruction alignment, not the shortest encoding.
 // The Cortex-M row's code space is ARM8_le.sla's `ram` space; no Sleigh translator decodes that profile.
-const PROFILE_FACTS: [RawProfileFacts; 19] = [
+const PROFILE_FACTS: [RawProfileFacts; 21] = [
     facts(RawProfile::Msp430, "TI_MSP430:LE:16:default", Arch::Msp430, false, space("RAM", 2, 1, 0xffff, 2)),
     facts(RawProfile::Avr8, "avr8:LE:16:default", Arch::Avr8, false, space("code", 2, 2, 0x1ffff, 2)),
     facts(RawProfile::Mos6502, "6502:LE:16:default", Arch::Mos6502, false, space("RAM", 2, 1, 0xffff, 1)),
@@ -137,6 +146,15 @@ const PROFILE_FACTS: [RawProfileFacts; 19] = [
     RawProfileFacts {
         decoder: RawDecoder::Native,
         ..facts(RawProfile::Mips32Le, "MIPS:LE:32:default", Arch::Mips, false, space("ram", 4, 1, 0xffff_ffff, 4))
+    },
+    RawProfileFacts {
+        decoder: RawDecoder::Native,
+        ..facts(RawProfile::ArmA32, "ARM:LE:32:v7", Arch::Arm, false, space("ram", 4, 1, 0xffff_ffff, 4))
+    },
+    // Ghidra's name for ARMv8 AArch32 with Thumb as the starting state; it decodes ARMv7-A/R Thumb-2 too.
+    RawProfileFacts {
+        decoder: RawDecoder::Native,
+        ..facts(RawProfile::ArmT32, "ARM:LE:32:v8T", Arch::Arm, false, space("ram", 4, 1, 0xffff_ffff, 2))
     },
 ];
 
@@ -210,7 +228,19 @@ impl RawProfile {
         self == RawProfile::CortexM
     }
 
-    /// Largest admitted input: 4 MiB for the natively decoded profiles, 128 KiB for Sleigh-decoded ones.
+    /// Whether the profile is A/R-profile 32-bit ARM, A32 and Thumb with interworking: `ARM:LE:32:v7` starts in
+    /// A32, `ARM:LE:32:v8T` in Thumb. Its vector table is eight branch instructions.
+    pub fn a_profile(self) -> bool {
+        matches!(self, RawProfile::ArmA32 | RawProfile::ArmT32)
+    }
+
+    /// Whether code not known to be otherwise is Thumb (Cortex-M, `ARM:LE:32:v8T`): an entry or seed with bit 0 set
+    /// names the Thumb code at the even address.
+    pub fn starts_in_thumb(self) -> bool {
+        matches!(self, RawProfile::CortexM | RawProfile::ArmT32)
+    }
+
+    /// Largest admitted input: 64 MiB for the natively decoded profiles, 128 KiB for Sleigh-decoded ones.
     pub fn max_bytes(self) -> usize {
         if self.native_decoder() { MAX_RAW_NATIVE_BYTES } else { MAX_RAW_BYTES }
     }
@@ -240,8 +270,92 @@ pub struct RawCodeOptions {
     /// Cortex-M only: the code-space byte address of a vector table to read the initial SP and handler words
     /// from. Accepted handlers become the entry (Reset, unless `entry` is given) and seeds.
     pub vector_table: Option<u64>,
+    /// With `vector_table` at the base (`"vector_table": true`): when no reset table is there, read an i.MX RT boot
+    /// header and search the image's first 64 KiB for one. An address given explicitly is read there only.
+    pub vector_table_search: bool,
     /// Cortex-M only: scan the image for tables of Thumb code pointers. Targets of accepted tables become seeds.
     pub pointer_tables: bool,
+}
+
+/// Instructions read from the reset path for [`a_profile_hint`].
+const A_PROFILE_SCAN_INSTRUCTIONS: usize = 64;
+
+/// A warning when the straight-line code at `start` (up to the first unconditional branch or return, at most 64
+/// instructions) holds Thumb instructions only an A/R-profile processor has (MRC/MCR to CP15, CPS with a mode,
+/// SRS/RFE, banked-register MRS/MSR, ...): the image is then Cortex-A/R code read with the Cortex-M profile.
+fn a_profile_hint(primary: &[u8], base: u64, start: u64) -> Option<String> {
+    let mut at = usize::try_from(start.checked_sub(base)?).ok()?;
+    let halfword = |at: usize| primary.get(at..at + 2).map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+    let mut found: Vec<String> = Vec::new();
+    for _ in 0..A_PROFILE_SCAN_INSTRUCTIONS {
+        let Some(first) = halfword(at) else { break };
+        let wide = rampage_arch::aarch32::is_wide(first);
+        let second = if wide { halfword(at + 2) } else { None };
+        if let Some(mnemonic) = rampage_arch::aarch32::a_profile_system(first, second)
+            && found.len() < 3
+        {
+            found.push(format!("{mnemonic} at {:#x}", base + at as u64));
+        }
+        // An unconditional B, BX, POP {..., pc} or B.W ends the straight-line path: literal pools may follow.
+        let ends = match second {
+            None => first >> 11 == 0b11100 || first & 0xff80 == 0x4700 || first & 0xff00 == 0xbd00,
+            Some(second) => first & 0xf800 == 0xf000 && second & 0xd000 == 0x9000,
+        };
+        if ends {
+            break;
+        }
+        at += if wide { 4 } else { 2 };
+    }
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the code at {start:#x} uses {}, which only A/R-profile (Cortex-A/R) processors have: this looks like \
+         Cortex-A/R code, not Cortex-M. Reopen it with the `cortex-a-thumb` profile (ARM:LE:32:v8T), which reads \
+         A/R-profile Thumb-2 and follows its switches to A32, or A32 (ARM-state) code with `arm` (ARM:LE:32:v7)",
+        found.join(", ")
+    ))
+}
+
+/// Every code region's range, ascending.
+fn code_ranges(regions: &[RawRegionInfo]) -> Vec<Range<u64>> {
+    let mut ranges: Vec<Range<u64>> =
+        regions.iter().filter(|region| region.kind == RawRegionKind::Code).map(RawRegionInfo::range).collect();
+    ranges.sort_by_key(|range| range.start);
+    ranges
+}
+
+/// The Thumb parts of the code regions when each mark's state (`true` for Thumb) holds from it to the next mark,
+/// and `default` before the first in each region: a start known to be Thumb (A32) is read so until another start
+/// says otherwise, as ELF function symbols mark a function's state up to the next one.
+fn mode_ranges(
+    regions: &[RawRegionInfo],
+    marks: &std::collections::BTreeMap<u64, bool>,
+    default: bool,
+) -> Vec<Range<u64>> {
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for code in code_ranges(regions) {
+        let mut thumb = marks.get(&code.start).copied().unwrap_or(default);
+        let mut from = code.start;
+        let push = |ranges: &mut Vec<Range<u64>>, range: Range<u64>| match ranges.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ if range.is_empty() => {}
+            _ => ranges.push(range),
+        };
+        for (&at, &mark) in marks.range(code.start + 1..code.end) {
+            if mark != thumb {
+                if thumb {
+                    push(&mut ranges, from..at);
+                }
+                thumb = mark;
+                from = at;
+            }
+        }
+        if thumb {
+            push(&mut ranges, from..code.end);
+        }
+    }
+    ranges
 }
 
 /// What an additional region holds, which fixes its permissions.
@@ -301,8 +415,13 @@ pub enum RawRegionSource {
     /// provider's receipt (codec, parameters, source-range and output hashes); the decoded bytes exist only in
     /// memory.
     Decoded { offset: u64, length: u64, receipt: serde_json::Value },
-    /// A contiguous run of data records of an Intel HEX or S-record file; the address comes from the records.
-    Records { format: crate::raw_records::RawRecordFormat },
+    /// A contiguous run of data records of an Intel HEX or S-record file or a load stream (at `offset` of the
+    /// file); the address comes from the records. Runs merged to fit the region cap hold their gaps zero-filled.
+    Records {
+        format: crate::raw_records::RawRecordFormat,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+    },
     /// A copy of `length` bytes at `offset` of the earlier backed region named `region` (`raw.code` for the
     /// primary one, decoded bytes included), mapped at this region's base: code or data a program copies to its
     /// run address. The opener passes no bytes; admission copies them.
@@ -318,6 +437,12 @@ pub enum RawRegionSource {
     },
     /// No bytes: zero-filled or uninitialised RAM, or memory-mapped I/O.
     Unbacked,
+    /// No bytes: SRAM below the accepted vector table's initial SP (the stack, and the variables and heap under
+    /// it), from the start of the 16 MiB block holding the SP, where no other region maps it.
+    InitialSp {
+        #[serde(serialize_with = "rampage_arch::hex::address")]
+        initial_sp: u64,
+    },
     /// Segment `segment` of the ESP app image at `image_offset` of the opened file, whose `length` bytes lie at
     /// `offset`; the load address comes from the segment header.
     EspSegment { image_offset: u64, segment: usize, offset: u64, length: u64 },
@@ -346,6 +471,13 @@ pub struct RawRecordFacts {
     pub format: crate::raw_records::RawRecordFormat,
     pub data_records: usize,
     pub start_address: Option<u64>,
+    /// Bytes after the end record that are no record, ignored.
+    pub trailing_bytes: usize,
+    /// For a load stream: the file offset of the next valid stream in the trailing bytes, when there is one.
+    pub next_stream_offset: Option<u64>,
+    /// Gaps between runs zero-filled to merge them under the region cap, and their bytes.
+    pub gaps_filled: usize,
+    pub gap_bytes: u64,
 }
 
 /// Everything one Raw project maps: the primary code region of `options`, further regions, and record facts.
@@ -498,12 +630,57 @@ pub struct RawRecordsEvidence {
     pub data_records: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_address: Option<RawStartAddress>,
+    /// Bytes after the end record that are no record (a binary blob appended to the text), ignored; for a load
+    /// stream, the bytes after it (further streams).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub trailing_bytes: usize,
+    /// For a load stream: the file offset where the next valid stream in the trailing bytes starts (open it with
+    /// `raw.offset` there).
+    #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
+    pub next_stream_offset: Option<u64>,
+    /// For a load stream with trailing bytes: where the next stream starts, or that none starts there, and that
+    /// `file_layout` lists every stream the file holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trailing_note: Option<String>,
+    /// More runs than the region cap admits: this many gaps between the closest runs (each at most 256 KiB) were
+    /// zero-filled to merge them, `gap_bytes` in all.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gaps_filled: usize,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub gap_bytes: u64,
+}
+
+/// The note a load stream's trailing bytes get: where the next stream starts, and where every stream is listed.
+fn trailing_note(facts: &RawRecordFacts) -> Option<String> {
+    if facts.format != crate::raw_records::RawRecordFormat::LoadRecords || facts.trailing_bytes == 0 {
+        return None;
+    }
+    Some(match facts.next_stream_offset {
+        Some(next) => format!(
+            "the next load stream starts at file offset {next:#x}: open it with raw.offset {next:#x} (and drop \
+             raw.length or set it to that stream's size); file_layout lists every stream the file holds"
+        ),
+        None => "no valid load stream starts right after this one; to read past it, adjust raw.offset and raw.length \
+             (file_layout lists the streams the file holds)"
+            .to_owned(),
+    })
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RawCodeImage {
     profile: RawProfile,
     base: u64,
+    /// The warning [`a_profile_hint`] gave at admission.
+    #[serde(skip)]
+    a_profile: Option<String>,
     length: u64,
     end: u64,
     entry: Option<u64>,
@@ -513,6 +690,12 @@ pub struct RawCodeImage {
     records: Option<RawRecordsEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vector_table: Option<crate::raw_vectors::VectorTable>,
+    /// A/R profiles: the eight exception vector slots read when vector-table seeding was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exception_vectors: Option<crate::raw_exceptions::ExceptionVectors>,
+    /// The ranges read in Thumb state, a function of the profile, the bytes and the starts (see [`mode_ranges`]).
+    #[serde(skip)]
+    thumb_ranges: Vec<Range<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pointer_tables: Option<crate::raw_pointers::PointerTables>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,6 +717,26 @@ pub struct RawInterpretationIdentity {
 thread_local! {
     /// Whole-image identity hashes computed on this thread.
     pub(crate) static IDENTITY_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes a reset-table search reads from `base` when other code regions than the primary one start within the
+/// searched window (record runs: a boot header first, the table in a later run): every code region in it with the
+/// gaps zero-filled, long enough to hold a whole table found at its end. `None` searches the primary region.
+fn search_window(primary: &[u8], base: u64, code: &[(u64, &[u8])]) -> Option<Vec<u8>> {
+    let limit = base + crate::raw_vectors::TABLE_SEARCH_BYTES + crate::raw_vectors::MAX_TABLE_BYTES;
+    let others = code.iter().filter(|&&(start, _)| start > base && start < limit);
+    let end = others.map(|&(start, bytes)| (start + bytes.len() as u64).min(limit)).max()?;
+    let end = end.max(base + primary.len() as u64);
+    let mut window = vec![0; (end - base) as usize];
+    for &(start, bytes) in code {
+        if start < base || start >= end {
+            continue;
+        }
+        let at = (start - base) as usize;
+        let take = bytes.len().min(window.len() - at);
+        window[at..at + take].copy_from_slice(&bytes[..take]);
+    }
+    Some(window)
 }
 
 /// Whether a region the opener mapped is written, and why when not by its kind: as stated, or for Cortex-M code
@@ -617,8 +820,8 @@ impl RawCodeImage {
         let mut data = bytes;
         if !extra.is_empty() && !options.profile.native_decoder() {
             return Err(LoadError::Malformed(format!(
-                "Raw {} maps one code region: additional regions are defined only for ARM:LE:32:Cortex, MIPS and \
-                 Xtensa",
+                "Raw {} maps one code region: additional regions are defined only for the ARM, MIPS and Xtensa \
+                 profiles",
                 options.profile.language_id()
             )));
         }
@@ -708,7 +911,9 @@ impl RawCodeImage {
         let in_code = |address: u64| {
             regions.iter().any(|region| region.kind == RawRegionKind::Code && region.range().contains(&address))
         };
-        if options.profile.m_profile() {
+        // Profiles whose code starts in Thumb take an entry or seed with bit 0 set, as code pointers carry it.
+        let thumb_start = options.profile.starts_in_thumb();
+        if thumb_start {
             // Thumb code pointers carry bit 0; the instruction starts at the even address.
             options.entry = options.entry.map(|entry| entry & !1);
             options.seeds.iter_mut().for_each(|seed| *seed &= !1);
@@ -720,6 +925,12 @@ impl RawCodeImage {
             options.entry = Some(options.base);
         }
         let check_start = |address: u64| {
+            if options.profile == RawProfile::ArmA32 && address & 1 == 1 && in_code(address & !1) {
+                return Err(LoadError::Malformed(format!(
+                    "Raw entry/seed {address:#x} has bit 0 set, a Thumb address: ARM:LE:32:v7 starts in A32 state; \
+                     open Thumb-2 code with ARM:LE:32:v8T (alias cortex-a-thumb), which takes it"
+                )));
+            }
             if !address.is_multiple_of(alignment) || !in_code(address) {
                 return Err(LoadError::Malformed("Raw entry/seed must be aligned and backed by code bytes".into()));
             }
@@ -739,20 +950,103 @@ impl RawCodeImage {
         for &seed in &options.seeds {
             check_start(seed)?;
         }
-        // The vector table is read from the primary region only; its targets lie inside it.
+        // The vector table is read from the code region holding it; its handlers may lie in any code region (the
+        // runs of Intel HEX or S-record text).
         let primary = &data[..length as usize];
+        let code_bytes: Vec<(u64, &[u8])> = regions
+            .iter()
+            .filter(|region| region.kind == RawRegionKind::Code)
+            .filter_map(|region| {
+                let start = usize::try_from(region.data_offset).ok()?;
+                Some((region.base_address, data.get(start..start.checked_add(usize::try_from(region.length).ok()?)?)?))
+            })
+            .collect();
+        // Instruction-set marks: where a state is known to start, which the Thumb ranges follow up to the next mark.
+        let mut marks: std::collections::BTreeMap<u64, bool> = std::collections::BTreeMap::new();
+        let mut exception_vectors = None;
         let vector_table = match options.vector_table {
             None => None,
+            Some(address) if options.profile.a_profile() => {
+                let holding = code_bytes
+                    .iter()
+                    .copied()
+                    .find(|&(base, bytes)| (base..base + bytes.len() as u64).contains(&address));
+                let table = holding
+                    .and_then(|(base, bytes)| crate::raw_exceptions::read(bytes, base, address, &in_code))
+                    .ok_or_else(|| {
+                        LoadError::Malformed(format!(
+                            "Raw vector table {address:#x}: the eight word-aligned vector slots must lie inside a \
+                             mapped code region"
+                        ))
+                    })?;
+                if table.refused_reason.is_none() {
+                    // The slots are A32 instructions whatever state the code starts in.
+                    marks.insert(table.address, false);
+                    for (handler, thumb) in table.handlers() {
+                        marks.entry(handler).or_insert(thumb);
+                    }
+                }
+                if let Some((reset, _)) = table.reset() {
+                    match options.entry {
+                        None => options.entry = Some(reset),
+                        Some(entry) if entry != reset => options.seeds.push(reset),
+                        Some(_) => {}
+                    }
+                }
+                let entry = options.entry;
+                options
+                    .seeds
+                    .extend(table.handlers().map(|(handler, _)| handler).filter(|&handler| Some(handler) != entry));
+                exception_vectors = Some(table);
+                None
+            }
             Some(_) if !options.profile.m_profile() => {
                 return Err(LoadError::Malformed(
-                    "Raw vector-table seeding is defined only for ARM:LE:32:Cortex".into(),
+                    "Raw vector-table seeding is defined only for the ARM profiles (ARM:LE:32:Cortex, ARM:LE:32:v7, \
+                     ARM:LE:32:v8T)"
+                        .into(),
                 ));
             }
             Some(address) => {
                 let ram = |address: u64| {
                     regions.iter().any(|region| region.kind == RawRegionKind::Ram && region.range().contains(&address))
                 };
-                let table = crate::raw_vectors::read_reset_table(primary, options.base, address, &ram)?;
+                // `true` asks for the table the core reads at reset: when none is at the base (a boot header
+                // first, as on i.MX RT), it is looked for further in.
+                let holding = |address: u64| {
+                    code_bytes
+                        .iter()
+                        .copied()
+                        .find(|&(base, bytes)| (base..base + bytes.len() as u64).contains(&address))
+                };
+                let read_at = |address: u64| match holding(address) {
+                    Some((base, bytes)) => {
+                        crate::raw_vectors::read_reset_table_in(bytes, base, address, &in_code, &ram)
+                    }
+                    None if code_bytes.len() > 1 => Err(LoadError::Malformed(format!(
+                        "Raw vector table {address:#x} must be word aligned and inside a mapped code region ({})",
+                        code_bytes
+                            .iter()
+                            .map(|(base, bytes)| format!("{base:#x}..{:#x}", base + bytes.len() as u64))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))),
+                    None => crate::raw_vectors::read_reset_table(primary, options.base, address, &ram),
+                };
+                let table = if options.vector_table_search && address == options.base {
+                    let window = search_window(primary, options.base, &code_bytes);
+                    let (table, boot_entry) = crate::raw_vectors::locate_reset_table(
+                        window.as_deref().unwrap_or(primary),
+                        options.base,
+                        &in_code,
+                        &ram,
+                        &read_at,
+                    )?;
+                    options.entry = options.entry.or(boot_entry);
+                    table
+                } else {
+                    read_at(address)?
+                };
                 if let Some(reset) = table.reset() {
                     match options.entry {
                         None => options.entry = Some(reset),
@@ -765,10 +1059,13 @@ impl RawCodeImage {
                 Some(table)
             }
         };
-        let table_words = vector_table.as_ref().map(|table| table.address..table.address + 4 * table.words_read as u64);
+        let table_words = vector_table
+            .as_ref()
+            .map(|table| table.address..table.address + 4 * table.words_read as u64)
+            .or_else(|| exception_vectors.as_ref().map(crate::raw_exceptions::ExceptionVectors::slots));
         let records = records.map(|facts| {
             let start_address = facts.start_address.map(|word| {
-                let target = if options.profile.m_profile() { word & !1 } else { word };
+                let target = if thumb_start { word & !1 } else { word };
                 let refused = if !in_code(target) {
                     Some(RawStartRefusedReason::OutsideCode)
                 } else if !target.is_multiple_of(alignment) {
@@ -790,7 +1087,16 @@ impl RawCodeImage {
                     refused_reason: refused.filter(|_| status == RawStartStatus::Refused),
                 }
             });
-            RawRecordsEvidence { format: facts.format, data_records: facts.data_records, start_address }
+            RawRecordsEvidence {
+                format: facts.format,
+                data_records: facts.data_records,
+                start_address,
+                trailing_bytes: facts.trailing_bytes,
+                next_stream_offset: facts.next_stream_offset,
+                trailing_note: trailing_note(&facts),
+                gaps_filled: facts.gaps_filled,
+                gap_bytes: facts.gap_bytes,
+            }
         });
         if let Some(start) = records.as_ref().and_then(|records| records.start_address.as_ref()?.target) {
             match options.entry {
@@ -801,7 +1107,17 @@ impl RawCodeImage {
         }
         let scatter_load = match (scatter_load_mode, options.entry) {
             (Some(map), Some(entry)) if options.profile.m_profile() => {
-                let (mut report, vtor_bytes) = scatter_regions(&mut regions, &mut data, entry, map, max);
+                // Code addresses a copy-table entry must hold to map as code: the reset table's Thumb handler words,
+                // those outside every region included (the code may run where the table copies it).
+                let handlers: Vec<u64> = vector_table
+                    .iter()
+                    .flat_map(|table| {
+                        table.vectors.iter().skip(1).map(|vector| vector.word).chain(table.stopped_outside)
+                    })
+                    .filter(|word| word & 1 == 1)
+                    .map(|word| word & !1)
+                    .collect();
+                let (mut report, vtor_bytes) = scatter_regions(&mut regions, &mut data, entry, map, max, &handlers);
                 let in_code = |address: u64| {
                     regions.iter().any(|region| region.kind == RawRegionKind::Code && region.range().contains(&address))
                 };
@@ -872,19 +1188,31 @@ impl RawCodeImage {
             }
             _ => None,
         };
+        if let Some(table) = vector_table.as_ref().filter(|table| table.refused_reason.is_none()) {
+            initial_sp_ram(&mut regions, &data, table);
+        }
         let primary = &data[..length as usize];
         let pointer_tables = if !options.pointer_tables {
             None
-        } else if !options.profile.m_profile() {
-            return Err(LoadError::Malformed("Raw pointer-table seeding is defined only for ARM:LE:32:Cortex".into()));
+        } else if options.profile.arch() != Arch::Arm {
+            return Err(LoadError::Malformed(
+                "Raw pointer-table seeding is defined only for the ARM profiles (ARM:LE:32:Cortex, ARM:LE:32:v7, \
+                 ARM:LE:32:v8T)"
+                    .into(),
+            ));
         } else {
-            let mut tables = crate::raw_pointers::scan(primary, options.base, table_words);
+            let isa = match options.profile {
+                RawProfile::ArmT32 => crate::raw_pointers::Isa::ThumbA,
+                profile if profile.m_profile() => crate::raw_pointers::Isa::Thumb,
+                _ => crate::raw_pointers::Isa::A32,
+            };
+            let mut tables = crate::raw_pointers::scan(primary, options.base, table_words, isa);
             // Code mapped elsewhere (startup copies, further regions) holds its own tables, such as an init-hook
             // array in code copied to TCM.
             for region in regions.iter().filter(|region| {
                 region.kind == RawRegionKind::Code && region.backed() && region.base_address != options.base
             }) {
-                tables.merge(crate::raw_pointers::scan(&data[region.data_range()], region.base_address, None));
+                tables.merge(crate::raw_pointers::scan(&data[region.data_range()], region.base_address, None, isa));
             }
             let entry = options.entry;
             // Tables repeat targets (a default handler in many slots): dedupe before they meet the seed cap.
@@ -899,9 +1227,27 @@ impl RawCodeImage {
                 "Raw accepts at most 8192 seeds, vector-table handlers and pointer-table targets included".into(),
             ));
         }
+        // Without an entry there is no reset path to read: the base may hold data.
+        let a_profile = options
+            .entry
+            .filter(|_| options.profile.m_profile())
+            .and_then(|entry| a_profile_hint(primary, options.base, entry));
+        // Every other start is in the profile's starting state; a handler's own state was marked above.
+        let thumb_ranges = if options.profile.a_profile() {
+            let default = options.profile.starts_in_thumb();
+            for &start in options.entry.iter().chain(&options.seeds) {
+                marks.entry(start).or_insert(default);
+            }
+            mode_ranges(&regions, &marks, default)
+        } else if options.profile.m_profile() {
+            code_ranges(&regions)
+        } else {
+            Vec::new()
+        };
         let image = Self {
             profile: options.profile,
             base: options.base,
+            a_profile,
             length,
             end,
             entry: options.entry,
@@ -909,6 +1255,8 @@ impl RawCodeImage {
             regions,
             records,
             vector_table,
+            exception_vectors,
+            thumb_ranges,
             pointer_tables,
             scatter_load,
             esp,
@@ -919,6 +1267,66 @@ impl RawCodeImage {
 
     pub fn profile(&self) -> RawProfile {
         self.profile
+    }
+
+    /// The warnings a Raw binary carries: what to do about a refused vector table (Cortex-M or A-profile), and
+    /// A/R-profile instructions on the Cortex-M profile's reset path.
+    pub fn warnings(&self) -> Vec<String> {
+        let exceptions = self.exception_vectors.as_ref().and_then(|table| {
+            let reason = table.refused_reason.as_deref()?;
+            Some(match self.entry {
+                Some(entry) => format!("{reason}; the entry, {entry:#x}, is used"),
+                None => format!("{reason}; the project has no entry, so discovery starts only from seeds"),
+            })
+        });
+        self.vector_table_hint()
+            .into_iter()
+            .chain(exceptions)
+            .chain(self.a_profile.clone())
+            .chain(self.start_outside_code())
+            .collect()
+    }
+
+    /// Eighth field run: a load stream for a DSP core opened with an ARM profile had its entry outside every run, and
+    /// the project came up with no entry, no functions and no warning. Says where the entry and the runs are, and
+    /// that such a stream may hold another instruction set.
+    fn start_outside_code(&self) -> Option<String> {
+        let records = self.records.as_ref()?;
+        let start = records.start_address.as_ref()?;
+        if start.refused_reason != Some(RawStartRefusedReason::OutsideCode) {
+            return None;
+        }
+        const SHOWN: usize = 6;
+        let runs: Vec<String> = self
+            .regions
+            .iter()
+            .filter(|region| region.kind == RawRegionKind::Code)
+            .map(|region| format!("{:#x}..{:#x}", region.base_address, region.base_address + region.length))
+            .collect();
+        let more = if runs.len() > SHOWN { format!(" and {} more", runs.len() - SHOWN) } else { String::new() };
+        let entry = match self.entry {
+            Some(entry) => format!("the entry is {entry:#x}"),
+            None => "the project has no entry, so discovery starts only from seeds".to_owned(),
+        };
+        // A load stream's entry outside its own runs is what a stream for another core looks like; a HEX or SREC
+        // start record may name boot ROM or code the file does not hold.
+        let why = if records.format == crate::raw_records::RawRecordFormat::LoadRecords {
+            format!(
+                "A load stream whose entry lies outside its own runs may be for another processor (a DSP or other \
+                 core): check the instruction set before reading this code as {}",
+                self.profile.language_id()
+            )
+        } else {
+            "The start address may name boot ROM or code the file does not hold".to_owned()
+        };
+        let advice = if self.entry.is_none() { "; give \"entry\" to start discovery from the code" } else { "" };
+        Some(format!(
+            "the {} start address {:#x} lies in none of the mapped code runs ({}{more}), so it is not used; {entry}. \
+             {why}{advice}",
+            records.format.name(),
+            start.word,
+            runs.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "),
+        ))
     }
 
     /// The ESP app image the project was read from.
@@ -1008,9 +1416,16 @@ impl RawCodeImage {
         self.pointer_tables.as_ref()
     }
 
-    /// The Thumb-mode ranges a native decoder reads: every code region for the Cortex-M profile.
+    /// The Thumb-mode ranges a native decoder reads: every code region for the Cortex-M profile; for the A/R
+    /// profiles, each known start's state up to the next start ([`mode_ranges`]). Discovery learns the state of code
+    /// it reaches through a mode switch whatever these say.
     pub fn thumb_ranges(&self) -> Vec<Range<u64>> {
-        if self.profile.m_profile() { self.code_ranges() } else { Vec::new() }
+        self.thumb_ranges.clone()
+    }
+
+    /// A/R profiles: the exception vector slots read when vector-table seeding was requested.
+    pub fn exception_vectors(&self) -> Option<&crate::raw_exceptions::ExceptionVectors> {
+        self.exception_vectors.as_ref()
     }
 
     /// The primary code region's range.
@@ -1020,10 +1435,7 @@ impl RawCodeImage {
 
     /// Every code region's range, ascending.
     pub fn code_ranges(&self) -> Vec<Range<u64>> {
-        let mut ranges: Vec<Range<u64>> =
-            self.regions.iter().filter(|region| region.kind == RawRegionKind::Code).map(RawRegionInfo::range).collect();
-        ranges.sort_by_key(|range| range.start);
-        ranges
+        code_ranges(&self.regions)
     }
 
     pub(crate) fn segments(&self) -> Vec<Segment> {
@@ -1088,8 +1500,18 @@ impl RawCodeImage {
                     }
                     text(&mut hash, &receipt.to_string());
                 }
-                Some(RawRegionSource::Records { format }) => hash.update([3, *format as u8]),
+                Some(RawRegionSource::Records { format, offset }) => {
+                    hash.update([3, *format as u8]);
+                    if let Some(offset) = offset {
+                        hash.update(offset.to_be_bytes());
+                    }
+                }
                 Some(RawRegionSource::Unbacked) => hash.update([4]),
+                // Schema v7 binds the SP the region was sized from.
+                Some(RawRegionSource::InitialSp { initial_sp }) => {
+                    hash.update([8]);
+                    hash.update(initial_sp.to_be_bytes());
+                }
                 Some(RawRegionSource::EspSegment { image_offset, segment, offset, length }) => {
                     hash.update([7]);
                     for value in [*image_offset, *segment as u64, *offset, *length] {
@@ -1136,7 +1558,11 @@ impl RawCodeImage {
             hash.update(seed.to_be_bytes());
         }
         // Schema v3 binds the requested vector-table address; its evidence is a function of bytes and address.
-        let table = self.vector_table.as_ref().map(|table| table.address);
+        let table = self
+            .vector_table
+            .as_ref()
+            .map(|table| table.address)
+            .or_else(|| self.exception_vectors.as_ref().map(|table| table.address));
         hash.update([u8::from(table.is_some())]);
         hash.update(table.unwrap_or(0).to_be_bytes());
         // Schema v4 binds whether pointer tables were scanned; their evidence is a function of bytes and mapping.
@@ -1166,21 +1592,60 @@ fn scatter_regions(
     entry: u64,
     map: bool,
     max: usize,
+    handlers: &[u64],
 ) -> (crate::raw_scatter::ScatterLoad, Vec<u8>) {
     use crate::raw_scatter::{CopyKind, CopyStatus, Mapped, NotMappedReason};
-    let follow = {
-        let memory: Vec<Mapped<'_>> = regions
-            .iter()
-            .map(|region| Mapped {
-                range: region.range(),
-                bytes: region.backed().then(|| &data[region.data_range()]),
-                code: region.kind == RawRegionKind::Code,
-            })
-            .collect();
-        crate::raw_scatter::follow(&memory, entry)
-    };
-    let mut report = follow.report;
-    let vtor_bytes = follow.vtor_bytes;
+    let memory: Vec<Mapped<'_>> = regions
+        .iter()
+        .map(|region| Mapped {
+            range: region.range(),
+            bytes: region.backed().then(|| &data[region.data_range()]),
+            code: region.kind == RawRegionKind::Code,
+        })
+        .collect();
+    let crate::raw_scatter::Follow { mut report, vtor_bytes, mut complete, mut overwritten } =
+        crate::raw_scatter::follow(&memory, entry);
+    // A copy table listing a complete copy exactly: the startup loop that made it also makes the table's other
+    // copies, which the follow may not have reached (code that has to run first, a bound it hit).
+    let observed: Vec<(u64, u64, u64)> = report
+        .copies
+        .iter()
+        .zip(&complete)
+        .filter(|(copy, complete)| **complete && copy.kind == CopyKind::Copy)
+        .filter_map(|(copy, _)| Some((copy.source?, copy.destination, copy.length)))
+        .collect();
+    if let Some((table, entries)) = crate::raw_scatter::find_copy_table(&memory, &observed) {
+        for entry in entries {
+            if observed.contains(&(entry.source, entry.destination, entry.length))
+                || report.copies.len() >= crate::raw_scatter::MAX_LISTED_COPIES
+            {
+                continue;
+            }
+            report.copies.push(crate::raw_scatter::ScatterCopy {
+                kind: CopyKind::Copy,
+                destination: entry.destination,
+                length: entry.length,
+                source: Some(entry.source),
+                source_region: None,
+                source_offset: None,
+                stores: 0,
+                store_sites: Vec::new(),
+                call_site: None,
+                routine: None,
+                executed: false,
+                written_after_jump: false,
+                table_entry: Some(entry.address),
+                status: CopyStatus::NotMapped,
+                region: None,
+                not_mapped_reason: None,
+            });
+            complete.push(true);
+            overwritten.push(false);
+        }
+        report.copy_table = Some(table);
+    }
+    drop(memory);
+    let report_continues = report.continues_at;
     for (index, copy) in report.copies.iter_mut().enumerate() {
         let range = copy.destination..copy.destination + copy.length;
         let source = copy.source.and_then(|source| {
@@ -1195,9 +1660,9 @@ fn scatter_regions(
         }
         let reason = if !map {
             Some(NotMappedReason::NotRequested)
-        } else if !follow.complete[index] {
+        } else if !complete[index] {
             Some(NotMappedReason::Incomplete)
-        } else if follow.overwritten[index] {
+        } else if overwritten[index] {
             Some(NotMappedReason::Overwritten)
         } else if copy.kind == CopyKind::Computed {
             Some(NotMappedReason::ComputedBytes)
@@ -1220,10 +1685,13 @@ fn scatter_regions(
         }
         // Copied code ran where it was copied to and nothing stored into it afterwards; everything else is data the
         // program may change, which the decompiler must not fold as constants.
+        // A copy-table entry no store was seen for is code only when a reset-table handler or the jump into copied
+        // code lands in it; otherwise it is initialised data the program may change.
+        let listed_code = copy.table_entry.is_some()
+            && handlers.iter().chain(report_continues.iter()).any(|&address| range.contains(&address));
         let kind = if copy.kind == CopyKind::Copy
             && copy.destination.is_multiple_of(2)
-            && copy.executed
-            && !copy.written_after_jump
+            && ((copy.executed && !copy.written_after_jump) || listed_code)
         {
             RawRegionKind::Code
         } else {
@@ -1256,6 +1724,67 @@ fn scatter_regions(
         copy.region = Some(name);
     }
     (report, vtor_bytes)
+}
+
+/// The most RAM [`initial_sp_ram`] maps below an initial SP.
+const MAX_INITIAL_SP_RAM: u64 = 4 << 20;
+
+/// Maps the SRAM below `table`'s initial SP as unbacked RAM where no region maps it yet: from the start of the
+/// 16 MiB block holding the SP (0x20000000 for an STM32's SRAM) up to the SP, the stack and the zero-initialised
+/// variables under it, the gap under the SP first. Nothing is added when the opener mapped RAM holding the stack top
+/// itself or when the span is larger than [`MAX_INITIAL_SP_RAM`]; gaps past [`MAX_RAW_REGIONS`] stay unmapped.
+fn initial_sp_ram(regions: &mut Vec<RawRegionInfo>, data: &[u8], table: &crate::raw_vectors::VectorTable) {
+    let Some(sp) = table
+        .vectors
+        .first()
+        .filter(|vector| vector.status == crate::raw_vectors::VectorStatus::StackPointer)
+        .map(|vector| vector.word)
+    else {
+        return;
+    };
+    let start = sp & !0x00ff_ffff;
+    if !CORTEX_M_SRAM.contains(&start) || sp == start || sp - start > MAX_INITIAL_SP_RAM {
+        return;
+    }
+    let stated = |region: &RawRegionInfo| {
+        region.kind == RawRegionKind::Ram
+            && !matches!(region.source, Some(RawRegionSource::ScatterLoad { .. }))
+            && region.range().contains(&(sp - 1))
+    };
+    if regions.iter().any(stated) {
+        return;
+    }
+    let mut taken: Vec<(u64, u64)> = regions
+        .iter()
+        .map(|region| (region.base_address, region.base_address + region.length))
+        .filter(|&(from, to)| from < sp && start < to)
+        .collect();
+    taken.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut at = start;
+    for (from, to) in taken.into_iter().chain([(sp, sp)]) {
+        if from > at {
+            gaps.push((at, from));
+        }
+        at = at.max(to);
+    }
+    // The gap under the SP (the stack) first, should the region slots run out.
+    for (from, to) in gaps.into_iter().rev() {
+        if regions.len() >= MAX_RAW_REGIONS {
+            break;
+        }
+        regions.push(RawRegionInfo {
+            name: format!("raw.ram.{}", regions.len()),
+            kind: RawRegionKind::Ram,
+            base_address: from,
+            length: to - from,
+            sha256: None,
+            source: Some(RawRegionSource::InitialSp { initial_sp: sp }),
+            writable: true,
+            writable_reason: None,
+            data_offset: data.len() as u64,
+        });
+    }
 }
 
 /// Why the table at VTOR value `value` was not read when no backed region holds it and the follow saw no table
@@ -1341,7 +1870,10 @@ mod tests {
             assert_eq!(profile.arch().pointer_size(), profile.native_decoder().then_some(4));
             assert_eq!(profile.arch().native_address_width().is_some(), profile.native_decoder());
             assert_eq!(profile.max_bytes() > super::MAX_RAW_BYTES, profile.native_decoder());
-            let identity = |profile: RawProfile| (profile.arch(), profile.big_endian());
+            // The ARM profiles share an architecture and byte order and differ in instruction state.
+            let identity = |profile: RawProfile| {
+                (profile.arch(), profile.big_endian(), profile.m_profile(), profile.starts_in_thumb())
+            };
             assert!(RawProfile::ALL[..index].iter().all(|&other| identity(other) != identity(profile)));
         }
     }

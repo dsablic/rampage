@@ -10,6 +10,7 @@ mod control;
 mod dataflow;
 mod diagnostic_candidates;
 mod entry_audit;
+mod extend_discovery;
 mod fixtures;
 mod integer_families;
 mod metadata;

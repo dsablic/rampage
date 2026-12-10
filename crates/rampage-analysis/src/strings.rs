@@ -19,12 +19,12 @@ pub struct FoundString {
 /// Strings in the image's data. Runs inside code sections are left out: there they are instruction bytes that
 /// happen to be printable (push sequences such as `UAWAVAUATVWSH`), not text.
 ///
-/// A Raw image (headerless firmware) keeps its constants among its code, so there a run in a code region is kept
-/// when a NUL ends it, as a C string's terminator does; printable instruction bytes rarely end in one.
+/// An image whose code ranges also hold its constants ([`Binary::code_holds_data`]: a Raw image, Xtensa firmware,
+/// an ELF without section headers) keeps a run in a code region when a NUL ends it, as a C string's terminator
+/// does; printable instruction bytes rarely end in one.
 pub fn scan(binary: &Binary, min_len: usize) -> Vec<FoundString> {
-    // Raw images and Xtensa firmware (whose ESP8266 builds keep strings in executable flash) take NUL-terminated
-    // strings found in code too; callers drop those that overlap discovered instructions.
-    let raw = binary.raw_code_image().is_some() || binary.arch == rampage_arch::Arch::Xtensa;
+    // Callers drop the NUL-terminated runs found in code that overlap discovered instructions.
+    let raw = binary.code_holds_data();
     let mut found = Vec::new();
     for segment in &binary.segments {
         if let Some(bytes) = binary.read_to_segment_end(segment.address) {

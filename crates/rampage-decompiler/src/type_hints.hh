@@ -72,7 +72,7 @@ struct CalleeTypeShape {
 // A class recover_classes grouped parameters into: its shared structure's name, size and fields (offset, size).
 // One field of a recovered class: plain bytes, a pointer (to `target`'s class when named), or the vtable pointer.
 struct ClassField {
-    enum Kind : ghidra::int4 { plain = 0, pointer = 1, vtable = 2 };
+    enum Kind : ghidra::int4 { plain = 0, pointer = 1, vtable = 2, floating = 3 };
     ghidra::int4 offset = 0;
     ghidra::int4 size = 0;
     Kind kind = plain;
@@ -609,6 +609,10 @@ inline ghidra::Datatype *classStructure(ghidra::TypeFactory *types, ghidra::Addr
         } else if (field.size == pointerSize && field.kind == ClassField::pointer) {
             Datatype *to = target(field.target);
             type = types->getTypePointer(pointerSize, to != nullptr ? to : types->getBase(1, TYPE_UNKNOWN), wordSize);
+        } else if (field.kind == ClassField::floating && (field.size == 4 || field.size == 8)) {
+            // A member reads or writes it as a float: a constant stored there prints as one (`1e-11`, not
+            // `0x2e158899`).
+            type = types->getBase(field.size, TYPE_FLOAT);
         }
         fields.emplace_back(int4(fields.size()), field.offset, name.str(), type);
         end = field.offset + field.size;

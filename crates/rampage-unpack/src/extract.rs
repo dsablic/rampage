@@ -45,6 +45,10 @@ pub struct ExtractReport {
     pub bytes: u64,
     pub executables: Vec<Executable>,
     pub executables_total: u64,
+    /// Written files that are boot images rather than executables (an i.MX IVT, an ARM zImage, a device tree, a
+    /// U-Boot uImage), with [`boot_image_format`]'s name.
+    pub boot_images: Vec<Executable>,
+    pub boot_images_total: u64,
     pub skipped: Vec<Skipped>,
     pub skipped_total: u64,
 }
@@ -155,6 +159,31 @@ fn create_file(path: &Path, executable: bool) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// The bytes of each written file kept to name its format: enough for an ARM zImage's magic at 0x24.
+const HEAD: usize = 0x30;
+
+/// The boot-image format a file's first bytes show: `imx_boot_image` (an i.MX IVT at 0, versions 0x40 to 0x43),
+/// `arm_zimage` (the zImage magic at 0x24), `device_tree` (a flattened device tree or FIT image) or `uimage` (a
+/// legacy U-Boot image header). The first two are `carve`'s and `file_layout`'s names too; `carve` calls the others
+/// `dtb` and `u_image`, and `device_tree` is the `fs_list` format name.
+pub fn boot_image_format(head: &[u8]) -> Option<&'static str> {
+    let word = |at: usize, big: bool| {
+        let bytes: [u8; 4] = head.get(at..at + 4)?.try_into().ok()?;
+        Some(if big { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+    };
+    if matches!(head.get(..4), Some([0xd1, 0x00, 0x20, 0x40..=0x43])) {
+        Some("imx_boot_image")
+    } else if word(0x24, false) == Some(0x016f_2818) {
+        Some("arm_zimage")
+    } else if word(0, true) == Some(crate::fdt::MAGIC) {
+        Some("device_tree")
+    } else if word(0, true) == Some(0x2705_1956) {
+        Some("uimage")
+    } else {
+        None
+    }
+}
+
 /// The executable format a file's first bytes announce.
 pub fn executable_format(head: &[u8]) -> Option<&'static str> {
     let magic = head.get(..4)?;
@@ -216,7 +245,11 @@ pub fn extract(
     let mut links = Vec::new();
     let mut matched = false;
     let mut first_failure: Option<UnpackError> = None;
-    for (index, entry) in image.entries().iter().enumerate() {
+    let entries = image.entries();
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    image.read_order(&mut order);
+    for index in order {
+        let entry = &entries[index];
         let path = normalize(&entry.path);
         if !selected(path, selection) {
             continue;
@@ -268,8 +301,8 @@ pub fn extract(
                 let mut head = Vec::new();
                 let mut written = 0u64;
                 let outcome = image.read(index, budget, &mut |chunk| {
-                    if head.len() < 8 {
-                        head.extend_from_slice(&chunk[..chunk.len().min(8 - head.len())]);
+                    if head.len() < HEAD {
+                        head.extend_from_slice(&chunk[..chunk.len().min(HEAD - head.len())]);
                     }
                     written += chunk.len() as u64;
                     file.write_all(chunk).map_err(|error| UnpackError::io(format!("write {}", target.display()), error))
@@ -293,6 +326,11 @@ pub fn extract(
                     report.executables_total += 1;
                     if report.executables.len() < MAX_LISTED {
                         report.executables.push(Executable { path: components.join("/"), format });
+                    }
+                } else if let Some(format) = boot_image_format(&head) {
+                    report.boot_images_total += 1;
+                    if report.boot_images.len() < MAX_LISTED {
+                        report.boot_images.push(Executable { path: components.join("/"), format });
                     }
                 }
             }
@@ -385,5 +423,22 @@ mod tests {
         assert!(selected("usr/bin/x", &selection));
         assert!(!selected("usr/binx", &selection));
         assert!(selected("anything", &[]));
+    }
+}
+
+#[cfg(test)]
+mod boot_image_tests {
+    use super::boot_image_format;
+
+    #[test]
+    fn boot_images_are_named_by_their_first_bytes() {
+        let mut zimage = vec![0u8; 0x30];
+        zimage[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+        assert_eq!(boot_image_format(&zimage), Some("arm_zimage"));
+        assert_eq!(boot_image_format(&[0xd1, 0, 0x20, 0x40, 0, 0, 0, 0]), Some("imx_boot_image"));
+        assert_eq!(boot_image_format(&[0xd0, 0x0d, 0xfe, 0xed, 0, 0, 1, 0]), Some("device_tree"));
+        assert_eq!(boot_image_format(&[0x27, 0x05, 0x19, 0x56, 0, 0, 0, 0]), Some("uimage"));
+        assert_eq!(boot_image_format(&[0xd1, 0, 0x20, 0x50]), None);
+        assert_eq!(boot_image_format(b"#!/bin/sh"), None);
     }
 }

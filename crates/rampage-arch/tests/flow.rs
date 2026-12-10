@@ -920,3 +920,12 @@ fn thumb_sums_of_plain_constants_are_not_kept() {
     // movs r1, #64; adds r1, #8; ldrb r0, [r1, #3]: no base, and no address either.
     assert_eq!(accesses(thumb(), "40210831c878", &[2, 2, 2])[2], (None, false));
 }
+
+#[test]
+fn thumb_blx_counts_from_the_word_aligned_pc_at_a_halfword_address() {
+    // blx 0x1240 at 0x110a (PC 0x110e, aligned down to 0x110c, + 0x134), and the same encoding at 0x1108.
+    let mut decoder = decoder(&thumb()).unwrap();
+    assert_eq!(decoder.decode(&bytes("00f09ae8"), 0x110a).flow, Flow::Call(0x1240));
+    assert_eq!(decoder.format(&bytes("00f09ae8"), 0x110a), "blx 0x1240");
+    assert_eq!(decoder.decode(&bytes("00f09ae8"), 0x1108).flow, Flow::Call(0x1240));
+}

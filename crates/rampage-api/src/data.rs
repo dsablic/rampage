@@ -49,6 +49,14 @@ pub struct DataLoaderDiagnostics {
     pub warnings_omitted: usize,
     pub truncated: bool,
     pub warnings: Vec<DataLoaderWarning>,
+    /// Of the omitted warnings, those about other addresses (ARM EHABI unwind entries of code elsewhere): counted
+    /// here, listed once by binary_info, so every read does not repeat them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub elsewhere: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -57,10 +65,15 @@ pub struct DataLoaderWarning {
     pub text_truncated: bool,
 }
 
-fn loader_diagnostics(binary: &Binary) -> DataLoaderDiagnostics {
+/// The loader warnings that concern the read `[start, end)` (see [`warning_concerns`]), within the count and text
+/// caps; the rest are counted, those about other addresses as `elsewhere`.
+fn loader_diagnostics(binary: &Binary, start: u64, end: u64) -> DataLoaderDiagnostics {
     let mut warnings = Vec::new();
     let mut remaining = MAX_LOADER_DIAGNOSTIC_TEXT_BYTES;
-    for warning in binary.warnings.iter().take(MAX_LOADER_WARNINGS) {
+    let concerning: Vec<&String> =
+        binary.warnings.iter().filter(|warning| warning_concerns(warning, start, end)).collect();
+    let elsewhere = binary.warnings.len() - concerning.len();
+    for warning in concerning.into_iter().take(MAX_LOADER_WARNINGS) {
         if remaining == 0 {
             break;
         }
@@ -75,8 +88,9 @@ fn loader_diagnostics(binary: &Binary) -> DataLoaderDiagnostics {
     DataLoaderDiagnostics {
         warnings_total: binary.warnings.len(),
         warnings_omitted,
-        truncated: warnings_omitted != 0 || warnings.iter().any(|warning| warning.text_truncated),
+        truncated: warnings_omitted != elsewhere || warnings.iter().any(|warning| warning.text_truncated),
         warnings,
+        elsewhere,
     }
 }
 
@@ -110,8 +124,25 @@ pub struct DataWord {
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub raw_value: Option<u64>,
     pub interpretation: &'static str,
+    /// The word read as an IEEE float (4 bytes) or double (8), when it is a nonzero value in about 1e-8..1e8, the
+    /// range of a program's constants (filter coefficients, sample rates); never a claim about what the word is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_float: Option<f64>,
     pub import: Option<DataImport>,
     pub candidate: Option<DataTarget>,
+}
+
+/// `raw`, a `width`-byte word, as a float or double in about 1e-8..1e8 (nonzero), for [`DataWord::as_float`].
+fn plausible_float(raw: u64, width: usize) -> Option<f64> {
+    let value = match width {
+        4 => f64::from(f32::from_bits(raw as u32)),
+        8 => f64::from_bits(raw),
+        _ => return None,
+    };
+    (value.is_finite() && (1e-8..1e8).contains(&value.abs())).then(|| {
+        // Shortest decimal that reads back as the stored float, so 0.97f is 0.97, not 0.9700000286.
+        if width == 4 { format!("{}", f32::from_bits(raw as u32)).parse().unwrap_or(value) } else { value }
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -359,6 +390,17 @@ pub(crate) fn inspect_static_data(binary: &Binary, query: &DataQuery) -> Result<
     inspect_static_data_with_widths(binary, query, binary.arch.default_pointer_size(), code_address_highest)
 }
 
+/// Whether a loader warning may concern the words of `[start, end)`. ARM EHABI warnings describe unwind entries
+/// of code (an unsupported descriptor), not data words: one concerns a read only when an address it names lies in
+/// the range. Every other warning concerns every read.
+fn warning_concerns(warning: &str, start: u64, end: u64) -> bool {
+    let Some(detail) = warning.strip_prefix(rampage_loaders::ARM_EHABI_WARNING_PREFIX) else { return true };
+    detail
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter_map(|word| word.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok()))
+        .any(|address| (start..end).contains(&address))
+}
+
 fn inspect_static_data_with_widths(
     binary: &Binary,
     query: &DataQuery,
@@ -380,7 +422,8 @@ fn inspect_static_data_with_widths(
         binary.validate_available_backing_source().map_err(|error| ApiError::Unavailable(error.to_string()))?;
     let view = View::new(binary)?;
     let matching_pointer_width = pointer_size == Some(word_size);
-    let pointer_targets_suppressed = snapshot || !binary.warnings.is_empty() || !matching_pointer_width;
+    let loader_warned = binary.warnings.iter().any(|warning| warning_concerns(warning, query.address, end));
+    let pointer_targets_suppressed = snapshot || loader_warned || !matching_pointer_width;
     let (image, _, _) = binary.inventory_source_context();
     let mut spans: Vec<DataSpan> = Vec::new();
     let mut bytes = Vec::with_capacity(query.size);
@@ -433,7 +476,7 @@ fn inspect_static_data_with_widths(
             ("unavailable", None)
         } else if snapshot {
             ("snapshot_raw_word", None)
-        } else if !binary.warnings.is_empty() {
+        } else if loader_warned {
             ("loader_warnings_pointer_targets_suppressed", None)
         } else if pointer_size.is_none() {
             ("unknown_pointer_width_pointer_targets_suppressed", None)
@@ -454,6 +497,7 @@ fn inspect_static_data_with_widths(
             address,
             raw_value,
             interpretation,
+            as_float: raw_value.and_then(|raw| plausible_float(raw, usize::from(word_size))),
             import,
             candidate: target.and_then(|target| view.target(target, interpretation)),
         });
@@ -496,7 +540,7 @@ fn inspect_static_data_with_widths(
         selected_image_file_offset: (!snapshot).then_some(image.start as u64),
         selected_image_size: image.len() as u64,
         backing_metadata_checked: checked,
-        loader_diagnostics: loader_diagnostics(binary),
+        loader_diagnostics: loader_diagnostics(binary, query.address, end),
         pointer_targets_suppressed,
         address: query.address,
         size: query.size,
@@ -561,3 +605,17 @@ impl Project {
 #[cfg(test)]
 #[path = "data_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod float_tests {
+    use super::*;
+
+    /// Fourth field run: pool constants were raw hex, decoded by hand with Python `struct`.
+    #[test]
+    fn words_in_a_constant_range_read_as_floats() {
+        assert_eq!(plausible_float(u64::from(0.97f32.to_bits()), 4), Some(0.97));
+        assert_eq!(plausible_float(44100f64.to_bits(), 8), Some(44100.0));
+        assert_eq!(plausible_float(0, 4), None);
+        assert_eq!(plausible_float(0x00c9_5488, 4), None, "an address is no float");
+    }
+}

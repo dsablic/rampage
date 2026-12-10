@@ -102,6 +102,20 @@ fn windows_x86_runtime_prototypes_are_cdecl_not_the_specs_stdcall_default() {
     assert!(!code.contains("__stdcall"), "{code}");
 }
 
+/// Winsock exports the BSD socket names as `__stdcall` with a pointer-sized `SOCKET`: the POSIX prototypes are not
+/// applied on Windows, on either width.
+#[test]
+fn windows_socket_imports_get_no_posix_prototype() {
+    for arch in [Arch::X86, Arch::X86_64] {
+        let decompiler = open(arch, &[0xc3], Platform::Windows);
+        for name in ["bind", "listen", "socket", "select", "sendto"] {
+            assert_eq!(decompiler.c_prototype(name), None, "{arch} {name}");
+        }
+        let linux = open(arch, &[0xc3], Platform::Default);
+        assert!(linux.c_prototype("bind").is_some(), "{arch}");
+    }
+}
+
 #[test]
 fn a_32_bit_malloc_call_uses_one_size_argument() {
     let bytes = [0x6a, 0x20, 0xe8, 9, 0, 0, 0, 0x83, 0xc4, 4, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3];

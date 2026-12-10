@@ -62,7 +62,7 @@ fn cached_raw(state: &mut State, key: &(PathBuf, String)) -> Option<Arc<Project>
 
 /// Raw interpretations retained per session; the least recently used is evicted beyond this.
 pub const MAX_RAW_PROJECTS: usize = 32;
-/// The retained Raw projects' input bytes together, so 4 MiB Cortex-M images cannot pin 128 MiB at once; the least
+/// The retained Raw projects' input bytes together, so large Cortex-M images cannot pin gigabytes at once; the least
 /// recently used are evicted first, and the newest project is always kept.
 pub const MAX_RAW_PROJECT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -190,14 +190,20 @@ impl Session {
     /// No sidecar or annotation log is read or written.
     ///
     /// A Cortex-M request that leaves `pointer_tables` unset runs discovery when the project is first opened, and
-    /// when it finds fewer than one function per 16 KiB of code or bodies covering under an eighth of it, opens the
+    /// when it finds fewer than one function per 16 KiB of code or bodies covering under a quarter of it, opens the
     /// same image with the pointer-table scan instead and records why ([`Project::pointer_tables_note`]). Such a request is cached under its own key and
     /// under the identity of the project it produced, so a later explicit `pointer_tables` request with that
     /// interpretation (`true` when the scan was applied, `false` otherwise) shares its project and annotations.
     /// Concurrent first opens of one request build it once.
     pub fn open_raw(&self, path: &Path, request: &crate::RawProjectRequest) -> Result<Arc<Project>, ApiError> {
         let image = crate::raw_project::raw_image(path, request)?;
-        let automatic = request.pointer_tables.is_none() && image.options.profile.m_profile();
+        let automatic = request.pointer_tables.is_none()
+            && matches!(
+                image.options.profile,
+                rampage_loaders::RawProfile::CortexM
+                    | rampage_loaders::RawProfile::ArmA32
+                    | rampage_loaders::RawProfile::ArmT32
+            );
         let load = |source| ApiError::Load { path: path.to_owned(), source };
         let binary = Binary::from_raw_image(image).map_err(load)?;
         let identity = binary
@@ -276,7 +282,7 @@ impl Session {
 
     /// For a Cortex-M request that left `pointer_tables` unset: `project` after discovery, or the same image read
     /// once more when that discovery calls for it, recording why. A sparse discovery (fewer than one function per
-    /// 16 KiB of code, or bodies covering under an eighth of it) asks for the pointer-table scan; CRC routines that
+    /// 16 KiB of code, or bodies covering under a quarter of it) asks for the pointer-table scan; CRC routines that
     /// `integrity_checks` infers outside every discovered function (see
     /// [`crate::integrity::inferred_crc_starts`]) are added as seeds. Both go into one reopen, which also carries
     /// the record pass's seeds so it does not find them again round by round. A scan that accepts no table keeps
@@ -313,7 +319,7 @@ impl Session {
         if let Some(crate::rows::RawCoverage { functions: functions_before, code_bytes, covered_bytes }) = sparse {
             let reason = format!(
                 "pointer_tables was unset and discovery found {functions_before} function{} covering {} of {} KiB \
-                 of code, fewer than one per 16 KiB or under an eighth of the code",
+                 of code, fewer than one per 16 KiB or under a quarter of the code",
                 if functions_before == 1 { "" } else { "s" },
                 covered_bytes.div_ceil(1024),
                 code_bytes.div_ceil(1024)

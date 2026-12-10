@@ -64,6 +64,7 @@ fn project(fixture: &Fixture, entry: Option<u64>, seeds: Vec<u64>) -> Project {
         seeds,
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     Project::new(Binary::from_raw_code(fixture.bytes.clone(), options).unwrap())
 }
@@ -272,6 +273,7 @@ fn big_endian_identity_follows_the_profile_and_drift_is_refused() {
             seeds: vec![],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let binary = Binary::from_raw_code(vec![0; 4], options).unwrap();
         assert_eq!(binary.big_endian, profile.big_endian(), "{profile:?}");
@@ -290,6 +292,7 @@ fn big_endian_identity_follows_the_profile_and_drift_is_refused() {
                     seeds: vec![],
                     vector_table: None,
                     pointer_tables: false,
+                    vector_table_search: false,
                 },
             )
             .unwrap(),

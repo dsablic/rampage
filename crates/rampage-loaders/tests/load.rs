@@ -291,6 +291,39 @@ fn corrupt_import_table_is_a_warning_not_a_failure() {
     assert!(binary.warnings.iter().any(|warning| warning.contains("import")), "{:?}", binary.warnings);
 }
 
+/// Thunks whose hint/name RVAs point outside the image, under an import directory that parses (as an installer's
+/// call/jump filter leaves an extracted DLL): the warning says the file was likely transformed after linking.
+#[test]
+fn invalid_import_thunks_suggest_a_transformed_file() {
+    use object::LittleEndian as LE;
+    use object::read::pe::PeFile64;
+
+    let mut data = std::fs::read(fixture("hello-x64.exe")).unwrap();
+    let thunks: Vec<usize> = {
+        let file = PeFile64::parse(&*data).unwrap();
+        let sections = file.section_table();
+        let table = file.import_table().unwrap().unwrap();
+        let mut descriptors = table.descriptors().unwrap();
+        let descriptor = descriptors.next().unwrap().unwrap();
+        [descriptor.original_first_thunk.get(LE), descriptor.first_thunk.get(LE)]
+            .into_iter()
+            .filter(|&rva| rva != 0)
+            .map(|rva| sections.pe_file_range_at(rva).unwrap().0 as usize)
+            .collect()
+    };
+    for offset in thunks {
+        data[offset..offset + 8].copy_from_slice(&0x7fff_fff0_u64.to_le_bytes());
+    }
+    let binary = Binary::from_owned_native_bytes(data, Arch::X86_64).unwrap();
+    assert!(binary.imports.is_empty());
+    assert!(
+        binary.warnings.iter().any(|warning| warning.contains("Invalid PE import thunk address")
+            && warning.contains("transformed after linking")),
+        "{:?}",
+        binary.warnings
+    );
+}
+
 #[test]
 fn well_formed_fixtures_have_no_warnings() {
     for name in ["hello-x64.elf", "hello-x64.exe", "hello-x64.macho", "hello-arm64.macho"] {

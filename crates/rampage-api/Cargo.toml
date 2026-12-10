@@ -35,6 +35,7 @@ regex = "1.13.1"
 memchr = "2.8.3"
 quick-xml = "0.42.0"
 flate2 = "1.1.10"
+lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "xz"] }
 psl = "2.1.241"
 x509-parser = "0.18.1"
 idna = "1.1.0"
@@ -49,6 +50,7 @@ rampage-decompiler.workspace = true
 rampage-signatures.workspace = true
 rampage-capabilities.workspace = true
 rampage-arch.workspace = true
+lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "xz", "encoder"] }
 
 [[test]]
 name = "integration"

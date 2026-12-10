@@ -541,6 +541,8 @@ fn endpoint_changes(
             }
             let query = crate::InventoryQuery {
                 path: file.clone(),
+                inner: Vec::new(),
+                at: rampage_unpack::At::default(),
                 cursor: None,
                 max_files: None,
                 timeout_ms: None,

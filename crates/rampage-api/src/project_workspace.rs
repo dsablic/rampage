@@ -1104,6 +1104,7 @@ mod raw_tests {
                 seeds: vec![],
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             };
             let binary = Binary::from_raw_code(vec![0; 4], options).unwrap();
             let result = uncontrolled(|control| identity_controlled(&binary, control));
@@ -1124,6 +1125,7 @@ mod raw_tests {
             seeds: vec![],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let binary = Binary::from_raw_code(vec![0; 4], options).unwrap();
         let cancelled = AtomicBool::new(true);

@@ -79,7 +79,21 @@ fn five_project_views_delegate_to_one_projection_and_default_full_is_native_json
         ),
     ];
     for (name, kind, raw, args) in cases {
-        assert_eq!(call(&project, name, args.clone()), raw, "{name} default full parity");
+        // decompile's default is its code view (the token array only on request); the others default to full.
+        // function_summary's default is the brief summary (no block graph): its parity is the full view's.
+        let default = match kind {
+            ToolViewKind::Decompile => project_tool_view(raw.clone(), kind, ToolView::Code).unwrap(),
+            ToolViewKind::FunctionSummary => {
+                let brief = call(&project, name, args.clone());
+                assert_eq!(brief["blocks"], raw["graph"]["blocks"].as_array().unwrap().len(), "{brief}");
+                assert!(brief.get("graph").is_none(), "{brief}");
+                raw.clone()
+            }
+            _ => raw.clone(),
+        };
+        if kind != ToolViewKind::FunctionSummary {
+            assert_eq!(call(&project, name, args.clone()), default, "{name} default parity");
+        }
         for view in [ToolView::Full, ToolView::Summary, ToolView::Code] {
             let mut args = args.clone();
             args["view"] = serde_json::to_value(view).unwrap();
@@ -218,4 +232,51 @@ fn bound_assistant_retains_batch_outcome_but_does_not_invent_an_exclusive_transi
     assert!(!failed, "{text}");
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["result"]["changed"], 0);
     assert!(revision.is_none());
+}
+
+/// Eleventh field run: function_summary returned the block graph, which function_graph already gives. Its default is
+/// now a brief: size and shape, calls with names (imports marked), strings and constants.
+#[test]
+fn function_summary_defaults_to_a_brief_without_the_block_graph() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/hello-x64-dyn.elf");
+    let project = rampage_api::Session::default().open(&path, None).unwrap();
+    let brief = call(&project, "function_summary", json!({"at": "main"}));
+    assert!(brief.get("graph").is_none(), "{brief}");
+    assert!(brief["bytes"].as_u64().unwrap() > 0 && brief["blocks"].as_u64().unwrap() >= 1, "{brief}");
+    let calls = brief["calls"].as_array().unwrap();
+    assert!(calls.iter().any(|call| call["import"] == "puts" && call["calls"] == 1), "{brief}");
+    assert_eq!(brief["imports"], json!(["puts"]), "{brief}");
+    assert!(brief["strings"].as_array().unwrap().iter().any(|text| text == "rampage fixture greeting"), "{brief}");
+    // The graph is a view away, and a page offset without a view is refused.
+    let full = call(&project, "function_summary", json!({"at": "main", "view": "full"}));
+    assert_eq!(full["graph"]["blocks"].as_array().unwrap().len() as u64, brief["blocks"].as_u64().unwrap());
+    let (text, failed) =
+        tools::call(&tools::tools(), &project, "function_summary", json!({"at": "main", "block_offset": 1}));
+    assert!(failed && text.contains("pass view"), "{text}");
+}
+
+/// Eleventh field run: reading a class's overrides took about 25 decompile calls. `at` takes a list: each function's
+/// code view (or its error) in one result, the ones that do not fit named for the next call.
+#[test]
+fn decompile_takes_several_functions_with_errors_per_function() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/hello-x64-dyn.elf");
+    let project = rampage_api::Session::default().open(&path, None).unwrap();
+    let result = call(&project, "decompile", json!({"at": ["main", "add", "no_such_name", "main"]}));
+    let functions = result["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 3, "a repeated address is decompiled once: {result}");
+    assert_eq!((functions[0]["at"].as_str(), functions[1]["at"].as_str()), (Some("main"), Some("add")));
+    assert!(functions[0]["code"].as_str().unwrap().contains("puts"), "{result}");
+    // A list keeps the C and counts the variables; the one-function call gives the rows.
+    assert!(functions[0].get("variables").is_none() && functions[0]["variables_count"].is_u64(), "{result}");
+    assert!(functions[1]["code"].as_str().unwrap().contains("add"), "{result}");
+    assert!(functions[2]["error"].as_str().is_some() && functions[2].get("code").is_none(), "{result}");
+    assert!(result.get("next").is_none(), "{result}");
+    // A name and its address are one function.
+    let main = project.resolve("main").unwrap();
+    let once = call(&project, "decompile", json!({"at": ["main", format!("{main:#x}"), format!("{:#x}", main + 1)]}));
+    assert_eq!(once["returned"], 1, "{once}");
+    let (text, failed) = tools::call(&tools::tools(), &project, "decompile", json!({"at": ["main", "add"], "page": 1}));
+    assert!(failed && text.contains("single address"), "{text}");
+    let (text, failed) = tools::call(&tools::tools(), &project, "decompile", json!({"at": []}));
+    assert!(failed && text.contains("1..=16"), "{text}");
 }

@@ -18,29 +18,75 @@ use crate::{ApiError, DecoderInitializationError, Packs};
 
 /// The shortest string listed unless a query asks for shorter ones.
 const DEFAULT_STRING_LENGTH: usize = 4;
+/// The characters from which a run of text counts as a string even inside discovered instructions.
+const TEXT_INSIDE_CODE_CHARS: usize = 16;
 /// A Raw project with fewer than one discovered function per this many bytes of code gets a `next` hint: firmware
 /// averages hundreds of bytes per function, so a handful in a large image means discovery stopped early (startup
 /// code, calls through pointers). A small image is held to at least one function.
 const RAW_BYTES_PER_FUNCTION: u64 = 16 * 1024;
 /// So does one whose discovered function bodies cover less than one part in this many of its code-like bytes: many
-/// small functions found from records and literal pools can pass the count while most code stays unreached.
-const RAW_COVERAGE_PARTS: u64 = 8;
+/// small functions found from records and literal pools can pass the count while most code stays unreached. A
+/// Cortex-M RTOS image dispatching through handler tables covered a fifth of its code from its vector table and
+/// calls alone, and two thirds once its tables were followed, so a quarter is the line.
+const RAW_COVERAGE_PARTS: u64 = 4;
+/// A Cortex-M Raw project whose bodies cover less than one part in this many of its code-like bytes, without being
+/// sparse, gets a `next` suggesting the pointer-table scan when it has not run...
+const RAW_PARTIAL_COVERAGE_PARTS: u64 = 2;
+/// ...and holds at least this many code-like bytes: in a small image the vector table, literal pools and strings
+/// are a large share of the bytes even when discovery is complete.
+const RAW_PARTIAL_COVERAGE_MIN_BYTES: u64 = 64 * 1024;
+
+/// Whether bodies covering `covered` of `code_like` bytes call for suggesting the pointer-table scan.
+fn partial_coverage(covered: u64, code_like: u64) -> bool {
+    code_like >= RAW_PARTIAL_COVERAGE_MIN_BYTES && covered * RAW_PARTIAL_COVERAGE_PARTS < code_like
+}
 /// A run of at least this many copies of one byte is fill (erased flash, zeroes, padding), not code.
 const RAW_FILL_RUN: usize = 64;
 
-/// Bytes of `bytes` in runs of at least [`RAW_FILL_RUN`] copies of one byte.
-fn fill_bytes(bytes: &[u8]) -> u64 {
-    let mut fill = 0u64;
-    let mut start = 0usize;
+/// A chunk of a code region at least half of whose bytes are 0x00 or 0xff, with no discovered block starting in it,
+/// is data (tables, assets, zero-initialised structures): Thumb and A32 code holds far fewer such bytes. Other
+/// instruction sets (MSP430, MIPS, Xtensa) encode common instructions with zero bytes, so only ARM profiles count it.
+const RAW_DATA_CHUNK: usize = 4096;
+
+/// The fill-run bytes of a code region's `bytes` at `base` outside its data chunks, and its data chunks' bytes.
+/// `starts` are the discovered blocks' starts, ascending; `chunks` whether data chunks count at all.
+fn non_code_bytes(bytes: &[u8], base: u64, starts: &[u64], chunks: bool) -> (u64, u64) {
+    let data_chunks: Vec<bool> = bytes
+        .chunks(RAW_DATA_CHUNK)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let start = base + (index * RAW_DATA_CHUNK) as u64;
+            let first = starts.partition_point(|&block| block < start);
+            let reached = starts.get(first).is_some_and(|&block| block < start + chunk.len() as u64);
+            let blank = chunk.iter().filter(|&&byte| byte == 0 || byte == 0xff).count();
+            chunks && !reached && chunk.len() == RAW_DATA_CHUNK && blank * 2 >= chunk.len()
+        })
+        .collect();
+    let data = data_chunks.iter().filter(|&&data| data).count() as u64 * RAW_DATA_CHUNK as u64;
+    // Fill runs cross chunks: count their bytes outside data chunks.
+    let outside = |run: std::ops::Range<usize>| -> u64 {
+        let mut bytes = 0;
+        let mut at = run.start;
+        while at < run.end {
+            let chunk = at / RAW_DATA_CHUNK;
+            let end = ((chunk + 1) * RAW_DATA_CHUNK).min(run.end);
+            if !data_chunks[chunk] {
+                bytes += (end - at) as u64;
+            }
+            at = end;
+        }
+        bytes
+    };
+    let (mut fill, mut start) = (0u64, 0usize);
     for index in 1..=bytes.len() {
         if index == bytes.len() || bytes[index] != bytes[start] {
             if index - start >= RAW_FILL_RUN {
-                fill += (index - start) as u64;
+                fill += outside(start..index);
             }
             start = index;
         }
     }
-    fill
+    (fill, data)
 }
 
 /// What triage measures on a Raw project, and which file-format facts do not apply to it.
@@ -153,6 +199,9 @@ pub struct Project {
     pub(crate) container_scan: OnceLock<Arc<crate::integrity::ContainerScan>>,
     /// Strings of at least `DEFAULT_STRING_LENGTH` characters, scanned once.
     strings: OnceLock<Vec<FoundString>>,
+    /// The strings code points at, as the decompiler registers them (packed, see
+    /// [`rampage_decompiler::worker::pack_strings`]), found once.
+    pub(crate) known_strings: OnceLock<Vec<u64>>,
     /// The embedded decompiler, built once over the executable segments on first use. Behind a mutex because
     /// Ghidra's decompiler is not thread-safe and a project is shared across threads.
     pub(crate) decompiler: std::sync::Mutex<crate::decompile::DecompilerState>,
@@ -233,14 +282,16 @@ pub(crate) struct Analysis {
     pub(crate) xrefs_by_source: Vec<usize>,
     /// Every block, sorted by start, for address-to-function lookups.
     blocks: Vec<BlockSpan>,
+    /// `program.code_modes` as one map every decoder of a search shares, built on first use.
+    shared_code_modes: OnceLock<Arc<std::collections::BTreeMap<u64, bool>>>,
 }
 
-struct BlockSpan {
-    start: u64,
-    end: u64,
-    function: u64,
+pub(crate) struct BlockSpan {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) function: u64,
     /// The block's position in its function's `blocks`.
-    index: usize,
+    pub(crate) index: usize,
     /// The furthest end of this block and every block that starts before it.
     reach: u64,
 }
@@ -268,7 +319,21 @@ impl Analysis {
         }
         let mut xrefs_by_source: Vec<usize> = (0..program.xrefs.len()).collect();
         xrefs_by_source.sort_unstable_by_key(|&index| (program.xrefs[index].from, program.xrefs[index].to));
-        Self { program, xrefs_by_source, blocks }
+        Self { program, xrefs_by_source, blocks, shared_code_modes: OnceLock::new() }
+    }
+
+    /// The retained instruction-set modes as one shared map, built once per analysis rather than per search.
+    pub(crate) fn shared_code_modes(&self) -> &Arc<std::collections::BTreeMap<u64, bool>> {
+        self.shared_code_modes.get_or_init(|| Arc::new(self.program.code_modes.iter().copied().collect()))
+    }
+
+    /// The blocks, in (start, end, function, index) order, that may overlap `range` (all of them without one): a
+    /// slice found by two binary searches. Blocks in it that end at or before `range.start` are the caller's to skip.
+    pub(crate) fn block_spans(&self, range: Option<&std::ops::Range<u64>>) -> &[BlockSpan] {
+        let Some(range) = range else { return &self.blocks };
+        let first = self.blocks.partition_point(|block| block.reach <= range.start);
+        let last = self.blocks.partition_point(|block| block.start < range.end);
+        &self.blocks[first..last.max(first)]
     }
 
     pub(crate) fn block_count(&self) -> usize {
@@ -441,6 +506,7 @@ impl Project {
             starting_points: OnceLock::new(),
             container_scan: OnceLock::new(),
             strings: OnceLock::new(),
+            known_strings: OnceLock::new(),
             decompiler: std::sync::Mutex::new(crate::decompile::DecompilerState::default()),
             packs: RwLock::default(),
             go_prototypes: OnceLock::new(),
@@ -1005,6 +1071,8 @@ impl Project {
                 records: raw.records(),
                 esp: raw.esp(),
                 vector_table: raw.vector_table(),
+                exception_vectors: raw.exception_vectors(),
+                exception_vectors_note: crate::rows::exception_vectors_note(raw),
                 pointer_tables: match (raw.pointer_tables(), self.pointer_tables_auto.get()) {
                     (None, None) => None,
                     (tables, automatic) => Some(crate::rows::RawPointerTables { tables, automatic }),
@@ -1155,12 +1223,47 @@ impl Project {
         })
     }
 
+    /// When the reset table's handlers point outside every mapped region, the code is likely run from where it is
+    /// copied (external RAM, a tightly coupled memory) or linked elsewhere: a clause naming them, for a note on a
+    /// sparse discovery that the pointer-table scan could not help.
+    fn handlers_outside_note(&self) -> Option<String> {
+        let raw = self.binary.raw_code_image()?;
+        let table = raw.vector_table()?;
+        // Startup copies mapped after the table was read may hold some of them now.
+        let mapped = |address: u64| {
+            raw.regions().iter().any(|region| {
+                region.kind == rampage_loaders::RawRegionKind::Code
+                    && region.backed()
+                    && region.range().contains(&address)
+            })
+        };
+        let mut outside: Vec<u64> = table
+            .vectors
+            .iter()
+            .filter(|vector| vector.refused_reason == Some(rampage_loaders::raw_vectors::RefusedReason::OutsideImage))
+            .map(|vector| vector.word)
+            .chain(table.stopped_outside)
+            .map(|word| word & !1)
+            .filter(|&address| !mapped(address))
+            .collect();
+        outside.sort_unstable();
+        outside.dedup();
+        let first = *outside.first()?;
+        Some(format!(
+            ". The vector table names {} handler address{} outside every mapped region (lowest {first:#x}): the code \
+             may run from where it is copied or linked; map those bytes at that address as a code region (raw \
+             regions; with ihex, srec or load_records input, `from` maps a record run there) to reach it",
+            outside.len(),
+            if outside.len() == 1 { "" } else { "es" }
+        ))
+    }
+
     /// For a Cortex-M Raw project whose pointer-table scan ran automatically, what ran and why.
     pub fn pointer_tables_note(&self) -> Option<String> {
         let auto = self.pointer_tables_auto.get()?;
         let before = format!(
             "Discovery from the entry, seeds, vector table, scatter-load jump and data records found {} function{} \
-             covering {} of {} KiB of code (fewer than one per 16 KiB, or under an eighth of the code)",
+             covering {} of {} KiB of code (fewer than one per 16 KiB, or under a quarter of the code)",
             auto.functions_before,
             if auto.functions_before == 1 { "" } else { "s" },
             auto.covered_bytes.div_ceil(1024),
@@ -1169,7 +1272,8 @@ impl Project {
         Some(match (self.binary.raw_code_image().and_then(|raw| raw.pointer_tables()), &auto.refused) {
             _ if auto.outcome == "found_none" => format!(
                 "{before}, so the pointer-table scan ran automatically and accepted no table; the project is that of \
-                 \"pointer_tables\": false"
+                 \"pointer_tables\": false{}",
+                self.handlers_outside_note().unwrap_or_default()
             ),
             (Some(tables), _) if auto.applied => format!(
                 "{before}, so the pointer-table scan ran automatically: {} accepted table{} seeded {} function \
@@ -1189,8 +1293,15 @@ impl Project {
 
     /// For a Raw project whose discovery already ran: the functions found, the bytes of backed code and the bytes
     /// their bodies cover, when that is fewer than one function per 16 KiB of code (none at all in a smaller image)
-    /// or the bodies cover less than an eighth of the code.
+    /// or the bodies cover less than a quarter of the code-like bytes.
     pub(crate) fn raw_discovery_sparse(&self) -> Option<crate::rows::RawCoverage> {
+        let (coverage, few, code_like) = self.raw_coverage()?;
+        (few || coverage.covered_bytes * RAW_COVERAGE_PARTS < code_like).then_some(coverage)
+    }
+
+    /// A Raw project's discovered coverage, whether it found fewer than one function per 16 KiB of code, and the
+    /// code-like bytes (code less its fill runs) coverage is judged against. `None` before discovery has run.
+    fn raw_coverage(&self) -> Option<(crate::rows::RawCoverage, bool, u64)> {
         let raw = self.binary.raw_code_image()?;
         let code: u64 = raw
             .regions()
@@ -1214,17 +1325,51 @@ impl Project {
                 reached = end;
             }
         }
-        let few = found as u64 * RAW_BYTES_PER_FUNCTION < code.max(RAW_BYTES_PER_FUNCTION);
         // Coverage is judged against code-like bytes: runs of one repeated byte (erased flash, zero fill, padding)
-        // are no code to reach.
-        let fill: u64 = raw
-            .regions()
-            .iter()
-            .filter(|region| region.kind == rampage_loaders::RawRegionKind::Code && region.backed())
-            .map(|region| fill_bytes(&self.binary.image_bytes()[region.data_range()]))
-            .sum();
-        let thin = covered * RAW_COVERAGE_PARTS < code.saturating_sub(fill);
-        (few || thin).then_some(crate::rows::RawCoverage { functions: found, code_bytes: code, covered_bytes: covered })
+        // and data chunks no discovered block starts in (a record run of tables or assets) are no code to reach.
+        let starts: Vec<u64> = {
+            let mut starts: Vec<u64> =
+                program.functions.iter().flat_map(|function| function.blocks.iter().map(|block| block.start)).collect();
+            starts.sort_unstable();
+            starts
+        };
+        let arm = raw.profile().arch() == rampage_arch::Arch::Arm;
+        let (mut fill, mut data) = (0u64, 0u64);
+        for region in raw.regions().iter().filter(|region| region.kind == rampage_loaders::RawRegionKind::Code) {
+            if !region.backed() {
+                continue;
+            }
+            let (region_fill, region_data) =
+                non_code_bytes(&self.binary.image_bytes()[region.data_range()], region.base_address, &starts, arm);
+            fill += region_fill;
+            data += region_data;
+        }
+        let few = found as u64 * RAW_BYTES_PER_FUNCTION < code.max(RAW_BYTES_PER_FUNCTION);
+        let coverage = crate::rows::RawCoverage { functions: found, code_bytes: code, covered_bytes: covered };
+        Some((coverage, few, code.saturating_sub(fill + data)))
+    }
+
+    /// For a Cortex-M Raw project that is not sparse but whose bodies cover under half of its code-like bytes (64 KiB
+    /// or more), and whose pointer-table scan has not run: that `pointer_tables` true may find the functions reached
+    /// only through tables, with the coverage figure.
+    fn raw_partial_coverage_hint(&self) -> Option<String> {
+        let raw = self.binary.raw_code_image().filter(|raw| raw.profile().m_profile())?;
+        if raw.pointer_tables().is_some() || self.pointer_tables_auto.get().is_some() {
+            return None;
+        }
+        let (coverage, _, code_like) = self.raw_coverage()?;
+        partial_coverage(coverage.covered_bytes, code_like).then(|| {
+            format!(
+                "Discovery found {} function{} whose bodies cover {}% of the {} KiB of code-like bytes: firmware that \
+                 dispatches through tables of handlers (an RTOS, command tables) keeps more functions reached only \
+                 from them. Add \"pointer_tables\": true to raw to seed functions from tables of code pointers; \
+                 binary_info then reports each table with its evidence.",
+                coverage.functions,
+                if coverage.functions == 1 { "" } else { "s" },
+                coverage.covered_bytes * 100 / code_like.max(1),
+                code_like.div_ceil(1024)
+            )
+        })
     }
 
     /// What `list_functions` suggests next on a Raw project: reopening with `entry` when the vector table was
@@ -1251,8 +1396,11 @@ impl Project {
     /// applies, or before discovery has run.
     pub fn raw_discovery_hint(&self) -> Option<String> {
         let raw = self.binary.raw_code_image()?;
-        let crate::rows::RawCoverage { functions: found, code_bytes: code, covered_bytes: covered } =
-            self.raw_discovery_sparse()?;
+        let Some(crate::rows::RawCoverage { functions: found, code_bytes: code, covered_bytes: covered }) =
+            self.raw_discovery_sparse()
+        else {
+            return self.raw_partial_coverage_hint();
+        };
         let mut steps = Vec::new();
         let automatic = self.pointer_tables_auto.get();
         if let Some(auto) = automatic.filter(|auto| auto.outcome == "refused") {
@@ -1375,8 +1523,14 @@ impl Project {
         let analysis = self.analysis()?;
         let annotations = self.annotations();
         let matcher = Matcher::new(query.name_contains.as_deref());
+        let from = query.from.as_deref().map(|at| self.resolve(at)).transpose()?.unwrap_or(0);
+        let to = query.to.as_deref().map(|at| self.resolve(at)).transpose()?.unwrap_or(u64::MAX);
+        if from >= to {
+            return Err(ApiError::Invalid(format!("`from` {from:#x} must be below `to` {to:#x}; `to` is excluded")));
+        }
         let selected = analysis.program.functions.iter().filter(|function| {
-            matcher.is_everything() || matcher.matches(&self.function_name_in(&annotations, function.address))
+            (from..to).contains(&function.address)
+                && (matcher.is_everything() || matcher.matches(&self.function_name_in(&annotations, function.address)))
         });
         Ok(Page::of(selected, query.offset, query.limit).map(|function| FunctionRow {
             address: function.address,
@@ -1435,6 +1589,7 @@ impl Project {
                 .get(&(import.library.as_deref(), import.name.as_str()))
                 .or_else(|| slots.get(&(None, import.name.as_str())))
                 .copied(),
+            stub: self.names.address_of(&format!("{}@plt", import.name)),
         })
     }
 
@@ -1446,6 +1601,17 @@ impl Project {
 
     /// The cached readable strings scanned at the default minimum length, shared by strings queries and
     /// capability detection.
+    /// [`Self::scanned_strings`] without waiting for an analysis another thread may still be running: an image
+    /// whose code also holds data ([`rampage_loaders::Binary::code_holds_data`]) gets its strings unfiltered by
+    /// instructions while its analysis is not done.
+    pub(crate) fn scanned_strings_now(&self) -> std::borrow::Cow<'_, [FoundString]> {
+        let filtered = self.binary.code_holds_data();
+        if filtered && self.strings.get().is_none() && self.analysis.get().is_none() {
+            return std::borrow::Cow::Owned(strings::scan(&self.binary, DEFAULT_STRING_LENGTH));
+        }
+        std::borrow::Cow::Borrowed(self.scanned_strings())
+    }
+
     pub(crate) fn scanned_strings(&self) -> &[FoundString] {
         // Raw images drop runs inside discovered instructions, which runs the (cached) analysis; analysis never
         // reads strings, so this cannot recurse.
@@ -1533,14 +1699,30 @@ impl Project {
             .map_err(String::as_str)
     }
 
-    /// In a Raw image or Xtensa firmware, whose code regions also hold constants, the strings that overlap no
+    /// In an image whose code regions also hold constants (a Raw image, Xtensa firmware, an ELF without section
+    /// headers), the strings that overlap no
     /// instruction of a discovered function: printable instruction bytes (Thumb `movs rN, #imm` reads as a character
-    /// and a NUL) are not text. Other images, and one whose analysis fails, keep every string.
+    /// and a NUL) are not text, except runs of [`TEXT_INSIDE_CODE_CHARS`] or more characters, which are text even
+    /// where discovery decoded them. Other images, and one whose analysis fails, keep every string.
     fn outside_instructions(&self, found: Vec<FoundString>) -> Vec<FoundString> {
-        if self.binary.raw_code_image().is_none() && self.binary.arch != rampage_arch::Arch::Xtensa {
-            return found;
+        let Some(merged) = self.instruction_spans() else { return found };
+        found
+            .into_iter()
+            .filter(|string| {
+                let unit = if string.encoding == strings::Encoding::Utf16Le { 2 } else { 1 };
+                let chars = string.text.chars().count();
+                text_outside_instructions(&merged, string.address, (chars * unit) as u64, chars)
+            })
+            .collect()
+    }
+
+    /// In an image whose code regions also hold constants, the discovered functions' blocks, merged and sorted, for
+    /// [`text_outside_instructions`]; `None` in other images and where the analysis fails (every string is kept).
+    pub(crate) fn instruction_spans(&self) -> Option<Vec<(u64, u64)>> {
+        if !self.binary.code_holds_data() {
+            return None;
         }
-        let Ok(analysis) = self.analysis() else { return found };
+        let analysis = self.analysis().ok()?;
         let mut blocks: Vec<(u64, u64)> = analysis
             .program
             .functions
@@ -1556,31 +1738,27 @@ impl Project {
                 _ => merged.push((start, end)),
             }
         }
-        found
-            .into_iter()
-            .filter(|string| {
-                let unit = if string.encoding == strings::Encoding::Utf16Le { 2 } else { 1 };
-                let end = string.address + (string.text.chars().count() * unit) as u64;
-                let before = merged.partition_point(|&(start, _)| start < end);
-                before == 0 || merged[before - 1].1 <= string.address
-            })
-            .collect()
+        Some(merged)
     }
 
     pub fn strings(&self, query: &StringsQuery) -> Page<FoundString> {
         let min_len = query.min_len.unwrap_or(DEFAULT_STRING_LENGTH);
         let matcher = Matcher::new(query.contains.as_deref());
+        let kind = query.kind;
         if min_len < DEFAULT_STRING_LENGTH {
             let found = self
                 .outside_instructions(strings::scan(&self.binary, min_len))
                 .into_iter()
-                .filter(|string| matcher.matches(&string.text));
+                .filter(|string| matcher.matches(&string.text) && kind.is_none_or(|kind| kind.matches(&string.text)));
             return Page::of(found, query.offset, query.limit);
         }
         let scanned =
             self.strings.get_or_init(|| self.outside_instructions(strings::scan(&self.binary, DEFAULT_STRING_LENGTH)));
-        let selected =
-            scanned.iter().filter(|string| string.text.chars().count() >= min_len && matcher.matches(&string.text));
+        let selected = scanned.iter().filter(|string| {
+            string.text.chars().count() >= min_len
+                && matcher.matches(&string.text)
+                && kind.is_none_or(|kind| kind.matches(&string.text))
+        });
         Page::of(selected, query.offset, query.limit).map(FoundString::clone)
     }
 
@@ -1594,7 +1772,7 @@ impl Project {
         // (cached) analysis.
         let program = if go { self.analysis().ok().map(|analysis| &analysis.program) } else { None };
         let headers = program.and_then(|program| self.go_strings(program));
-        self.strings(query).map(|string| {
+        self.strings(query).map(|mut string| {
             let unit = if string.encoding == strings::Encoding::Utf16Le { 2 } else { 1 };
             let match_address = needle.as_deref().and_then(|needle| {
                 let at = string.text.to_lowercase().find(needle)?;
@@ -1652,10 +1830,26 @@ impl Project {
                 }),
                 match_address,
                 go_literal: literal.filter(|_| blob),
+                text_chars: cap_string_text(&mut string.text),
                 string,
             }
         })
     }
+}
+
+/// The most characters a string row's `text` holds, so one row (at most two JSON bytes per character: strings are
+/// printable ASCII and tabs) always fits a result and paging advances past a long embedded document.
+pub(crate) const MAX_STRING_ROW_CHARS: usize = 16_384;
+
+/// Cuts `text` to [`MAX_STRING_ROW_CHARS`], returning its full length in characters when it was longer.
+pub(crate) fn cap_string_text(text: &mut String) -> Option<usize> {
+    let chars = text.chars().count();
+    if chars <= MAX_STRING_ROW_CHARS {
+        return None;
+    }
+    let end = text.char_indices().nth(MAX_STRING_ROW_CHARS).map_or(text.len(), |(index, _)| index);
+    text.truncate(end);
+    Some(chars)
 }
 
 const GO_BLOB_NOTE: &str = "Go string data is not NUL-terminated: code references several addresses inside this \
@@ -1683,6 +1877,10 @@ pub struct StringRow {
     pub go_literal: Option<GoLiteral>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// The string's whole length in characters, when `text` holds only its first 16,384, so that the row fits a
+    /// result and paging advances past it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_chars: Option<usize>,
 }
 
 /// The bounds of the Go string literal holding a match, from the data references into the run.
@@ -1712,6 +1910,22 @@ pub(crate) use rampage_loaders::labels::{check_name, default_name_address, hex_a
 #[path = "debug_layout_import/entry_replay_history_tests.rs"]
 mod entry_replay_history_tests;
 
+/// Whether text of `bytes` bytes and `chars` characters at `address` overlaps none of `spans`
+/// ([`Project::instruction_spans`]): printable instruction bytes (Thumb `movs rN, #imm` reads as a character and a
+/// NUL) are not text, except runs of [`TEXT_INSIDE_CODE_CHARS`] or more characters, which are text even where
+/// discovery decoded them.
+pub(crate) fn text_outside_instructions(spans: &[(u64, u64)], address: u64, bytes: u64, chars: usize) -> bool {
+    // Text decodes as conditional A32 (and as Thumb), so discovery seeded from pointer tables can run through a
+    // bootloader's strings (U-Boot's `bootcmd=...` and messages); code is almost never this many printable bytes in
+    // a row.
+    if chars >= TEXT_INSIDE_CODE_CHARS {
+        return true;
+    }
+    let end = address + bytes;
+    let before = spans.partition_point(|&(start, _)| start < end);
+    before == 0 || spans[before - 1].1 <= address
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1729,10 +1943,23 @@ mod tests {
                     seeds: vec![0x1000],
                     vector_table: None,
                     pointer_tables: false,
+                    vector_table_search: false,
                 },
             )
             .unwrap(),
         )
+    }
+
+    /// Seventh field run: a Cortex-M RTOS image whose discovery covered a fifth of its code ran no pointer-table
+    /// scan. Under a quarter is sparse now; up to half suggests the scan, in images of 64 KiB or more only.
+    #[test]
+    fn coverage_thresholds_for_the_pointer_table_scan() {
+        let code_like = 771_056;
+        assert!(150_630 * RAW_COVERAGE_PARTS < code_like, "a fifth is sparse");
+        assert!(200_000 * RAW_COVERAGE_PARTS >= code_like && partial_coverage(200_000, code_like));
+        assert!(!partial_coverage(400_000, code_like));
+        assert!(!partial_coverage(400, 2_048), "a small image is not held to the line");
+        assert!(partial_coverage(30 * 1024, 64 * 1024) && !partial_coverage(32 * 1024, 64 * 1024));
     }
 
     #[test]
@@ -1803,7 +2030,12 @@ mod tests {
                 },
                 &[0],
             )?;
-            Ok(Analysis { program, xrefs_by_source: Vec::new(), blocks: Vec::new() })
+            Ok(Analysis {
+                program,
+                xrefs_by_source: Vec::new(),
+                blocks: Vec::new(),
+                shared_code_modes: OnceLock::new(),
+            })
         });
         assert!(matches!(initialized, Err(DecoderInitializationError::Sleigh(error)) if Arc::ptr_eq(error, &cause)));
         for _ in 0..2 {
@@ -1929,6 +2161,7 @@ mod tests {
                     index: 0,
                     reach: address + 2,
                 }],
+                shared_code_modes: OnceLock::new(),
             }))
             .ok()
             .unwrap();

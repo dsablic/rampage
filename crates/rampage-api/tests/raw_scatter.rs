@@ -175,7 +175,10 @@ fn scatter_load_false_reports_the_copies_without_mapping_them() {
     let copies = summary["raw"]["scatter_load"]["copies"].as_array().unwrap();
     assert_eq!(copies.len(), 3);
     assert!(copies.iter().all(|copy| copy["status"] == "not_mapped" && copy["not_mapped_reason"] == "not_requested"));
-    assert_eq!(summary["raw"]["regions"].as_array().unwrap().len(), 1);
+    // Only the SRAM below the initial SP is mapped besides the image, unbacked: the copies are not.
+    let regions = summary["raw"]["regions"].as_array().unwrap();
+    assert_eq!(regions.iter().filter(|region| region["source"]["type"] != "initial_sp").count(), 1);
+    assert!(regions.iter().all(|region| region["source"]["type"] != "initial_sp" || region["sha256"].is_null()));
     assert!(!functions(&project).contains(&truth("gcc", "ram_main")));
     let (text, failed) = call(&mut project, "decompile", json!({ "at": hex(truth("gcc", "ram_main")) }));
     assert!(failed, "{text}");
@@ -518,4 +521,67 @@ fn find_crypto_and_triage_read_decoded_regions_and_copies() {
         assert!(sections.contains(&copy.as_str()), "{copy}: {sections:?}");
     }
     assert!(triage["hints"].to_string().contains("Raw project (ARM:LE:32:Cortex)"), "{text}");
+}
+
+/// Thumb-2 `bl` from `from` to `to`.
+fn thumb_bl(from: u64, to: u64) -> [u8; 4] {
+    let offset = (to as i64 - (from as i64 + 4)) as u32;
+    let s = (offset >> 24) & 1;
+    let (i1, i2) = ((offset >> 23) & 1, (offset >> 22) & 1);
+    let (j1, j2) = ((!(i1 ^ s)) & 1, (!(i2 ^ s)) & 1);
+    let high = 0xf000 | (s << 10) | ((offset >> 12) & 0x3ff);
+    let low = 0xd000 | (j1 << 13) | (j2 << 11) | ((offset >> 1) & 0x7ff);
+    let mut bytes = [0; 4];
+    bytes[..2].copy_from_slice(&(high as u16).to_le_bytes());
+    bytes[2..].copy_from_slice(&(low as u16).to_le_bytes());
+    bytes
+}
+
+/// Seventh field run: a Cortex-M image whose discovery covered a fifth of its code was not sparse, and nothing
+/// suggested the pointer-table scan. Bodies covering between a quarter and a half of 64 KiB or more of code-like
+/// bytes now get a `next` naming `pointer_tables` and the coverage, end to end from list_functions.
+#[test]
+fn a_partial_discovery_suggests_pointer_tables_with_its_coverage() {
+    const BASE: u64 = 0x0800_0000;
+    const FUNCTIONS: usize = 180;
+    // Text, not fill and with no word that points into the image, after the code.
+    let mut bytes: Vec<u8> =
+        (0..128 * 1024).map(|index| b"abcdefghijklmnopqrstuvwxyz ,.ABCDEFGHIJ"[index % 39]).collect();
+    bytes[..8].copy_from_slice(&[0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x00, 0x08]);
+    let reset = 0x100u64;
+    let bodies = 0x1000u64;
+    for index in 0..FUNCTIONS as u64 {
+        let at = reset + 4 * index;
+        let target = bodies + 256 * index;
+        bytes[at as usize..at as usize + 4].copy_from_slice(&thumb_bl(BASE + at, BASE + target));
+        for nop in (target..target + 254).step_by(2) {
+            bytes[nop as usize..nop as usize + 2].copy_from_slice(&[0x00, 0xbf]);
+        }
+        bytes[(target + 254) as usize..(target + 256) as usize].copy_from_slice(&[0x70, 0x47]);
+    }
+    let after = (reset + 4 * FUNCTIONS as u64) as usize;
+    bytes[after..after + 2].copy_from_slice(&[0xfe, 0xe7]);
+    let directory = std::env::temp_dir().join(format!("rampage-raw-partial-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("partial.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let open = |pointer_tables: Option<bool>| {
+        let mut raw = json!({ "profile": "cortex-m4", "offset": 0, "length": bytes.len(),
+                              "base_address": "0x8000000", "vector_table": true });
+        if let Some(pointer_tables) = pointer_tables {
+            raw["pointer_tables"] = json!(pointer_tables);
+        }
+        let request: RawProjectRequest = serde_json::from_value(raw).unwrap();
+        Session::default().open_raw(&path, &request).unwrap()
+    };
+    let project = open(None);
+    let page = project.functions_page(&rampage_api::FunctionsQuery::default()).unwrap();
+    assert_eq!(page.page.total, FUNCTIONS + 1);
+    let next = page.next.expect("a partial discovery suggests the scan");
+    assert!(next.contains("cover 35% of the 128 KiB") && next.contains("\"pointer_tables\": true"), "{next}");
+    assert_eq!(serde_json::to_value(project.summary()).unwrap()["next"], next.as_str());
+    // Once the scan was asked for, nothing is suggested.
+    let project = open(Some(true));
+    assert_eq!(project.functions_page(&rampage_api::FunctionsQuery::default()).unwrap().next, None);
+    std::fs::remove_dir_all(&directory).unwrap();
 }

@@ -33,6 +33,8 @@ const CRT_FUNCTIONS: usize = 8;
 const PREVIEW_LINES: usize = 60;
 /// References read from the candidate when profiling it.
 const PROFILE_REFERENCES: usize = 1000;
+/// Calls below a callee or static initializer whose strings its finding lists.
+const STARTUP_DEPTH: usize = 1;
 
 pub(super) struct Candidate {
     pub(super) address: u64,
@@ -73,6 +75,8 @@ fn first_argument_registers(arch: Arch) -> Option<&'static [&'static str]> {
         Arch::X86_64 => Some(&["rdi", "edi"]),
         Arch::Aarch64 => Some(&["x0"]),
         Arch::Mips | Arch::Mips64 => Some(&["$a0"]),
+        // glibc's ARM `_start` loads main from a literal pool: `ldr r0, =main` (`a1` in its APCS spelling).
+        Arch::Arm => Some(&["r0", "a1"]),
         _ => None,
     }
 }
@@ -95,7 +99,7 @@ fn describe(line: &DisassemblyLine) -> String {
 struct FindMainArgs {
     /// Findings per report section (default 25, at most 200); a cut section says so.
     max_per_section: Option<usize>,
-    /// Include a bounded decompilation preview of the best candidate (default true).
+    /// A decompilation preview of the best candidate (default true).
     decompile: Option<bool>,
 }
 
@@ -113,9 +117,10 @@ impl Workflow for FindMain {
     fn description(&self) -> &'static str {
         "Locate the program's own entry logic past the runtime startup: entry symbols (main, WinMain, \
          main.main) when present, else stated heuristics (the __libc_start_main first argument, the MinGW CRT \
-         call before exit, the Mach-O LC_MAIN entry, a Cortex-M reset handler's first call that never \
-         returns, ESP-IDF's main_task call to app_main) with confidence and the instructions they rest on. \
-         Profiles the best candidate's calls and strings with a bounded decompilation preview."
+         call before exit, the Mach-O LC_MAIN entry, a Cortex-M reset handler's or A/R entry's call that \
+         never returns or precedes an endless loop, ESP-IDF's main_task call to app_main) with \
+         confidence and the instructions they rest on. \
+         Profiles the best candidate: calls, strings, a decompilation preview."
     }
 
     fn group(&self) -> Group {
@@ -129,7 +134,7 @@ impl Workflow for FindMain {
     fn options(&self, input: Value) -> Result<WorkflowOptions, String> {
         let args: FindMainArgs = crate::tools::arguments(input)?;
         Ok(WorkflowOptions {
-            limits: ReportLimits::new(args.max_per_section),
+            limits: ReportLimits::checked(args.max_per_section)?,
             decompile: args.decompile.unwrap_or(true),
             ..WorkflowOptions::default()
         })
@@ -148,9 +153,20 @@ impl Project {
         let mut candidates = self.symbol_candidates();
         if self.binary.format == Format::Elf {
             match first_argument_registers(self.binary.arch) {
-                Some(registers) => candidates.extend(self.libc_start_candidate(registers)?),
+                Some(registers) => {
+                    let found = self.libc_start_candidate(registers)?;
+                    let pie = matches!(&self.binary.details, Details::Elf(elf) if elf.pie);
+                    if found.is_none() && pie && self.binary.arch == Arch::Arm {
+                        report.limitation(
+                            "A position-independent glibc ARM `_start` loads main through the GOT (a pool word \
+                             holding main's GOT offset, then `ldr r0, [sl, r0]`), which the __libc_start_main \
+                             heuristic does not follow.",
+                        );
+                    }
+                    candidates.extend(found);
+                }
                 None => report.limitation(format!(
-                    "The __libc_start_main heuristic models x86-64, AArch64 and MIPS argument registers only, not {}.",
+                    "The __libc_start_main heuristic models x86-64, AArch64, MIPS and 32-bit ARM argument registers only, not {}.",
                     self.binary.arch
                 )),
             }
@@ -172,6 +188,10 @@ impl Project {
         if cortex_m {
             candidates.extend(self.cortex_m_candidates(&mut walk)?);
         }
+        let a_profile = self.binary.raw_code_image().is_some_and(|raw| raw.profile().a_profile());
+        if a_profile {
+            candidates.extend(self.cortex_a_candidates(&mut walk)?);
+        }
         let raw_mips = self.binary.raw_code_image().is_some_and(|raw| raw.profile().mips());
         if raw_mips {
             candidates.extend(self.mips_reset_candidate()?);
@@ -191,6 +211,7 @@ impl Project {
             );
         }
         report.sections.push(found);
+        self.initializers(&mut report, limits);
 
         match candidates.first() {
             Some(best) => {
@@ -219,6 +240,20 @@ impl Project {
                     );
                 }
             }
+            None if let Some(reset) = self.raw_reset_vector().filter(|_| cortex_m && self.binary.entry.is_none()) => {
+                report.summary.push(format!(
+                    "No main candidate found: the project has no entry, so there is no reset handler to follow, but \
+                     the image starts with a Cortex-M vector table whose Reset handler is {:#x}. Reopen with \
+                     \"vector_table\": true in `raw` (it makes the Reset handler the entry and seeds the handlers), \
+                     then run find_main again.",
+                    reset & !1
+                ));
+                report.step(
+                    "disassemble",
+                    json!({ "at": format!("{:#x}", reset & !1) }),
+                    "Read the reset handler meanwhile: its last call before an endless loop is usually main.",
+                );
+            }
             None => {
                 report.summary.push(
                     "No main candidate found: no entry symbol, and no modelled startup pattern matched.".to_owned(),
@@ -240,6 +275,13 @@ impl Project {
                  starts the scheduler (svc, PendSV through ICSR). A main that returns, startup code reached only \
                  through registers, or a scheduler started another way is not found.",
             );
+        } else if a_profile {
+            report.limitation(
+                "Raw A/R-profile ARM: the entry's last unconditional call before the endless loop it parks in, or \
+                 one that never returns (the call before it when that is an exit taking its result), else the \
+                 largest function it calls once. Conditional calls are skipped. Startup that reaches its C code by a \
+                 jump, through a register or from an earlier boot stage is not followed.",
+            );
         } else if raw_mips {
             report.limitation(
                 "Raw MIPS: the reset code at the entry is followed through jumps taken before $sp is set (`b reset` \
@@ -256,11 +298,13 @@ impl Project {
                  planted to point elsewhere.",
             );
         } else if self.binary.raw_code_image().is_some() {
-            report.limitation("Raw projects: the startup heuristics model Cortex-M, MIPS and ESP-IDF startup only.");
+            report.limitation(
+                "Raw projects: the startup heuristics model Cortex-M, A/R-profile ARM, MIPS and ESP-IDF startup only.",
+            );
         }
         report.limitation("Symbol names are taken at face value; a binary can give any function the name main.");
         report.limitation(
-            "Startup heuristics cover the ELF __libc_start_main first argument (x86-64, AArch64, MIPS), the MinGW-w64 \
+            "Startup heuristics cover the ELF __libc_start_main first argument (x86-64, AArch64, MIPS, 32-bit ARM), the MinGW-w64 \
              CRT call before _cexit/exit, and the Mach-O LC_MAIN entry convention. Custom, obfuscated or other \
              runtimes' startup code (MSVC, Go without symbols, a hand-written _start) is not modelled.",
         );
@@ -399,9 +443,19 @@ impl Project {
                     // GOT entry it reads (MIPS `lw $a0, %got(main)($gp)`).
                     let formed = line.data_ref.filter(|_| !line.accesses);
                     let from_got = line.data_ref.filter(|_| line.accesses).and_then(|slot| self.got_value(slot));
-                    let value = formed.or(line.immediate).or(from_got).filter(|&value| self.binary.is_code(value));
-                    // A MIPS16e function pointer carries the ISA bit; the function starts at the even address.
-                    let value = value.map(|value| if self.binary.mips16() { value & !1 } else { value });
+                    // An ARM literal-pool load (`ldr r0, [pc, #n]`) reads the word after the stub.
+                    let from_pool = line
+                        .data_ref
+                        .filter(|_| line.accesses && self.binary.arch == Arch::Arm)
+                        .and_then(|slot| self.binary.read_pointer(slot, 4));
+                    let value = formed
+                        .or(line.immediate)
+                        .or(from_got)
+                        .or(from_pool)
+                        .filter(|&value| self.binary.is_code(value));
+                    // A MIPS16e or Thumb function pointer carries the ISA bit; the function starts at the even address.
+                    let interworking = self.binary.mips16() || self.binary.arch == Arch::Arm;
+                    let value = value.map(|value| if interworking { value & !1 } else { value });
                     loaded = value.map(|value| (value, describe(&line)));
                     continue;
                 }
@@ -560,6 +614,7 @@ impl Project {
         };
         let strings: HashMap<u64, &str> =
             self.scanned_strings().iter().map(|found| (found.address, found.text.as_str())).collect();
+        let analysis = self.analysis().ok();
         let mut calls = Section::new("Candidate calls", limits);
         let mut texts = Section::new("Candidate strings", limits);
         let mut called = BTreeSet::new();
@@ -580,11 +635,22 @@ impl Project {
                 || name.ends_with("@plt")
                 || self.binary.imports.iter().any(|import| import.name == name);
             let kind = if import { "import" } else { "function" };
-            calls.push(
-                Finding::new("xrefs", Confidence::High, format!("calls {kind} `{name}`"))
-                    .at(reference.from)
-                    .evidence([format!("call at {:#x} -> {:#x}", reference.from, reference.to)]),
-            );
+            let mut finding = Finding::new("xrefs", Confidence::High, format!("calls {kind} `{name}`"))
+                .at(reference.from)
+                .evidence([format!("call at {:#x} -> {:#x}", reference.from, reference.to)]);
+            // What the callee sets up: the strings it and its own callees reference, devices and paths first.
+            if let Some(analysis) = analysis.filter(|_| !import) {
+                let reached = self.reached_strings(analysis, reference.to, STARTUP_DEPTH);
+                if reached.total > 0 {
+                    finding.observation.push_str(&format!(
+                        "; it and its callees reference {} string{}",
+                        reached.total,
+                        if reached.total == 1 { "" } else { "s" }
+                    ));
+                    finding = finding.evidence(self.reached_evidence(reference.to, &reached));
+                }
+            }
+            calls.push(finding);
         }
         if references.total > references.items.len() {
             report.limitation(format!(
@@ -602,11 +668,107 @@ impl Project {
         Ok(())
     }
 
+    /// The static initializers section: each initializer the loader runs before main, in run order, with the
+    /// strings it and its callees reference. Initializers that reference none are counted, not listed.
+    fn initializers(&self, report: &mut WorkflowReport, limits: ReportLimits) {
+        let (initializers, cut) = self.static_initializers();
+        if initializers.is_empty() {
+            return;
+        }
+        let analysis = match self.analysis() {
+            Ok(analysis) => analysis,
+            Err(error) => {
+                report.limitation(format!("The static initializers' references are unavailable: {error}"));
+                return;
+            }
+        };
+        let mut section = Section::new("Static initializers", limits);
+        let (mut silent, mut unanalyzed) = (0, 0);
+        let mut listed = Vec::new();
+        for (position, initializer) in initializers.iter().enumerate() {
+            if analysis.program.function_at(initializer.address).is_none() {
+                unanalyzed += 1;
+                continue;
+            }
+            let reached = self.reached_strings(analysis, initializer.address, STARTUP_DEPTH);
+            if reached.total == 0 {
+                silent += 1;
+                continue;
+            }
+            listed.push((
+                reached.notable == 0,
+                Finding::new(
+                    "xrefs",
+                    Confidence::High,
+                    format!(
+                        "{} entry {} (run {position}) runs `{}`; it and its callees reference {} string{}",
+                        initializer.table,
+                        initializer.index,
+                        self.function_name(initializer.address),
+                        reached.total,
+                        if reached.total == 1 { "" } else { "s" }
+                    ),
+                )
+                .at(initializer.address)
+                .evidence(self.reached_evidence(initializer.address, &reached)),
+            ));
+        }
+        // A large C++ program runs hundreds of initializers; those naming devices, paths or URLs come first (each
+        // keeps its run position).
+        listed.sort_by_key(|(plain, _)| *plain);
+        let notable = listed.iter().filter(|(plain, _)| !plain).count();
+        let referencing = listed.len();
+        section.extend(listed.into_iter().map(|(_, finding)| finding));
+        // The tables in run order.
+        let mut tables: Vec<&str> = Vec::new();
+        for initializer in &initializers {
+            if !tables.contains(&initializer.table) {
+                tables.push(initializer.table);
+            }
+        }
+        let mut listing = match (referencing, notable) {
+            (0, _) => "none references a string".to_owned(),
+            (_, 0) => format!("{referencing} reference strings (listed), {silent} none"),
+            _ => format!(
+                "{referencing} reference strings (listed; the {notable} naming device nodes, paths or URLs first), \
+                 {silent} none"
+            ),
+        };
+        if unanalyzed > 0 {
+            listing.push_str(&format!("; {unanalyzed} start no discovered function and were not analysed"));
+        }
+        // Eleventh field run: an empty section read as missing data; say in it why nothing is listed.
+        if referencing == 0 {
+            section.push(Finding::new(
+                "xrefs",
+                Confidence::High,
+                format!(
+                    "none of the {} initializer{} references a string: {silent} reference none (they and their \
+                     direct callees), {unanalyzed} start no discovered function (disassemble or \
+                     decompile one at its address to read it)",
+                    initializers.len(),
+                    if initializers.len() == 1 { "" } else { "s" },
+                ),
+            ));
+        }
+        report.summary.push(format!(
+            "{} static initializer{} ({}) run before main in this order; {listing}.",
+            initializers.len(),
+            if initializers.len() == 1 { "" } else { "s" },
+            tables.join(", "),
+        ));
+        if cut > 0 {
+            report.limitation(format!("{cut} initializer table entries past the first 4096 of a table were not read."));
+        }
+        report.sections.push(section);
+    }
+
     fn preview(&self, address: u64, limits: ReportLimits) -> Section {
         let mut section = Section::new("Decompilation preview", limits);
         match self.decompile(address) {
             Ok(decompilation) => {
-                let lines: Vec<&str> = decompilation.code.lines().collect();
+                let code = crate::unreachable_blocks::collapse_code(&decompilation.code);
+                let lines: Vec<&str> = code.lines().collect();
                 section.excerpt = Some(Excerpt {
                     source: "decompile",
                     text: lines.iter().take(PREVIEW_LINES).copied().collect::<Vec<_>>().join("\n"),

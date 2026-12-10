@@ -1,5 +1,6 @@
 //! Recursive-descent function discovery.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use joined_switches::Assumed;
@@ -11,11 +12,13 @@ use serde::Serialize;
 use crate::memory::Memory;
 
 mod exits;
+mod extend;
 mod field_flow;
 mod joined_switches;
 mod register_flow;
 
 use exits::{Exits, never_returning};
+pub use extend::try_extend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Block {
@@ -163,6 +166,10 @@ pub struct Program {
     /// Raw Cortex-M: the starts the record pass seeded from code pointers in data records, and its work.
     #[serde(skip_serializing_if = "RecordSeeds::is_empty")]
     pub record_seeds: RecordSeeds,
+    /// 32-bit ARM: more literal-pool words held vtable addresses than the constructor search judges, so some
+    /// constructors in undiscovered code may be missing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vtable_writer_pools_truncated: bool,
 }
 
 /// What the Raw Cortex-M record pass seeded and how much work it did.
@@ -278,6 +285,10 @@ pub struct ReturnFacts {
     pub noreturn: BTreeSet<u64>,
     /// Functions never inferred noreturn: they resume their caller through a saved context, not a return.
     pub returns: BTreeSet<u64>,
+    /// The instruction set seeds are decoded in where the seed's source states it (`true` for Thumb):
+    /// an ARM vtable slot's Thumb bit, in a library whose loader knows no Thumb ranges. A branch into the seed
+    /// overrides it.
+    pub seed_modes: BTreeMap<u64, bool>,
 }
 
 /// [`discover`], where a call to an address in `facts.noreturn` (a function, or the import slot an indirect call
@@ -323,17 +334,147 @@ where
     F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
     E: Send,
 {
+    Ok(discover_settled(memory, &new_decoder, seeds, facts, false)?.0)
+}
+
+/// [`try_discover_with_noreturn`], also keeping what [`try_extend`] needs to add starts to the result later without
+/// discovering everything again.
+pub fn try_discover_extensible<M, F, E>(
+    memory: &M,
+    new_decoder: F,
+    seeds: &[u64],
+    facts: &ReturnFacts,
+) -> Result<(Program, Discovery), E>
+where
+    M: Memory,
+    F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
+    E: Send,
+{
+    let (program, discovery) = discover_settled(memory, &new_decoder, seeds, facts, true)?;
+    Ok((program, discovery.expect("kept when asked")))
+}
+
+/// Discovery to the noreturn fixpoint: rounds with every function inferred so far known not to return, until a round
+/// infers nothing new. With `keep`, also the state of the last round, for [`try_extend`].
+fn discover_settled<M, F, E>(
+    memory: &M,
+    new_decoder: &F,
+    seeds: &[u64],
+    facts: &ReturnFacts,
+    keep: bool,
+) -> Result<(Program, Option<Discovery>), E>
+where
+    M: Memory,
+    F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
+    E: Send,
+{
     drop(new_decoder()?);
     let mut noreturn = facts.noreturn.clone();
     loop {
-        let (mut program, inferred) = discover_round(memory, &new_decoder, seeds, &noreturn, &facts.returns)?;
-        if inferred.is_subset(&noreturn) {
-            program.inferred_noreturn = noreturn.difference(&facts.noreturn).copied().collect();
-            program.noreturn = noreturn.into_iter().collect();
-            field_flow::add(memory, &new_decoder, &mut program)?;
-            return Ok(program);
+        let (round, inferred) =
+            discover_round(memory, new_decoder, seeds, &noreturn, &facts.returns, &facts.seed_modes)?;
+        if !inferred.is_subset(&noreturn) {
+            noreturn.extend(inferred);
+            continue;
         }
-        noreturn.extend(inferred);
+        let code_modes = round.code_modes.iter().map(|(&at, &thumb)| (at, thumb)).collect();
+        let inferred: BTreeSet<u64> = noreturn.difference(&facts.noreturn).copied().collect();
+        let (mut program, round) = if keep {
+            (assemble(round.results.values().map(Cow::Borrowed), code_modes), Some(round))
+        } else {
+            (assemble(round.results.into_values().map(Cow::Owned), code_modes), None)
+        };
+        program.inferred_noreturn = inferred.iter().copied().collect();
+        program.noreturn = noreturn.iter().copied().collect();
+        let found = field_flow::function_refs(memory, new_decoder, &program, None)?;
+        field_flow::apply(&mut program, found.iter().flat_map(|(_, fields)| fields.iter().cloned()).collect());
+        let discovery =
+            round.map(|round| Discovery { round, noreturn, inferred, flow_fields: found.into_iter().collect() });
+        return Ok((program, discovery));
+    }
+}
+
+/// A finished discovery's state: every function's latest exploration, with the sets and maps its explorations
+/// read, so [`try_extend`] can explore only what new starts change.
+pub struct Discovery {
+    round: Round,
+    /// Every callee known or inferred never to return.
+    noreturn: BTreeSet<u64>,
+    /// Those of `noreturn` discovery inferred.
+    inferred: BTreeSet<u64>,
+    /// Field references found by carrying register values across each function's blocks, by function.
+    flow_fields: BTreeMap<u64, Vec<FieldRef>>,
+}
+
+/// What one discovery round settled on.
+struct Round {
+    /// The latest exploration of each function, by start.
+    results: BTreeMap<u64, Explored>,
+    /// Every function start, the explored ones and those only reached.
+    known: BTreeSet<u64>,
+    /// Starts whose first instruction does not decode.
+    undecodable: BTreeSet<u64>,
+    /// Every branch target, sorted and distinct.
+    branch_targets: Vec<u64>,
+    /// The instruction-set mode of each address that has one.
+    code_modes: BTreeMap<u64, bool>,
+    /// The modes phase 1 settled on, which every phase 1 exploration decoded with: those branches, code pointers
+    /// and seeds name, without the modes of the instructions phase 2 decoded.
+    hint_modes: BTreeMap<u64, bool>,
+    /// Jump targets promoted to functions because two functions jump to them (shared tails).
+    tails: BTreeSet<u64>,
+    /// Phase 1's starts whose first instruction does not decode: known starts until phase 1 settles.
+    empty: BTreeSet<u64>,
+    /// Switch tables proven across joins, by function and jump.
+    assumed: Assumed,
+}
+
+/// The program `results` describe, with their merged references.
+/// The program of explorations in start order: owned ones are moved in, borrowed ones (kept for [`try_extend`])
+/// give copies of only what a program holds.
+fn assemble<'a>(results: impl IntoIterator<Item = Cow<'a, Explored>>, code_modes: Vec<(u64, bool)>) -> Program {
+    let mut functions = Vec::new();
+    let (mut xrefs, mut resolved_flows, mut noreturn_calls) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut decode_gates, mut field_refs) = (Vec::new(), Vec::new());
+    for result in results {
+        match result {
+            Cow::Owned(result) => {
+                decode_gates.extend(result.decode_gates);
+                xrefs.extend(result.xrefs);
+                field_refs.extend(result.field_refs);
+                resolved_flows.extend(result.resolved_flows);
+                noreturn_calls.extend(result.noreturn_calls);
+                functions.push(result.function);
+            }
+            Cow::Borrowed(result) => {
+                decode_gates.extend(result.decode_gates.iter().cloned());
+                xrefs.extend(result.xrefs.iter().cloned());
+                field_refs.extend(result.field_refs.iter().cloned());
+                resolved_flows.extend(result.resolved_flows.iter().cloned());
+                noreturn_calls.extend(result.noreturn_calls.iter().cloned());
+                functions.push(result.function.clone());
+            }
+        }
+    }
+    xrefs.sort_unstable();
+    xrefs.dedup();
+    // Code shared by two functions is decoded in each; its accesses are the same.
+    field_refs.sort_unstable();
+    field_refs.dedup_by_key(|field| (field.to, field.from));
+    resolved_flows.sort_by_key(|flow| (flow.function, flow.address));
+    noreturn_calls.sort_unstable();
+    noreturn_calls.dedup();
+    decode_gates.sort_by_key(|gate| (gate.function, gate.gate.address));
+    decode_gates.dedup_by_key(|gate| (gate.function, gate.gate.address));
+    Program {
+        functions,
+        xrefs,
+        field_refs,
+        code_modes,
+        resolved_flows,
+        noreturn_calls,
+        decode_gates,
+        ..Program::default()
     }
 }
 
@@ -345,7 +486,8 @@ fn discover_round<M, F, E>(
     seeds: &[u64],
     noreturn: &BTreeSet<u64>,
     returns: &BTreeSet<u64>,
-) -> Result<(Program, BTreeSet<u64>), E>
+    seed_modes: &BTreeMap<u64, bool>,
+) -> Result<(Round, BTreeSet<u64>), E>
 where
     M: Memory,
     F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
@@ -358,22 +500,10 @@ where
                         noreturn: &BTreeSet<u64>,
                         assumed: &Assumed|
      -> Result<Vec<Explored>, E> {
-        starts
-            .par_iter()
-            .map_init(
-                || None::<Box<dyn Disassembler>>,
-                |cached, &start| {
-                    let mut decoder = match cached.take() {
-                        Some(decoder) => decoder,
-                        None => new_decoder()?,
-                    };
-                    decoder.set_code_modes(modes);
-                    let result = explore(memory, decoder.as_mut(), known, branch_targets, noreturn, assumed, start);
-                    *cached = Some(decoder);
-                    Ok(result)
-                },
-            )
-            .collect()
+        // One map for the round, shared by every start's decoder: rebuilding it per start cost a large ARM
+        // program most of its discovery time.
+        let modes: std::sync::Arc<BTreeMap<u64, bool>> = std::sync::Arc::new(modes.iter().copied().collect());
+        explore_batch(memory, new_decoder, starts, known, branch_targets, &modes, noreturn, assumed)
     };
     let explore_all =
         |starts: &[u64],
@@ -383,26 +513,31 @@ where
          assumed: &Assumed| { explore_with(starts, known, branch_targets, modes, noreturn, assumed) };
 
     let initial_seeds: BTreeSet<u64> = seeds.iter().copied().filter(|&seed| memory.is_executable(seed)).collect();
-    let mut code_modes = BTreeMap::new();
+    let seed_modes: BTreeMap<u64, bool> =
+        seed_modes.iter().filter(|(at, _)| initial_seeds.contains(at)).map(|(&at, &mode)| (at, mode)).collect();
+    let mut code_modes = seed_modes.clone();
     let mut seen_modes = BTreeSet::new();
     let mut ambiguous_modes = BTreeSet::new();
     let mut previous_contributions = Vec::new();
     let mut previous_instruction_modes = BTreeMap::new();
     let mut previous_instruction_owners = BTreeMap::new();
-    seen_modes.insert(Vec::<(u64, bool)>::new());
+    seen_modes.insert(code_modes.iter().map(|(&at, &thumb)| (at, thumb)).collect::<Vec<_>>());
     // Starts whose first instruction does not decode are not functions, in either phase.
-    let (mut known, mut branch_targets, mut undecodable) = loop {
-        let modes: Vec<_> = code_modes.iter().map(|(&at, &thumb)| (at, thumb)).collect();
-        let (mut known, results) = settle_starts(memory, &initial_seeds, |starts, known| {
-            explore_all(starts, known, None, &modes, &Assumed::new())
+    let (mut known, mut branch_targets, mut undecodable, mut tails, empty) = loop {
+        // One map for every batch of the settle: the modes hold still until it returns.
+        let modes = std::sync::Arc::new(code_modes.clone());
+        let (mut known, results, tails) = settle_starts(memory, &initial_seeds, None, |starts, known| {
+            explore_batch(memory, new_decoder, starts, known, None, &modes, noreturn, &Assumed::new())
         })?;
         let mut empty = BTreeSet::new();
         let mut branch_targets = Vec::new();
         let mut contributions = Vec::new();
         let mut instruction_modes = BTreeMap::new();
         let mut instruction_owners = BTreeMap::new();
+        let mut pointer_contributions = Vec::new();
         for result in results.into_values() {
             contributions.extend(result.mode_hints);
+            pointer_contributions.extend(result.pointer_mode_hints);
             instruction_owners.extend(result.instruction_modes.iter().map(|&(at, _)| (at, result.function.address)));
             instruction_modes.extend(result.instruction_modes);
             branch_targets.extend_from_slice(&result.branch_targets);
@@ -410,15 +545,20 @@ where
                 empty.insert(result.function.address);
             }
         }
+        // A code pointer's mode yields to a branch's: a call or jump into code is the stronger evidence.
+        contributions.extend(pointer_contributions);
         let mut merged = BTreeMap::new();
         for &(source, at, thumb) in &contributions {
             if !ambiguous_modes.contains(&source) {
                 merged.entry(at).or_insert(thumb);
             }
         }
+        for (&at, &thumb) in &seed_modes {
+            merged.entry(at).or_insert(thumb);
+        }
         if merged == code_modes {
             known.retain(|start| !empty.contains(start));
-            break (known, branch_targets, empty);
+            break (known, branch_targets, empty.clone(), tails, empty);
         }
         let state: Vec<_> = merged.iter().map(|(&at, &thumb)| (at, thumb)).collect();
         if !seen_modes.insert(state) {
@@ -450,6 +590,9 @@ where
                     merged.entry(at).or_insert(thumb);
                 }
             }
+            for (&at, &thumb) in &seed_modes {
+                merged.entry(at).or_insert(thumb);
+            }
             seen_modes.clear();
             seen_modes.insert(merged.iter().map(|(&at, &thumb)| (at, thumb)).collect());
         }
@@ -459,6 +602,7 @@ where
         code_modes = merged;
     };
 
+    let hint_modes = code_modes.clone();
     // Phase 1 saw every branch; a fall-through that is also a branch target joins paths and starts afresh.
     branch_targets.sort_unstable();
     branch_targets.dedup();
@@ -473,6 +617,7 @@ where
         let mut targets = branch_targets.clone();
         let mut jump_owners = HashMap::new();
         let modes: Vec<_> = code_modes.iter().map(|(&at, &thumb)| (at, thumb)).collect();
+        let mut pointer_hints = Vec::new();
         for result in explore_all(&starts, &known, Some(&branch_targets), &modes, &assumed)? {
             if result.function.blocks.is_empty() {
                 undecodable.insert(result.function.address);
@@ -485,12 +630,14 @@ where
                     && !undecodable.contains(target)
                 {
                     added.insert(*target);
+                    tails.insert(*target);
                 }
             }
             code_modes.extend(result.instruction_modes.iter().copied());
             for &(_, at, thumb) in &result.mode_hints {
                 code_modes.entry(at).or_insert(thumb);
             }
+            pointer_hints.extend(result.pointer_mode_hints.iter().copied());
             added.extend(
                 result
                     .new_seeds
@@ -500,6 +647,9 @@ where
             );
             targets.extend_from_slice(&result.branch_targets);
             results.insert(result.function.address, result);
+        }
+        for (_, at, thumb) in pointer_hints {
+            code_modes.entry(at).or_insert(thumb);
         }
         targets.sort_unstable();
         targets.dedup();
@@ -533,43 +683,52 @@ where
         }
     }
 
-    let mut functions = Vec::with_capacity(results.len());
-    let (mut xrefs, mut resolved_flows, mut noreturn_calls) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut decode_gates, mut field_refs) = (Vec::new(), Vec::new());
-    for result in results.into_values() {
-        decode_gates.extend(result.decode_gates);
-        xrefs.extend(result.xrefs);
-        field_refs.extend(result.field_refs);
-        resolved_flows.extend(result.resolved_flows);
-        noreturn_calls.extend(result.noreturn_calls);
-        functions.push(result.function);
-    }
-    xrefs.sort_unstable();
-    xrefs.dedup();
-    // Code shared by two functions is decoded in each; its accesses are the same.
-    field_refs.sort_unstable();
-    field_refs.dedup_by_key(|field| (field.to, field.from));
-    resolved_flows.sort_by_key(|flow| (flow.function, flow.address));
-    noreturn_calls.sort_unstable();
-    noreturn_calls.dedup();
-    let code_modes = code_modes.into_iter().collect();
-    decode_gates.sort_by_key(|gate| (gate.function, gate.gate.address));
-    decode_gates.dedup_by_key(|gate| (gate.function, gate.gate.address));
-    let program = Program {
-        functions,
-        xrefs,
-        field_refs,
-        code_modes,
-        resolved_flows,
-        noreturn_calls,
-        decode_gates,
-        ..Program::default()
-    };
-    Ok((program, noreturn))
+    // The phase 2 loop leaves `branch_targets` sorted and distinct.
+    let round = Round { results, known, undecodable, branch_targets, code_modes, hint_modes, assumed, tails, empty };
+    Ok((round, noreturn))
 }
 
+/// Explores each of `starts` in parallel, every decoder sharing one `modes` map.
+#[allow(clippy::too_many_arguments)]
+fn explore_batch<M, F, E>(
+    memory: &M,
+    new_decoder: &F,
+    starts: &[u64],
+    known: &BTreeSet<u64>,
+    branch_targets: Option<&[u64]>,
+    modes: &std::sync::Arc<BTreeMap<u64, bool>>,
+    noreturn: &BTreeSet<u64>,
+    assumed: &Assumed,
+) -> Result<Vec<Explored>, E>
+where
+    M: Memory,
+    F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
+    E: Send,
+{
+    starts
+        .par_iter()
+        .map_init(
+            || None::<Box<dyn Disassembler>>,
+            |cached, &start| {
+                let mut decoder = match cached.take() {
+                    Some(decoder) => decoder,
+                    None => new_decoder()?,
+                };
+                decoder.set_shared_code_modes(modes);
+                let result = explore(memory, decoder.as_mut(), known, branch_targets, noreturn, assumed, start);
+                *cached = Some(decoder);
+                Ok(result)
+            },
+        )
+        .collect()
+}
+
+/// Phase 1's known starts, the latest exploration of each, and the shared tails among them.
+type Settled = (BTreeSet<u64>, BTreeMap<u64, Explored>, BTreeSet<u64>);
+
 /// Phase 1's function starts from `seeds`, with the latest exploration of each: the closure under calls and code
-/// pointers, plus every unconditional jump target reached from two or more functions (a shared tail).
+/// pointers, plus every unconditional jump target reached from two or more functions (a shared tail), also returned
+/// on its own.
 ///
 /// Without symbols, a function is often first reached by a caller's tail call, and the caller explores its body as
 /// its own until a direct call proves the start. Every exploration that ran through a start found after it is
@@ -577,18 +736,26 @@ where
 /// and its tail callers. A shared tail promoted in the same batch as the function around it (two functions
 /// tail-call one that jumps to its own join) is dropped for good once the re-explored functions no longer both
 /// jump to it, unless something calls or points at it.
+///
+/// With `frozen`, a finished discovery's functions are known from the start and only `seeds` are explored, plus each
+/// frozen function the new explorations touch (see [`extend::Frozen::touched`]), which is explored again.
 fn settle_starts<E>(
     memory: &impl Memory,
     seeds: &BTreeSet<u64>,
+    frozen: Option<&extend::Frozen>,
     mut explore: impl FnMut(&[u64], &BTreeSet<u64>) -> Result<Vec<Explored>, E>,
-) -> Result<(BTreeSet<u64>, BTreeMap<u64, Explored>), E> {
+) -> Result<Settled, E> {
     let mut known = seeds.clone();
+    if let Some(frozen) = frozen {
+        known.extend(frozen.known());
+        known.extend(frozen.empty());
+    }
     let mut results: BTreeMap<u64, Explored> = BTreeMap::new();
     let mut tails = BTreeSet::new();
     let mut dropped = BTreeSet::new();
     // Starts that became known since explorations were last checked for running through one.
     let mut fresh: BTreeSet<u64> = BTreeSet::new();
-    let mut pending = known.clone();
+    let mut pending = seeds.clone();
     loop {
         while !pending.is_empty() {
             let starts: Vec<u64> = std::mem::take(&mut pending).into_iter().collect();
@@ -610,6 +777,9 @@ fn settle_starts<E>(
             blocks.iter().any(|block| fresh.range(block.start..block.end).any(|&other| other != start)).then_some(start)
         };
         pending = results.iter().filter_map(runs_through).collect();
+        if let Some(frozen) = frozen {
+            pending.extend(frozen.touched(&known, &results));
+        }
         fresh.clear();
         if !pending.is_empty() {
             continue;
@@ -635,7 +805,7 @@ fn settle_starts<E>(
             .collect();
         promoted.sort_unstable();
         if stale.is_empty() && promoted.is_empty() {
-            return Ok((known, results));
+            return Ok((known, results, tails));
         }
         for tail in &stale {
             known.remove(tail);
@@ -651,10 +821,13 @@ fn settle_starts<E>(
     }
 }
 
+#[derive(Clone)]
 struct Explored {
     decode_gates: Vec<InstructionGate>,
     resolved_flows: Vec<ResolvedFlow>,
     mode_hints: Vec<(u64, u64, bool)>,
+    /// Modes code pointers name (`ldr r0, =func`), weaker than `mode_hints` from branches: applied after them.
+    pointer_mode_hints: Vec<(u64, u64, bool)>,
     instruction_modes: Vec<(u64, bool)>,
     function: DiscoveredFunction,
     xrefs: Vec<Xref>,
@@ -707,12 +880,12 @@ fn explore(
         }
         _ => false,
     };
-    let trust_immediates = memory.immediates_may_be_addresses();
+    let lowest_immediate = memory.lowest_immediate_address();
     let delay_slots = decoder.delay_slots();
     // Data references and code pointers an instruction contributes. Memory it loads or stores is data, even in a
     // literal pool inside code; an address it forms, or a constant it moves or loads, may point at code.
     let record_refs = |insn: &rampage_arch::Insn, xrefs: &mut Vec<Xref>, refs: &mut CodeRefs| {
-        let immediate = insn.immediate.filter(|_| trust_immediates);
+        let immediate = insn.immediate.filter(|&value| lowest_immediate.is_some_and(|lowest| value >= lowest));
         let accessed = insn.data_ref.filter(|_| insn.accesses);
         for target in insn.data_ref.into_iter().chain(immediate).filter(|&target| memory.is_mapped(target)) {
             xrefs.push(Xref { to: target, from: insn.address, kind: XrefKind::Data });
@@ -912,7 +1085,12 @@ fn explore(
                     xrefs.push(Xref { to: target, from: address, kind: XrefKind::Jump });
                     branch_targets.push(target);
                     jumps.push(target);
-                    if is_other_function(target) {
+                    // A jump into another region (a veneer into copied code) is a tail call to a function there.
+                    let crosses = !is_other_function(target) && memory.crosses_regions(address, target);
+                    if crosses {
+                        new_seeds.push(target);
+                    }
+                    if is_other_function(target) || crosses {
                         exits.leave_to(target, noreturn);
                     } else {
                         worklist.push(target);
@@ -983,8 +1161,7 @@ fn explore(
     // An address the function also loads from is data, such as a literal pool `adr` points at.
     let end = function.end();
     let is_local_jump_base = |target: u64| start < target && target <= end && jump_bases.contains(&target);
-    let CodeRefs { pointers, accessed, modes } = code_refs;
-    mode_hints.extend(modes);
+    let CodeRefs { pointers, accessed, modes: pointer_mode_hints } = code_refs;
     new_seeds.extend(pointers.into_iter().filter(|&target| !is_local_jump_base(target) && !accessed.contains(&target)));
     Explored {
         decode_gates,
@@ -996,6 +1173,7 @@ fn explore(
         jumps,
         branch_targets,
         mode_hints,
+        pointer_mode_hints,
         instruction_modes,
         resolved_flows,
         noreturn_calls,
@@ -1709,6 +1887,43 @@ mod tests {
         assert_eq!(blocks(&program, 0), [(0, 2)]);
         assert_eq!(blocks(&program, 0x10), [(0x10, 0x11)]);
         assert_eq!(program.xrefs_to(0x10)[0].kind, XrefKind::Jump);
+    }
+
+    /// Flat code split into two regions at 0x10, as a Raw image's code copied elsewhere is.
+    struct TwoRegions(FlatMemory);
+
+    impl Memory for TwoRegions {
+        fn code_from(&self, address: u64) -> Option<&[u8]> {
+            self.0.code_from(address)
+        }
+        fn is_mapped(&self, address: u64) -> bool {
+            self.0.is_mapped(address)
+        }
+        fn is_executable(&self, address: u64) -> bool {
+            self.0.is_executable(address)
+        }
+        fn immediates_may_be_addresses(&self) -> bool {
+            false
+        }
+        fn crosses_regions(&self, from: u64, to: u64) -> bool {
+            (from < 0x10) != (to < 0x10)
+        }
+    }
+
+    /// A jump into another region (a veneer into copied code) is a tail call: its target is a function of its own,
+    /// not a block of the jumping function.
+    #[test]
+    fn a_jump_into_another_region_is_a_tail_call() {
+        // 0: jmp 0x20; 0x20: ret
+        let mut bytes = vec![0xe9, 0x1b, 0, 0, 0];
+        bytes.resize(0x20, 0xcc);
+        bytes.push(0xc3);
+        let memory = TwoRegions(FlatMemory { base: 0, bytes });
+        let program = discover(&memory, || decoder_for(Arch::X86_64).unwrap(), &[0]);
+        assert_eq!(blocks(&program, 0), [(0, 5)]);
+        assert_eq!(blocks(&program, 0x20), [(0x20, 0x21)]);
+        let flat = run(&memory.0.bytes, &[0]);
+        assert!(flat.function_at(0x20).is_none());
     }
 
     #[test]

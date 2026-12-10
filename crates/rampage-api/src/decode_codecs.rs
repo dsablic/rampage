@@ -1,6 +1,8 @@
 //! The codecs `decode_file_range` and `probe_compression` name, and their explicit parameters.
 
-use rampage_decode::{Decoder, FlagOrder, Lz4Block, Lzss, Lzss4k, OffsetMode, ReferenceLayout};
+use rampage_decode::{
+    Decoder, FlagOrder, LZO1X_WINDOW, Lz4Block, Lz4Frame, Lzo1x, Lzop, Lzss, Lzss4k, OffsetMode, ReferenceLayout,
+};
 use serde::Serialize;
 
 use crate::ApiError;
@@ -16,6 +18,46 @@ pub enum ContentCodec {
     /// The LZ4 block format (no frame header).
     #[serde(rename = "lz4-block")]
     Lz4Block,
+    #[serde(rename = "lz4-frame")]
+    Lz4Frame,
+    #[serde(rename = "lzo1x")]
+    Lzo1x,
+    #[serde(rename = "lzop")]
+    Lzop,
+    #[serde(rename = "gzip")]
+    Gzip,
+    // zlib (RFC 1950), LZMA alone (.lzma, 13-byte header), raw LZMA2 chunks and xz; schema text costs every Raw
+    // tool's catalog entry, so the variants are described in decode_file_range's description instead.
+    #[serde(rename = "zlib")]
+    Zlib,
+    #[serde(rename = "lzma")]
+    Lzma,
+    #[serde(rename = "lzma2")]
+    Lzma2,
+    #[serde(rename = "xz")]
+    Xz,
+    // MIDI SysEx payloads unpacked from 7 bits; its `sysex` parameters are decode_file_range's and
+    // write_decoded_range's only (a Raw tool's `decode` refuses it), and file_layout's sysex_stream hint gives them.
+    #[serde(rename = "sysex")]
+    Sysex,
+}
+
+impl ContentCodec {
+    /// Whether the stream carries its own end, so decoding stops there rather than at an asserted size.
+    pub fn self_terminating(self) -> bool {
+        matches!(
+            self,
+            Self::Lz4Frame
+                | Self::Lzo1x
+                | Self::Lzop
+                | Self::Gzip
+                | Self::Zlib
+                | Self::Lzma
+                | Self::Lzma2
+                | Self::Xz
+                | Self::Sysex
+        )
+    }
 }
 
 impl std::str::FromStr for ContentCodec {
@@ -25,7 +67,20 @@ impl std::str::FromStr for ContentCodec {
             "lzss-4k" => Ok(Self::Lzss4k),
             "lzss" => Ok(Self::Lzss),
             "lz4-block" => Ok(Self::Lz4Block),
-            _ => Err("unsupported decoder; select lzss-4k, lzss or lz4-block explicitly".into()),
+            "lz4-frame" => Ok(Self::Lz4Frame),
+            "lzo1x" => Ok(Self::Lzo1x),
+            "lzop" => Ok(Self::Lzop),
+            "gzip" => Ok(Self::Gzip),
+            "zlib" => Ok(Self::Zlib),
+            "lzma" => Ok(Self::Lzma),
+            "lzma2" => Ok(Self::Lzma2),
+            "xz" => Ok(Self::Xz),
+            "sysex" => Ok(Self::Sysex),
+            _ => {
+                Err("unsupported decoder; select lzss-4k, lzss, lz4-block, lz4-frame, lzo1x, lzop, gzip, zlib, lzma, \
+                      lzma2, xz or sysex explicitly"
+                    .into())
+            }
         }
     }
 }
@@ -154,6 +209,11 @@ pub(crate) fn provider(
     dictionary_fill: u8,
 ) -> Result<Box<dyn Decoder>, ApiError> {
     Ok(match (codec, lzss) {
+        (ContentCodec::Sysex, _) => {
+            return Err(invalid(
+                "codec sysex takes its `sysex` parameters, which only decode_file_range and write_decoded_range accept",
+            ));
+        }
         (ContentCodec::Lzss4k, None) => {
             if initial_write_offset >= 4096 {
                 return Err(invalid("LZSS initial_write_offset must be 0..4095"));
@@ -172,19 +232,57 @@ pub(crate) fn provider(
             }
             Box::new(provider)
         }
-        (ContentCodec::Lz4Block, None) if initial_write_offset == 0 && dictionary_fill == 0 => Box::new(Lz4Block),
-        (ContentCodec::Lz4Block, None) => {
-            return Err(invalid("lz4-block takes no initial_write_offset or dictionary_fill"));
-        }
         (ContentCodec::Lzss, None) => return Err(invalid("codec lzss needs explicit lzss parameters")),
         (_, Some(_)) => return Err(invalid("lzss parameters apply only to codec lzss")),
+        (_, None) if initial_write_offset != 0 || dictionary_fill != 0 => {
+            return Err(ApiError::Invalid(format!("{} takes no initial_write_offset or dictionary_fill", name(codec))));
+        }
+        (ContentCodec::Lz4Block, None) => Box::new(Lz4Block),
+        (ContentCodec::Lz4Frame, None) => Box::new(Lz4Frame),
+        (ContentCodec::Lzo1x, None) => Box::new(Lzo1x),
+        (ContentCodec::Lzop, None) => Box::new(Lzop),
+        (ContentCodec::Gzip, None) => Box::new(crate::decode_gzip::Gzip),
+        (ContentCodec::Zlib, None) => Box::new(crate::decode_gzip::Zlib),
+        (ContentCodec::Lzma, None) => Box::new(crate::decode_lzma::Lzma::Alone),
+        (ContentCodec::Lzma2, None) => Box::new(crate::decode_lzma::Lzma::Lzma2),
+        (ContentCodec::Xz, None) => Box::new(crate::decode_lzma::Lzma::Xz),
     })
 }
 
-pub(crate) fn dictionary_size(codec: ContentCodec, lzss: Option<LzssParameters>) -> usize {
+/// The codec's name as requests spell it.
+pub fn name(codec: ContentCodec) -> &'static str {
+    match codec {
+        ContentCodec::Lzss4k => "lzss-4k",
+        ContentCodec::Lzss => "lzss",
+        ContentCodec::Lz4Block => "lz4-block",
+        ContentCodec::Lz4Frame => "lz4-frame",
+        ContentCodec::Lzo1x => "lzo1x",
+        ContentCodec::Lzop => "lzop",
+        ContentCodec::Gzip => "gzip",
+        ContentCodec::Zlib => "zlib",
+        ContentCodec::Lzma => "lzma",
+        ContentCodec::Lzma2 => "lzma2",
+        ContentCodec::Xz => "xz",
+        ContentCodec::Sysex => "sysex",
+    }
+}
+
+/// The dictionary (window) size: fixed by the codec, read from an LZMA header, the expected output for raw LZMA2;
+/// zero for xz, whose blocks each name their own.
+pub(crate) fn dictionary_size(
+    codec: ContentCodec,
+    lzss: Option<LzssParameters>,
+    input: &[u8],
+    options: &rampage_decode::DecodeOptions,
+) -> usize {
     match (codec, lzss) {
         (ContentCodec::Lzss, Some(parameters)) => 1 << parameters.window_bits,
-        (ContentCodec::Lz4Block, _) => 65536,
+        (ContentCodec::Lz4Block | ContentCodec::Lz4Frame, _) => 65536,
+        (ContentCodec::Lzo1x | ContentCodec::Lzop, _) => LZO1X_WINDOW,
+        (ContentCodec::Gzip | ContentCodec::Zlib, _) => 32768,
+        (ContentCodec::Lzma, _) => crate::decode_lzma::alone_dictionary(input).unwrap_or(0),
+        (ContentCodec::Lzma2, _) => crate::decode_lzma::lzma2_dictionary(rampage_decode::stream_limit(input, options)),
+        (ContentCodec::Xz | ContentCodec::Sysex, _) => 0,
         _ => 4096,
     }
 }
@@ -200,6 +298,18 @@ pub(crate) fn end_limitation(codec: ContentCodec) -> &'static str {
             "Decoding stops at the expected output size, an analyst assertion; the block's own end is not \
              required to coincide with it."
         }
+        ContentCodec::Lz4Frame
+        | ContentCodec::Lzo1x
+        | ContentCodec::Lzop
+        | ContentCodec::Gzip
+        | ContentCodec::Zlib
+        | ContentCodec::Lzma
+        | ContentCodec::Lzma2
+        | ContentCodec::Xz
+        | ContentCodec::Sysex => {
+            "Decoding stops at the stream's own end, which must fall at expected_output_size (a mismatch is \
+             refused and names the decoded size); input after the end is reported as trailing."
+        }
     }
 }
 
@@ -210,5 +320,39 @@ pub(crate) fn variant_limitation(codec: ContentCodec) -> &'static str {
         }
         ContentCodec::Lzss => "Explicit lzss variant: every parameter is in the receipt's lzss object.",
         ContentCodec::Lz4Block => "LZ4 block format: no frame, checksum or external dictionary; 64 KiB distances.",
+        ContentCodec::Lz4Frame => {
+            "LZ4 frame (header, block and content xxHash32 checksums verified; no dictionary ID; only the first \
+             frame) or the legacy format (magic 0x184c2102; it ends with the input or at a block size that does \
+             not fit, such as a decoded-size word a kernel build appends)."
+        }
+        ContentCodec::Lzo1x => "Raw LZO1X stream (every LZO1X level; lzo-rle refused); no header or checksum.",
+        ContentCodec::Lzop => {
+            "lzop file: header checksum and every present block Adler-32/CRC-32 verified; only the first member; \
+             filters refused."
+        }
+        ContentCodec::Gzip => {
+            "One gzip member: deflate stream, CRC-32 and size trailer verified (the optional header CRC is not \
+             checked)."
+        }
+        ContentCodec::Zlib => {
+            "zlib stream (RFC 1950): header check, deflate and Adler-32 trailer verified; a preset dictionary is refused."
+        }
+        ContentCodec::Lzma => {
+            "LZMA alone (.lzma): 13-byte header (properties, dictionary, decoded size); a size of all ones means the \
+             stream ends with its end marker."
+        }
+        ContentCodec::Lzma2 => {
+            "Raw LZMA2 chunks, no header: the dictionary is sized to the decode's output limit (the smaller of 16 MiB \
+             and 128 times the input), which every valid back-reference fits in."
+        }
+        ContentCodec::Sysex => {
+            "SysEx messages (F0 ... F7) from the range start to the first byte that starts none: each message's \
+             header_length and trailer_length bytes are dropped, messages without message_prefix skipped, and each \
+             payload unpacked on its own; per-message checksums are not checked."
+        }
+        ContentCodec::Xz => {
+            "One xz stream: header, block headers, CRC32/CRC64/SHA-256 checks, index and footer verified; at most \
+             one BCJ or delta filter per block; concatenated streams after the first are trailing input."
+        }
     }
 }

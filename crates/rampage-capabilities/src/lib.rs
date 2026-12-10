@@ -11,7 +11,9 @@ use serde::Serialize;
 
 mod capa;
 mod corroborated;
+mod hardware;
 pub mod names;
+pub mod text_kinds;
 
 pub use capa::{
     CapaError, CapaRule, CapaRuleSet, detect_capa, detect_capa_with_exports, load_capa_rule_texts, load_capa_rules,
@@ -380,6 +382,7 @@ pub fn detect_with_symbols(imports: &[String], symbols: &[String], strings: &[St
             });
         }
     }
+    found.extend(hardware::detect(&inputs));
     found
 }
 

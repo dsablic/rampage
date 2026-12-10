@@ -61,7 +61,11 @@ Every `offset` and `length` in the result is an integer count of original-file b
   at most 48 characters, with `truncated` set when cut. `list_strings` returns every string; this is a map of
   where they are.
 - `hints`: heuristic candidates, labelled by `hint_interpretation: heuristic_candidates_not_mappings`. Each has a
-  `kind`, an `offset`, its `evidence` and an object named for the kind. Vector-table and compressed-component
+  `kind`, an `offset`, its `evidence` and an object named for the kind. A `filesystem_image` hint comes first when
+  the selection starts with the magic numbers of a filesystem image or archive that `fs_list` reads (ext2/3/4,
+  SquashFS, UBI, ZIP and the rest): its evidence names the format and points at `fs_list` (`summary: true`),
+  `endpoint_inventory` and `fs_extract`, since a byte layout of a filesystem shows only its blocks. When the cap is
+full it displaces the last hint of another kind, never a vector-table hint. Vector-table and compressed-component
   hints share the cap of 8. Vector-table hints come first and are never displaced; compressed-component hints
   fill the remaining places. Each kind is listed in offset order.
 
@@ -76,26 +80,107 @@ Every `offset` and `length` in the result is an integer count of original-file b
   address. A candidate establishes no architecture, load base or entry point; [raw-code windows](raw-code.md#raw-code-windows) and
   [Sleigh decoding](sleigh-decoding.md) take those as explicit analyst assertions.
 
+  `arm_zimage` is an ARM Linux `zImage` found by its header word (0x016f2818 at 0x24) anywhere in the range, at
+  most four. Its evidence gives the header's start and end words and size, the kernel's compression (gzip, lzo,
+  lz4, xz, zstd or lzma, from the first stream magic after the header that decodes), the compressed stream's offset
+  and length, its decoded size and whether the size word the kernel build appends agrees, the `Linux version`
+  banner, an appended device tree, and `decode_file_range` arguments to pass unchanged (also to
+  `write_decoded_range`). The gzip, lzo and lz4 kernels are decoded in memory (at most 96 MiB, 5 s) for these
+  facts; xz, zstd and LZMA kernels are only located. The arguments are left out past `decode_file_range`'s limits
+  (8 MiB in, 16 MiB out).
+
+  `imx_boot_image` is an NXP i.MX boot image found by its Image Vector Table on a 1 KiB boundary of the range, at
+  most four: the IVT version, entry and load address, the boot data's image range (and whether it is a ROM
+  plugin), the DCD's command counts and how many registers its writes set, the HAB state (unsigned when the CSF
+  pointer is 0, else whether a CSF header is there), and a `raw` selector (`ARM:LE:32:v7` at the IVT's address
+  with the entry) for the code. An IVT whose entry is a Thumb address is an i.MX RT image (a Cortex-M7 booting
+  from FlexSPI NOR, its FlexSPI configuration block `FCFB` at the image start and the IVT at 0x1000): its evidence
+  says "i.MX RT boot header" and the selector is `cortex-m` from the image start (the boot data's start) with
+  `vector_table: true`, which finds the vector table behind the boot header ([raw code](raw-code.md)).
+
+  Three update containers are recognised at the start of the range, each with a `structure` object holding what
+  was parsed:
+
+  - `dfuse_image`: a DfuSe (DFU 1.1a) file. `structure` has the prefix's `version` and `image_size`, each
+    target's alternate setting, name, size and `elements` (`header_offset`, `data_offset`, `address`, `size`),
+    and the DFU `suffix` (vendor, product and device IDs, DFU version, the stored CRC and `crc_valid`: the CRC-32
+    over every byte before it). The evidence gives one line per element with the `raw` selector that opens it at
+    its load address: `cortex-m` with `vector_table: true` when the element starts with a Cortex-M vector table
+    (an SRAM initial SP, an odd Reset inside the element, most of the next 14 words zero or odd addresses inside
+    it), else the same range with `"profile":"<processor>"` to fill in. A compressed-component candidate whose
+    header lies in the DfuSe headers before an element is dropped (its size word is the element's).
+  - `dfu_suffix`: a whole file that ends with a plain DFU suffix whose CRC-32 holds; the firmware is the bytes
+    before it, with no load address recorded.
+  - `iff_container`: an IFF-style chunked container, `FORM` or `RIFX` (big-endian) or `RIFF` (little-endian): a
+    32-bit length, a four-character form type, then chunks of a four-character tag, a 32-bit length and the
+    payload, padded to an even length. `structure` has `magic`, `byte_order`, `form_type`, `length`, `extent`,
+    `chunk_count` and the first 256 `chunks` (`tag`, `offset`, `length`, `payload_offset`, and `payload_codec`
+    when the payload starts with a gzip, xz, zlib or LZMA stream; the evidence then gives `decode_file_range`
+    arguments). Only the top level is walked: a `LIST` or nested `FORM` is one chunk.
+  - `sysex_stream`: back-to-back MIDI System Exclusive messages (`F0`, a manufacturer byte below 0x80, data
+    bytes below 0x80, `F7`), at least two or one that fills the range. `structure` has the message count and
+    length, `common_prefix` (hex, at most 16 bytes every message starts with), `commands` (the byte after the
+    prefix, most frequent first, with message counts), the length range and the most frequent `lengths`,
+    `payload_7bit` (always true: a byte of 0x80 or more other than F7 ends the run), the `checksum` rule that
+    computes the byte before every F7 (`xor`, `sum` or `twos_complement` of the bytes from `from`), a
+    `counter`: a one- or two-byte field of 7-bit bytes after the command that counts the main command's messages
+    up by one (`offset` from F0, `width`, `order` `little` or `big` for the 7-bit groups), and a `length_field`:
+    such a field right before the payload whose value is every main-command message's payload length (`unit`
+    `bytes`, `groups_of_5` for 7-bit words, or `eight_to_seven_bytes` for the unpacked size). The byte after the
+    prefix is a command only when it is no counter and takes at most 8 values (or one of them covers most
+    messages); otherwise every message counts. The checksum rule and the fields are inferred from the first 4,096
+    messages, the checksum and length field then checked on all. The evidence gives `decode_file_range` arguments
+    for the `sysex` codec ([decoding](decoding.md#sysex-payloads)) for the main command's messages: the header runs
+    through the counter or length field (or the command), the trailer is the checksum (when one was found) and F7,
+    and `expected_output_size` is computed for `seven_bit_words` (when every payload is a whole number of 5-byte
+    groups) and `eight_to_seven`; messages shorter than header and trailer are counted and skipped. A run over the
+    8 MiB decode input limit is given as parts that end at message boundaries, to decode one by one and join.
+    Which unpacking the device uses is not known from the framing: check the output.
+
+  `load_record_stream` is a binary load-record stream at the start of the range, or several one after another (at
+  most eight listed): 16-byte block headers whose bytes XOR to zero, a first block with the entry and the stream's
+  length, then blocks of an address, a count and their data (fill blocks repeat a word), ending exactly at the
+  stated length after at least three blocks. One evidence line per stream gives its offset, length, block and fill
+  counts, entry, address runs and the `raw` selector (`"format":"load_records"` at its offset, with
+  `"profile":"<processor>"` to fill in: a stream may be for another core than the ARM one, and one whose entry lies
+  in none of its runs says so; [raw code](raw-code.md#load-record-streams)).
+
+  `uboot_environment` is a U-Boot environment (the default one built into the bootloader, or a stored copy): a
+  run of at least three NUL-separated `name=value` variables around `bootcmd=` or `bootdelay=`, at most two. Its
+  evidence gives the count and bytes, `bootcmd`, `bootargs`, `bootdelay` and the other boot variables present
+  (values cut at 400 characters), every variable's name, and which boot commands (`bootm`, `booti`, `bootz`, as
+  whole words) and `hab_auth_img` the commands call. No `hab_auth_img` does not by itself mean nothing is checked:
+  a signed FIT under `bootm`, or a build that authenticates inside `bootz`/`booti`, depends on the U-Boot build.
+
   `compressed_component_candidate` is a header-checked compressed-component candidate: a small header whose
   words agree with the bytes after it. Its `container` object has `header_offset` (the first field matched; the
   header may start earlier), `payload_offset`, `payload_length`, `payload_entropy_bits_per_byte`, `byte_order`
   of the matched words, `size_field` (the word equal to the payload length), `checksum_field` when one verifies
   (`kind` `byte_sum32`, `byte_sum16` or `crc32`, with its `offset` and `value`), `payload_end` (`range_end`,
-  `fill_run`, `next_candidate` or `none`), `decoded_size_candidates` (header words 1 to 128 times the payload
-  length), `other_header_words` (uninterpreted; a load address or flags may be among them) and `checks_passed`.
+  `fill_run`, `next_candidate` or `none`), `payload_codec` when the payload starts with a gzip, xz, zlib (its
+  header and a trial inflate of its first 4 KiB) or LZMA-alone header (the codec `decode_file_range` takes; the evidence then gives its offset and length),
+  `decoded_size_candidates` (header words 1 to 128 times the payload length; words whose low 16 bits are zero, as
+  often a version or flags word as a size, come last), `decoded_size_sums` when two adjacent words sum to a further
+  candidate (an offset and a length of the last of several parts laid end to end: the first word is a
+  decoded-size candidate that also stands earlier in the header, as the earlier part's size, and the second is
+  smaller; offered after the single words, since a single word may state only the first part), `other_header_words` (uninterpreted; a load address or flags may be among them) and `checks_passed`.
   Headers are looked for where a payload starts at most 128 bytes after the start of the range, of an occupied
   region (the first 4096), or of the previous candidate's payload end (so back-to-back components chain). Fields are 32-bit words,
   little or big endian, within the 64 bytes before the payload. A candidate needs a size word of at least 64 that
   fits in the range, and either a checksum over exactly the payload (a 16-bit sum also needs a boundary or a
   packed payload) or a payload of at least 6.5 bits per byte that ends at the range end or a fill run, with a
-  decoded-size word. No codec is named and nothing is decoded: hand `payload_offset`, `payload_length` and a
+  decoded-size word. Nothing is decoded: hand `payload_offset`, `payload_length` and a
   decoded-size candidate to `probe_compression` ([decoding](decoding.md#probing-an-unknown-variant)). Not
   checked: checksums over the header or the decoded bytes, checksums other than these three, and fields wider
   or narrower than 32 bits other than 16-bit sums. Payload entropy is measured over its first 64 KiB. Byte sums
   are always checked. CRC-32 is tried only for a packed payload that ends at a boundary or has a decoded-size
-  word, and over at most 64 MiB per call. `bounds.container_search` reports the seeds examined, the CRC bytes,
-  and whether the seed limit or the CRC budget was reached, in which case candidates may be missing. On
-  64 MiB of concatenated executables the search adds about 0.1 s of CPU to the layout (release build, 2026-11-12).
+  word, and over at most 64 MiB per call. Entropy is sampled once per payload start and length, over at most
+  256 MiB of samples per call; past that a payload counts as not packed. `bounds.container_search` reports the
+  seeds examined, the CRC bytes, and whether the seed limit, the CRC budget or the entropy budget
+  (`entropy_budget_exhausted`) was reached, in which case candidates may be missing. On 64 MiB of concatenated
+  executables the search adds about 0.1 s of CPU to the layout (release build, 2026-11-12); on the first 64 MiB
+  of a 153 MB ext4 image, whose small words fit as sizes everywhere, the whole layout takes 2.5 s with the
+  entropy budget spent (it took 28 s without one).
 
 ## Bounds and continuation
 
@@ -106,9 +191,13 @@ first 64 MiB from `offset`.
 left out; returned items are a prefix in offset order. Regions, blocks and clusters are capped by `region_limit`,
 `block_limit` and `cluster_limit`. When one of them was cut, or the 64 MiB cap stopped a whole-file request,
 `continuation` gives the `offset` and `length` of a follow-up call and names what was `truncated` (`regions`,
-`blocks`, `string_clusters` or `range`). The follow-up restarts every list at that offset, so items after it may
-repeat, and its entropy blocks are aligned to the new offset. Following continuations until there is none covers
-the whole selection.
+`blocks`, `string_clusters` or `range`). With an explicit `length`, the follow-up starts at the first item cut off
+and restarts every list there, so items after it may repeat, and its entropy blocks are aligned to the new offset;
+following continuations until there is none covers the whole selection. A whole-file request the 64 MiB cap
+stopped continues with the next 64 MiB instead, even when a list was cut earlier: a fragmented image (a
+filesystem's small blocks fill `regions` within its first 64 KiB) would otherwise never reach its end. A list cut
+off in that part stops at its `bounds.<list>.next_offset`; request that offset with an explicit `length` reaching
+the continuation's offset to read the rest of it.
 
 Two lists do not move the continuation. Entropy spans are capped at `block_limit` and at most 128: they summarise
 `entropy.blocks`, which is complete up to its own cut, so spans past their cap can be read from the block values.

@@ -220,6 +220,7 @@ fn a_default_fix_never_writes_an_unconfirmed_weak_match() {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     let project = Arc::new(Project::new(rampage_loaders::Binary::from_raw_code(bytes, options).unwrap()));
     let field = format!("{:#x}", 0x1000 + 128);

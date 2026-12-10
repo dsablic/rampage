@@ -350,6 +350,15 @@ fn label_parts(context: &Context) -> Option<(u64, i64)> {
         // BLX switches to Thumb from a word-aligned A32 address, so its target is relative to PC.
         return Some((pc, offset));
     }
+    // T32 BLX also carries the shared `imm11` field (its imm10L:H), so it is matched first.
+    if let (Some(s), Some(j1), Some(j2), Some(high), Some(low)) =
+        (field("S"), field("J1"), field("J2"), field("imm10H"), field("imm10L"))
+    {
+        // BLX to A32 code: the target is word-aligned, from PC aligned down to a word.
+        let (i1, i2) = (!(j1 ^ s) & 1, !(j2 ^ s) & 1);
+        let offset = sign_extend(s << 24 | i1 << 23 | i2 << 22 | high << 12 | low << 2, 25);
+        return Some((aligned_pc, offset));
+    }
     if let (Some(s), Some(j1), Some(j2), Some(imm11)) = (field("S"), field("J1"), field("J2"), field("imm11")) {
         if let Some(imm6) = field("imm6") {
             let offset = sign_extend(s << 20 | j2 << 19 | j1 << 18 | imm6 << 12 | imm11 << 1, 21);
@@ -359,14 +368,6 @@ fn label_parts(context: &Context) -> Option<(u64, i64)> {
         let imm10 = field("imm10").unwrap_or(0);
         let offset = sign_extend(s << 24 | i1 << 23 | i2 << 22 | imm10 << 12 | imm11 << 1, 25);
         return Some((pc, offset));
-    }
-    if let (Some(s), Some(j1), Some(j2), Some(high), Some(low)) =
-        (field("S"), field("J1"), field("J2"), field("imm10H"), field("imm10L"))
-    {
-        // BLX to A32 code: the target is word-aligned.
-        let (i1, i2) = (!(j1 ^ s) & 1, !(j2 ^ s) & 1);
-        let offset = sign_extend(s << 24 | i1 << 23 | i2 << 22 | high << 12 | low << 2, 25);
-        return Some((aligned_pc, offset));
     }
     if let (Some(i), Some(imm5)) = (field("i"), field("imm5")) {
         // CBZ and CBNZ.

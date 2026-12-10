@@ -153,7 +153,8 @@ pub struct ProbeSweep {
     pub size_mismatches: usize,
     pub steps: u64,
     pub max_steps: u64,
-    /// `work_budget`, `cancelled` (the deadline) or absent when everything in the space was tried.
+    /// `work_budget`, `cancelled` (the deadline), `framed_stream_verified` (no sweep: see framed_stream) or absent
+    /// when everything in the space was tried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<&'static str>,
     /// Base-candidate scans of decoded bytes and the time they took. They run after reproduction, within its
@@ -162,6 +163,126 @@ pub struct ProbeSweep {
     pub base_candidate_ms: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub base_candidate_scans_skipped: usize,
+}
+
+/// A stream whose own header names its codec (gzip, xz, zlib, LZMA alone) at the range start, decoded whole through
+/// `decode_file_range`'s provider and budgets. When it decodes with its checks the LZSS/LZ4 sweep is skipped.
+#[derive(Debug, Clone, Serialize)]
+pub struct FramedStream {
+    pub codec: ContentCodec,
+    /// Whether it decoded through its own end with its checks (an LZMA stream, which has none, only when it ended
+    /// on its end marker or at the supplied expected_output_size). Only then is the sweep skipped.
+    pub verified: bool,
+    /// `verified`, or why it is not.
+    pub decode_check: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_arguments: Option<DecodeArguments>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_as_raw: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_consumed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trailing_input_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub preview_hex: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub preview_ascii: String,
+}
+
+/// The codec whose header starts `input`, if any: gzip, xz, zlib (its header and a trial inflate of its first 4 KiB)
+/// or LZMA alone.
+pub(crate) fn framed_codec(input: &[u8]) -> Option<ContentCodec> {
+    if input.starts_with(&[0x1f, 0x8b, 0x08]) {
+        Some(ContentCodec::Gzip)
+    } else if input.starts_with(b"\xfd7zXZ\0") {
+        Some(ContentCodec::Xz)
+    } else if crate::decode_gzip::zlib_stream(input) {
+        Some(ContentCodec::Zlib)
+    } else if crate::decode_lzma::alone_header(input) {
+        Some(ContentCodec::Lzma)
+    } else {
+        None
+    }
+}
+
+/// Decodes the framed stream at the start of `input`, if one starts there.
+fn framed_stream(
+    input: &[u8],
+    offset: u64,
+    expected: Option<usize>,
+    preview_size: usize,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<FramedStream> {
+    let codec = framed_codec(input)?;
+    let mut framed = FramedStream {
+        codec,
+        verified: false,
+        decode_check: String::new(),
+        decode_arguments: None,
+        open_as_raw: None,
+        output_size: None,
+        output_sha256: None,
+        input_consumed: None,
+        trailing_input_bytes: None,
+        preview_hex: String::new(),
+        preview_ascii: String::new(),
+    };
+    let options = DecodeOptions {
+        expected_output_size: expected.unwrap_or(0),
+        max_output_size: MAX_DECODE_OUTPUT_BYTES,
+        max_expansion_ratio: MAX_DECODE_EXPANSION_RATIO,
+        max_steps: MAX_DECODE_STEPS,
+    };
+    let decoder = crate::decode_codecs::provider(codec, None, 0, 0).ok()?;
+    match decoder.decode(input, &options, cancelled) {
+        Ok(decoded) => {
+            let arguments = DecodeArguments {
+                codec,
+                offset,
+                length: decoded.consumed as u64,
+                expected_output_size: decoded.bytes.len(),
+                initial_write_offset: None,
+                dictionary_fill: None,
+                lzss: None,
+                timeout_ms: None,
+            };
+            let preview = &decoded.bytes[..decoded.bytes.len().min(preview_size)];
+            framed.verified = codec != ContentCodec::Lzma
+                || crate::decode_lzma::alone_confirmed(input, decoded.bytes.len(), expected);
+            framed.decode_check = if framed.verified {
+                "verified".to_owned()
+            } else {
+                "decoded to the size its header states, but LZMA has no checksum: without its end marker or a \
+                 supplied expected_output_size that it matches, this is no evidence of an LZMA stream"
+                    .to_owned()
+            };
+            framed.open_as_raw = open_as_raw(&arguments);
+            framed.decode_arguments = Some(arguments);
+            framed.output_size = Some(decoded.bytes.len());
+            framed.output_sha256 = Some(rampage_arch::hex::bytes(&Sha256::digest(&decoded.bytes)));
+            framed.input_consumed = Some(decoded.consumed);
+            framed.trailing_input_bytes = Some(input.len() - decoded.consumed);
+            framed.preview_hex = rampage_arch::hex::bytes(preview);
+            framed.preview_ascii = crate::decode_content::preview_ascii(preview);
+        }
+        Err(DecodeError::Cancelled) => {
+            framed.decode_check = format!(
+                "the {} header matched, but the probe's deadline passed while decoding it",
+                crate::decode_codecs::name(codec)
+            )
+        }
+        Err(error) => {
+            framed.decode_check = format!(
+                "the {} header matched, but decode_file_range would refuse: {error}",
+                crate::decode_codecs::name(codec)
+            )
+        }
+    }
+    Some(framed)
 }
 
 #[derive(Debug, Serialize)]
@@ -176,6 +297,10 @@ pub struct ProbeCompressionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_output_size: Option<usize>,
     pub interpretation: &'static str,
+    /// The range starts with a gzip, xz, zlib or LZMA-alone header: that stream, decoded. When `verified`, the sweep
+    /// is skipped and `candidates` is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub framed_stream: Option<FramedStream>,
     pub candidates: Vec<ProbeCandidate>,
     /// Candidates found before `candidate_limit` cut the list.
     pub candidates_found: usize,
@@ -280,7 +405,9 @@ pub fn base_next(candidates: &[rampage_loaders::raw_base::BaseCandidate]) -> Opt
 /// A Raw project selector that maps `arguments`' decoded output as the primary code region, without the profile
 /// and base address no decoder knows; `None` when the decoded size exceeds every Raw profile's cap.
 pub fn open_as_raw(arguments: &DecodeArguments) -> Option<serde_json::Value> {
-    if arguments.expected_output_size > rampage_loaders::MAX_RAW_NATIVE_BYTES {
+    // A Raw `decode` takes no sysex parameters: write_decoded_range writes the bytes to open instead.
+    if arguments.expected_output_size > rampage_loaders::MAX_RAW_NATIVE_BYTES || arguments.codec == ContentCodec::Sysex
+    {
         return None;
     }
     let mut decode = serde_json::json!({
@@ -347,7 +474,24 @@ pub fn probe_compression(path: &Path, request: &ProbeCompressionRequest) -> Resu
     let max_output = expected.unwrap_or(MAX_DECODE_OUTPUT_BYTES.min(length.saturating_mul(MAX_DECODE_EXPANSION_RATIO)));
     let options =
         ProbeOptions { expected_output_size: expected, max_output_size: max_output, max_steps: MAX_PROBE_STEPS };
-    let report = probe::probe(&input, &options, &mut || started.elapsed() >= deadline);
+    let framed = framed_stream(&input, request.offset.0, expected, preview_size, &mut || started.elapsed() >= deadline);
+    let skip_sweep = framed.as_ref().is_some_and(|framed| framed.verified);
+    let report = if skip_sweep {
+        probe::Report {
+            candidates: Vec::new(),
+            input_entropy: probe::entropy(&input),
+            lzss_variants: 0,
+            size_walks: 0,
+            size_fits: 0,
+            sample_decodes: 0,
+            full_decodes: 0,
+            size_mismatches: 0,
+            steps: 0,
+            stopped_early: Some("framed_stream_verified"),
+        }
+    } else {
+        probe::probe(&input, &options, &mut || started.elapsed() >= deadline)
+    };
     source.revalidate()?;
 
     let found = report.candidates.len();
@@ -431,16 +575,21 @@ pub fn probe_compression(path: &Path, request: &ProbeCompressionRequest) -> Resu
                 dictionary_fill_exercised: ring.then_some(candidate.fill_exercised),
                 decode_check,
                 preview_hex: rampage_arch::hex::bytes(preview),
-                preview_ascii: preview
-                    .iter()
-                    .map(|&byte| if (0x20..=0x7e).contains(&byte) { char::from(byte) } else { '.' })
-                    .collect(),
+                preview_ascii: crate::decode_content::preview_ascii(preview),
             }
         })
         .collect::<Vec<ProbeCandidate>>();
     let next = candidates.iter().find(|candidate| candidate.open_as_raw.is_some()).map(|candidate| {
         let base = candidate.base_candidates.as_deref().and_then(base_next);
         base.map_or_else(|| OPEN_AS_RAW_NEXT.to_owned(), |base| format!("{OPEN_AS_RAW_NEXT} {base}"))
+    });
+    let next = next.or_else(|| {
+        let arguments = framed.as_ref().filter(|framed| framed.verified)?.decode_arguments.as_ref()?;
+        Some(format!(
+            "The range is one {} stream: decode_file_range or write_decoded_range with framed_stream.decode_arguments \
+             decodes it.",
+            crate::decode_codecs::name(arguments.codec)
+        ))
     });
 
     let result = ProbeCompressionReport {
@@ -453,11 +602,12 @@ pub fn probe_compression(path: &Path, request: &ProbeCompressionRequest) -> Resu
         input_entropy_bits_per_byte: round(report.input_entropy),
         expected_output_size: expected,
         interpretation: "ranked_candidates_not_identifications",
+        framed_stream: framed,
         candidates,
         candidates_found: found,
         next,
         sweep: ProbeSweep {
-            families: vec!["lzss", "lz4-block"],
+            families: if skip_sweep { Vec::new() } else { vec!["lzss", "lz4-block"] },
             lzss_space: vec![
                 "window_bits 12, 11, 13, 10; min_match 3, 2",
                 "flag_order lsb_first, msb_first; literal_bit 1, 0",
@@ -483,8 +633,8 @@ pub fn probe_compression(path: &Path, request: &ProbeCompressionRequest) -> Resu
         not_tried: vec![
             "LZSS with references other than two bytes, literals other than one byte, flags other than 8-bit bytes, \
              or in-band end markers",
-            "LZ77 variants with variable-length (Elias-gamma or Huffman) codes, LZO, LZMA, deflate/zlib, \
-             zstd, Brotli and LZ4 frames",
+            "LZ77 variants with variable-length (Elias-gamma or Huffman) codes, LZO, zstd, Brotli and LZ4 frames; \
+             gzip, xz, zlib and LZMA only as framed_stream, when the range starts with their header",
             "Streams that do not start at offset, interleaved or chunked streams, XOR or other obfuscation",
             "Architecture-aware plausibility (such as a valid Thumb decode ratio); output is judged by entropy, \
              printable runs and parse statistics only",

@@ -2,6 +2,7 @@ pub mod a64;
 pub mod aarch32;
 pub mod assemble;
 pub mod bytes;
+mod code_modes;
 mod cs;
 mod flow;
 pub mod hex;
@@ -580,6 +581,13 @@ pub trait Disassembler {
     }
     /// Applies instruction-set modes learned from branches, before exploring another block.
     fn set_code_modes(&mut self, _modes: &[(u64, bool)]) {}
+    /// [`Disassembler::set_code_modes`] with modes shared by many decoders, which a decoder that keeps modes holds
+    /// without copying. A decoder that keeps modes, or wraps one, overrides it: the default copies the map on every
+    /// call, which a discovery round makes once per function start.
+    fn set_shared_code_modes(&mut self, modes: &std::sync::Arc<std::collections::BTreeMap<u64, bool>>) {
+        let modes: Vec<(u64, bool)> = modes.iter().map(|(&at, &mode)| (at, mode)).collect();
+        self.set_code_modes(&modes);
+    }
     /// ARM instruction-set modes learned at code addresses (`true` means Thumb).
     fn code_modes(&self) -> Vec<(u64, bool)> {
         Vec::new()

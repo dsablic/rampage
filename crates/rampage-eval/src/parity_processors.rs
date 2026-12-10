@@ -215,6 +215,7 @@ fn project(fixture: &Fixture, entry: Option<u64>, seeds: Vec<u64>) -> Result<Pro
         seeds,
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     let binary = Binary::from_raw_code(fixture.bytes.clone(), options)
         .map_err(|error| format!("{}: Raw admission refused: {error}", fixture.name))?;

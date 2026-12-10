@@ -804,6 +804,7 @@ inline std::string collectResults(ghidra::Funcdata *function,
                 json.number(nonnegative(field->type->getSize()));
                 // The field's declared type: a pointer, a vtable pointer (to code pointers), or a pointer to a
                 // structure, named.
+                if (field->type->getMetatype() == ghidra::TYPE_FLOAT) json.append(",\"float\":true");
                 if (field->type->getMetatype() == ghidra::TYPE_PTR) {
                     const auto *to = static_cast<const ghidra::TypePointer *>(field->type)->getPtrTo();
                     json.append(",\"pointer\":true");

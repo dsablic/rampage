@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use rampage_loaders::raw_records::{MAX_RAW_RECORD_TEXT_BYTES, RawRecordFormat, parse_raw_records};
+use rampage_loaders::raw_records::{
+    LOAD_STREAM_ALIGNMENT_GAP, MAX_RAW_RECORD_TEXT_BYTES, RawRecordFormat, coalesce_runs, merge_gaps, parse_raw_records,
+};
 use rampage_loaders::{
     Binary, MAX_RAW_REGIONS, MAX_RAW_SEEDS, RawCodeOptions, RawImage, RawProfile, RawRecordFacts, RawRegion,
     RawRegionKind, RawRegionSource,
@@ -44,7 +46,7 @@ pub struct RawProjectRequest {
     /// Original-file BYTE offset of the first code byte (default 0).
     #[serde(default)]
     pub offset: Option<FileOffset>,
-    /// Exact source byte count: 1..=131072, or 1..=4194304 for ARM:LE:32:Cortex, MIPS and Xtensa (with
+    /// Exact source byte count: 1..=131072, or 1..=67108864 for ARM, MIPS and Xtensa (with
     /// `decode`, the encoded count, at most 8 MiB). Default: the rest of the file from offset.
     #[serde(default)]
     pub length: Option<FileOffset>,
@@ -59,24 +61,26 @@ pub struct RawProjectRequest {
     #[serde(default)]
     pub base_address: Option<FileOffset>,
     /// Optional internal code-space BYTE address of the asserted entry; aligned and inside the mapped range. The
-    /// MIPS profiles default it to base_address (a boot ROM's reset vector).
+    /// MIPS profiles default it to base_address (a boot ROM's reset vector); on cortex-m and ARM:LE:32:v8T bit 0
+    /// (the Thumb bit) is dropped.
     #[serde(default)]
     pub entry: Option<FileOffset>,
-    /// At most 8192 explicit internal code-space BYTE addresses of function starts inside the mapped range.
+    /// At most 8192 explicit internal code-space BYTE addresses of function starts inside the mapped range (bit 0
+    /// dropped as for entry).
     #[serde(default)]
     #[schemars(length(max = 8192))]
     pub seeds: Vec<FileOffset>,
-    /// ARM:LE:32:Cortex only: `true` reads a Cortex-M vector table at base_address, or give its code-space BYTE
-    /// address. Accepted Thumb handlers become the entry (Reset, unless `entry` is given) and seeds; every word
-    /// read is reported with its verdict in binary_info.
+    /// ARM profiles only: `true` reads the vector table at base_address, or give its code-space BYTE address: a
+    /// Cortex-M table, or on the A/R profiles the eight A32 exception vectors. Accepted handlers become the entry
+    /// (Reset, unless `entry` is given) and seeds; every slot read is reported with its verdict in binary_info.
     #[serde(default, deserialize_with = "vector_table")]
     #[schemars(schema_with = "vector_table_schema")]
     pub vector_table: Option<RawVectorTable>,
-    /// ARM:LE:32:Cortex only: `true` scans the image for tables of Thumb code pointers (handler arrays, command
+    /// ARM profiles only: `true` scans the image for tables of code pointers, Thumb or A32 (handler arrays, command
     /// tables) and seeds the targets of the tables it accepts; every table found, accepted or refused, is reported
     /// with the evidence per entry in binary_info. `false` never scans. Unset (automatic) scans only when discovery
-    /// from the entry, seeds, vector table and scatter-load jump finds fewer than one function per 16 KiB of code,
-    /// and binary_info and list_functions then say so.
+    /// from the entry, seeds, vector table and scatter-load jump finds fewer than one function per 16 KiB of code
+    /// or bodies covering under a quarter of the code-like bytes, and binary_info and list_functions then say so.
     #[serde(default)]
     #[schemars(schema_with = "pointer_tables_schema")]
     pub pointer_tables: Option<bool>,
@@ -90,8 +94,8 @@ pub struct RawProjectRequest {
     /// ARM:LE:32:Cortex, MIPS and Xtensa only: up to 15 further regions of the same file mapped beside the primary code
     /// region, e.g. a second stage at its RAM base, constant data, or RAM. Regions never overlap; references between them
     /// resolve, entry and seeds may lie in any code region, and binary_info reports each region with its source
-    /// range and SHA-256. vector_table reads the primary region only, pointer_tables every code region. All backed regions
-    /// together hold at most 4194304 bytes.
+    /// range and SHA-256. vector_table and pointer_tables read every code region. All backed regions
+    /// together hold at most 67108864 bytes.
     #[serde(default, deserialize_with = "regions")]
     #[schemars(length(max = 15))]
     pub regions: Vec<RawRegionRequest>,
@@ -114,6 +118,8 @@ pub enum RawInputFormat {
     Srec,
     /// An Espressif app image (magic 0xE9) at `offset` (default 0): every segment mapped at its load address.
     Esp,
+    /// A binary load-record stream at `offset` (default 0): 16-byte block headers, each block's bytes at its address.
+    LoadRecords,
 }
 
 fn format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RawInputFormat, D::Error> {
@@ -124,7 +130,11 @@ fn format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RawInputFormat, 
         Some("ihex") => Ok(RawInputFormat::Ihex),
         Some("srec") => Ok(RawInputFormat::Srec),
         Some("esp") => Ok(RawInputFormat::Esp),
-        _ => Err(serde::de::Error::custom(format!("format {:?}: binary, ihex, srec or esp", name.unwrap_or_default()))),
+        Some("load_records") => Ok(RawInputFormat::LoadRecords),
+        _ => Err(serde::de::Error::custom(format!(
+            "format {:?}: binary, ihex, srec, esp or load_records",
+            name.unwrap_or_default()
+        ))),
     }
 }
 
@@ -132,9 +142,10 @@ fn format_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "description": "binary (default) maps offset/length at base_address; ihex (Intel HEX) and srec (Motorola \
                         S-records) take addresses from the records, so offset, length and base_address are omitted; \
-                        esp maps the ESP32/ESP8266 app image at offset (default 0) by its segment headers.",
+                        esp maps the ESP32/ESP8266 app image at offset (default 0) by its segment headers; \
+                        load_records maps the block stream at offset (default 0) as file_layout reports it.",
         "type": ["string", "null"],
-        "enum": ["binary", "ihex", "srec", "esp", null]
+        "enum": ["binary", "ihex", "srec", "esp", "load_records", null]
     })
 }
 
@@ -154,9 +165,8 @@ pub struct RawRegionRequest {
     pub base_address: FileOffset,
     /// Original-file BYTE offset of the region's source bytes. Omit only for a `ram` region without bytes
     /// (zero-filled or uninitialised RAM, memory-mapped I/O), for a region copied `from` another one, or, for
-    /// ihex/srec input, to state the kind of the record run with exactly this base_address and length (runs are
-    /// `code` otherwise; the first stays code). With ihex/srec input, regions never take offset, decode or from:
-    /// the file is record text.
+    /// record input, to state the kind of the record run with exactly this base_address and length (runs are
+    /// `code` otherwise; the first stays code). With record input, regions never take offset or decode.
     #[serde(default)]
     pub offset: Option<FileOffset>,
     /// Source byte count at `offset` (the encoded count when `decode` is given, the slice size with `from`), or
@@ -185,7 +195,8 @@ pub struct RawRegionRequest {
 #[serde(deny_unknown_fields)]
 pub struct RawRegionFrom {
     /// The source region: 0, "primary" or "raw.code" for the primary code region (its decoded bytes with
-    /// `decode`); n or its name `raw.<kind>.<n>` for regions[n-1], which must come earlier and have bytes.
+    /// `decode`); n or its name `raw.<kind>.<n>` for regions[n-1], which must come earlier and have bytes. With
+    /// record input, n is the record run binary_info lists as raw.<kind>.n.
     #[serde(deserialize_with = "region_reference")]
     #[schemars(schema_with = "region_reference_schema")]
     pub region: RegionReference,
@@ -277,8 +288,8 @@ pub struct RawRegionDecode {
 
 fn pointer_tables_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
-        "description": "ARM:LE:32:Cortex only: true seeds functions from tables of Thumb code pointers it accepts; \
-                        false never scans; unset scans only when discovery is sparse (under one function per 16 KiB).",
+        "description": "ARM profiles only: true seeds functions from tables of code pointers it accepts; \
+                        false never scans; unset scans only when discovery is sparse.",
         "type": ["boolean", "null"]
     })
 }
@@ -311,8 +322,8 @@ fn vector_table<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Raw
 
 fn vector_table_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
-        "description": "ARM:LE:32:Cortex only: true reads a Cortex-M vector table at base_address, or give its \
-                        code-space BYTE address. Accepted Thumb handlers become the entry and seeds.",
+        "description": "ARM only: true reads the vector table at base_address (Cortex-M, or the eight A32 \
+                        exception vectors on A/R profiles), or give its address. Handlers become entry and seeds.",
         "anyOf": [{ "type": "boolean" }, { "type": "integer", "minimum": 0 }, { "type": "string" }, { "type": "null" }]
     })
 }
@@ -322,8 +333,8 @@ fn profile_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
         "description": "Closed Raw language ID (any case), or a processor alias such as msp430, avr, z80 or \
-                        cortex-m4; not a path, compiler or ABI selection. A-profile ARM, AArch64 and x86 code use \
-                        inspect_raw_code instead.",
+                        cortex-m4; not a path, compiler or ABI selection. Cortex-A/R: arm (A32) or cortex-a-thumb. \
+                        AArch64 and x86: inspect_raw_code.",
         "enum": ids,
     })
 }
@@ -333,7 +344,7 @@ fn invalid(message: &str) -> ApiError {
 }
 
 /// Short names agents use for each Raw profile's processor, lowercased with separators removed.
-const PROFILE_ALIASES: [(RawProfile, &[&str]); 19] = [
+const PROFILE_ALIASES: [(RawProfile, &[&str]); 21] = [
     (RawProfile::Msp430, &["msp430", "timsp430"]),
     (RawProfile::Avr8, &["avr", "avr8", "atmega", "atmelavr"]),
     (RawProfile::Mos6502, &["6502", "mos6502"]),
@@ -375,6 +386,40 @@ const PROFILE_ALIASES: [(RawProfile, &[&str]); 19] = [
     ),
     (RawProfile::Mips32Be, &["mips", "mips32", "mipsbe", "mips32be", "mipseb", "mips32eb", "mips32r2"]),
     (RawProfile::Mips32Le, &["mipsel", "mips32el", "mipsle", "mips32le"]),
+    (
+        RawProfile::ArmA32,
+        &[
+            "arm",
+            "arm32",
+            "armle",
+            "armel",
+            "armv7",
+            "armv7a",
+            "armv7l",
+            "armv6",
+            "armv5",
+            "armv5te",
+            "a32",
+            "aarch32",
+            "cortexa",
+            "cortexa5",
+            "cortexa7",
+            "cortexa8",
+            "cortexa9",
+            "cortexa15",
+            "cortexa17",
+            "cortexr",
+            "cortexr4",
+            "cortexr5",
+            "cortexr7",
+            "cortexr8",
+            "armv7r",
+        ],
+    ),
+    (
+        RawProfile::ArmT32,
+        &["cortexathumb", "cortexathumb2", "cortexrthumb", "armv7athumb", "armv7rthumb", "thumb2a", "armv8t", "v8t"],
+    ),
 ];
 
 /// The alias keys of the Cortex-M profile.
@@ -423,6 +468,21 @@ const UNPROFILED_FAMILIES: [&str; 16] = [
 const RAW_CODE_ARCHES: [&str; 13] =
     ["arm", "cortex", "armv", "aarch", "arm64", "a64", "x86", "x64", "amd64", "i386", "i686", "ia32", "intel"];
 
+/// Every Raw profile as `--help` lists it: its language ID, then up to three of the aliases it also takes.
+pub fn raw_profile_names() -> Vec<String> {
+    RawProfile::ALL
+        .iter()
+        .map(|profile| {
+            let aliases =
+                PROFILE_ALIASES.iter().find(|(listed, _)| listed == profile).map_or(&[][..], |(_, aliases)| aliases);
+            match aliases {
+                [] => profile.language_id().to_owned(),
+                aliases => format!("{} ({})", profile.language_id(), aliases[..aliases.len().min(3)].join(", ")),
+            }
+        })
+        .collect()
+}
+
 /// The closed profile `name` selects: an exact language ID, the same ID in any case, or a processor alias such as
 /// `msp430` or `avr`. Otherwise an error naming the closest profiles, or inspect_raw_code for ARM and x86 code.
 pub fn resolve_raw_profile(name: &str) -> Result<RawProfile, String> {
@@ -462,10 +522,15 @@ pub fn resolve_raw_profile(name: &str) -> Result<RawProfile, String> {
             profile.language_id().split(':').next().is_some_and(|prefix| prefix.eq_ignore_ascii_case(language_prefix))
         })
     {
+        let same: Vec<&str> = RawProfile::ALL
+            .iter()
+            .map(|profile| profile.language_id())
+            .filter(|id| id.split(':').next() == profile.language_id().split(':').next())
+            .collect();
         return Err(format!(
-            "unsupported Raw profile {name:?}: no Raw profile covers this variant; the only {language_prefix} \
-             profile is {:?}. All Raw profiles: {}",
-            profile.language_id(),
+            "unsupported Raw profile {name:?}: no Raw profile covers this variant; the {language_prefix} profiles \
+             are {}. All Raw profiles: {}",
+            same.join(", "),
             profiles.join(", ")
         ));
     }
@@ -479,9 +544,11 @@ pub fn resolve_raw_profile(name: &str) -> Result<RawProfile, String> {
         return Err(format!(
             "unsupported Raw profile {name:?}, not a closed Raw language ID: Cortex-M (ARMv6-M/ARMv7-M Thumb) \
              code uses the ARM:LE:32:Cortex profile (alias cortex-m), e.g. \"raw\":{{\"profile\":\"cortex-m\",\
-             \"offset\":0,\"length\":...,\"base_address\":\"0x8000000\",\"vector_table\":true}}. A-profile \
-             ARM, AArch64 and x86 code have no Raw profile: decode a headerless file's bytes with \
-             inspect_raw_code instead, e.g. {{\"path\":...,\"offset\":0,\"length\":256,\
+             \"offset\":0,\"length\":...,\"base_address\":\"0x8000000\",\"vector_table\":true}}, and A32 \
+             (ARM-state) application-processor code the ARM:LE:32:v7 profile (alias arm), and A/R-profile Thumb-2 \
+             code the ARM:LE:32:v8T profile (alias cortex-a-thumb). AArch64 and x86 code have no Raw profile: \
+             decode a headerless file's bytes with inspect_raw_code instead, e.g. \
+             {{\"path\":...,\"offset\":0,\"length\":256,\
              \"arch\":\"arm\",\"mode\":\"thumb\",\"code_byte_order\":\"little\",\"data_byte_order\":\"little\",\
              \"base_address\":0}}. Raw profiles: {}",
             profiles.join(", ")
@@ -569,6 +636,7 @@ fn decoded_range(
     let request = crate::DecodeFileRequest {
         codec: decode.codec,
         lzss: decode.lzss,
+        sysex: None,
         offset,
         length,
         expected_output_size: mapped,
@@ -590,6 +658,14 @@ fn region_kind_name(kind: RawRegionKindRequest) -> &'static str {
         RawRegionKindRequest::Code => "code",
         RawRegionKindRequest::Data => "data",
         RawRegionKindRequest::Ram => "ram",
+    }
+}
+
+fn raw_kind_name(kind: RawRegionKind) -> &'static str {
+    match kind {
+        RawRegionKind::Code => "code",
+        RawRegionKind::Data => "data",
+        RawRegionKind::Ram => "ram",
     }
 }
 
@@ -616,6 +692,7 @@ impl RawProjectRequest {
                 RawVectorTable::At(address) => address,
             }),
             pointer_tables: self.pointer_tables == Some(true),
+            vector_table_search: self.vector_table == Some(RawVectorTable::AtBase),
         })
     }
 
@@ -638,7 +715,7 @@ impl RawProjectRequest {
         }
         if !profile.native_decoder() {
             return Err(ApiError::Invalid(format!(
-                "Raw {} maps one code region: `regions` is defined only for ARM:LE:32:Cortex, MIPS and Xtensa",
+                "Raw {} maps one code region: `regions` is defined only for the ARM, MIPS and Xtensa profiles",
                 profile.language_id()
             )));
         }
@@ -821,6 +898,17 @@ impl RawProjectRequest {
                     .map_err(|error| ApiError::Invalid(format!("Raw decode: {error}")))?
             }
         };
+        if profile.a_profile()
+            && !self.profile.eq_ignore_ascii_case(profile.language_id())
+            && let Some(evidence) = cortex_m_vectors(&bytes, base.0)
+        {
+            return Err(invalid(&format!(
+                "the bytes at offset start with a Cortex-M vector table ({evidence}): Cortex-M code is Thumb, so use \
+                 profile \"cortex-m\" (with \"vector_table\":true). To read them as A-profile code anyway, name \
+                 the profile exactly: \"{}\"",
+                profile.language_id()
+            )));
+        }
         let regions = self.read_regions(path, profile, max - bytes.len())?;
         let scatter_load = self.scatter_load_mode(profile)?;
         Ok(RawImage {
@@ -988,22 +1076,30 @@ impl RawProjectRequest {
     }
 
     fn record_image(&self, path: &Path, profile: RawProfile, format: RawRecordFormat) -> Result<RawImage, ApiError> {
-        if self.offset.is_some() || self.length.is_some() || self.base_address.is_some() || self.decode.is_some() {
+        // A load stream starts at `offset` (a file holds one stream after another); text records are the whole file.
+        let stream = format == RawRecordFormat::LoadRecords;
+        if (self.offset.is_some() && !stream)
+            || self.length.is_some()
+            || self.base_address.is_some()
+            || self.decode.is_some()
+        {
             return Err(ApiError::Invalid(format!(
-                "Raw format {} takes every address from the file's records: omit offset, length, base_address and \
-                 decode",
-                format.name()
+                "Raw format {} takes every address from the file's records: omit {}length, base_address and decode",
+                format.name(),
+                if stream { "" } else { "offset, " }
             )));
         }
-        let source = RangeSource::open_sized(path, 0, |size| {
-            usize::try_from(size).ok().filter(|&size| (1..=MAX_RAW_RECORD_TEXT_BYTES).contains(&size)).ok_or_else(
-                || {
+        let offset = self.offset.map_or(0, |offset| offset.0);
+        let source = RangeSource::open_sized(path, offset, |size| {
+            usize::try_from(size.saturating_sub(offset))
+                .ok()
+                .filter(|&size| (1..=MAX_RAW_RECORD_TEXT_BYTES).contains(&size))
+                .ok_or_else(|| {
                     ApiError::Invalid(format!(
-                        "Raw {} record files hold 1..={MAX_RAW_RECORD_TEXT_BYTES} bytes",
+                        "Raw {} record files hold 1..={MAX_RAW_RECORD_TEXT_BYTES} bytes after offset",
                         format.name()
                     ))
-                },
-            )
+                })
         })?;
         let text = source.read()?;
         source.revalidate()?;
@@ -1011,17 +1107,83 @@ impl RawProjectRequest {
         let max = profile.max_bytes();
         let records = parse_raw_records(&text, format, max).map_err(load)?;
         drop(text);
-        let facts = RawRecordFacts { format, data_records: records.data_records, start_address: records.start_address };
-        let total: usize = records.runs.iter().map(|(_, bytes)| bytes.len()).sum();
-        let mut runs = records.runs.into_iter();
+        // The opened file is record text, not bytes: a further region can only be unbacked RAM or a run's slice.
+        if let Some(index) = self
+            .regions
+            .iter()
+            .position(|region| region.from.is_none() && (region.offset.is_some() || region.decode.is_some()))
+        {
+            return Err(ApiError::Invalid(format!(
+                "Raw regions[{index}]: format {} reads record text, so a region cannot take offset or decode; \
+                 give a record run's exact base_address and length to state its kind, from to map a slice of a \
+                 run at its run address, or omit offset for unbacked RAM",
+                format.name()
+            )));
+        }
+        let original: Vec<std::ops::Range<u64>> =
+            records.runs.iter().map(|(base, bytes)| *base..*base + bytes.len() as u64).collect();
+        // A `regions` entry without offset or from whose range is exactly a run states that run's kind (a run of
+        // writable data among the code); it adds no region. The others (unbacked RAM, a run's slice) do.
+        let statement = |region: &RawRegionRequest| {
+            (region.offset.is_none() && region.decode.is_none() && region.from.is_none())
+                .then(|| {
+                    original
+                        .iter()
+                        .position(|run| run.start == region.base_address.0 && run.end - run.start == region.length.0)
+                })
+                .flatten()
+        };
+        let added: Vec<&RawRegionRequest> = self.regions.iter().filter(|region| statement(region).is_none()).collect();
+        let barriers: Vec<std::ops::Range<u64>> = added
+            .iter()
+            .map(|region| region.base_address.0..region.base_address.0.saturating_add(region.length.0))
+            .collect();
+        let mut runs = records.runs;
+        let merge = |error: String| ApiError::Invalid(format!("Raw {}: {error}", format.name()));
+        // A load stream's blocks are sections: a gap of a few alignment bytes between two is no boundary (a table in
+        // one naming code in the other is read only within one region).
+        let (mut gaps_filled, mut gap_bytes) = if stream {
+            merge_gaps(&mut runs, LOAD_STREAM_ALIGNMENT_GAP, max, &barriers).map_err(merge)?
+        } else {
+            (0, 0)
+        };
+        // More runs than the region cap admits: merge the closest runs, gaps zero-filled, to half the cap (room for
+        // startup copies and the stack). Files within the cap open as they always did.
+        if runs.len() + added.len() > MAX_RAW_REGIONS {
+            let (filled, bytes) = coalesce_runs(&mut runs, MAX_RAW_REGIONS / 2, max, &barriers).map_err(merge)?;
+            gaps_filled += filled;
+            gap_bytes += bytes;
+        }
+        // A load stream has no image start: its primary region is the run holding the entry.
+        if stream
+            && let Some(start) = records.start_address
+            && let Some(at) =
+                runs.iter().position(|(base, bytes)| (*base..*base + bytes.len() as u64).contains(&(start & !1)))
+        {
+            let run = runs.remove(at);
+            runs.insert(0, run);
+        }
+        let facts = RawRecordFacts {
+            format,
+            data_records: records.data_records,
+            start_address: records.start_address,
+            trailing_bytes: records.trailing_bytes,
+            next_stream_offset: records.next_stream.map(|next| offset + next as u64),
+            gaps_filled,
+            gap_bytes,
+        };
+        let total: usize = runs.iter().map(|(_, bytes)| bytes.len()).sum();
+        let source = RawRegionSource::Records { format, offset: stream.then_some(offset) };
+        let mut runs = runs.into_iter();
         let (base, bytes) = runs.next().ok_or_else(|| invalid("Raw records hold no data"))?;
+        let primary = base..base + bytes.len() as u64;
         let mut regions: Vec<RawRegion> = runs
             .map(|(base, bytes)| RawRegion {
                 kind: RawRegionKind::Code,
                 base,
                 size: bytes.len() as u64,
                 bytes: Some(bytes),
-                source: RawRegionSource::Records { format },
+                source: source.clone(),
                 writable: None,
             })
             .collect();
@@ -1034,40 +1196,89 @@ impl RawProjectRequest {
                 regions.len() + 1
             )));
         }
-        // A `regions` entry without offset whose range is exactly a later run states that run's kind (a run of
-        // writable data among the code); the others are read as usual.
+        // Kind statements first, so `from` names a run as binary_info will. A region merged from several runs takes
+        // a stated kind only when every run in it states the same one; the primary region stays code (a statement
+        // matching it adds a region as before, which then overlaps).
         let mut requested = self.clone();
         requested.regions.clear();
+        let mut stated: Vec<Option<(RawRegionKind, Option<bool>)>> = vec![None; original.len()];
         for region in &self.regions {
-            let run = regions.iter_mut().find(|run| {
-                region.offset.is_none()
-                    && region.decode.is_none()
-                    && region.from.is_none()
-                    && run.base == region.base_address.0
-                    && run.size == region.length.0
-            });
-            match run {
-                Some(run) => {
-                    run.kind = region_kind(region.kind);
-                    run.writable = region.writable;
+            match statement(region) {
+                Some(run) if !primary.contains(&original[run].start) => {
+                    stated[run] = Some((region_kind(region.kind), region.writable));
                 }
-                None => requested.regions.push(region.clone()),
+                Some(_) => requested.regions.push(region.clone()),
+                None if region.from.is_none() => requested.regions.push(region.clone()),
+                None => {}
             }
         }
-        // The opened file is record text, not bytes: a further region can only be unbacked RAM.
-        if let Some(index) = self
-            .regions
-            .iter()
-            .position(|region| region.offset.is_some() || region.decode.is_some() || region.from.is_some())
-        {
-            return Err(ApiError::Invalid(format!(
-                "Raw regions[{index}]: format {} reads record text, so a region cannot take offset, decode or from; \
-                 give a record run's exact base_address and length to state its kind, or omit offset for \
-                 unbacked RAM",
-                format.name()
-            )));
+        for region in &mut regions {
+            let inside: Vec<Option<(RawRegionKind, Option<bool>)>> = original
+                .iter()
+                .zip(&stated)
+                .filter(|(run, _)| region.base <= run.start && run.end <= region.base + region.size)
+                .map(|(_, stated)| *stated)
+                .collect();
+            if let Some(Some((kind, writable))) = inside.first().copied()
+                && inside.iter().all(|other| *other == Some((kind, writable)))
+            {
+                region.kind = kind;
+                region.writable = writable;
+            }
         }
-        regions.extend(requested.read_regions(path, profile, max - total)?);
+        // A `regions` entry with `from` maps a slice of a run (n: the run binary_info lists as raw.<kind>.n, 0 the
+        // first) at its run address.
+        let mut slices = Vec::new();
+        let mut budget = max - total;
+        for (index, region) in self.regions.iter().enumerate() {
+            let Some(from) = &region.from else { continue };
+            if region.offset.is_some() || region.decode.is_some() {
+                return Err(ApiError::Invalid(format!(
+                    "Raw regions[{index}]: from copies a record run's bytes: omit offset and decode"
+                )));
+            }
+            let run_kind = match from.region.index {
+                0 => RawRegionKind::Code,
+                n => regions.get(n - 1).map(|run| run.kind).ok_or_else(|| {
+                    ApiError::Invalid(format!(
+                        "Raw regions[{index}]: from.region {n}: the {} records form {} runs (0..={})",
+                        format.name(),
+                        regions.len() + 1,
+                        regions.len()
+                    ))
+                })?,
+            };
+            let name = match from.region.index {
+                0 => "raw.code".to_owned(),
+                n => format!("raw.{}.{n}", raw_kind_name(run_kind)),
+            };
+            if let Some(named) = from.region.kind
+                && region_kind(named) != run_kind
+            {
+                return Err(ApiError::Invalid(format!(
+                    "Raw regions[{index}]: from.region names a {} run, but it is {name}",
+                    region_kind_name(named)
+                )));
+            }
+            let length = region.length.0;
+            if length == 0 || length > budget as u64 {
+                return Err(ApiError::Invalid(format!(
+                    "Raw regions[{index}]: length must be 1..={budget} bytes: all backed regions together hold at \
+                     most {max} bytes"
+                )));
+            }
+            budget -= length as usize;
+            slices.push(RawRegion {
+                kind: region_kind(region.kind),
+                base: region.base_address.0,
+                size: length,
+                bytes: None,
+                source: RawRegionSource::Slice { region: name, offset: from.offset.0, length },
+                writable: region.writable,
+            });
+        }
+        regions.extend(slices);
+        regions.extend(requested.read_regions(path, profile, budget)?);
         if regions.len() >= MAX_RAW_REGIONS {
             return Err(ApiError::Invalid(format!(
                 "Raw maps at most {MAX_RAW_REGIONS} regions, the primary one included; the {} records and `regions` \
@@ -1081,7 +1292,7 @@ impl RawProjectRequest {
         Ok(RawImage {
             bytes,
             options,
-            source: Some(RawRegionSource::Records { format }),
+            source: Some(source),
             regions,
             records: Some(facts),
             esp: None,
@@ -1106,7 +1317,21 @@ pub(crate) fn raw_image(path: &Path, request: &RawProjectRequest) -> Result<RawI
         RawInputFormat::Ihex => request.record_image(path, profile, RawRecordFormat::Ihex),
         RawInputFormat::Srec => request.record_image(path, profile, RawRecordFormat::Srec),
         RawInputFormat::Esp => request.esp_image(path, profile),
+        RawInputFormat::LoadRecords => request.record_image(path, profile, RawRecordFormat::LoadRecords),
     }
+}
+
+/// Why `bytes`, mapped at `base`, look like a Cortex-M vector table rather than A32 code: an initial SP in SRAM
+/// or CCM, then a Thumb (odd) reset handler inside the bytes. An A32 image starts with a branch or a load to pc,
+/// whose top byte is 0xe5 or 0xea, never an SRAM address.
+fn cortex_m_vectors(bytes: &[u8], base: u64) -> Option<String> {
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let (sp, reset) = (word(0)?, word(4)?);
+    let in_ram =
+        sp % 4 == 0 && ((0x1000_0000..=0x1010_0000).contains(&sp) || (0x2000_0000..=0x2010_0000).contains(&sp));
+    let handler = u64::from(reset & !1);
+    let in_code = reset & 1 == 1 && handler >= base && handler < base + bytes.len() as u64;
+    (in_ram && in_code).then(|| format!("initial SP {sp:#x}, reset handler {reset:#x}"))
 }
 
 /// What to do with a file no native loader recognises: the Raw selectors that read headerless code, with examples.
@@ -1117,10 +1342,11 @@ pub fn headerless_guidance() -> String {
          how to read it. Pass `raw` to a raw-capable tool (binary_info, list_functions, disassemble, decompile, ...), \
          e.g. \"raw\":{{\"profile\":\"msp430\",\"offset\":0,\"length\":4096,\"base_address\":0}}, or for a \
          Cortex-M flash image \"raw\":{{\"profile\":\"cortex-m\",\"offset\":0,\"length\":...,\
-         \"base_address\":\"0x8000000\",\"vector_table\":true}}; profiles: {}. A-profile ARM, AArch64 and x86 bytes: \
+         \"base_address\":\"0x8000000\",\"vector_table\":true}}, or for A32 boot code (U-Boot, a decoded kernel) \
+         profile \"arm\" (\"cortex-a-thumb\" for Cortex-A/R Thumb-2 code); profiles: {}. AArch64 and x86 bytes: \
          inspect_raw_code, e.g. {{\"path\":...,\"offset\":0,\"length\":256,\"arch\":\"arm\",\"mode\":\"thumb\",\
          \"code_byte_order\":\"little\",\"data_byte_order\":\"little\",\"base_address\":0}}. carve finds \
-         executables embedded in it. An Intel HEX or S-record file takes \"format\":\"ihex\" or \"srec\" in          `raw` instead of offset, length and base_address.",
+         executables embedded in it. An Intel HEX or S-record file takes \"format\":\"ihex\" or \"srec\" in `raw` instead of offset, length and base_address.",
         profiles.join(", ")
     )
 }
@@ -1164,7 +1390,171 @@ pub fn headerless_format_known(path: &Path) -> bool {
         || is_dex(path)
         || sniff_record_format(path).is_some()
         || esp_guidance(path).is_some()
+        || is_zimage(path)
+        || imx_guidance(path).is_some()
+        || dfuse_file(path).is_some()
 }
+
+/// The most bytes DfuSe guidance reads: the native Raw cap and the DfuSe headers around it. A larger DfuSe file is
+/// not recognised by path (`carve` and `file_layout` still read it).
+const DFUSE_GUIDANCE_PREFIX: u64 = rampage_loaders::MAX_RAW_NATIVE_BYTES as u64 + (1 << 20);
+
+/// What opening a DfuSe file by path needs: its facts, and the selector it opens with unasked.
+struct DfuseFile {
+    /// The image's lines, each element's with the `raw` selector that opens it.
+    evidence: Vec<String>,
+    selector: Option<(serde_json::Value, String, Vec<String>)>,
+}
+
+/// The file the last DfuSe lookup read (path, length, modification time) and what it found: one open asks for the
+/// selector, then whether the format is known, then the guidance, and the file is read and its CRC computed once.
+type DfuseKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+static LAST_DFUSE: std::sync::Mutex<Option<(DfuseKey, Option<std::sync::Arc<DfuseFile>>)>> =
+    std::sync::Mutex::new(None);
+
+/// A file that starts with a DfuSe prefix (only its 5 bytes are read first), parsed once.
+fn dfuse_file(path: &Path) -> Option<std::sync::Arc<DfuseFile>> {
+    if file_prefix(path, 5)? != rampage_loaders::dfu::DFUSE_MAGIC {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    let key = (path.to_path_buf(), metadata.len(), metadata.modified().ok());
+    let mut last = LAST_DFUSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached, found)) = last.as_ref()
+        && *cached == key
+    {
+        return found.clone();
+    }
+    let found = read_dfuse(path).map(std::sync::Arc::new);
+    *last = Some((key, found.clone()));
+    found
+}
+
+fn read_dfuse(path: &Path) -> Option<DfuseFile> {
+    let bytes = file_prefix(path, DFUSE_GUIDANCE_PREFIX)?;
+    let image = rampage_loaders::dfu::parse_dfuse(&bytes, 0)?;
+    let evidence = crate::layout_formats::dfuse_evidence(&image, &bytes, 0);
+    Some(DfuseFile { selector: dfuse_selector(&image, &bytes, &evidence), evidence })
+}
+
+/// The `raw` selector a raw-capable tool opens a DfuSe file with unasked: only one whose single element starts with
+/// a Cortex-M vector table, opened at the element's address; with the reason and the image's facts.
+fn dfuse_selector(
+    image: &rampage_loaders::dfu::DfuSeImage,
+    bytes: &[u8],
+    evidence: &[String],
+) -> Option<(serde_json::Value, String, Vec<String>)> {
+    let mut elements = image.elements();
+    let (_, element) = elements.next()?;
+    if elements.next().is_some() {
+        return None;
+    }
+    let start = usize::try_from(element.data_offset).ok()?;
+    let data = bytes.get(start..start.checked_add(element.size as usize)?)?;
+    let selector = crate::layout_formats::element_selector(element, data);
+    selector.get("profile")?;
+    let reason = format!(
+        "the file is a DfuSe update whose one element ({:#x} bytes at file offset {:#x}) loads at {:#x} and starts \
+         with a Cortex-M vector table, so it was opened with this selector; pass `raw` to read it otherwise",
+        element.size, element.data_offset, element.address
+    );
+    let facts = evidence.iter().filter(|line| !line.contains("open with")).cloned().collect();
+    Some((selector, reason, facts))
+}
+
+/// [`dfuse_selector`] of the DfuSe file at `path`.
+pub fn dfuse_file_selector(path: &Path) -> Option<(serde_json::Value, String, Vec<String>)> {
+    dfuse_file(path)?.selector.clone()
+}
+
+/// The selector a bare boot image or update file whose contents are unambiguous is opened with unasked: an i.MX
+/// boot image that fills the file, or a DfuSe file of one Cortex-M element.
+pub fn container_file_selector(path: &Path) -> Option<(serde_json::Value, String, Vec<String>)> {
+    imx_file_selector(path).or_else(|| dfuse_file_selector(path))
+}
+
+/// Guidance for a DfuSe file: its targets and elements, each with the `raw` selector that opens it.
+fn dfuse_guidance(path: &Path) -> Option<String> {
+    Some(format!(
+        "The file is a DfuSe (DFU 1.1a) update, not an executable with a header the loaders open: {}. Raw-capable \
+         tools (binary_info, list_functions, decompile, ...) take an element's selector.",
+        dfuse_file(path)?.evidence.join("; ")
+    ))
+}
+
+/// The bytes i.MX boot-image guidance reads: an IVT at 0 or 0x400 and the boot data, DCD and CSF it points at.
+const IMX_GUIDANCE_PREFIX: u64 = 4 << 20;
+
+/// The `raw` selector a raw-capable tool opens a bare i.MX boot image with unasked: only an A32 image (IVT version
+/// under 0x41, which i.MX 8M AArch64 images share) whose IVT, at 0 or 0x400, gives a length that fills the file,
+/// with the reason to tell the caller and the image's facts (IVT, DCD, HAB state). `None` for anything less sure,
+/// which keeps the refusal naming the selector.
+pub fn imx_file_selector(path: &Path) -> Option<(serde_json::Value, String, Vec<String>)> {
+    let (image, file_length) = imx_image(path)?;
+    let length = image.length_from_ivt()?;
+    // Slack for the padding an image is written with, as for the guidance.
+    if (image.version >= 0x41 && !image.cortex_m()) || image.ivt_offset + length + 0x10000 < file_length {
+        return None;
+    }
+    let selector = crate::imx_boot::selector(&image, file_length);
+    let reason = format!(
+        "the file is an NXP i.MX boot image (IVT v{:#x} at {:#x}, entry {:#x}) that fills the file, so it was opened \
+         as {} with this selector; pass `raw` to read it otherwise",
+        image.version,
+        image.ivt_offset,
+        image.entry,
+        if image.cortex_m() {
+            "i.MX RT Cortex-M code from the image start, the vector table found behind the boot header,"
+        } else {
+            "A32 code at its load address"
+        }
+    );
+    let facts = crate::imx_boot::evidence(&image, file_length, 0)
+        .into_iter()
+        .filter(|line| !line.starts_with("open the code with"))
+        .collect();
+    Some((selector, reason, facts))
+}
+
+/// The i.MX boot image whose IVT is at 0 or 0x400, or at 0x1000 behind an i.MX RT FlexSPI configuration block
+/// (`FCFB` at 0 or 0x400), with the file's length. Only the headers are read first.
+fn imx_image(path: &Path) -> Option<(rampage_loaders::imx::ImxBootImage, u64)> {
+    let head = file_prefix(path, 0x1020)?;
+    let ivt_at = |offset: usize| head.get(offset..offset + 4).is_some_and(|ivt| ivt[..3] == [0xd1, 0, 0x20]);
+    let fcfb = [0, 0x400].into_iter().any(|offset| head.get(offset..offset + 4) == Some(b"FCFB"));
+    let offsets: &[usize] = if fcfb && ivt_at(0x1000) { &[0x1000] } else { &[0, 0x400] };
+    if !offsets.iter().any(|&offset| ivt_at(offset)) {
+        return None;
+    }
+    let bytes = file_prefix(path, IMX_GUIDANCE_PREFIX)?;
+    let file_length = std::fs::metadata(path).ok()?.len();
+    let image = offsets.iter().find_map(|&offset| rampage_loaders::imx::parse(&bytes, offset))?;
+    Some((image, file_length))
+}
+
+/// Guidance for a file that is an i.MX boot image: one whose IVT is at 0 (`u-boot.imx`), or at 0x400 when the
+/// image fills the file. A whole SD or eMMC dump holds its boot image at 0x400 too, followed by partitions: that
+/// keeps container triage, and `file_layout` reports its boot image. Only the two IVT headers are read first.
+fn imx_guidance(path: &Path) -> Option<String> {
+    let (image, file_length) = imx_image(path)?;
+    // Slack for the padding an image is written with.
+    let fills_file = image.length_from_ivt().is_some_and(|length| image.ivt_offset + length + 0x10000 >= file_length);
+    if image.ivt_offset != 0 && !fills_file {
+        return None;
+    }
+    Some(crate::imx_boot::guidance_for(&image, file_length))
+}
+
+/// Whether `path` starts with an ARM `zImage` header (only the magic word is read).
+fn is_zimage(path: &Path) -> bool {
+    file_prefix(path, 0x30).is_some_and(|head| {
+        head.get(crate::zimage::ZIMAGE_MAGIC_AT..crate::zimage::ZIMAGE_MAGIC_AT + 4)
+            == Some(&crate::zimage::ZIMAGE_MAGIC.to_le_bytes()[..])
+    })
+}
+
+/// The largest `zImage` guidance decodes to describe its kernel.
+const MAX_ZIMAGE_GUIDANCE_BYTES: u64 = 64 << 20;
 
 /// The first bytes of `path`, at most `limit`.
 fn file_prefix(path: &Path, limit: u64) -> Option<Vec<u8>> {
@@ -1306,6 +1696,18 @@ pub fn headerless_guidance_for(path: &Path) -> String {
     if let Some(guidance) = esp_guidance(path) {
         return guidance;
     }
+    if let Some(guidance) = imx_guidance(path) {
+        return guidance;
+    }
+    if let Some(guidance) = dfuse_guidance(path) {
+        return guidance;
+    }
+    if is_zimage(path)
+        && let Some(guidance) =
+            file_prefix(path, MAX_ZIMAGE_GUIDANCE_BYTES).and_then(|bytes| crate::zimage::guidance(&bytes))
+    {
+        return guidance;
+    }
     if is_dex(path) {
         return "The file is Dalvik bytecode (DEX), not a native executable: read it with dex_metadata, and its \
                 classes and methods with the other `android` group tools."
@@ -1338,6 +1740,118 @@ pub fn headerless_guidance_for(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review: an SD or eMMC dump holds its i.MX boot image at 0x400 and partitions after it; it keeps container
+    /// triage, while a `u-boot.imx` file (IVT at 0) or an image alone at 0x400 gets the boot-image guidance.
+    #[test]
+    fn imx_guidance_is_for_boot_images_not_whole_disk_dumps() {
+        let directory = std::env::temp_dir().join(format!("rampage-imx-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let ivt_address = 0x877f_f400u32;
+        let mut image = vec![0xd1, 0x00, 0x20, 0x40];
+        for word in [0x8780_0000u32, 0, 0, ivt_address + 0x20, ivt_address, 0, 0] {
+            image.extend(word.to_le_bytes());
+        }
+        for word in [0x877f_f000u32, 0x2000, 0] {
+            image.extend(word.to_le_bytes());
+        }
+        image.resize(0x1c00, 0);
+        let write = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let file = write("u-boot.imx", &image);
+        let mut alone = vec![0u8; 0x400];
+        alone.extend(&image);
+        let alone = write("boot-partition.bin", &alone);
+        let mut dump = vec![0u8; 0x400];
+        dump.extend(&image);
+        dump.resize(0x40_0000, 0);
+        let dump = write("sdcard.img", &dump);
+        assert!(headerless_guidance_for(&file).contains("i.MX boot image"));
+        assert!(headerless_guidance_for(&alone).contains("\"offset\":\"0x400\""));
+        assert!(imx_guidance(&dump).is_none());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Review of the fifth run: a DfuSe file of one Cortex-M element opens by path; one of two elements, or one
+    /// without a vector table, gets guidance naming each element's selector instead.
+    #[test]
+    fn a_dfuse_file_opens_by_path_only_when_its_one_element_is_cortex_m() {
+        let directory = std::env::temp_dir().join(format!("rampage-dfuse-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mut code = Vec::new();
+        for word in [0x2000_8000u32, 0x0800_0101].into_iter().chain([0x0800_0103; 14]) {
+            code.extend(word.to_le_bytes());
+        }
+        code.resize(0x200, 0);
+        let one = write("one.dfu", &rampage_loaders::dfu::build(&[(0x0800_0000, &code)]));
+        let (selector, reason, facts) = container_file_selector(&one).expect("a selector");
+        assert_eq!(
+            selector.to_string(),
+            r#"{"offset":"0x125","length":512,"base_address":"0x8000000","profile":"cortex-m","vector_table":true}"#
+        );
+        assert!(reason.contains("DfuSe update whose one element"), "{reason}");
+        assert!(facts.iter().any(|fact| fact.contains("CRC-32") && fact.contains("valid")), "{facts:?}");
+        assert!(headerless_format_known(&one));
+        // Asked again, the parsed file is reused.
+        assert_eq!(dfuse_file_selector(&one).map(|(selector, ..)| selector), Some(selector));
+
+        let two = write("two.dfu", &rampage_loaders::dfu::build(&[(0x0800_0000, &code), (0x0801_0000, &code)]));
+        assert!(container_file_selector(&two).is_none());
+        let guidance = headerless_guidance_for(&two);
+        assert!(guidance.starts_with("The file is a DfuSe (DFU 1.1a) update"), "{guidance}");
+        assert!(guidance.contains(r#""base_address":"0x8010000""#), "{guidance}");
+        let data = write("data.dfu", &rampage_loaders::dfu::build(&[(0x0800_0000, &[0u8; 64])]));
+        assert!(dfuse_file_selector(&data).is_none());
+        assert!(dfuse_guidance(&data).unwrap().contains("name the processor"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Fifth field run: an i.MX RT flash image (FCFB at 0, IVT at 0x1000 with a Thumb entry) opens by path as
+    /// Cortex-M from the image start; an i.MX 6 image with a Thumb entry at 0x400 is no i.MX RT image.
+    #[test]
+    fn an_i_mx_rt_flash_image_opens_as_cortex_m_from_its_start() {
+        let directory = std::env::temp_dir().join(format!("rampage-imxrt-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let base = 0x6000_0000u32;
+        let ivt = |image: &mut Vec<u8>, at: usize, address: u32, entry: u32, start: u32| {
+            image[at..at + 4].copy_from_slice(&[0xd1, 0x00, 0x20, 0x41]);
+            for (index, word) in [entry, 0, 0, address + 0x20, address, 0, 0, start, 0x4000, 0].into_iter().enumerate()
+            {
+                image[at + 4 + index * 4..at + 8 + index * 4].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        let mut image = vec![0u8; 0x4000];
+        image[..4].copy_from_slice(b"FCFB");
+        ivt(&mut image, 0x1000, base + 0x1000, base + 0x2001, base);
+        let path = directory.join("flash.bin");
+        std::fs::write(&path, &image).unwrap();
+        let (found, length) = imx_image(&path).expect("the IVT behind the FCFB");
+        assert_eq!((found.ivt_offset, length), (0x1000, 0x4000));
+        assert!(found.cortex_m());
+        let (selector, reason, _) = container_file_selector(&path).expect("a selector");
+        assert_eq!(
+            selector.to_string(),
+            r#"{"profile":"cortex-m","offset":"0x0","length":16384,"base_address":"0x60000000","vector_table":true}"#
+        );
+        assert!(reason.contains("i.MX RT Cortex-M code"), "{reason}");
+
+        // A Thumb entry in an IVT at 0x400 with no FCFB: an i.MX 6/7 image, not opened as Cortex-M.
+        let mut other = vec![0u8; 0x4000];
+        ivt(&mut other, 0x400, 0x8780_0400, 0x8780_1001, 0x8780_0000);
+        let path = directory.join("imx6.bin");
+        std::fs::write(&path, &other).unwrap();
+        let (found, _) = imx_image(&path).expect("the IVT at 0x400");
+        assert!(!found.cortex_m());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 
     /// Benchmark v4 Haiku pass: an Intel HEX file opened by path got only the headerless hint, which never
     /// mentioned `format`, and the agent gave up.
@@ -1408,9 +1922,17 @@ mod tests {
         for alias in aliases.into_iter().chain(["thumbv6m", "thumbv7m"]) {
             assert_eq!(resolve_raw_profile(alias), Ok(RawProfile::CortexM), "{alias}");
         }
-        // Another ARM variant names the one ARM profile; A-profile ARM and AArch64 point at inspect_raw_code.
-        assert!(resolve_raw_profile("ARM:LE:32:v8").unwrap_err().contains("the only ARM profile is"));
-        for other in ["arm", "armv7a", "cortex-a53", "aarch64", "cortex-m33", "cortex-m55"] {
+        // Another ARM variant names both ARM profiles; A32 names select ARM:LE:32:v7; AArch64 and ARMv8-A cores
+        // point at inspect_raw_code.
+        let variant = resolve_raw_profile("ARM:LE:32:v8").unwrap_err();
+        assert!(variant.contains("the ARM profiles are ARM:LE:32:Cortex, ARM:LE:32:v7, ARM:LE:32:v8T"), "{variant}");
+        for alias in ["arm", "ARMv7-A", "cortex-a9", "Cortex-A7", "arm:le:32:v7", "cortex-r5", "ARMv7-R"] {
+            assert_eq!(resolve_raw_profile(alias), Ok(RawProfile::ArmA32), "{alias}");
+        }
+        for alias in ["cortex-a-thumb", "Cortex-A thumb2", "cortex-r-thumb", "armv7a-thumb", "arm:le:32:v8t", "v8T"] {
+            assert_eq!(resolve_raw_profile(alias), Ok(RawProfile::ArmT32), "{alias}");
+        }
+        for other in ["cortex-a53", "aarch64", "arm64", "cortex-m33", "cortex-m55"] {
             let error = resolve_raw_profile(other).unwrap_err();
             assert!(error.contains("inspect_raw_code") && error.contains("ARM:LE:32:Cortex"), "{error}");
         }
@@ -1456,6 +1978,6 @@ mod tests {
         }
         let refused =
             serde_json::from_value::<RawProjectRequest>(serde_json::json!({ "profile": "x", "format": "elf" }));
-        assert!(refused.unwrap_err().to_string().contains("binary, ihex, srec or esp"));
+        assert!(refused.unwrap_err().to_string().contains("binary, ihex, srec, esp or load_records"));
     }
 }

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: integerPointerArgument, which ActionConstantPtr asks about constants passed as integers.
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -248,6 +249,10 @@ public:
   /// Write the given message to whatever the registered error stream is
   /// \param message is the error message
   virtual void printMessage(const string &message) const=0;
+  /// \brief rampage: whether \b value, passed where the locked prototype of the function at \b callee says
+  /// pointer-sized integer, may still be an address (ActionConstantPtr then takes it only at the exact start of a
+  /// string symbol). None by default.
+  virtual bool integerPointerArgument(const Address &callee,uintb value) const { return false; }
   virtual void encode(Encoder &encoder) const;		///< Encode \b this architecture to a stream
   virtual void restoreXml(DocumentStorage &store);	///< Restore the Architecture state from XML documents
   virtual void nameFunction(const Address &addr,string &name) const;	///< Pick a default name for a function

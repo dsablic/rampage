@@ -142,6 +142,7 @@
     "bounds.container_search",
     "bounds.container_search.crc_budget_exhausted",
     "bounds.container_search.crc_bytes",
+    "bounds.container_search.entropy_budget_exhausted",
     "bounds.container_search.seed_limit_reached",
     "bounds.container_search.seeds_examined",
     "bounds.entropy_spans",

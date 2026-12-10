@@ -744,10 +744,11 @@ impl Project {
     }
 
     /// Builds a decompiler over the program's loadable segments and registers the names rampage knows, so calls
-    /// render by name. Read-only segments are mapped read-only; loads from them fold into constants only on Cortex-M
-    /// firmware (`FoldReadOnly`), since another headered image's read-only sections can be written at run time. MIPS
-    /// position-independent ELF folds too, with its local GOT entries made read-only
-    /// (`symbols::mips_pic_operations`): its read-only segment is code and constants nothing writes.
+    /// render by name. Read-only segments are mapped read-only; loads from them fold into constants on Cortex-M
+    /// firmware (`FoldReadOnly`), on 32-bit ARM ELF (`symbols::arm_elf_operations`, whose literal pools hold every
+    /// constant) and on MIPS position-independent ELF, with its local GOT entries made read-only
+    /// (`symbols::mips_pic_operations`): their read-only segments are code and constants nothing writes. Other
+    /// headered images do not fold, since their read-only sections can be written at run time.
     pub(crate) fn build_decompiler(
         &self,
         options: &DecompilerOptions,

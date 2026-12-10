@@ -511,13 +511,38 @@ fn slots_holding(blocks: &[Block], value: u32, big_endian: bool, cap: usize) -> 
     slots
 }
 
+/// Whether a disassembled ARM load reads a PC-relative literal: its operand is the resolved slot address
+/// (`ldr r0, 0x20278`), with no base register in brackets.
+fn literal_load(text: &str) -> bool {
+    let (mnemonic, operands) = text.split_once(' ').unwrap_or((text, ""));
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    (mnemonic.starts_with("ldr") || mnemonic.starts_with("vldr")) && !operands.contains('[')
+}
+
+/// The literal-pool slots `function` loads from.
+fn literal_slots(project: &Project, function: u64) -> BTreeSet<u64> {
+    let Ok(listing) = project.function_listing_for_frame(function) else { return BTreeSet::new() };
+    listing
+        .blocks
+        .iter()
+        .flatten()
+        .filter(|line| line.accesses && literal_load(&line.text))
+        .filter_map(|line| line.data_ref)
+        .collect()
+}
+
 /// Addresses the function forms without leaving a data reference: Thumb-2 `movw`/`movt` pairs, and the addresses its
 /// loads and stores resolve to through a constant base (`mov r1, #0x840; ldrh r1, [r1]`). Other immediates (counts,
 /// masks, arguments) are not addresses. Only those `keep` admits, at most 256.
 fn immediate_addresses(project: &Project, function: u64, keep: impl Fn(u64) -> bool) -> Vec<u64> {
     let Ok(listing) = project.function_listing_for_frame(function) else { return Vec::new() };
-    let mut values: Vec<u64> =
-        listing.blocks.iter().flatten().filter(|line| line.accesses).filter_map(|line| line.data_ref).collect();
+    let mut values: Vec<u64> = listing
+        .blocks
+        .iter()
+        .flatten()
+        .filter(|line| line.accesses && !literal_load(&line.text))
+        .filter_map(|line| line.data_ref)
+        .collect();
     let thumb = project.binary.thumb.iter().any(|range| range.contains(&function));
     if thumb && !project.binary.big_endian {
         for block in &listing.blocks {
@@ -798,9 +823,16 @@ fn code_evidence(project: &Project, blocks: &[Block], notes: &mut Vec<String>) -
         }
         for function in std::iter::once(routine.address).chain(routine.callers.iter().copied()) {
             let mut values = Vec::new();
+            // Only the routine's own pool: a caller's pool slot may be where a post-build tool wrote the expected
+            // value (`ldr r1, =expected; cmp r0, r1`).
+            let pool = if function == routine.address { literal_slots(project, function) } else { BTreeSet::new() };
             if let Ok(page) = project.xrefs(XrefQuery::From(function), None, Some(512)) {
                 for row in page.items.iter().filter(|row| row.kind == XrefKind::Data) {
-                    values.push(row.to);
+                    // A literal-pool load references the constant it loads, not its slot: the CRC routine's pool
+                    // word is no stored value of any check.
+                    if !pool.contains(&row.to) {
+                        values.push(row.to);
+                    }
                     if let Some(bytes) = read(blocks, row.to, row.to + 4).filter(|_| row.to.is_multiple_of(4)) {
                         values.push(u64::from(word_at(bytes, big_endian)));
                     }
@@ -878,6 +910,8 @@ struct Search<'a> {
     constants: &'a BTreeSet<u64>,
     stats: SearchStats,
     matches: Vec<Match>,
+    /// Lookups of 1- and 2-byte values, which a chance match answers about once per 128 and 32768 of.
+    weak_lookups: [u64; 2],
 }
 
 /// Stored-value candidates of one width: address and origin.
@@ -1022,6 +1056,9 @@ impl Search<'_> {
                 return;
             }
             self.stats.lookups += 1;
+            if let Some(count) = self.weak_lookups.get_mut(algorithm.width().wrapping_sub(1)) {
+                *count += 1;
+            }
             let Some(value) = state.value() else { continue };
             let Some(hits) = index.get(&value) else { continue };
             for &(field, endian) in hits {
@@ -1188,6 +1225,50 @@ fn select(matches: Vec<Match>, code: &CodeEvidence) -> (Vec<Found>, Vec<Found>) 
         }
     }
     (kept, dropped)
+}
+
+/// The 1- and 2-byte matches the search would find by chance, for each width: (lookups, matches expected by chance).
+/// Each lookup can meet a stored value right after or right before its range, and a 2-byte value is indexed in both
+/// byte orders.
+fn chance_rates(weak_lookups: [u64; 2]) -> [(u64, u64); 2] {
+    [(weak_lookups[0], (2 * weak_lookups[0]) >> 8), (weak_lookups[1], (4 * weak_lookups[1]) >> 16)]
+}
+
+/// How many more matches than chance predicts make a width's matches evidence on their own.
+const CHANCE_EXCESS: u64 = 4;
+
+/// Takes out of `found` the 1- and 2-byte matches that are no evidence: the search tried enough values of that width
+/// that about one matches anyway, no code references them, and there are not many more of them than chance
+/// predicts. An emulated run may still bring them back. A large image hits this for its 8-bit sums and CRCs; a small
+/// one keeps them.
+fn take_chance_matches(found: &mut Vec<Found>, rates: [(u64, u64); 2]) -> Vec<Found> {
+    let mut taken = Vec::new();
+    for (index, (_, expected)) in rates.into_iter().enumerate() {
+        let weak = |check: &Found| width(check) == index + 1 && !check.code_bound && !check.emulated;
+        let count = found.iter().filter(|check| weak(check)).count() as u64;
+        if expected == 0 || count == 0 || count > CHANCE_EXCESS * expected {
+            continue;
+        }
+        taken.extend(found.extract_if(.., |check| weak(check)));
+    }
+    taken
+}
+
+/// One note per width for the chance matches still left out after emulation.
+fn chance_notes(omitted: &[Found], rates: [(u64, u64); 2], emulated: bool, notes: &mut Vec<String>) {
+    for (index, (lookups, expected)) in rates.into_iter().enumerate() {
+        let bits = 8 * (index + 1);
+        let count = omitted.iter().filter(|check| width(check) == index + 1).count();
+        if count == 0 {
+            continue;
+        }
+        notes.push(format!(
+            "{count} {bits}-bit match{} omitted: the search compared {lookups} {bits}-bit values, so about {expected} \
+             would match by chance, and no code references them{}",
+            if count == 1 { "" } else { "es" },
+            if emulated { " and no emulated run computes them" } else { " (emulation was not requested)" }
+        ));
+    }
 }
 
 /// Whether `inner`'s stored value lies in `outer`'s range.
@@ -1696,12 +1777,14 @@ impl Project {
                 skipped_items: 0,
             },
             matches: Vec::new(),
+            weak_lookups: [0; 2],
         };
         search.run(&ALGORITHMS);
         if search.matches.len() >= MAX_MATCHES {
             notes.push(format!("the search stopped at {MAX_MATCHES} matches"));
         }
         let stats = search.stats;
+        let weak_lookups = search.weak_lookups;
         let (mut found, mut suspects) = select(search.matches, &code);
         let scan = source.container_scan();
         notes.extend(scan.notes.iter().cloned());
@@ -1711,6 +1794,10 @@ impl Project {
             found.push(stream.clone());
         }
         found.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.field.cmp(&b.field)));
+        // Chance matches leave before the cut, so they neither push out better checks nor use emulation slots
+        // reserved for them; they stay suspects for the fix-time coverage warning.
+        let rates = chance_rates(weak_lookups);
+        let mut chance = take_chance_matches(&mut found, rates);
         suspects.extend(found.split_off(found.len().min(MAX_CHECKS * 2)));
         if request.emulate {
             emulate(&source, &code, &original_blocks, &mut found, &mut notes);
@@ -1718,8 +1805,12 @@ impl Project {
             // own routine computes it.
             emulate(&source, &code, &original_blocks, &mut suspects, &mut notes);
             found.extend(suspects.extract_if(.., |suspect| suspect.emulated));
+            emulate(&source, &code, &original_blocks, &mut chance, &mut notes);
+            found.extend(chance.extract_if(.., |check| check.emulated));
             found.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.field.cmp(&b.field)));
         }
+        chance_notes(&chance, rates, request.emulate, &mut notes);
+        suspects.extend(chance);
         let checks_total = found.len();
         suspects.extend(found.split_off(found.len().min(MAX_CHECKS)));
         if checks_total > MAX_CHECKS {

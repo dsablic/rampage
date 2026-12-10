@@ -22,7 +22,7 @@ pub struct MipsDisassembler {
     /// Capstone's register id for each MIPS32 register number, as the tracker names registers.
     registers: [u16; 32],
     /// Modes learned at code addresses (`true` is MIPS16e), which the discovery run supplies.
-    modes: BTreeMap<u64, bool>,
+    modes: crate::code_modes::CodeModes,
     /// Modes the instruction just decoded shows at other addresses.
     switches: BTreeMap<u64, bool>,
     /// The address last decoded and its mode.
@@ -45,7 +45,7 @@ impl MipsDisassembler {
         Ok(Self {
             inner,
             registers,
-            modes: BTreeMap::new(),
+            modes: crate::code_modes::CodeModes::default(),
             switches: BTreeMap::new(),
             decoded_in: None,
             sequential_mode: None,
@@ -62,15 +62,14 @@ impl MipsDisassembler {
     /// so straight-line execution keeps its mode whatever the loader's ranges say.
     fn is_mips16(&self, address: u64) -> bool {
         self.modes
-            .get(&address)
-            .copied()
+            .get(address)
             .or_else(|| self.sequential_mode.filter(|&(at, _)| at == address).map(|(_, mips16)| mips16))
             .unwrap_or_else(|| self.target().is_thumb(address))
     }
 
     /// Records that the code at `target` (bit 0 already cleared) runs in `mips16` mode.
     fn note(&mut self, target: u64, mips16: bool) {
-        self.modes.entry(target).or_insert(mips16);
+        self.modes.learn(target, mips16);
         self.switches.insert(target, mips16);
     }
 
@@ -199,7 +198,11 @@ impl MipsDisassembler {
             Effect::ShiftLeft { from, .. } => self.inner.tracker.value(id(from)),
             _ => None,
         };
-        let mut found = self.inner.tracker.step(mnemonic, &operands, &writes, address, is_call);
+        let mut found = if decoded.mnemonic == "restore" {
+            self.inner.tracker.step_epilogue(mnemonic, &operands, &writes, address, is_call)
+        } else {
+            self.inner.tracker.step(mnemonic, &operands, &writes, address, is_call)
+        };
         match decoded.effect {
             Effect::Constant { to, value } => self.inner.tracker.assign(id(to), value, false),
             Effect::ShiftLeft { to, amount, .. } => {
@@ -293,7 +296,12 @@ impl Disassembler for MipsDisassembler {
     }
 
     fn set_code_modes(&mut self, modes: &[(u64, bool)]) {
-        self.modes = modes.iter().copied().collect();
+        self.modes.set(modes);
+        self.switches.clear();
+    }
+
+    fn set_shared_code_modes(&mut self, modes: &std::sync::Arc<BTreeMap<u64, bool>>) {
+        self.modes.set_shared(modes);
         self.switches.clear();
     }
 

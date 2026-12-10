@@ -164,7 +164,7 @@ pub fn run(pe: &Path, pdb: &Path, explain: bool, hash_entry: Option<&Path>) -> R
     project.set_packs(Arc::new(Packs::default()));
     let mut extents: BTreeMap<u64, u64> = BTreeMap::new();
     loop {
-        let query = FunctionsQuery { name_contains: None, offset: Some(extents.len()), limit: Some(10_000) };
+        let query = FunctionsQuery { offset: Some(extents.len()), limit: Some(10_000), ..FunctionsQuery::default() };
         let page = project.functions(&query).map_err(|error| format!("{}: {error}", pe.display()))?;
         let done = page.items.is_empty() || extents.len() + page.items.len() >= page.total;
         extents.extend(page.items.iter().map(|row| (row.address, row.size)));

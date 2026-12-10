@@ -180,7 +180,7 @@ async fn discovered_function(client: &RunningService<RoleClient, TestClient>, pa
 }
 
 async fn structural_summary(client: &RunningService<RoleClient, TestClient>, path: &Path, address: &str) -> Value {
-    let summary = body(&call(client, "function_summary", json!({ "path": path, "at": address })).await);
+    let summary = body(&call(client, "function_summary", json!({ "path": path, "at": address, "view": "full" })).await);
     assert_eq!(summary["graph"]["address"], address);
     assert!(summary["graph"]["name"].as_str().unwrap().starts_with("sub_"));
     let blocks = summary["graph"]["blocks"].as_array().unwrap();

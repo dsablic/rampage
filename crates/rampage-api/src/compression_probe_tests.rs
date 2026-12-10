@@ -46,6 +46,7 @@ fn decode(path: &Path, arguments: &DecodeArguments) -> Vec<u8> {
     let request = DecodeFileRequest {
         codec: arguments.codec,
         lzss: arguments.lzss,
+        sysex: None,
         offset: arguments.offset,
         length: arguments.length as usize,
         expected_output_size: arguments.expected_output_size,
@@ -194,4 +195,48 @@ fn a_record_before_the_stream_gives_a_base_hint_with_its_fields() {
     let bare = Input::new(&file[offset as usize..]);
     let report = probe_compression(&bare.0, &request(0, length, Some(image.len()))).unwrap();
     assert!(report.candidates[0].container_record.is_none());
+}
+
+/// Field gap: a chunked update's zlib payload was offered only LZSS and LZ4 candidates.
+#[test]
+fn a_framed_stream_at_the_start_is_decoded_and_the_sweep_skipped() {
+    use std::io::Write;
+    let data = encode::synthetic_firmware(60_000, 21);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&data).unwrap();
+    let stream = encoder.finish().unwrap();
+    let mut file = vec![0x11; 32];
+    file.extend(&stream);
+    file.extend([0; 16]);
+    let input = Input::new(&file);
+    let report = probe_compression(&input.0, &request(32, stream.len() + 16, None)).unwrap();
+    let framed = report.framed_stream.as_ref().expect("a framed stream");
+    assert_eq!((framed.codec, framed.verified, framed.decode_check.as_str()), (ContentCodec::Zlib, true, "verified"));
+    assert_eq!(framed.decode_arguments.as_ref().unwrap().length, stream.len() as u64);
+    assert_eq!((framed.output_size, framed.trailing_input_bytes), (Some(data.len()), Some(16)));
+    assert!(report.candidates.is_empty());
+    assert_eq!(report.sweep.stopped_early, Some("framed_stream_verified"));
+    assert!(report.next.as_deref().unwrap().contains("zlib"));
+    assert_eq!(decode(&input.0, framed.decode_arguments.as_ref().unwrap()), data);
+    // A header whose stream does not decode is reported, and the sweep runs.
+    let mut damaged = file.clone();
+    damaged[32 + stream.len() / 2..32 + stream.len() / 2 + 40].fill(0x33);
+    let input = Input::new(&damaged);
+    let report = probe_compression(&input.0, &request(32, stream.len(), None)).unwrap();
+    let framed = report.framed_stream.as_ref().unwrap();
+    assert!(!framed.verified && framed.decode_check.contains("would refuse"), "{}", framed.decode_check);
+    assert_ne!(report.sweep.stopped_early, Some("framed_stream_verified"));
+}
+
+/// Review: an LZMA header with a small stated size "verified" whatever bytes followed and skipped the sweep.
+#[test]
+fn an_lzma_header_with_a_stated_size_is_not_evidence_alone() {
+    let mut file = vec![0x5d, 0, 0, 0x10, 0, 16, 0, 0, 0, 0, 0, 0, 0];
+    file.extend(Random(44).bytes(4000));
+    let input = Input::new(&file);
+    let report = probe_compression(&input.0, &request(0, file.len(), None)).unwrap();
+    let framed = report.framed_stream.as_ref().unwrap();
+    assert_eq!(framed.codec, ContentCodec::Lzma);
+    assert!(!framed.verified, "{framed:?}");
+    assert_ne!(report.sweep.stopped_early, Some("framed_stream_verified"));
 }

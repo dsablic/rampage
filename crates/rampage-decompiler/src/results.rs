@@ -182,6 +182,9 @@ pub struct PointeeField {
     pub pointer: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vtable: bool,
+    /// A floating-point value (`float` or `double`, by its size): this function reads or writes it as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", rename = "float")]
+    pub floating: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points_to: Option<String>,
     /// Evidence from this function's code; absent when the value read is used for none of these.

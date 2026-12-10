@@ -19,11 +19,35 @@ carry the MCP read-only annotation (`fs_list`) or the one for writing new files 
 | tar | ustar, GNU long names, pax `path`, `linkpath` and `size` |
 | UBI | raw flash dumps and `ubinize` output, eraseblock size found from the headers (powers of two, 4 KiB to 16 MiB; bad or erased blocks at the start are skipped; OpenWrt's end-of-image marker, "EOF" in an erase counter header's padding, is accepted and noted by `carve`). Volumes list as `<name>.img` (type `image`, noted static or dynamic and with the format inside) and open through `inner`. A LEB written more than once is read from its newest copy whose data CRC checks out; a static volume reads at its data size, a dynamic one up to its last mapped LEB, unmapped LEBs before that as 0xFF |
 | UBIFS | in a UBI volume or as a bare dump of its LEBs back to back. The index tree from the newest master node, then the journal written since the last commit replayed over it; data uncompressed, LZO, zlib or zstd; symlinks, hard links (noted, written as copies) and device nodes (`device major:minor`). Extended attributes are not read; fscrypt-encrypted files are listed and not decrypted; authenticated images are read without checking their HMACs |
+| Device tree (`.dtb`, U-Boot FIT) | version 16 or later: nodes list as directories and properties as files holding their raw values, each property's `note` its decoded value (strings, `<cells>` or `[bytes]`); the layer notes give `model`, `compatible` and `chosen/bootargs`. A FIT image's `images/*/data` properties are its kernel, device trees and ramdisks |
+| Inno Setup installer | 6.0 to 6.4 setup programs: files listed by install destination and read with checksums checked; see [Inno Setup installers](#inno-setup-installers) |
 | ZIP (APK, AAB, JAR) | stored and deflate members, ZIP64; the central directory is authoritative, and inflation stops at a member's declared size; encrypted members and other methods are listed with a note and not read; members whose data overlap another's are noted. [`dex_metadata`](android.md) reads an APK's manifest and DEX files |
 
 A delta OTA payload lists its partitions, each noted with the first operation that needs the previous build
 (SOURCE_COPY, BSDIFF, PUFFDIFF, ...); rebuilding one is refused with that reason, since the payload alone cannot
 reproduce it. Partition and operation SHA-256 hashes in the manifest are checked, and a mismatch is an error.
+
+### Inno Setup installers
+
+A Windows setup program built with Inno Setup 6.0 to 6.4 lists like an archive (layer format `inno_setup`): the
+loader's offset table (`RT_RCDATA` resource 11111, CRC-checked) locates the setup header, whose CRC-checked,
+LZMA-compressed blocks hold the `[Files]` entries and the file locations. Each file lists at its install
+destination with `\` as `/` and the directory constant first (`{app}/plugin.dll`, `{commonappdata}/...`), its
+Components, Tasks, Languages and Check conditions in its `note`. Two entries installing to one destination (an
+x86 and an x64 copy chosen at install time) list the second as `name~2.ext` (`~3` and on when that name is taken
+too, compared case-insensitively). Reading a file decompresses its chunk (LZMA, LZMA2, zlib or bzip2, or stored),
+undoes the call-instruction filter Inno applies to executables (so an extracted DLL's calls and import thunks are
+as built) and checks its SHA-1 (SHA-256 from 6.4); a mismatch is an error. The layer notes name the release, the
+application, the compression and the counts. `fs_extract` and member reads take the files chunk by chunk, front
+to back, so each solid chunk is decompressed once, and entries sharing one file's data read it once. All reads of
+one installer may decompress at most twice its chunks' declared sizes plus 64 MiB, and a chunk decompressed again
+counts as output only to the compression-ratio limit.
+
+Refused, with the reason: releases before 6.0 (named, e.g. `an Inno Setup 5.5.9 installer`) and loader tables of
+a newer revision, which stay ordinary programs to every other tool (`file_layout`, `diff_firmware`); encrypted (password-protected) file data, listed with a note; data in external `setup-N.bin`
+slices; entries with no data in the installer (files copied from the source medium) list as `other`. The setup
+program's own uninstaller entry and the compiled `[Code]` script are not listed (the notes count them). An
+installer inside a ZIP opens through `inner` (`["setup.exe"]`) or a member path (`<zip>::setup.exe::{app}/x.dll`).
 
 Nothing external runs: every codec is pure Rust, and no extractor needs to be installed.
 
@@ -49,6 +73,32 @@ the image (no leading `/`, as stored, not sanitised), `type` (`file`, `dir`, `sy
 `block_device`, `fifo`, `socket`, `image` for a partition or volume, `other`), `size`, `mode` (permission bits
 including setuid, setgid and sticky, as stored), `uid`, `gid`, `link` (a symlink's target) and `note`.
 
+`summary: true` returns, in place of `entries`, where the bytes are among the entries matching `prefix`: `files`
+and `file_bytes`; `directories`, files and bytes per directory one level below the prefix (files directly in it
+under the prefix itself, `.` at the root); the `largest` files; `extensions` by bytes; and `setuid_setgid` files with their mode and owner. Each
+list holds the top 25 with its `_total`. Summarise first, then page a directory with `prefix`.
+
+### Reading text files
+
+```json
+{"path":"firmware.bin","read":["etc/init.d/network","etc/rc.d/S20network","etc/config/system"]}
+```
+
+`read` (1 to 16 member paths) returns, in place of entries, each file as text: `files`, each with its `path` (the
+target, when symbolic links inside the image were followed; then `requested` and `links` too), `size`,
+`lines_total`, `offset`, `text` and `next_offset`. Lines are numbered from 1 (`    1\t...`) unless
+`line_numbers` is false; `offset`/`limit` page each file's lines (default 400, at most 1,000), and the call's text
+stops at about 50,000 bytes (`byte_capped`, with `next_offset` to continue). Bytes that are not UTF-8 are shown
+lossily and NUL bytes as `␀`; a line longer than 2,000 characters is cut with its remaining bytes counted. A file
+that looks binary (in its first 8 KiB more than 1% NUL bytes or 10% other control bytes) is refused with its first
+64 bytes as `hex_head`; a directory, a device or a missing path gets an `error`, and so does a file larger than
+4 MiB (write it with `fs_extract`), or one that fails to read. The other paths are still read; once the call's
+bytes are spent the files after are marked `not_read`. Links are followed at every component (`lnk/file` with
+`lnk -> etc`) and `.`/`..` collapse, stopping at the image's root. With a member path, `read` is relative to it:
+`<image>::etc/init.d` with `read: ["network"]`, or `<image>::etc/config/system` with `read: []` for the file itself;
+a path starting with `/` is from the image's root. A member path reads the filesystem staging would pick (one of
+several carve finds, by which one holds the member) and names its `image_offset`.
+
 ## Extracting
 
 ```json
@@ -60,7 +110,10 @@ must) or be an empty directory (not a symlink to one), and optionally `paths`: e
 default all. The result counts `files`, `dirs`,
 `symlinks` and `bytes`, lists `executables` (absolute paths with `format` `elf`, `pe`, `macho`, `dex`, `wasm`, at
 most 200; `executables_total` counts all) and `skipped` entries with their reason (at most 200; `skipped_total`),
-and echoes the `limits` used. Open an executable by its path with `triage_report` or any binary tool.
+and echoes the `limits` used. Open an executable by its path with `triage_report` or any binary tool. Files that
+are boot images rather than executables are listed under `boot_images` (only when there are any; at most 200,
+`boot_images_total` counts all), each with its `format` (`imx_boot_image`, `arm_zimage`, `device_tree`, `uimage`)
+and `read_with`, the tool that reads it.
 
 Every image is treated as hostile:
 
@@ -105,12 +158,52 @@ sparse, OTA payload, cpio, tar, UBI or UBIFS image and names `fs_list` and `fs_e
 headerless-image guidance. Given a ZIP, it names `dex_metadata` for an APK, AAB or JAR, and `fs_list` and
 `fs_extract` for its members. A file in no format rampage reads, such as a vendor update container, gets a
 container-level answer from MCP `triage` and `triage_report` instead: its largest regions, the compressed
-components headers describe and `carve`'s first candidates. Pass the offset of a filesystem image found there to
-`fs_list` as `image_offset`.
+components headers describe and `carve`'s first candidates. `fs_list` and `fs_extract` given such a file with no
+`image_offset` read the one top-level filesystem `carve` validates in it (as a member path does; archives inside a
+filesystem, such as `.jar` files in an ext image, and the UBIFS inside a UBI image do not count), report its
+`image_offset` and say so in `image_offset_from`; when carve finds several, the refusal names each offset and
+format to pass as `image_offset`. An executable (an installer, a binary with an archive appended) is read as
+given: its refusal names the filesystems carve finds in it.
+
+## Reading a file inside an image without extracting it
+
+Over MCP, any tool's `path` can name a file inside an image: the image file, the nested images `inner` would
+list (zero or more), then the member's path, joined by `::`:
+
+```json
+{"path": "/fw/update.zip::rootfs.ext4.zip::rootfs.ext4::usr/sbin/daemon"}
+```
+
+The member is staged once, private (directories 0700, files 0600), under `rampage/members` in the cache
+directory (`$XDG_CACHE_HOME`, else `~/.cache`), keyed by the image's path, size, modification and change times
+and inode and by the steps, so later calls reuse it and its annotations stay with it. Staged members hold at most
+4 GiB together (the least recently used go first); the directory is safe to delete. Member and `inner` steps with
+`..` are refused, and nothing is staged for an image the server may not read. A symbolic link that is the member itself is followed inside the image (at most 8 links); a link among
+its parent directories is not. The
+result carries `member_of`: the image, `inner`, `member`, the `staged` file and any `links` followed. When the
+member is not in the last layer named, the error asks "did you mean" the path through the nested images in that
+layer that hold it: `update.zip::rootfs.ext4.zip::usr/sbin/daemon` names the missing `rootfs.ext4` step, and
+`update.zip::usr/sbin/daemon` names both missing steps. Partitions and files whose bytes start an image are looked
+in (inside a filesystem, only disk images, not the `.jar` or `.zip` files it holds), at most four per layer and
+eight in all (and 128 file heads read), of at most 256 MiB each, three levels deep, breadth first: a level is
+searched only when no image on the level above holds the member. `fs_list` on `<image>::<directory>` lists that
+directory (a `prefix` given is taken inside it; `fs_extract` writes it, `paths` inside it), and another tool given
+a directory names that call. `fs_list` with `read` on `<image>::<directory>` reads the paths inside it, and on
+`<image>::<file>` the file itself (`read: []`) or the paths beside it.
+
+An image file that does not start with a filesystem, such as a router factory image (a vendor header, a uImage
+kernel, then the SquashFS), is read at the filesystem `carve` finds in it: the one validated SquashFS, ext, cpio,
+tar, ZIP, UBI, UBIFS, sparse or OTA image there (device trees are not counted), or, when there are several (the
+first 8 by offset), the one whose listing has the member (or the first `inner` step). `member_of` then has
+`image_offset`. The offsets carve found are cached per image (path, size, times and inode), so a second member of
+the same image costs no carve. When the member is in none or in more than one, the refusal names their offsets for `fs_list`'s
+and `fs_extract`'s `image_offset`. A path that
+exists as written, or whose first part is no file, is opened as given. An `inner` argument on a tool that has none
+is refused with this spelling.
 
 ## Next: the endpoints inside
 
-`endpoint_inventory` with `path` set to an extraction's `output_dir` lists the hosts, URLs, IPs and certificates the
+`endpoint_inventory` with `path` set to the image itself, or to an extraction's `output_dir`, lists the hosts, URLs, IPs and certificates the
 tree's programs and configuration name, grouped by domain, and `endpoint_blocklist` turns them into a router
 blocklist. See [endpoint inventory and blocklists](endpoint-inventory.md).
 
@@ -126,3 +219,9 @@ and `file_layout` name them, and an app partition opens with its offset in `"for
 ([ESP32 and ESP8266 firmware](raw-code.md#esp32-and-esp8266-firmware)); SPIFFS, LittleFS and NVS contents are not
 read. The design and its trade-offs are in
 [the plan](plans/2026-11-15-firmware-unpacking.md).
+
+Update files that are not filesystems are not listed either, but `carve` and `file_layout` read their structure:
+a DfuSe (`.dfu`) file's targets and elements, with a `raw` selector per element at its load address (a file of one
+Cortex-M element opens by path alone); a plain DFU suffix and its CRC; an IFF-style chunked container's chunks
+(`FORM`, `RIFF`), with the codec a chunk's payload starts with; and a run of MIDI SysEx messages, whose 7-bit
+payloads `decode_file_range`'s `sysex` codec unpacks ([file layout](file-layout.md), [decoding](decoding.md#sysex-payloads)).

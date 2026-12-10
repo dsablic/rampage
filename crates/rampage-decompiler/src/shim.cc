@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -153,6 +154,7 @@ public:
 class NamedGlobalScope : public ScopeInternal {
     std::map<uintb, std::string> labels;
     std::map<uintb, std::pair<uintb, std::string>> regions;  // first byte -> (last byte, prefix)
+    std::map<uintb, uintb> strings;
     // Global symbols a decompilation discovered (Funcdata::mapGlobals), while `recording`.
     std::vector<Symbol *> discovered;
 
@@ -178,6 +180,66 @@ public:
     }
 
     void addLabel(uintb address, const std::string &name) { labels[address] = name; }
+    // A known string: first byte -> length in bytes, its NUL included.
+    void addString(uintb address, uintb length) { strings[address] = length; }
+
+    // A known string's first byte, where no symbol holds it, gets a `char[]` symbol over the string, so a constant
+    // pointing there prints as the string literal (ActionConstantPtr, RulePtrsubCharConstant), as an untyped or
+    // integer call argument, a variadic argument or a store, rather than as an integer. The literal needs the bytes
+    // read-only (Ghidra's own check); a string in writable memory (a copied RAM region) prints by its name.
+    SymbolEntry *findContainer(const Address &addr, int4 size, const Address &usepoint) const override {
+        SymbolEntry *entry = ScopeInternal::findContainer(addr, size, usepoint);
+        if (entry != nullptr || strings.empty() || addr.getSpace() != glb->getDefaultDataSpace()) return entry;
+        auto string = strings.upper_bound(addr.getOffset());
+        if (string == strings.begin()) return nullptr;
+        --string;
+        uintb first = string->first;
+        uintb length = string->second;
+        // Only the first byte creates the symbol: an address inside (a table's base biased into the string's
+        // bytes) stays a number unless the function also points at the start.
+        if (addr.getOffset() != first || uintb(size) > length) return nullptr;
+        Address start(addr.getSpace(), first);
+        Address last(addr.getSpace(), first + length - 1);
+        if (findOverlap(start, int4(length)) != nullptr) return nullptr;
+        auto *self = const_cast<NamedGlobalScope *>(this);
+        Datatype *character = glb->types->getTypeChar(glb->types->getSizeOfChar());
+        Datatype *array = glb->types->getTypeArray(int4(length), character);
+        // Where the use is no char pointer (a `uint1 *` parameter) the symbol's name is printed instead of the
+        // literal: the analyst's name for the string, else one that carries the text, as Ghidra names strings
+        // (`s_hard_fault_800028e`).
+        auto label = labels.find(first);
+        if (label != labels.end()) {
+            std::vector<Symbol *> named;
+            self->queryByName(label->second, named);
+            if (!named.empty()) return nullptr;
+            return self->addSymbol(label->second, array, start, Address());
+        }
+        std::ostringstream name;
+        name << "s_";
+        uint1 text[20] = {};
+        int4 shown = int4(std::min<uintb>(length, sizeof(text)));
+        try {
+            glb->loader->loadFill(text, shown, start);
+        } catch (const LowlevelError &) {
+            shown = 0;
+        }
+        bool gap = false;
+        for (int4 at = 0; at < shown && text[at] != 0; ++at) {
+            if (std::isalnum(text[at])) {
+                if (gap && name.str().size() > 2) name << '_';
+                name << char(text[at]);
+                gap = false;
+            } else {
+                gap = true;
+            }
+        }
+        if (name.str().size() > 2) name << '_';
+        name << std::hex << first;
+        std::vector<Symbol *> named;
+        self->queryByName(name.str(), named);
+        if (!named.empty()) return nullptr;
+        return self->addSymbol(name.str(), array, start, Address());
+    }
     void addRegion(uintb first, uintb last, const std::string &prefix) {
         auto next = regions.lower_bound(first);
         if (next != regions.end() && next->first <= last) throw LowlevelError("Data regions overlap");
@@ -260,6 +322,21 @@ public:
         return image->dataRange(Address(getDefaultDataSpace(), address), size);
     }
     bool backedCode(uintb address) const { return image->backedCode(address); }
+
+    // Constants from this value up that a derived integer parameter takes as a string's address (see
+    // integerPointerArgument); none until known strings say otherwise.
+    bool stringIntegers = false;
+    uintb stringIntegerFloor = 0;
+    // Whether the prototype of the function at an entry was derived from its own use (callee inference), not set.
+    std::function<bool(uintb)> derivedPrototype;
+
+    // Only a prototype callee inference derived types a parameter as an integer from the callee's own arithmetic on
+    // it, which a string's address passes through as well; a prototype the analyst or a library gave is kept. And
+    // only where the image's constants may be addresses: in one based at zero a small integer can equal a string.
+    bool integerPointerArgument(const Address &callee, uintb value) const override {
+        if (!stringIntegers || value < stringIntegerFloor || callee.isInvalid() || !derivedPrototype) return false;
+        return derivedPrototype(callee.getOffset());
+    }
 
     // Until buildLoader hands the image to `loader` (which the base destructor frees), we still own it. This
     // keeps ownership correct when init fails partway, so the error path neither leaks nor double-frees.
@@ -2337,6 +2414,8 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         arch->print->setEmitter(emitter.get());
         handle->emitter = emitter.release();
         handle->nextExternal = arch->getDefaultCodeSpace()->getHighest();
+        Handle *owner = handle.get();
+        arch->derivedPrototype = [owner](uintb entry) { return owner->derivedPieces.count(entry) != 0; };
         handle->arch = arch.release();
     } catch (const LowlevelError &error) {
         if (handle) setError(handle.get(), error.explain.c_str(), true);
@@ -2480,6 +2559,29 @@ const char *rampage_decomp_data_name(void *h, uint64_t addr, const char *name) n
         NamedGlobalScope &scope = namedGlobals(handle);
         nativeMutation = true;
         scope.addLabel(addr, name);
+    });
+}
+
+// Registers known strings, `count` (address, length) pairs with each length counting its NUL, in one mutation: each
+// reads as a string literal where a constant points into it, by name where its bytes are writable (see
+// NamedGlobalScope::findContainer).
+const char *rampage_decomp_strings(void *h, const uint64_t *pairs, size_t count, uint8_t integers,
+                                   uint64_t integerFloor) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        AddrSpace *space = handle->arch->getDefaultDataSpace();
+        if (count != 0 && pairs == nullptr) throw LowlevelError("Missing string list");
+        for (size_t index = 0; index < count; ++index) {
+            uint64_t addr = pairs[2 * index];
+            uint64_t length = pairs[2 * index + 1];
+            if (length == 0 || length > 4096 || addr > space->getHighest() || length - 1 > space->getHighest() - addr)
+                throw LowlevelError("String exceeds the data space or 4096 bytes");
+        }
+        NamedGlobalScope &scope = namedGlobals(handle);
+        nativeMutation = true;
+        for (size_t index = 0; index < count; ++index) scope.addString(pairs[2 * index], pairs[2 * index + 1]);
+        handle->arch->stringIntegers = integers != 0;
+        handle->arch->stringIntegerFloor = integerFloor;
     });
 }
 
@@ -2640,7 +2742,7 @@ const char *rampage_decomp_class_parameter(void *h, uint64_t entry, const char *
         if (count > 4096 || classSize > (1u << 24)) throw LowlevelError("class layout is too large");
         rampage::ClassLayout layout{name, int4(classSize), {}};
         for (size_t i = 0; i < count; ++i) {
-            if (kinds[i] > rampage::ClassField::vtable) throw LowlevelError("unknown class field kind");
+            if (kinds[i] > rampage::ClassField::floating) throw LowlevelError("unknown class field kind");
             layout.fields.push_back({int4(offsets[i]), int4(sizes[i]), rampage::ClassField::Kind(kinds[i]),
                                      targets[i] == nullptr ? std::string() : std::string(targets[i])});
         }

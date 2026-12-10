@@ -108,6 +108,28 @@ async fn fs_tools_are_carve_gated_and_list_pages() {
     client.cancel().await.unwrap();
 }
 
+/// Field gap: a 5,000-entry rootfs took ten byte-capped pages to find its one 17 MB program.
+#[tokio::test]
+async fn fs_list_summarizes_where_the_bytes_are() {
+    let client = connect(RampageServer::with_groups([Group::Carve])).await;
+    let summary = json_of(&call(&client, "fs_list", json!({ "path": fsimage("ext4.img"), "summary": true })).await);
+    assert_eq!(summary["summary"], true);
+    assert!(summary.get("entries").is_none(), "{summary}");
+    let files = summary["files"].as_u64().unwrap();
+    let directories = summary["directories"].as_array().unwrap();
+    assert_eq!(directories.iter().map(|row| row["files"].as_u64().unwrap()).sum::<u64>(), files, "{summary}");
+    let largest = summary["largest"].as_array().unwrap();
+    assert!(largest.windows(2).all(|pair| pair[0]["size"].as_u64() >= pair[1]["size"].as_u64()), "{summary}");
+    assert_eq!(summary["setuid_setgid"][0]["path"], "bin/hello", "{summary}");
+    let nested = json_of(
+        &call(&client, "fs_list", json!({ "path": fsimage("ext4.img"), "summary": true, "prefix": "usr/share" })).await,
+    );
+    let paths: Vec<&str> =
+        nested["directories"].as_array().unwrap().iter().map(|row| row["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["usr/share/demo"], "{nested}");
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn fs_extract_writes_a_nested_partition_and_returns_openable_executables() {
     let client = connect(RampageServer::with_groups(Group::ALL)).await;
@@ -132,6 +154,36 @@ async fn fs_extract_writes_a_nested_partition_and_returns_openable_executables()
     let info = json_of(&call(&client, "binary_info", json!({ "path": elf })).await);
     assert_eq!(info["format"], "elf", "{info}");
     assert_eq!(info["arch"], "mips", "{info}");
+
+    // Field gap: every binary inside a nested image had to be extracted before an analysis tool could read it.
+    // `image::inner::member` reads it in place, staged under the cache directory (here the test's own).
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    // The report's own output_dir: on CI's temporary directory it is the canonical spelling of `out`.
+    let root = report["output_dir"].as_str().unwrap();
+    let member = std::path::Path::new(elf).strip_prefix(root).unwrap().to_string_lossy().into_owned();
+    let spec = format!("{}::system.img::{member}", payload.display());
+    let info = json_of(&call(&client, "binary_info", json!({ "path": spec })).await);
+    assert_eq!((info["format"].as_str(), info["arch"].as_str()), (Some("elf"), Some("mips")), "{info}");
+    assert_eq!(info["member_of"]["inner"], json!(["system.img"]), "{info}");
+    assert!(info["member_of"]["staged"].as_str().unwrap().starts_with(&output.dir("cache").display().to_string()));
+    let missing =
+        call(&client, "binary_info", json!({ "path": format!("{}::system.img::no/such", payload.display()) }));
+    let missing = missing.await;
+    assert!(missing.is_error == Some(true) && text(&missing).contains("no file `no/such`"), "{}", text(&missing));
+    // Seventh field run: a path that leaves out the nested image's step is answered with the path through it.
+    let skipped = call(&client, "binary_info", json!({ "path": format!("{}::{member}", payload.display()) })).await;
+    let expected = format!("payload.bin::system.img::{member}`");
+    assert!(
+        skipped.is_error == Some(true)
+            && text(&skipped).contains("did you mean `")
+            && text(&skipped).contains(&expected),
+        "{}",
+        text(&skipped)
+    );
+    // No nested image holds a member that is nowhere: nothing is suggested.
+    let nowhere = call(&client, "binary_info", json!({ "path": format!("{}::no/such", payload.display()) })).await;
+    assert!(nowhere.is_error == Some(true) && !text(&nowhere).contains("did you mean"), "{}", text(&nowhere));
 
     // The output directory must be new or empty, and a refusal says so.
     let again =
@@ -186,6 +238,8 @@ async fn opening_a_filesystem_image_as_a_binary_points_at_fs_list() {
         let result = call(&client, "triage_report", json!({ "path": fsimage(name) })).await;
         assert_eq!(result.is_error, Some(true), "{name}");
         assert!(text(&result).contains("fs_list"), "{name}: {}", text(&result));
+        // The member path reads a file inside in place.
+        assert!(text(&result).contains("`<image>::<member path>`"), "{name}: {}", text(&result));
     }
     client.cancel().await.unwrap();
 }
@@ -306,4 +360,389 @@ async fn diff_firmware_compares_two_update_images() {
     let selected = json_of(&call(&client, "diff_firmware", arguments).await);
     assert_eq!(selected["components"][0]["code"]["functions"]["removed"], 1, "{selected:#}");
     client.cancel().await.unwrap();
+}
+
+/// Field gap (a router factory image): a vendor header, then the filesystem at an offset carve reported, and the
+/// member path found no filesystem; endpoint_inventory refused image_offset.
+#[tokio::test]
+async fn a_member_path_follows_the_one_filesystem_carve_finds_behind_a_header() {
+    let client = connect(RampageServer::with_groups(Group::ALL)).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let squashfs = std::fs::read(fsimage("squashfs-xz.img")).unwrap();
+    let mut image = b"VENDOR FIRMWARE HEADER v1\0".to_vec();
+    image.resize(8192, 0);
+    image.extend(&squashfs);
+    image.extend([0xff; 4096]);
+    let path = output.dir("factory.bin");
+    std::fs::write(&path, &image).unwrap();
+
+    let spec = format!("{}::bin/hello", path.display());
+    let info = json_of(&call(&client, "binary_info", json!({ "path": spec })).await);
+    assert_eq!(info["format"], "elf", "{info}");
+    assert_eq!(info["member_of"]["image_offset"], 8192, "{info}");
+    // Staged once: the second call reads the cached copy and still names the offset.
+    let again = json_of(&call(&client, "binary_info", json!({ "path": spec })).await);
+    assert_eq!(again["member_of"]["image_offset"], 8192, "{again}");
+
+    let found = json_of(&call(&client, "endpoint_inventory", json!({ "path": path, "image_offset": 8192 })).await);
+    assert_eq!(found["domains"][0]["domain"], "example.invalid", "{found}");
+
+    // Two filesystems that both hold the member: the refusal names them.
+    image.resize(16384, 0);
+    image.extend(&squashfs);
+    let twice = output.dir("twice.bin");
+    std::fs::write(&twice, &image).unwrap();
+    let refused = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", twice.display()) })).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(text(&refused).contains("2 of the 2 filesystems"), "{}", text(&refused));
+    assert!(text(&refused).contains("8192, 16384"), "{}", text(&refused));
+
+    // Wave-18 review: `fs_list` `read` on `<image>::<file>` reads at the filesystem holding the file, as staging
+    // does, when carve finds several (a SquashFS and a tar behind one header).
+    let mut mixed = image[..16384].to_vec();
+    let tar_at = mixed.len();
+    mixed.extend(tar(&[("notes/readme.txt", b"first line\nsecond line\n")]));
+    mixed.extend([0xff; 4096]);
+    let mixed_path = output.dir("mixed.bin");
+    std::fs::write(&mixed_path, &mixed).unwrap();
+    for (member, offset, text) in [("notes/readme.txt", tar_at, "second line"), ("etc/hostname", 8192, "")] {
+        let read = json_of(
+            &call(&client, "fs_list", json!({ "path": format!("{}::{member}", mixed_path.display()), "read": [] }))
+                .await,
+        );
+        assert_eq!(read["image_offset"], offset, "{read}");
+        assert_eq!(read["files"][0]["path"], member, "{read}");
+        assert!(read["files"][0]["text"].as_str().unwrap().contains(text), "{read}");
+    }
+
+    // Eighth field run: fs_list on the image file itself refused it ("no SquashFS ... starts here") and needed
+    // image_offset; and fs_list on `<image>::<directory>` refused the directory.
+    let listed = json_of(&call(&client, "fs_list", json!({ "path": path })).await);
+    assert_eq!(listed["image_offset"], 8192, "{listed}");
+    assert!(listed["image_offset_from"].as_str().unwrap().contains("carve"), "{listed}");
+    assert!(listed["entries"].as_array().unwrap().iter().any(|entry| entry["path"] == "bin/hello"), "{listed}");
+    let directory = json_of(&call(&client, "fs_list", json!({ "path": format!("{}::bin", path.display()) })).await);
+    let paths: Vec<&str> =
+        directory["entries"].as_array().unwrap().iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+    assert!(paths.contains(&"bin/hello") && paths.iter().all(|path| path.starts_with("bin")), "{directory}");
+    assert_eq!(directory["image_offset"], 8192, "{directory}");
+    // Any other tool on the directory names the fs_list call that lists it.
+    let named = call(&client, "binary_info", json!({ "path": format!("{}::bin", path.display()) })).await;
+    assert!(text(&named).contains("is a directory") && text(&named).contains("factory.bin::bin`"), "{}", text(&named));
+    // Two filesystems: fs_list names both offsets with their formats.
+    let several = call(&client, "fs_list", json!({ "path": twice })).await;
+    assert_eq!(several.is_error, Some(true));
+    assert!(text(&several).contains("8192 (squashfs), 16384 (squashfs)"), "{}", text(&several));
+    // A caller's prefix is taken inside the directory the path names; `inner: []` is no inner.
+    let joined = json_of(
+        &call(
+            &client,
+            "fs_list",
+            json!({ "path": format!("{}::usr", path.display()), "prefix": "share", "inner": [] }),
+        )
+        .await,
+    );
+    let paths: Vec<&str> =
+        joined["entries"].as_array().unwrap().iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+    assert!(!paths.is_empty() && paths.iter().all(|path| path.starts_with("usr/share")), "{joined}");
+    client.cancel().await.unwrap();
+}
+
+/// A ustar archive of `(name, content)` files.
+fn tar(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, content) in members {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(content);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0; 1024]);
+    out
+}
+
+/// Review: carving keeps the archives inside a filesystem (an ext image holding `.jar` files, a tar holding a ZIP)
+/// as candidates of their own, so fs_list on a header and that filesystem refused it as several. Only top-level
+/// filesystems count; an executable is read as given, the carved filesystem only mentioned.
+#[tokio::test]
+async fn fs_list_follows_only_top_level_filesystems_and_not_inside_executables() {
+    let client = connect(RampageServer::with_groups(Group::ALL)).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let mut ext4 = std::fs::read(fsimage("ext4.img")).unwrap();
+    // Two archives in blocks the filesystem leaves zero, as `.jar` files inside it would lie.
+    let jar = stored_zip(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n")]);
+    for at in [503_808, 507_904] {
+        assert!(ext4[at..at + 4096].iter().all(|&byte| byte == 0));
+        ext4[at..at + jar.len()].copy_from_slice(&jar);
+    }
+    let header = |body: &[u8]| {
+        let mut image = b"VENDOR FIRMWARE HEADER v1\0".to_vec();
+        image.resize(8192, 0);
+        image.extend_from_slice(body);
+        image.extend([0xff; 4096]);
+        image
+    };
+    let with_ext = output.dir("ext.bin");
+    std::fs::write(&with_ext, header(&ext4)).unwrap();
+    let listed = json_of(&call(&client, "fs_list", json!({ "path": with_ext, "limit": 1000 })).await);
+    assert_eq!((listed["image_offset"].as_u64(), listed["layers"][0]["format"].as_str()), (Some(8192), Some("ext")));
+
+    let with_tar = output.dir("tar.bin");
+    std::fs::write(&with_tar, header(&tar(&[("app/readme.txt", b"hello"), ("app/plugin.zip", &jar)]))).unwrap();
+    let listed = json_of(&call(&client, "fs_list", json!({ "path": with_tar })).await);
+    assert_eq!((listed["image_offset"].as_u64(), listed["layers"][0]["format"].as_str()), (Some(8192), Some("tar")));
+
+    // A PE with a ZIP appended is no filesystem image: the old refusal, naming the ZIP's offset.
+    let mut pe = b"MZ".to_vec();
+    pe.resize(4096, 0);
+    pe.extend_from_slice(&jar);
+    let installer = output.dir("setup.exe");
+    std::fs::write(&installer, &pe).unwrap();
+    let refused = call(&client, "fs_list", json!({ "path": installer })).await;
+    assert!(
+        refused.is_error == Some(true)
+            && text(&refused).contains("starts here")
+            && text(&refused).contains("a pe executable; carve finds a filesystem in it at offset 4096 (zip)"),
+        "{}",
+        text(&refused)
+    );
+    client.cancel().await.unwrap();
+}
+
+/// A ZIP of stored `(name, content)` members (no CRC: the reader does not check it).
+fn stored_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for (name, content) in members {
+        let fields = |out: &mut Vec<u8>| {
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&[0; 8]);
+            out.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        };
+        let offset = out.len() as u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        fields(&mut out);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(content);
+        directory.extend_from_slice(b"PK\x01\x02\x14\x03");
+        fields(&mut directory);
+        directory.extend_from_slice(&[0; 6]);
+        let mode: u32 = if name.ends_with('/') { 0o040_755 } else { 0o100_644 };
+        directory.extend_from_slice(&(mode << 16).to_le_bytes());
+        directory.extend_from_slice(&offset.to_le_bytes());
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let at = out.len() as u32;
+    out.extend_from_slice(&directory);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+    out.extend_from_slice(&at.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Eighth field run: a bare member path failed where the file sat in an ext4 inside a ZIP inside the image; the "did
+/// you mean" looked one layer down only. It now looks three levels down, within its budgets.
+#[tokio::test]
+async fn a_member_missing_from_the_image_is_found_two_layers_down() {
+    let client = connect(RampageServer::with_groups(Group::ALL)).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let ext4 = std::fs::read(fsimage("ext4.img")).unwrap();
+    let rootfs = stored_zip(&[("deploy/", b""), ("deploy/rootfs.ext4", &ext4)]);
+    let update = output.dir("update.img");
+    std::fs::write(&update, stored_zip(&[("notes.txt", b"release notes"), ("rootfs.ext4.zip", &rootfs)])).unwrap();
+    let missing = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", update.display()) })).await;
+    let expected = format!("`{}::rootfs.ext4.zip::deploy/rootfs.ext4::bin/hello`", update.display());
+    assert!(
+        missing.is_error == Some(true) && text(&missing).contains(&format!("did you mean {expected}")),
+        "{}",
+        text(&missing)
+    );
+    let found = json_of(&call(&client, "binary_info", json!({ "path": expected.trim_matches('`') })).await);
+    assert_eq!(found["format"], "elf", "{found}");
+
+    // Three levels down is found; four is past the search's depth: no suggestion, only the refusal.
+    let three = output.dir("three.img");
+    std::fs::write(&three, stored_zip(&[("a.zip", &stored_zip(&[("rootfs.ext4.zip", &rootfs)]))])).unwrap();
+    let suggested = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", three.display()) })).await;
+    assert!(
+        text(&suggested).contains("three.img::a.zip::rootfs.ext4.zip::deploy/rootfs.ext4::bin/hello`"),
+        "{}",
+        text(&suggested)
+    );
+    let deep = stored_zip(&[("a.zip", &stored_zip(&[("b.zip", &stored_zip(&[("rootfs.ext4.zip", &rootfs)]))]))]);
+    let deeper = output.dir("deeper.img");
+    std::fs::write(&deeper, deep).unwrap();
+    let refused = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", deeper.display()) })).await;
+    assert!(
+        refused.is_error == Some(true)
+            && text(&refused).contains("no file `bin/hello`")
+            && !text(&refused).contains("did you mean"),
+        "{}",
+        text(&refused)
+    );
+    client.cancel().await.unwrap();
+}
+
+/// The suggestion search is breadth first: a member two levels down beside a branch where it is three levels down
+/// is suggested at the shallower path only.
+#[tokio::test]
+async fn the_nested_search_answers_with_the_shallowest_level() {
+    let client = connect(RampageServer::with_groups(Group::ALL)).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let ext4 = std::fs::read(fsimage("ext4.img")).unwrap();
+    let rootfs = stored_zip(&[("rootfs.ext4", &ext4)]);
+    let deep = stored_zip(&[("b.zip", &rootfs)]);
+    let image = output.dir("both.img");
+    std::fs::write(&image, stored_zip(&[("a.zip", &deep), ("c.zip", &rootfs)])).unwrap();
+    let missing = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", image.display()) })).await;
+    assert!(
+        text(&missing).contains("1 nested image holds it: did you mean")
+            && text(&missing).contains("both.img::c.zip::rootfs.ext4::bin/hello`")
+            && !text(&missing).contains("a.zip"),
+        "{}",
+        text(&missing)
+    );
+    client.cancel().await.unwrap();
+}
+
+/// The search opens at most eight images and reads at most 128 heads over every level.
+#[tokio::test]
+async fn the_nested_search_stops_at_its_total_budgets() {
+    let client = connect(RampageServer::with_groups(Group::ALL)).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let ext4 = std::fs::read(fsimage("ext4.img")).unwrap();
+    let rootfs = stored_zip(&[("rootfs.ext4", &ext4)]);
+    let suggests = |path: &std::path::Path, bytes: Vec<u8>| {
+        std::fs::write(path, bytes).unwrap();
+        let spec = format!("{}::bin/hello", path.display());
+        let client = &client;
+        async move { text(&call(client, "binary_info", json!({ "path": spec })).await).contains("did you mean") }
+    };
+    // Images: three branches open 3 + 3 and find the member in the seventh; four open 4 + 4 and stop there.
+    let branches = |count: usize| {
+        let branch = stored_zip(&[("y.zip", &rootfs)]);
+        let names: Vec<String> = (0..count).map(|index| format!("z{index}.zip")).collect();
+        stored_zip(&names.iter().map(|name| (name.as_str(), branch.as_slice())).collect::<Vec<_>>())
+    };
+    assert!(suggests(&output.dir("three.img"), branches(3)).await);
+    assert!(!suggests(&output.dir("four.img"), branches(4)).await);
+    // Heads: two archives of 60 text files and a third whose filesystem comes after 60 more is past 128 heads.
+    let texts: Vec<(String, &[u8])> = (0..60).map(|index| (format!("t{index}.txt"), b"text".as_slice())).collect();
+    let archive = |filesystem_first: bool, with_filesystem: bool| {
+        let mut members: Vec<(&str, &[u8])> = texts.iter().map(|(name, text)| (name.as_str(), *text)).collect();
+        if with_filesystem {
+            let at = if filesystem_first { 0 } else { members.len() };
+            members.insert(at, ("rootfs.ext4", &ext4));
+        }
+        stored_zip(&members)
+    };
+    let heads = |filesystem_first: bool| {
+        let (a, b, c) = (archive(false, false), archive(false, false), archive(filesystem_first, true));
+        stored_zip(&[("a.zip", &a), ("b.zip", &b), ("c.zip", &c)])
+    };
+    assert!(suggests(&output.dir("first.img"), heads(true)).await);
+    assert!(!suggests(&output.dir("last.img"), heads(false)).await);
+    client.cancel().await.unwrap();
+}
+
+/// Eleventh field run: reading a firmware's init scripts took one string-listing call per script. `fs_list` `read`
+/// returns member files as numbered text, several per call, following links and refusing binary files.
+#[tokio::test]
+async fn fs_list_read_returns_member_files_as_text() {
+    let client = connect(RampageServer::with_groups([Group::Carve])).await;
+    let image = fsimage("squashfs-xz.img");
+    let read = json_of(
+        &call(
+            &client,
+            "fs_list",
+            json!({
+                "path": image,
+                "read": ["etc/hostname", "var/hostname", "bin/hello", "usr/share/demo", "no/such",
+                         "usr/share/demo/readme.txt"]
+            }),
+        )
+        .await,
+    );
+    let files = read["files"].as_array().unwrap();
+    assert_eq!(files.len(), 6, "{read}");
+    assert!(files[0]["text"].as_str().unwrap().starts_with("    1\t"), "{read}");
+    assert_eq!(files[0]["lines_total"], 1, "{read}");
+    // The link reads its target's text and says how it got there.
+    assert_eq!(files[1]["path"], "etc/hostname", "{read}");
+    assert_eq!(files[1]["requested"], "var/hostname", "{read}");
+    assert_eq!(files[1]["text"], files[0]["text"], "{read}");
+    assert_eq!(files[2]["binary"], true, "{read}");
+    assert!(files[2]["hex_head"].as_str().unwrap().starts_with("7f454c46"), "{read}");
+    assert!(files[3]["error"].as_str().unwrap().contains("directory"), "{read}");
+    assert!(files[4]["error"].as_str().unwrap().contains("no entry"), "{read}");
+    assert!(files[5]["next_offset"].is_null(), "{read}");
+
+    // Lines page with offset/limit, with or without their numbers.
+    let page = json_of(
+        &call(
+            &client,
+            "fs_list",
+            json!({ "path": image, "read": ["usr/share/demo/blocks.txt"], "limit": 2, "line_numbers": false }),
+        )
+        .await,
+    );
+    let file = &page["files"][0];
+    assert!(file["lines_total"].as_u64().unwrap() > 2, "{page}");
+    assert_eq!(file["next_offset"], 2, "{page}");
+    assert!(!file["text"].as_str().unwrap().contains('\t'), "{page}");
+    let refused = call(&client, "fs_list", json!({ "path": image, "read": ["etc/hostname"], "summary": true })).await;
+    assert_eq!(refused.is_error, Some(true));
+
+    // `image::directory` reads paths inside the directory, `image::file` the file itself.
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let directory = json_of(
+        &call(&client, "fs_list", json!({ "path": format!("{}::etc", image.display()), "read": ["hostname"] })).await,
+    );
+    assert_eq!(directory["files"][0]["path"], "etc/hostname", "{directory}");
+    // A leading `/` names a path from the image's root, not inside the directory.
+    let absolute = json_of(
+        &call(
+            &client,
+            "fs_list",
+            json!({ "path": format!("{}::etc", image.display()), "read": ["/usr/share/demo/readme.txt"] }),
+        )
+        .await,
+    );
+    assert_eq!(absolute["files"][0]["path"], "usr/share/demo/readme.txt", "{absolute}");
+    let member = json_of(
+        &call(&client, "fs_list", json!({ "path": format!("{}::etc/device.conf", image.display()), "read": [] })).await,
+    );
+    assert_eq!(member["files"][0]["path"], "etc/device.conf", "{member}");
+    assert!(member["files"][0]["text"].as_str().unwrap().len() > 10, "{member}");
 }

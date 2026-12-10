@@ -95,8 +95,8 @@ impl Workflow for NetworkSurface {
 
     fn description(&self) -> &'static str {
         "Map the networking surface as evidence: socket/DNS/HTTP/TLS imports and symbols, URL/IP/domain-like \
-         strings, the functions that reference them (via xrefs), and networking capability tags. An empty \
-         report says nothing was observed, not that the binary cannot communicate."
+         strings, the functions that reference them (via xrefs), and networking capability tags (on a Raw project, \
+         all but imports). An empty report says nothing was observed, not that the binary cannot communicate."
     }
 
     fn group(&self) -> Group {
@@ -125,24 +125,31 @@ impl Project {
 
         let mut indicators = Section::new("Network indicators in strings", limits);
         let mut first_indicator = None;
+        let mut peers = 0;
         for found in self.scanned_strings() {
             let Some(indicator) = classify(&found.text).filter(|indicator| indicator.kind.is_network()) else {
                 continue;
             };
-            first_indicator.get_or_insert(found.address);
+            if indicator.names_a_peer() {
+                peers += 1;
+                first_indicator.get_or_insert(found.address);
+            }
             let referenced = tracer.users(&[found.address]);
             let mut evidence = vec![format!("string {} at {:#x}", quote(&found.text), found.address)];
             evidence.extend(referenced.evidence());
             indicators.push(
                 Finding::new(
                     "list_strings",
-                    indicator.kind.confidence(),
-                    format!("{}: {}", indicator.kind.label(), quote(&indicator.value)),
+                    indicator.confidence(),
+                    format!("{}: {}", indicator.label(), quote(&indicator.value)),
                 )
                 .at(found.address)
                 .evidence(evidence),
             );
-            tracer.record(&referenced, &format!("references {} {}", indicator.kind.label(), quote(&indicator.value)));
+            // A documentation link is listed, but a function quoting one is not networking code for it.
+            if indicator.names_a_peer() {
+                tracer.record(&referenced, &format!("references {} {}", indicator.label(), quote(&indicator.value)));
+            }
         }
 
         let (functions, ranked) =
@@ -159,9 +166,17 @@ impl Project {
             "No networking APIs, network-like strings or networking capability tags were observed.".to_owned()
         } else {
             format!(
-                "{} networking APIs, {} network-like strings and {} networking capability tags observed; {} functions \
+                "{} networking APIs, {} network-like strings{} and {} networking capability tags observed; {} functions \
                  reference them.",
-                apis.total, indicators.total, tags.total, functions.total
+                apis.total,
+                indicators.total,
+                if peers < indicators.total {
+                    format!(" ({} of them documentation links or type-URL prefixes)", indicators.total - peers)
+                } else {
+                    String::new()
+                },
+                tags.total,
+                functions.total
             )
         });
         for (address, name) in ranked.iter().take(SUGGESTED_FUNCTIONS) {
@@ -193,6 +208,13 @@ impl Project {
                  list may understate the networking surface.",
                 resolvers.join(", ")
             ));
+        }
+        if self.binary.raw_code_image().is_some() {
+            report.limitation(
+                "Raw project: no imports, so networking APIs are found only by function names: yours (rename) or \
+                 identify_functions' (apply=true); the string, function and capability sections read the mapped \
+                 regions.",
+            );
         }
         report.limitation(
             "Absence of evidence is not evidence of absence: raw system calls, runtime-resolved APIs, and encoded or \

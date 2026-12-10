@@ -304,6 +304,8 @@ impl Scan<'_> {
             code: None,
             reference_kinds: vec![],
             base: None,
+            loaded_by: None,
+            field: None,
         });
         true
     }
@@ -632,6 +634,7 @@ pub(super) fn search(
             unscanned_ranges: Vec::new(),
             unscanned_range_count: 0,
             unscanned_bytes: 0,
+            data_words: None,
             limitations: [
                 "Byte/text results are content matches, not evidence of execution or references.",
                 "Only stored mapped bytes are searched; overlay, virtual gaps and zero-fill are excluded.",
@@ -740,6 +743,10 @@ pub(super) fn search(
                 None => *checked.insert(project.analysis()?),
             };
             hit.function = function_context(project, analysis, hit.address);
+            // Fourth field run: a float constant's hits were all in literal pools, with no function to go to.
+            if hit.function.is_none() {
+                hit.loaded_by = super::loading_function(project, analysis, hit.address);
+            }
         }
     }
     project

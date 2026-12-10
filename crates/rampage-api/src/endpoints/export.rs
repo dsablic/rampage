@@ -247,6 +247,8 @@ pub fn endpoint_blocklist(query: &BlocklistQuery) -> Result<Value, String> {
         (Some(path), None) => {
             let inventory = scan(&InventoryQuery {
                 path: path.clone(),
+                inner: Vec::new(),
+                at: rampage_unpack::At::default(),
                 cursor: None,
                 max_files: query.max_files,
                 timeout_ms: query.timeout_ms,

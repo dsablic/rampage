@@ -49,6 +49,7 @@ fn entry_source_validation_ignores_oversized_cached_program_and_go_inference_his
             program: Program { functions, ..Default::default() },
             xrefs_by_source: Vec::new(),
             blocks: Vec::new(),
+            shared_code_modes: Default::default(),
         }))
         .ok()
         .unwrap();

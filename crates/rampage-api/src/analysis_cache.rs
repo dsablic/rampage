@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 /// Bump whenever discovery, the loaders it reads, or anything else changes a [`Program`] for the same input
 /// bytes. `analysis_cache_golden` (tests/integration) records each fixture's analysis digest under this
 /// version and fails when the output changes but the version did not.
-pub const ANALYSIS_VERSION: u32 = 16;
+pub const ANALYSIS_VERSION: u32 = 22;
 /// The store's table layout and payload encoding; part of the file name, so other layouts never share a file.
 /// Version 2 added stored decompilations: a version 1 build's eviction does not count them, so it never writes a
 /// version 2 file (another schema is foreign).
@@ -390,7 +390,9 @@ impl AnalysisStore {
             )?;
             total = total.saturating_sub(previous.max(0) as u64).saturating_add(payload.len() as u64);
             // Evict the least recently used rows of either table, never the one just written, until the total fits.
-            // Each step is one indexed lookup per table, so a write that fits costs nothing more.
+            // Each step is one indexed lookup per table (the index orders by `last_used, key`, as the query does: on
+            // `last_used` alone SQLite scanned and sorted the table, 0.14 s a step on a full store), so a write that
+            // fits costs nothing more.
             let mut evicted = false;
             while total > self.max_bytes {
                 let mut oldest: Option<(i64, Table, String, u64)> = None;
@@ -398,7 +400,7 @@ impl AnalysisStore {
                     let row = transaction
                         .query_row(
                             &format!(
-                                "SELECT last_used, key, length(payload) FROM {} WHERE NOT (?1 AND key = ?2)
+                                "SELECT last_used, key, bytes FROM {} WHERE NOT (?1 AND key = ?2)
                                  ORDER BY last_used, key LIMIT 1",
                                 candidate.name()
                             ),
@@ -598,8 +600,10 @@ const CREATE_TABLES: &str = "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY 
          bytes INTEGER NOT NULL,
          last_used INTEGER NOT NULL
      );
-     CREATE INDEX IF NOT EXISTS analysis_by_use ON analysis (last_used);
-     CREATE INDEX IF NOT EXISTS derived_by_use ON derived (last_used);";
+     DROP INDEX IF EXISTS analysis_by_use;
+     DROP INDEX IF EXISTS derived_by_use;
+     CREATE INDEX IF NOT EXISTS analysis_by_use_key ON analysis (last_used, key);
+     CREATE INDEX IF NOT EXISTS derived_by_use_key ON derived (last_used, key);";
 
 /// A fact derived over discovery and kept beside it, each kind with its own version and key. A derived key is
 /// `<kind>:<hex>`, so the store can report what it holds by kind.
@@ -701,11 +705,17 @@ fn now() -> i64 {
 /// bundled Sleigh specifications), else `%LOCALAPPDATA%`. The store has a directory of its own so that it can be
 /// kept private without changing the mode of a shared one.
 fn default_path() -> Option<PathBuf> {
+    Some(cache_root()?.join("analysis").join(format!("{SCHEMA}.sqlite")))
+}
+
+/// `rampage` under `$XDG_CACHE_HOME`, else `$HOME/.cache`, else `%LOCALAPPDATA%`: the analysis store's and the staged
+/// members' parent.
+pub(crate) fn cache_root() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
     let root = xdg
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
-    Some(root.join("rampage").join("analysis").join(format!("{SCHEMA}.sqlite")))
+    Some(root.join("rampage"))
 }
 
 #[cfg(unix)]
@@ -831,6 +841,7 @@ mod key_tests {
             seeds: Vec::new(),
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let binary = Binary::from_raw_code(vec![0x70, 0x47, 0x00, 0xbf], options).unwrap();
         let none = key(&binary, Some("binding"), &[]).unwrap();
@@ -853,6 +864,32 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Field gap: a cold write into a full store took 20 s, every eviction step scanning and sorting the table.
+    #[test]
+    fn eviction_reads_the_least_recently_used_row_from_an_index() {
+        let root = std::env::temp_dir().join(format!("rampage-store-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.sqlite");
+        let store = AnalysisStore { path: path.clone(), max_bytes: 1 << 30, owns_directory: false };
+        store.store("k", &Program::default()).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        for table in ["analysis", "derived"] {
+            let plan: Vec<String> = connection
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT last_used, key, bytes FROM {table} WHERE NOT (1 AND key = 'k') \
+                     ORDER BY last_used, key LIMIT 1"
+                ))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(plan.iter().any(|step| step.contains("USING INDEX")), "{table}: {plan:?}");
+            assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{table}: {plan:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

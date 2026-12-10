@@ -12,6 +12,8 @@ the nearest routes for a typo.
 
 In the catalog, routes and compatibility spellings follow `rampage`. `FILE` is the image to open, `DIR` a
 directory, and `ADDRESS` an address or supported name. Brackets describe optional arguments, not literal input.
+A command's target address is `--at` throughout: `function xrefs --at` is `--to` (references to it; `--from` is the
+other direction), and the findings commands take `--at` for `--address`.
 
 ## Binary queries and scans
 
@@ -30,6 +32,11 @@ directory, and `ADDRESS` an address or supported name. Brackets describe optiona
 | `binary audit FILE [--include-discovery]` | `audit` | Bounded decode coverage and unreliable-code evidence |
 | `binary peripheral-map FILE [--function AT --start A --end A --by-function --offset N --limit N]` | — | Firmware peripheral blocks the loads and stores reach, with offsets and functions ([peripheral map](raw-code.md#which-code-drives-which-peripheral)) |
 | `binary carve FILE [--max-candidates N]` | `carve` | Validated embedded headers; no extraction/decompression |
+| `binary fs-list FILE [--inner ENTRY]... [--prefix P] [--offset N] [--limit N]` | `fs_list` | Entries of a filesystem image or archive, or a device tree's nodes and properties (`--image-offset`/`--image-length` place it in the file) |
+| `binary fs-extract FILE --output-dir DIR [--path ENTRY]... [--inner ENTRY]... [--max-bytes N] [--max-files N] [--max-file-bytes N] [--max-ratio N]` | `fs_extract` | Write entries to a new directory within limits |
+| `binary endpoints PATH [--inner ENTRY]... [--cursor C] [--max-files N] [--timeout-ms N] [--xrefs BOOL] [--decode] [--kind K]... [--limit N]` | `endpoint_inventory` | Network endpoints in a binary, directory or filesystem image ([endpoint inventory](endpoint-inventory.md)) |
+| `binary lock-mechanisms FILE [--category C] [--offset N] [--limit N]` | `lock_mechanisms` | Signature, MAC, device-binding, anti-rollback, debug and feature locks; takes `--raw-json` |
+| `binary integrity-checks FILE [--no-emulate]` | `integrity_checks` | CRC and checksum fields and whether they match (report only; fixing is MCP's `fix`); takes `--raw-json` |
 | `binary inventory DIR` | `inventory` | Binaries in bundles/extracted packages; no execution |
 | `binary archive-inventory ARCHIVE` | — | Standalone ZIP32 directory metadata, or a static (`ar`) library's members, index symbols and the path that opens each |
 | `binary search FILE --query REQUEST.json` | `search FILE --query-json JSON` | Address-sorted byte/text/code/reference evidence |
@@ -57,7 +64,8 @@ Inside a SquashFS, UBIFS, JFFS2, CramFS, Android sparse or OTA payload image who
 file, `carve` reports only executables whose headers validate; inside such an ext, UBI, tar, cpio or ZIP image,
 every candidate whose header validates. The image's notes count what was left out; `fs_list` lists its files (not yet
 for JFFS2 or CramFS). Inside a TRX, device tree, MBR or GPT disk, FAT volume or UEFI volume or capsule, every
-candidate is reported, marked with its container. Disks are looked for only at 512-byte-aligned offsets.
+candidate is reported, marked with its container. `fs-list` lists a device tree's nodes and properties, not
+partitions or volumes: TRX, MBR, GPT, FAT and UEFI are not listed. Disks are looked for only at 512-byte-aligned offsets.
 `archive-inventory` has independent row/byte budgets and metadata/member references, not native-image offsets.
 See [ZIP32 inventory](archive-inventory.md) for format, path, paging and output limits.
 Search requests accept typed names/addresses for ranges and reference targets, not for immediate constants.
@@ -81,7 +89,7 @@ rampage binary analyze module.dylib --all-architectures --workflow triage-report
 | `function decompile FILE --at ADDRESS [--isolated]` | `decompile` | Embedded Ghidra C and recovery diagnostics |
 | `function summarize FILE --at ADDRESS` | `summarize` | Structural CFG/reference summary, not recovered source |
 | `function pseudocode FILE --at ADDRESS [--structured]` | `pseudocode` | Partial ARM64 SSA with explicit unknowns |
-| `function xrefs FILE --to ADDRESS` or `--from ADDRESS` | `xrefs` | Code/data references; exactly one direction. A field reached through a base register shows `[read 1B at base 0x20000100+0xb, base from ADDRESS]` |
+| `function xrefs FILE --to ADDRESS` (or `--at`) or `--from ADDRESS` | `xrefs` | Code/data references; exactly one direction. A field reached through a base register shows `[read 1B at base 0x20000100+0xb, base from ADDRESS]` |
 | `function identify FILE [--db DB] [--apply]` | `identify` | Native/PAT matches; optional separate fuzzy candidates |
 | `function build-signatures FILE [--output DB]` | `signatures` | Named-function JSON from a binary or a static library (`.a`, `.lib`; relocation-exact patterns); separate fuzzy mode with `--fuzzy-request` |
 | `function compare FILE --reference JSON` | `compare` | Versioned, image-matched function-start comparison |
@@ -89,7 +97,7 @@ rampage binary analyze module.dylib --all-architectures --workflow triage-report
 | `function evaluate FILE --at ADDRESS [--arg VALUE]... [--return-bits N]` | | Run a function on arguments with a p-code interpreter (experimental; [details](mcp.md#inputs-paging-and-decompiler-tokens)) |
 | `function graph FILE --at ADDRESS` | `graph` | Native control-flow graph, complete or as a summary projection ([tool views](tool-views.md)) |
 | `function batch FILE [OPTIONS]` | `batch` | Atomic checked rename/comment/signature/type/global operations from JSON |
-| `string list FILE [--min-len N] [--contains TEXT]` | `strings` | ASCII and UTF-16LE strings; minimum defaults to 4 |
+| `string list FILE [--min-len N] [--contains TEXT] [--kind path\|device\|url\|format]` | `strings` | ASCII and UTF-16LE strings; minimum defaults to 4; `--kind` keeps one shape, as `list_strings` `kind`. A file with no executable header (a device tree included) is read as its bytes, by file offset (at most 1000 rows; the open error and a count go to stderr; with `--json`, an object with `source: "file_bytes"` and `items` instead of the usual array) |
 | `language inspect FILE` | `metadata` | Demangled symbols (C++, Rust, Swift), named RTTI/vtables and ObjC metadata |
 | `language objc-sends FILE [--at ADDRESS] [--selector SEL]` | | Objective-C sends resolved to methods ([details](objc-dispatch.md)) |
 
@@ -237,7 +245,12 @@ Global `--image-offset` and pointer-comparison peer-image options are not substi
 | `pack list` / `pack check DIR` | `packs list` / `packs check DIR` |
 | `pack export DIR -o FILE` / `pack import FILE [--into DIR]` / `pack diff FILE [--against DIR]` | `packs export` / `packs import` / `packs diff` |
 | `server serve [--all-tools]` | `mcp [--all-tools]` |
+| `server serve tools [NAME] [--group G]` | `mcp tools [NAME] [--group G]` |
 | `server store [--clear]` | – |
+
+`server serve tools` lists every MCP tool an all-groups server serves, one line each (name, group, the
+description's first sentence); with `NAME`, that tool's full description and arguments (type, whether required,
+description); `--group` keeps one group's tools; `--json` prints the rows, and for `NAME` the input schema.
 
 `server store` reports the [persistent analysis store](mcp.md#persistent-analysis-store) (its file, size, bound
 and entries per kind); `--clear` deletes it.
@@ -280,7 +293,7 @@ use its `--other-image-*` options for the second. MCP tools take `image_offset`/
 `--raw-json JSON` or `--raw-request REQUEST` (a regular JSON file of at most 1 MiB) opens the positional file as
 an ordinary Raw Project instead of admitting a native header. The `RawProjectRequest` has `profile` (a closed Raw
 language ID),
-`offset` and `length` (original-file bytes, 1..=131072, or up to 4 MiB for `ARM:LE:32:Cortex`), an optional
+`offset` and `length` (original-file bytes, 1..=131072, or up to 4 MiB for the ARM, MIPS32 and Xtensa profiles), an optional
 `decode` (map a decoder's output over that range as the code region, so `length` counts encoded bytes, at most
 8 MiB), `base_address`, optional `entry` and `seeds` (internal code-space BYTE addresses), and for Cortex-M an
 optional `vector_table` (`true` for one at `base_address`, or its address), `pointer_tables` (`true` seeds
@@ -353,6 +366,11 @@ which also checks that every entry names a real route. `rampage help binary_info
 | `build_info` | `binary build-info` |
 | `analysis_diagnostics` | `binary audit` |
 | `carve` | `binary carve` |
+| `fs_list` | `binary fs-list` |
+| `fs_extract` | `binary fs-extract` |
+| `endpoint_inventory` | `binary endpoints` |
+| `lock_mechanisms` | `binary lock-mechanisms` |
+| `integrity_checks` | `binary integrity-checks` |
 | `archive_inventory` | `binary archive-inventory` |
 | `pyinstaller_archive` | `binary pyinstaller-archive` |
 | `wasm_module` | `binary wasm-module` |

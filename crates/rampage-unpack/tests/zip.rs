@@ -5,7 +5,7 @@ use rampage_unpack::{At, EntryKind, Format, Limits, extract, list, read_entries}
 use crate::support::Scratch;
 
 /// A ZIP of `(name, content, deflate)` members; `declared` overrides each member's declared uncompressed size.
-fn zip(members: &[(&str, &[u8], bool)], declared: Option<u32>) -> Vec<u8> {
+pub(crate) fn zip(members: &[(&str, &[u8], bool)], declared: Option<u32>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut directory = Vec::new();
     for (name, content, deflate) in members {

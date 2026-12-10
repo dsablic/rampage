@@ -264,12 +264,16 @@ async fn every_tool_declares_its_result_size_for_claude_code() {
 }
 
 #[tokio::test]
-async fn a_cut_full_page_fits_the_declared_result_size() {
+async fn an_oversized_full_page_keeps_whole_rows_within_the_declared_result_size() {
     let client = connect_to(RampageServer::default()).await;
     let path = fixture("hello-go-x64.elf");
     let result = call(&client, "list_functions", json!({ "path": path, "limit": 1000 })).await;
     let text = text(&result);
-    assert!(text.ends_with("(truncated: ask for a narrower range, a smaller count, or a page)"), "{}", text.len());
+    // Whole rows, valid JSON, and where the next page starts; never a page cut mid-row.
+    let page: Value = serde_json::from_str(text).unwrap();
+    let rows = page["items"].as_array().unwrap().len();
+    assert!(rows > 0 && rows < 1000, "{rows}");
+    assert_eq!((page["byte_capped"].as_bool(), page["next_offset"].as_u64()), (Some(true), Some(rows as u64)));
     // Over Claude Code's default, so it would be replaced by a preview without the declaration, and within it.
     assert!(text.chars().count() > 50_000);
     assert!(text.chars().count() <= RESULT_LIMIT_CHARS);
@@ -787,7 +791,8 @@ async fn function_summary_exposes_ssa_through_the_shared_registry() {
         .join("../../tests/data/runtime-ssa-diamond.snapshot.json")
         .to_string_lossy()
         .into_owned();
-    let summary = json_of(&call(&client, "function_summary", json!({ "path": path, "at": "0x1000" })).await);
+    let summary =
+        json_of(&call(&client, "function_summary", json!({ "path": path, "at": "0x1000", "view": "full" })).await);
     assert!(
         summary["ssa"]["definitions"]
             .as_array()
@@ -904,6 +909,32 @@ async fn unknown_or_missing_arguments_are_refused_naming_the_tool_arguments() {
     // Union-shaped schemas still admit their members' fields, and file tools are checked too.
     let search = call(&client, "search", json!({ "path": path, "query": "x" })).await;
     assert!(text(&search).contains("`query` (did you mean `mode`?)"), "{}", text(&search));
+    // Ninth field run: misshaped search modes and range bounds named neither the shape nor the argument.
+    let misshaped =
+        call(&client, "search", json!({ "path": path, "mode": { "kind": "immediate", "value": 1000 } })).await;
+    let message = text(&misshaped);
+    assert!(message.contains(r#"e.g. {"kind": "immediate", "immediate": "0x3e8"}"#), "{message}");
+    let reference = json!({ "kind": "functions_referencing", "reference": { "kind": "string", "string": "x" } });
+    let misshaped = call(&client, "search", json!({ "path": path, "mode": reference })).await;
+    let message = text(&misshaped);
+    assert!(message.contains(r#""reference": {"kind": "string", "text": "hello"}"#), "{message}");
+    assert!(message.contains("encoding utf8 by default"), "{message}");
+    let unknown = call(&client, "search", json!({ "path": path, "mode": { "kind": "float" } })).await;
+    assert!(text(&unknown).contains("mode.kind is one of bytes, text, immediate"), "{}", text(&unknown));
+    // The string reference's encoding defaults to UTF-8.
+    let reference = json!({ "kind": "functions_referencing", "reference": { "kind": "string", "text": "x" } });
+    let defaulted = call(&client, "search", json!({ "path": path, "mode": reference })).await;
+    assert_ne!(defaulted.is_error, Some(true), "{}", text(&defaulted));
+    let ranged = call(&client, "list_functions", json!({ "path": path, "start": "0x1000", "end": "0x2000" })).await;
+    let message = text(&ranged);
+    assert!(message.contains("`start` (did you mean `from`?)") && message.contains("`end` (did you mean `to`?)"));
+    assert!(message.contains(r#"{"from": "0x1000", "to": "0x2000"}"#), "{message}");
+    // reach_depth replaces the graph, so a graph view or page beside it is refused rather than ignored.
+    let reach = json!({ "path": path, "at": "main", "reach_depth": 2, "view": "summary" });
+    let refused = call(&client, "function_graph", reach).await;
+    assert!(text(&refused).contains("reach_depth replaces the graph"), "{}", text(&refused));
+    let reach = call(&client, "function_graph", json!({ "path": path, "at": "main", "reach_depth": 2 })).await;
+    assert!(text(&reach).contains("\"functions_reached\""), "{}", text(&reach));
     // However many unknown names a call carries, the error stays one bounded line.
     let mut flood = json!({ "path": path, "at": "main" });
     for index in 0..5000 {
@@ -920,6 +951,48 @@ async fn unknown_or_missing_arguments_are_refused_naming_the_tool_arguments() {
     client.cancel().await.unwrap();
 }
 
+/// Tenth field run: a path or device question took pages of `contains` filtering; `kind` selects by shape.
+#[tokio::test]
+async fn list_strings_kind_selects_paths_devices_urls_and_formats() {
+    let client = connect().await;
+    let path = fixture("startup-init-thumb.elf");
+    let texts = |value: Value| -> Vec<String> {
+        value["items"].as_array().unwrap().iter().map(|row| row["text"].as_str().unwrap().to_owned()).collect()
+    };
+    let devices = json_of(&call(&client, "list_strings", json!({ "path": path, "kind": "device" })).await);
+    assert_eq!(texts(devices), ["/dev/ttyS1"]);
+    let paths = json_of(&call(&client, "list_strings", json!({ "path": path, "kind": "path" })).await);
+    assert_eq!(texts(paths), ["/dev/ttyS1", "/etc/app.conf"]);
+    let formats = json_of(&call(&client, "list_strings", json!({ "path": path, "kind": "format" })).await);
+    assert_eq!(formats["total"], 0);
+    let unknown = call(&client, "list_strings", json!({ "path": path, "kind": "paths" })).await;
+    assert_eq!(unknown.is_error, Some(true), "{}", text(&unknown));
+    client.cancel().await.unwrap();
+}
+
+/// Tenth field run: template wrappers mentioning a class outnumbered it under `contains`. A class whose own name
+/// holds the text is listed before classes that only name it as a base, on every page.
+#[tokio::test]
+async fn class_evidence_lists_own_name_matches_first_across_pages() {
+    let client = connect().await;
+    let path = fixture("classes-arm64.macho");
+    let page = |offset: usize| {
+        let arguments =
+            json!({ "path": path, "contains": "shape", "rtti_class_limit": 1, "rtti_class_offset": offset });
+        let client = &client;
+        async move { json_of(&call(client, "class_evidence", arguments).await) }
+    };
+    let first = page(0).await;
+    assert_eq!(first["rtti_classes_total"], 3, "{first}");
+    assert_eq!(first["rtti_classes"][0]["name"], "Shape", "{first}");
+    for offset in [1, 2] {
+        let next = page(offset).await;
+        let name = next["rtti_classes"][0]["name"].as_str().unwrap().to_owned();
+        assert!(name == "Circle" || name == "Square", "{next}");
+    }
+    client.cancel().await.unwrap();
+}
+
 /// Benchmark v3: agents calling deferred tools before loading their schemas lost a call each to `decompile`
 /// with `address`, `inspect_data` with `length` (and numbers sent as strings), and `xrefs` with `at`.
 #[tokio::test]
@@ -931,6 +1004,8 @@ async fn unambiguous_argument_aliases_and_numeric_strings_are_accepted() {
     let inspected = call(&client, "inspect_data", json!({ "path": path, "at": "main", "length": "16" })).await;
     assert_ne!(inspected.is_error, Some(true), "{}", text(&inspected));
     assert_eq!(json_of(&inspected)["size"], 16, "{}", text(&inspected));
+    // Tenth field run: an alias taken silently read as ignored; the result says what it was read as.
+    assert_eq!(json_of(&inspected)["arguments_note"], "`length` was read as `size`", "{}", text(&inspected));
     let hex = call(&client, "inspect_data", json!({ "path": path, "at": "main", "size": "0x8" })).await;
     assert_eq!(json_of(&hex)["size"], 8, "{}", text(&hex));
     // An argument that is given wins over its alias, which is then refused as unknown.
@@ -962,7 +1037,7 @@ async fn per_tool_aliases_are_taken_and_misplaced_arguments_name_the_right_call(
     let functions = call(&client, "list_functions", json!({ "path": path, "count": 5 })).await;
     assert!(text(&functions).contains("unknown field `count`"), "{}", text(&functions));
     let classes = call(&client, "class_evidence", json!({ "path": path, "class_name": "Foo" })).await;
-    assert!(text(&classes).contains("class_evidence has no class filter"), "{}", text(&classes));
+    assert!(text(&classes).contains("class_evidence filters with `contains`"), "{}", text(&classes));
     // `at` is taken as `peripheral` (a name or an address inside it); `svd` belongs to import_svd.
     let svd = "/tmp/device.svd";
     let peripheral = call(&client, "peripheral_access", json!({ "path": path, "svd": svd, "at": "0x40000000" })).await;

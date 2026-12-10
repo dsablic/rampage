@@ -29,6 +29,7 @@ fn project() -> Project {
         seeds: vec![],
         vector_table: Some(0x0800_0000),
         pointer_tables: false,
+        vector_table_search: false,
     };
     Project::new(Binary::from_raw_code(IMAGE.to_vec(), options).unwrap())
 }
@@ -357,6 +358,7 @@ fn an_address_outside_every_function_decompiles_the_same_each_time() {
             seeds: vec![truth("chain_head")],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         Project::new(Binary::from_raw_code(IMAGE.to_vec(), options).unwrap())
     };
@@ -500,19 +502,26 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
         failed && refusal.contains("page 0 through 1 (the `page` argument") && refusal.contains("in 2 pages"),
         "{refusal}"
     );
+    // The tool collapses runs of unreachable-block warnings; the rest of the C is the decompilation's.
+    let without_warnings = |code: &str| -> String {
+        code.lines().filter(|line| !line.contains("unreachable block")).map(|line| format!("{line}\n")).collect()
+    };
     let mut code = String::new();
     let mut page = Some(0);
+    let mut total_lines = 0;
     while let Some(index) = page {
         let (value, failed) = call(json!({ "at": large, "view": "code", "page": index }));
         assert!(!failed, "{value}");
         assert_eq!(value["code_page"]["page"], index);
         assert_eq!(value["code_page"]["pages"], 2);
-        assert_eq!(value["code_page"]["total_lines"], full.code.lines().count());
+        total_lines = value["code_page"]["total_lines"].as_u64().unwrap() as usize;
         assert_eq!(value["code_page"]["first_line"], code.lines().count() + 1);
         code.push_str(value["code"].as_str().unwrap());
         page = value["code_page"]["next_page"].as_u64();
     }
-    assert_eq!(code, full.code);
+    assert_eq!(total_lines, code.lines().count());
+    assert_eq!(without_warnings(&code), without_warnings(&full.code));
+    assert!(code.contains("unreachable blocks (ram,") && code.lines().count() < full.code.lines().count());
     let (past, failed) = call(json!({ "at": large, "view": "code", "page": 2 }));
     assert!(failed && past.as_str().unwrap().contains("2 pages, 0 through 1"), "{past}");
     let (wrong, failed) = call(json!({ "at": large, "view": "summary", "page": 0 }));
@@ -521,6 +530,7 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
     // About 26 KB of C: one page, so the code view keeps all of it and trims the variable rows instead.
     let (value, failed) = call(json!({ "at": "0x800e412", "view": "code" }));
     assert!(!failed, "{value}");
-    assert_eq!(value["code"], project.decompile(0x800e412).unwrap().code);
+    let whole = project.decompile(0x800e412).unwrap().code;
+    assert_eq!(without_warnings(value["code"].as_str().unwrap()), without_warnings(&whole));
     assert!(value.get("code_page").is_none() && value["variables_omitted"].as_u64() > Some(0), "{value}");
 }

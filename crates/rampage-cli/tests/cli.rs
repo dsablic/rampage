@@ -277,6 +277,8 @@ fn xrefs_to_puts_come_from_main() {
     let xrefs = json(&["--json", "xrefs", "--to", "puts"], "hello-x64.elf");
     let xrefs = xrefs.as_array().unwrap();
     assert!(xrefs.iter().any(|xref| xref["kind"] == "call" && xref["from_function"] == "main"), "{xrefs:?}");
+    // Field gap: `--at` names the target in every other command; here it is `--to`.
+    assert_eq!(json(&["--json", "xrefs", "--at", "puts"], "hello-x64.elf").as_array(), Some(xrefs));
 }
 
 #[test]
@@ -416,6 +418,44 @@ fn mcp_serves_every_group_or_the_chosen_ones_from_the_start() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("unknown tool group `bogus`"));
+}
+
+/// Field gap: no command listed the MCP tools and their arguments (an agent tried `rampage mcp tools`).
+#[test]
+fn mcp_tools_lists_the_catalog_and_a_tools_arguments() {
+    use predicates::prelude::PredicateBooleanExt;
+    let output = Command::cargo_bin("rampage").unwrap().args(["--json", "mcp", "tools"]).output().unwrap();
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+    for name in ["enable_tools", "xrefs", "fs_list", "endpoint_inventory"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    let carve = Command::cargo_bin("rampage").unwrap().args(["--json", "mcp", "tools", "--group", "carve"]).output();
+    let carve: Vec<Value> = serde_json::from_slice(&carve.unwrap().stdout).unwrap();
+    assert!(!carve.is_empty() && carve.iter().all(|row| row["group"] == "carve"), "{carve:?}");
+    let xrefs = Command::cargo_bin("rampage").unwrap().args(["--json", "mcp", "tools", "xrefs"]).output().unwrap();
+    let xrefs: Value = serde_json::from_slice(&xrefs.stdout).unwrap();
+    assert_eq!(xrefs["group"], "core");
+    assert!(xrefs["input_schema"]["properties"]["to"].is_object(), "{xrefs}");
+    Command::cargo_bin("rampage")
+        .unwrap()
+        .args(["mcp", "tools", "xrefs"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Arguments:").and(predicates::str::contains("  to: string")));
+    // Fourth field run: `mode: object` hid search's shapes, and an agent guessed `hex` for `pattern`.
+    Command::cargo_bin("rampage")
+        .unwrap()
+        .args(["mcp", "tools", "search"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(r#"{"kind": "bytes"}: pattern*"#));
+    Command::cargo_bin("rampage")
+        .unwrap()
+        .args(["mcp", "tools", "no_such_tool"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no MCP tool named `no_such_tool`"));
 }
 
 #[test]

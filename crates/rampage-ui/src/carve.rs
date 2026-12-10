@@ -78,7 +78,7 @@ fn contents(ui: &mut Ui, carve: &mut Carve, current: Option<u64>) -> Option<Imag
     let name = carve.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     ui.label(RichText::new(format!("Executables and containers embedded in {name}")).strong());
     ui.label(
-        RichText::new("Found by magic and checked against their headers; nothing is extracted or decompressed.")
+        RichText::new("Found by magic and checked against their headers; nothing is extracted.")
             .color(theme::DIM)
             .small(),
     );

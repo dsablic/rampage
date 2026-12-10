@@ -29,15 +29,20 @@ async fn connect() -> RunningService<RoleClient, TestClient> {
     TestClient.serve(client_transport).await.unwrap()
 }
 
-async fn call(client: &RunningService<RoleClient, TestClient>, tool: &str, arguments: Value) -> Value {
+async fn call_raw(client: &RunningService<RoleClient, TestClient>, tool: &str, arguments: Value) -> (String, bool) {
     let result = client
         .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments.as_object().unwrap().clone()))
         .await
         .unwrap();
-    let text = &result.content.first().unwrap().as_text().unwrap().text;
-    assert_ne!(result.is_error, Some(true), "{tool}: {text}");
+    let text = result.content.first().unwrap().as_text().unwrap().text.clone();
+    (text, result.is_error == Some(true))
+}
+
+async fn call(client: &RunningService<RoleClient, TestClient>, tool: &str, arguments: Value) -> Value {
+    let (text, failed) = call_raw(client, tool, arguments).await;
+    assert!(!failed, "{tool}: {text}");
     assert!(text.len() <= 60_000, "{tool}: {} bytes", text.len());
-    serde_json::from_str(text).unwrap()
+    serde_json::from_str(&text).unwrap()
 }
 
 /// A private copy of a fixture, so project sidecars never land in the repository.
@@ -149,6 +154,11 @@ async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
             BTreeSet::from(["Box<short>", "geo::Drawable", "geo::Node", "geo::Serializable"]),
             "{arch}"
         );
+        // Fourth field run: `contains` narrows every list (a base counts) before paging.
+        let sprite = call(&client, "class_evidence", json!({"path": exe.0, "contains": "SPRITE"})).await;
+        assert!(sprite["vftables"].as_array().unwrap().iter().all(|table| table["class"] == "geo::Sprite"), "{arch}");
+        assert_eq!(sprite["vftables_total"], 3, "{arch}");
+        assert!(sprite["rtti_classes"].as_array().unwrap().iter().any(|class| class["name"] == "geo::Sprite"));
         // RTTI classes page like vftables.
         let mut paged = Vec::new();
         let mut offset = Some(0);
@@ -165,6 +175,30 @@ async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
             offset = page["rtti_classes_next_offset"].as_u64();
         }
         assert_eq!(&paged, rows, "{arch}");
+        // Compact rows carry name, vtable and slot count; one page holds every class.
+        let compact = call(&client, "class_evidence", json!({"path": exe.0, "compact": true})).await;
+        let compact_rows = compact["rtti_classes_compact"].as_array().unwrap();
+        assert_eq!(compact_rows.len(), 18, "{arch}");
+        assert!(compact["rtti_classes"].as_array().unwrap().is_empty());
+        assert!(compact_rows.iter().all(|row| {
+            row.as_object().unwrap().keys().all(|key| ["name", "vtable", "slot_count"].contains(&key.as_str()))
+        }));
+        let compact_tables = compact["vftables"].as_array().unwrap();
+        assert_eq!(compact_tables.len(), 20, "{arch}: compact pages 100 vftables by default");
+        assert!(compact_tables.iter().all(|table| table["slots"] == json!([])));
+        // An empty compact page still names its list.
+        let none =
+            call(&client, "class_evidence", json!({"path": exe.0, "compact": true, "contains": "no such"})).await;
+        assert_eq!(none["rtti_classes_compact"], json!([]));
+        assert_eq!(compact["rtti_classes_next_offset"], Value::Null);
+        // A limit above the maximum is refused, not clamped silently.
+        let (refused, failed) =
+            call_raw(&client, "class_evidence", json!({"path": exe.0, "rtti_class_limit": 201})).await;
+        assert!(failed && refused.contains("rtti_class_limit must be 1..=200"), "{refused}");
+        let (refused, failed) = call_raw(&client, "class_evidence", json!({"path": exe.0, "vftable_limit": 101})).await;
+        assert!(failed && refused.contains("vftable_limit must be 1..=100"), "{refused}");
+        let (refused, failed) = call_raw(&client, "exception_handlers", json!({"path": exe.0, "limit": 101})).await;
+        assert!(failed && refused.contains("limit must be 1..=100"), "{refused}");
 
         // Paging: one function per page, exact totals.
         let first = call(&client, "exception_handlers", json!({"path": exe.0, "limit": 1})).await;

@@ -296,7 +296,15 @@ pub(crate) fn layout(side: &SideInput, run: &mut Run, reuse: &[StreamReuse]) -> 
         return Ok(layout);
     }
     let at = rampage_unpack::At { offset: side.image_offset.unwrap_or(0), length: side.image_length };
-    let image_format = rampage_unpack::file_source(path, at).ok().and_then(|source| rampage_unpack::detect(&*source));
+    let mut image_format =
+        rampage_unpack::file_source(path, at).ok().and_then(|source| rampage_unpack::detect(&*source));
+    // An installer whose setup data does not open is compared as the program it is.
+    if image_format == Some(rampage_unpack::Format::InnoSetup)
+        && side.inner.is_empty()
+        && rampage_unpack::list(path, at, &[], rampage_unpack::Limits::default()).is_err()
+    {
+        image_format = None;
+    }
     if !side.inner.is_empty() || image_format.is_some() {
         let format = image_format.map_or("nested", rampage_unpack::Format::name);
         let apk = side.inner.is_empty()
@@ -315,6 +323,18 @@ pub(crate) fn layout(side: &SideInput, run: &mut Run, reuse: &[StreamReuse]) -> 
         component.digest =
             if side.image_offset.is_none() && side.inner.is_empty() { layout.digest.clone() } else { None };
         layout.components.push(component);
+        // An installer is a program too: its setup program (the loader stub) compares as one.
+        if image_format == Some(rampage_unpack::Format::InnoSetup)
+            && side.inner.is_empty()
+            && side.image_offset.is_none()
+            && let Ok(binary) = Binary::open_image(path, None, None)
+        {
+            layout.components.push(native_component(
+                "stub",
+                &binary,
+                Opener::Native { path: path.clone(), image: None },
+            ));
+        }
         return Ok(layout);
     }
     if let Some(offset) = side.image_offset {
@@ -787,6 +807,7 @@ fn decode_bytes(
     let request = crate::DecodeFileRequest {
         codec: decode.codec,
         lzss: decode.lzss,
+        sysex: None,
         offset,
         length,
         expected_output_size: expected,

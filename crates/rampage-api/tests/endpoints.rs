@@ -41,6 +41,8 @@ impl Drop for Scratch {
 fn query(path: &Path) -> InventoryQuery {
     InventoryQuery {
         path: path.to_path_buf(),
+        inner: Vec::new(),
+        at: rampage_unpack::At::default(),
         cursor: None,
         max_files: None,
         timeout_ms: None,
@@ -343,6 +345,123 @@ fn an_extracted_squashfs_image_is_inventoried() {
     let upload = row(&value, "https://telemetry.example.invalid/collect");
     assert_eq!((&upload["kind"], &upload["component"]), (&"local".into(), &"etc/device.conf".into()));
     assert_eq!(upload["evidence"][0]["line"], 2);
+}
+
+/// Field gap: a whole rootfs image gave nothing; its members are now read from it without extracting it.
+#[test]
+fn a_filesystem_image_is_inventoried_member_by_member() {
+    let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fsimages/squashfs-xz.img");
+    let value = inventory(&query(&image));
+    assert_eq!(value["image"], "squashfs", "{value:#}");
+    assert_eq!(value["scanned"]["executables"], 1, "bin/hello: {value:#}");
+    let upload = row(&value, "https://telemetry.example.invalid/collect");
+    assert_eq!((&upload["kind"], &upload["component"]), (&"local".into(), &"etc/device.conf".into()));
+    assert_eq!(upload["evidence"][0]["line"], 2);
+    // Pages by cursor as a directory does, and together they hold every finding.
+    let first = inventory(&InventoryQuery { max_files: Some(1), ..query(&image) });
+    assert_eq!(first["stopped"], "max_files", "{first:#}");
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let second = inventory(&InventoryQuery { max_files: Some(1), cursor: Some(cursor), ..query(&image) });
+    assert_eq!(kinds_and_values(&first).len() + kinds_and_values(&second).len(), kinds_and_values(&value).len());
+}
+
+/// A ustar archive holding `members` (name, content), in order.
+fn tar(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, content) in members {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend(header);
+        out.extend(*content);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend([0u8; 1024]);
+    out
+}
+
+/// Review: a path stored twice made the cursor resume at its first copy, so one-file pages repeated forever; an
+/// image holding only images (UBI volumes) returned nothing instead of the file's own strings.
+#[test]
+fn duplicate_members_page_once_and_an_image_of_images_is_scanned_as_a_file() {
+    let scratch = Scratch::new("endpoint-tar");
+    let archive = scratch.0.join("rootfs.tar");
+    std::fs::write(
+        &archive,
+        tar(&[
+            ("etc/a.conf", b"url=https://first.vendor-cloud.example/x\n"),
+            ("etc/a.conf", b"url=https://second.vendor-cloud.example/x\n"),
+            ("etc/b.conf", b"url=https://third.vendor-cloud.example/x\n"),
+        ]),
+    )
+    .unwrap();
+    let mut cursor = None;
+    let mut hosts = BTreeSet::new();
+    for page in 0.. {
+        assert!(page < 3, "paging does not end");
+        let value = inventory(&InventoryQuery { max_files: Some(1), cursor: cursor.clone(), ..query(&archive) });
+        hosts.extend(kinds_and_values(&value).into_iter().map(|(_, value)| value));
+        cursor = value["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(hosts.iter().any(|host| host.contains("second")) && !hosts.iter().any(|host| host.contains("first")));
+    assert!(hosts.iter().any(|host| host.contains("third")), "{hosts:?}");
+
+    let ubi = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fsimages/ubi.img");
+    let value = inventory(&query(&ubi));
+    assert!(value["image"].is_null(), "{value:#}");
+    assert_eq!(value["scanned"]["files"], 1, "{value:#}");
+    // Review: its volumes are images to name for `inner`, and scanning one answers rather than failing.
+    assert!(value["nested_images_total"].as_u64() >= Some(1), "{value:#}");
+    let volume: Vec<String> = serde_json::from_value(value["nested_images"][0]["inner"].clone()).unwrap();
+    endpoint_inventory(&InventoryQuery { inner: volume, ..query(&ubi) }).unwrap();
+}
+
+/// Field gap: an update holding a nested image scanned 0 files and named nothing to do next. Nested images are
+/// listed with the `inner` that reaches them, and `inner` scans their members.
+#[test]
+fn nested_images_are_named_and_scanned_through_inner() {
+    let scratch = Scratch::new("endpoint-nested");
+    let rootfs = tar(&[("etc/app.conf", b"url=https://telemetry.vendor-cloud.example/v1\n")]);
+    let update = scratch.0.join("update.tar");
+    std::fs::write(&update, tar(&[("boot/kernel.bin", &[0x55; 64]), ("rootfs.tar", &rootfs)])).unwrap();
+    let outer = inventory(&query(&update));
+    assert_eq!(outer["scanned"]["files"], 0, "{outer:#}");
+    assert_eq!(
+        outer["nested_images"],
+        serde_json::json!([{ "path": "rootfs.tar", "format": "tar", "inner": ["rootfs.tar"] }])
+    );
+    assert_eq!(outer["nested_images_total"], 1);
+    let nested = inventory(&InventoryQuery { inner: vec!["rootfs.tar".into()], ..query(&update) });
+    assert!(kinds_and_values(&nested).iter().any(|(_, value)| value.contains("telemetry.vendor-cloud")), "{nested:#}");
+    assert!(nested["limitations"].to_string().contains("at inner [\\\"rootfs.tar\\\"]"), "{nested:#}");
+    let missing = endpoint_inventory(&InventoryQuery { inner: vec!["nope.tar".into()], ..query(&update) });
+    assert!(missing.is_err());
+    let directory = endpoint_inventory(&InventoryQuery { inner: vec!["rootfs.tar".into()], ..query(&scratch.0) });
+    assert!(directory.unwrap_err().contains("not in a directory"));
+}
+
+/// Field gap: one large binary ran for minutes. Past timeout_ms its strings come back untraced.
+#[test]
+fn a_single_binary_answers_by_its_deadline() {
+    let path = local_fixture("endpoints-arm64.elf");
+    let value = inventory(&InventoryQuery { timeout_ms: Some(1), ..query(&path) });
+    assert!(!rows(&value).is_empty(), "{value:#}");
+    if value["limitations"].to_string().contains("did not finish within timeout_ms") {
+        assert!(rows(&value).iter().all(|row| row["signal"] == "not_traced"), "{value:#}");
+    }
 }
 
 fn blocklist(path: Option<&Path>, output: &Path, format: &str) -> BlocklistQuery {

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 // Modified for rampage: preserve unlocked type-hint inference without analyst locks.
+// Modified for rampage: a constant passed as a locked integer parameter may still be a known string's address.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -1074,6 +1075,7 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
 
 {
   bool needexacthit;
+  bool stringOnly = false;	// rampage: only the exact start of a symbol typed as a char array qualifies
   Architecture *glb = data.getArch();
   Varnode *outvn;
   if (vn->getTypeReadFacing(op)->getMetatype() == TYPE_PTR) { // Are we explicitly marked as a pointer
@@ -1096,7 +1098,12 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
       if (fc != (FuncCallSpecs *)0 && fc->isInputLocked() && fc->numParams() > slot-1) {
 	type_metatype meta = fc->getParam(slot-1)->getType()->getMetatype();
 	if (meta != TYPE_PTR && meta != TYPE_UNKNOWN) {
-	  return (SymbolEntry *)0;	// Definitely not passing a pointer
+	  // rampage: a pointer-sized integer parameter of a prototype recovered from the callee's own use of it (as
+	  // `uint4`) may still be passed a string's address, where the architecture says such a value may be one
+	  if ((meta != TYPE_INT && meta != TYPE_UINT) || vn->getSize() != spc->getAddrSize() ||
+	      !glb->integerPointerArgument(fc->getEntryAddress(), vn->getOffset()))
+	    return (SymbolEntry *)0;	// Definitely not passing a pointer
+	  stringOnly = true;
 	}
       }
       else if (!glb->infer_pointers)
@@ -1162,6 +1169,11 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
     }
     if (needexacthit && entry->getAddr() != rampoint)
       return (SymbolEntry *)0;
+    if (stringOnly) {
+      if (ptrType->getMetatype() != TYPE_ARRAY || !((TypeArray *)ptrType)->getBase()->isCharPrint() ||
+	  entry->getAddr() != rampoint)
+	return (SymbolEntry *)0;
+    }
   }
   return entry;
 }

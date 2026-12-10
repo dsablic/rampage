@@ -8,6 +8,8 @@
 //! inside the function on every path reach an access. Like the straight-line rule, this trusts that calls keep the
 //! registers the calling convention preserves.
 
+use std::collections::BTreeSet;
+
 use rampage_arch::Disassembler;
 use rayon::prelude::*;
 
@@ -15,23 +17,31 @@ use super::register_flow::{Joins, walk};
 use super::{DiscoveredFunction, FieldRef, Program, Xref, XrefKind, field_ref};
 use crate::memory::Memory;
 
-/// Adds to `program` the field references that hold with register values carried across each function's blocks,
-/// with a data xref for each. Only decoders whose facts carry bases (AArch32) take part.
-pub(super) fn add<M, F, E>(memory: &M, new_decoder: &F, program: &mut Program) -> Result<(), E>
+/// The field references that hold with register values carried across each function's blocks, by function, for
+/// every function or only those in `only`. Only decoders whose facts carry bases (AArch32) find any.
+pub(super) fn function_refs<M, F, E>(
+    memory: &M,
+    new_decoder: &F,
+    program: &Program,
+    only: Option<&BTreeSet<u64>>,
+) -> Result<Vec<(u64, Vec<FieldRef>)>, E>
 where
     M: Memory,
     F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
     E: Send,
 {
     if !new_decoder()?.facts().is_some_and(|facts| facts.carries_bases()) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let joins = Joins::new(&program.functions, &program.xrefs);
-    let modes = &program.code_modes;
-    let found: Result<Vec<Vec<FieldRef>>, E> = program
+    // One map shared by every decoder: building a large program's modes per rayon job cost more than the dataflow.
+    let modes: std::sync::Arc<std::collections::BTreeMap<u64, bool>> =
+        std::sync::Arc::new(program.code_modes.iter().copied().collect());
+    let found: Result<Vec<(u64, Vec<FieldRef>)>, E> = program
         .functions
         .par_iter()
         .filter(|function| function.blocks.len() > 1)
+        .filter(|function| only.is_none_or(|only| only.contains(&function.address)))
         .map_init(
             || None::<Box<dyn Disassembler>>,
             |cached, function| {
@@ -39,19 +49,23 @@ where
                     Some(decoder) => decoder,
                     None => {
                         let mut decoder = new_decoder()?;
-                        decoder.set_code_modes(modes);
+                        decoder.set_shared_code_modes(&modes);
                         decoder
                     }
                 };
                 let fields = function_fields(memory, decoder.as_mut(), function, &joins);
                 *cached = Some(decoder);
-                Ok(fields)
+                Ok((function.address, fields))
             },
         )
         .collect();
-    let found: Vec<FieldRef> = found?.into_iter().flatten().collect();
+    Ok(found?.into_iter().filter(|(_, fields)| !fields.is_empty()).collect())
+}
+
+/// Adds `found` (from [`function_refs`]) to `program`, with a data xref for each.
+pub(super) fn apply(program: &mut Program, found: Vec<FieldRef>) {
     if found.is_empty() {
-        return Ok(());
+        return;
     }
     program.xrefs.extend(found.iter().map(|field| Xref { to: field.to, from: field.from, kind: XrefKind::Data }));
     program.xrefs.sort_unstable();
@@ -59,7 +73,6 @@ where
     program.field_refs.extend(found);
     program.field_refs.sort_unstable();
     program.field_refs.dedup_by_key(|field| (field.to, field.from));
-    Ok(())
 }
 
 /// The field references in `function` that only register values carried across its blocks give: those of blocks

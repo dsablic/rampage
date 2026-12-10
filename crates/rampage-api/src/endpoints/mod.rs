@@ -5,7 +5,19 @@
 
 mod certificate;
 mod classify;
+
+/// Whether the endpoint classifier files `name` in `text` as a dotted identifier, an import path or a file name
+/// (`pkg.Type.field`, `Z9google.golang.org/...`, `d.Br`): triage's notable strings leave those out.
+pub(crate) fn names_noise(text: &str, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    classify::extract(text).noise.iter().any(|(noise, value)| {
+        let value = value.to_ascii_lowercase();
+        matches!(noise, classify::Noise::Identifier | classify::Noise::ImportPath | classify::Noise::Filename)
+            && (value.contains(&name) || name.contains(&value))
+    })
+}
 mod export;
+mod image;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,15 +58,26 @@ const MAX_SKIPPED: usize = 20;
 /// Ignored entries named in a result; the count covers the rest.
 const MAX_IGNORED_NAMED: usize = 20;
 /// Why most ignored files were passed over.
-const NOT_SCANNED: &str =
-    "neither an executable nor configuration-like text (by magic, extension or shebang); file_layout reads any file";
+const NOT_SCANNED: &str = "neither an executable nor configuration-like text (by magic, extension, shebang, UCI \
+    syntax or a sourced shell fragment); file_layout reads any file";
 /// Extensions of the configuration-like text files a tree scan reads (besides scripts with a `#!` line).
+/// The most nested images `inner` may name, as `fs_list` takes.
+const MAX_INNER: usize = 8;
+/// The most nested images a result names.
+const MAX_NESTED: usize = 50;
+
 const TEXT_EXTENSIONS: [&str; 14] =
     ["sh", "conf", "cfg", "json", "xml", "prop", "properties", "ini", "yaml", "yml", "rc", "service", "env", "lua"];
 
 pub struct InventoryQuery {
     /// An executable or other file, or a directory such as an `fs_extract` output_dir.
     pub path: PathBuf,
+    /// Images nested in the file at `path`, outermost first (as `fs_list`'s `inner`): the members of the last are
+    /// scanned.
+    pub inner: Vec<String>,
+    /// Where the image is in the file at `path` (as `fs_list`'s `image_offset` and `image_length`); default the
+    /// whole file.
+    pub at: rampage_unpack::At,
     /// Where a directory scan resumes (the `next_cursor` of the previous page).
     pub cursor: Option<String>,
     pub max_files: Option<usize>,
@@ -157,6 +180,13 @@ pub struct Inventory {
     pub symlinks: usize,
     pub next_cursor: Option<String>,
     pub stopped: Option<&'static str>,
+    /// The filesystem image format when the path was an image whose members were scanned.
+    pub image: Option<&'static str>,
+    /// The first [`MAX_NESTED`] members of the scanned image that are images themselves, each as the `inner` that
+    /// reaches it and its format. Their members are not scanned.
+    pub nested_images: Vec<(Vec<String>, &'static str)>,
+    /// All such members, listed or not.
+    pub nested_total: usize,
 }
 
 impl Inventory {
@@ -231,6 +261,15 @@ impl Inventory {
     }
 
     /// Counts a file passed over, naming the first [`MAX_IGNORED_NAMED`] with the reason.
+    /// Names the image at entry `path` of the image `inner` reaches.
+    fn add_nested(&mut self, inner: &[String], path: &str, format: &'static str) {
+        self.nested_total += 1;
+        if self.nested_images.len() < MAX_NESTED {
+            let chain = inner.iter().cloned().chain([path.to_owned()]).collect();
+            self.nested_images.push((chain, format));
+        }
+    }
+
     fn ignore(&mut self, path: &str, reason: &'static str) {
         self.ignored += 1;
         if self.ignored_entries.len() < MAX_IGNORED_NAMED {
@@ -298,7 +337,9 @@ fn traced(project: &Project, network: Option<&NetworkCode>, start: u64, end: u64
         functions: Vec::new(),
         network_apis: Vec::new(),
     };
-    let (Some(network), Ok(analysis)) = (network, project.analysis()) else { return (evidence, Signal::NotTraced) };
+    // Untraced scans must not wait on analysis, which may still be running on another thread.
+    let Some(network) = network else { return (evidence, Signal::NotTraced) };
+    let Ok(analysis) = project.analysis() else { return (evidence, Signal::NotTraced) };
     let xrefs = &analysis.program.xrefs;
     let first = xrefs.partition_point(|xref| xref.to < start);
     let last = xrefs.partition_point(|xref| xref.to < end.max(start + 1));
@@ -333,6 +374,18 @@ fn encoding_name(encoding: Encoding) -> &'static str {
 /// Scans an opened binary: certificates in its segments, its readable strings (outside those certificates), and
 /// with `decode`, the output of its candidate string decoders.
 pub fn scan_project(project: &Project, component: &str, xrefs: bool, decode: bool, inventory: &mut Inventory) {
+    scan_project_strings(project, component, xrefs, decode, false, inventory);
+}
+
+/// [`scan_project`]; `untraced` scans strings without waiting for an analysis still running on another thread.
+fn scan_project_strings(
+    project: &Project,
+    component: &str,
+    xrefs: bool,
+    decode: bool,
+    untraced: bool,
+    inventory: &mut Inventory,
+) {
     let binary = &project.binary;
     let network = if xrefs { NetworkCode::of(project) } else { None };
     if xrefs && network.is_none() {
@@ -355,7 +408,9 @@ pub fn scan_project(project: &Project, component: &str, xrefs: bool, decode: boo
             inventory.add_certificate(component, certificate, evidence, signal);
         }
     }
-    for found in project.scanned_strings() {
+    let found_strings =
+        if untraced { project.scanned_strings_now() } else { std::borrow::Cow::Borrowed(project.scanned_strings()) };
+    for found in found_strings.iter() {
         if certificate_ranges.iter().any(|&(start, end)| (start..end).contains(&found.address)) {
             continue;
         }
@@ -376,6 +431,71 @@ pub fn scan_project(project: &Project, component: &str, xrefs: bool, decode: boo
             evidence.origin = "decoded";
             evidence.decoded_by = Some(format!("{}@{:#x}", decoded.routine_name, decoded.routine));
             inventory.add_text(component, &decoded.text, &evidence, signal);
+        }
+    }
+}
+
+/// A file by path, length and modification time: the same file for an analysis already running.
+type FileIdentity = (PathBuf, u64, Option<std::time::SystemTime>);
+
+/// Analyses started by an earlier call that are still running, at most [`MAX_IN_FLIGHT`]: a later call on the same
+/// file waits on that one instead of starting another.
+static IN_FLIGHT: std::sync::Mutex<Vec<(FileIdentity, std::sync::Arc<Project>)>> = std::sync::Mutex::new(Vec::new());
+const MAX_IN_FLIGHT: usize = 2;
+
+fn identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((path.canonicalize().ok()?, metadata.len(), metadata.modified().ok()))
+}
+
+fn in_flight() -> std::sync::MutexGuard<'static, Vec<(FileIdentity, std::sync::Arc<Project>)>> {
+    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The project of the binary at `path`, sharing an analysis an earlier call left running on it.
+fn open_project(
+    path: &Path,
+    key: Option<&FileIdentity>,
+) -> Result<std::sync::Arc<Project>, rampage_loaders::LoadError> {
+    if let Some(key) = key
+        && let Some((_, project)) = in_flight().iter().find(|(running, _)| running == key)
+    {
+        return Ok(std::sync::Arc::clone(project));
+    }
+    Ok(std::sync::Arc::new(Project::new(rampage_loaders::Binary::open(path)?)))
+}
+
+/// Waits until `deadline` for `project`'s code analysis, run on a helper thread. Discovery of a large binary cannot
+/// be interrupted, so past the deadline the caller goes on without it while the thread finishes (into the analysis
+/// store), registered under `key` so that a later call on the same file waits on it rather than starting another.
+/// No analysis starts once the deadline has passed or [`MAX_IN_FLIGHT`] are running.
+fn analysis_ready(project: &std::sync::Arc<Project>, key: Option<FileIdentity>, deadline: Instant) -> bool {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let shared = key.as_ref().is_some_and(|key| in_flight().iter().any(|(running, _)| running == key));
+    if wait.is_zero() || (!shared && in_flight().len() >= MAX_IN_FLIGHT) {
+        return false;
+    }
+    let registered = match key {
+        Some(key) if !shared => {
+            in_flight().push((key.clone(), std::sync::Arc::clone(project)));
+            Some(key)
+        }
+        _ => None,
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::sync::Arc::clone(project);
+    let spawned = std::thread::Builder::new().name("endpoint-analysis".to_owned()).spawn(move || {
+        let ready = worker.analysis().is_ok();
+        if let Some(key) = registered {
+            in_flight().retain(|(running, _)| running != &key);
+        }
+        let _ = sender.send(ready);
+    });
+    match spawned {
+        Ok(_) => receiver.recv_timeout(wait).unwrap_or(false),
+        Err(_) => {
+            in_flight().retain(|(_, running)| !std::sync::Arc::ptr_eq(running, project));
+            false
         }
     }
 }
@@ -589,6 +709,7 @@ fn scan_android(path: &Path, component: &str, xrefs: bool, decode: bool, invento
 }
 
 /// What a file is to the scan.
+#[derive(Clone, Copy)]
 enum FileKind {
     /// An APK, AAB or JAR (by extension and ZIP magic) or a DEX file.
     Android,
@@ -606,21 +727,64 @@ fn file_kind(path: &Path, head: &[u8]) -> FileKind {
     if let Some(format) = rampage_unpack::executable_format(head) {
         return FileKind::Executable(format);
     }
-    if head.starts_with(b"#!") || extension.is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension.as_str())) {
+    if head.starts_with(b"#!")
+        || extension.is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension.as_str()))
+        || uci_like(path, head)
+        || sourced_shell(path, head)
+    {
         FileKind::Text
     } else {
         FileKind::Other
     }
 }
 
+/// The first line of `head` that is neither blank nor a `#` comment, trimmed.
+fn first_statement(head: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(head)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+}
+
+/// Whether a file is UCI-style configuration (`config <type> '<name>'` sections of `option` and `list` lines): one
+/// under an `etc/config/` directory (of the scanned tree or image), or whose first statement opens a section.
+fn uci_like(path: &Path, head: &[u8]) -> bool {
+    let components: Vec<&std::ffi::OsStr> = path.components().map(|component| component.as_os_str()).collect();
+    if components.windows(3).any(|window| window[0] == "etc" && window[1] == "config") {
+        return true;
+    }
+    first_statement(head).is_some_and(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("config")
+            && words.next().is_some_and(|word| word.chars().all(|c| c.is_ascii_alphanumeric() || "_-'\"".contains(c)))
+    })
+}
+
+/// Whether a file without a `#!` line is a shell fragment other scripts source (board setup scripts): one under
+/// an `etc/board.d/` or `etc/uci-defaults/` directory, or whose first statement sources a library, `. /path` or
+/// `source /path`.
+fn sourced_shell(path: &Path, head: &[u8]) -> bool {
+    let components: Vec<&std::ffi::OsStr> = path.components().map(|component| component.as_os_str()).collect();
+    if components.windows(3).any(|window| window[0] == "etc" && (window[1] == "board.d" || window[1] == "uci-defaults"))
+    {
+        return true;
+    }
+    first_statement(head).is_some_and(|line| line.starts_with(". /") || line.starts_with("source /"))
+}
+
+/// Bytes of a file read to tell its kind: enough for a comment header before a configuration file's first statement.
+const HEAD_BYTES: usize = 512;
+
 pub(crate) fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut head = Vec::with_capacity(64);
-    std::fs::File::open(path)?.take(64).read_to_end(&mut head)?;
+    let mut head = Vec::with_capacity(HEAD_BYTES);
+    std::fs::File::open(path)?.take(HEAD_BYTES as u64).read_to_end(&mut head)?;
     Ok(head)
 }
 
 /// Scans one file as its kind says, recording it in `inventory`.
+#[allow(clippy::too_many_arguments)]
 fn scan_file(
     path: &Path,
     component: &str,
@@ -628,6 +792,7 @@ fn scan_file(
     kind: FileKind,
     xrefs: bool,
     decode: bool,
+    deadline: Instant,
     inventory: &mut Inventory,
 ) {
     match kind {
@@ -649,8 +814,20 @@ fn scan_file(
             inventory.executables += 1;
             inventory.bytes += size;
             inventory.components.insert(component.to_owned(), format.to_owned());
-            match rampage_loaders::Binary::open(path) {
-                Ok(binary) => scan_project(&Project::new(binary), component, xrefs, decode, inventory),
+            let key = if xrefs || decode { identity(path) } else { None };
+            match open_project(path, key.as_ref()) {
+                Ok(project) => {
+                    let traced = (xrefs || decode) && analysis_ready(&project, key, deadline);
+                    if (xrefs || decode) && !traced {
+                        inventory.limitations.insert(format!(
+                            "Code analysis of {component} did not finish within timeout_ms: its strings are listed \
+                             without referencing functions or decoded strings. In a running server the analysis goes \
+                             on in the background into the analysis store, so the same call later answers in full."
+                        ));
+                    }
+                    let untraced = (xrefs || decode) && !traced;
+                    scan_project_strings(&project, component, xrefs && traced, decode && traced, untraced, inventory);
+                }
                 Err(error) => match std::fs::read(path) {
                     Ok(bytes) => {
                         inventory.limitations.insert(format!(
@@ -770,7 +947,7 @@ pub(crate) fn walk(root: &Path, deadline: Instant) -> Result<(Vec<TreeFile>, usi
     Ok((files, symlinks))
 }
 
-/// Scans `query.path`: one file whole (`timeout_ms` does not apply: analysis of one binary is not interrupted), or
+/// Scans `query.path`: one file whole (past `timeout_ms` its strings come back untraced while analysis finishes), or
 /// a directory's files in raw path order from `query.cursor` until the file or time budget runs out (at least one
 /// file per call).
 pub fn scan(query: &InventoryQuery) -> Result<Inventory, String> {
@@ -785,18 +962,48 @@ pub fn scan(query: &InventoryQuery) -> Result<Inventory, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let metadata = std::fs::metadata(&query.path).map_err(|error| format!("{}: {error}", query.path.display()))?;
     let mut inventory = Inventory::default();
+    let embedded = query.at != rampage_unpack::At::default();
+    if (!query.inner.is_empty() || embedded) && !metadata.is_file() {
+        return Err("inner and image_offset name images in a file, not in a directory".to_owned());
+    }
+    if query.inner.len() > MAX_INNER || query.inner.iter().any(|path| path.len() > 4096) {
+        return Err(format!("inner takes at most {MAX_INNER} paths of at most 4096 bytes"));
+    }
     if metadata.is_file() {
-        if query.cursor.is_some() {
-            return Err("cursor applies to a directory scan".to_owned());
-        }
         let component = query
             .path
             .file_name()
             .map_or_else(|| query.path.display().to_string(), |name| name.to_string_lossy().into_owned());
         let head = read_head(&query.path).map_err(|error| format!("{}: {error}", query.path.display()))?;
         let kind = file_kind(&query.path, &head);
+        if !query.inner.is_empty() || embedded {
+            if !image::scan(query, deadline, max_files, &mut inventory)? {
+                return Err(format!(
+                    "the image at inner {:?}, image_offset {}, of {} holds no plain files or images to scan",
+                    query.inner,
+                    query.at.offset,
+                    query.path.display()
+                ));
+            }
+            inventory.link_pins();
+            return Ok(inventory);
+        }
+        // A device tree's properties are no files to scan: its bytes are read below, as any data file's.
+        if !matches!(kind, FileKind::Android | FileKind::Executable(_))
+            && rampage_unpack::sniff(&query.path).is_some_and(|format| format != rampage_unpack::Format::DeviceTree)
+        {
+            // An image with no plain files (Android sparse, UBI, an OTA payload: images inside) or one that does not
+            // open falls through to the single-file scan below.
+            if image::scan(query, deadline, max_files, &mut inventory)? {
+                inventory.link_pins();
+                return Ok(inventory);
+            }
+        }
+        if query.cursor.is_some() {
+            return Err("cursor applies to a directory or filesystem-image scan".to_owned());
+        }
         let xrefs = query.xrefs.unwrap_or(true);
-        scan_file(&query.path, &component, metadata.len(), kind, xrefs, query.decode, &mut inventory);
+        scan_file(&query.path, &component, metadata.len(), kind, xrefs, query.decode, deadline, &mut inventory);
         if inventory.files == 0 && inventory.skipped.is_empty() {
             // Neither an executable nor configuration-like text: read its strings anyway, since it was asked for.
             if metadata.len() > MAX_EXECUTABLE_BYTES {
@@ -832,10 +1039,11 @@ pub fn scan(query: &InventoryQuery) -> Result<Inventory, String> {
                 inventory.stopped = Some("timeout_ms");
                 break;
             }
-            // Files the scan passes over cost a 64-byte read and never end a page on max_files, so such a page
+            // Files the scan passes over cost a 512-byte read and never end a page on max_files, so such a page
             // stops at a file it would scan and the last page is not empty.
             let kind = match read_head(path) {
-                Ok(head) => file_kind(path, &head),
+                // The path inside the tree, so that the scan root's own ancestors never match `etc/config`.
+                Ok(head) => file_kind(Path::new(relative), &head),
                 Err(error) => {
                     inventory.skip(relative, format!("unreadable: {error}"));
                     continue;
@@ -851,7 +1059,7 @@ pub fn scan(query: &InventoryQuery) -> Result<Inventory, String> {
                 break;
             }
             let before = inventory.files;
-            scan_file(path, relative, *size, kind, xrefs, query.decode, &mut inventory);
+            scan_file(path, relative, *size, kind, xrefs, query.decode, deadline, &mut inventory);
             scanned += usize::from(inventory.files > before);
         }
     }
@@ -1015,6 +1223,13 @@ pub fn endpoint_inventory(query: &InventoryQuery) -> Result<Value, String> {
         "skipped": skipped,
         "skipped_total": skipped_total,
         "ignored_entries": inventory.ignored_entries.iter().map(|(path, reason)| json!({"path": path, "reason": reason})).collect::<Vec<_>>(),
+        "image": inventory.image,
+        "nested_images": inventory
+            .nested_images
+            .iter()
+            .map(|(inner, format)| json!({"path": inner.last(), "format": format, "inner": inner}))
+            .collect::<Vec<_>>(),
+        "nested_images_total": inventory.nested_total,
         "next_cursor": inventory.next_cursor,
         "stopped": inventory.stopped,
         "counts": counts,
@@ -1069,5 +1284,16 @@ mod tests {
         assert!(matches!(file_kind(Path::new("etc/a.conf"), b"key=value"), FileKind::Text));
         assert!(matches!(file_kind(Path::new("etc/init.d/S50x"), b"#!/bin/sh\n"), FileKind::Text));
         assert!(matches!(file_kind(Path::new("usr/share/doc.txt"), b"hello"), FileKind::Other));
+        // UCI configuration: by its directory, or by a first line that opens a section.
+        assert!(matches!(file_kind(Path::new("etc/config/network"), b"\n"), FileKind::Text));
+        assert!(matches!(file_kind(Path::new("x/web"), b"# web\n\nconfig server 'main'\n"), FileKind::Text));
+        assert!(matches!(file_kind(Path::new("x/notes"), b"configure the device first\n"), FileKind::Other));
+        assert!(matches!(file_kind(Path::new("x/main.go"), b"package main\n"), FileKind::Other));
+        let mut commented = b"# Copyright notice that runs on\n".repeat(8);
+        commented.extend_from_slice(b"config interface 'lan'\n");
+        assert!(commented.len() < HEAD_BYTES && matches!(file_kind(Path::new("x/net"), &commented), FileKind::Text));
+        // A sourced shell fragment without a `#!` line.
+        assert!(matches!(file_kind(Path::new("x/02_net"), b"\n. /lib/functions.sh\n"), FileKind::Text));
+        assert!(matches!(file_kind(Path::new("etc/board.d/01_leds"), b"\nboard_config_update\n"), FileKind::Text));
     }
 }

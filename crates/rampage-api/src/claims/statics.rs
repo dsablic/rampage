@@ -688,6 +688,7 @@ pub(crate) fn references(project: &Project, claim: &ReferencesClaim) -> Outcome 
             let query = crate::StringsQuery {
                 min_len: Some(text.chars().count().clamp(1, 4)),
                 contains: Some(text.clone()),
+                kind: None,
                 offset: None,
                 limit: None,
             };

@@ -13,6 +13,7 @@ mod network_surface;
 mod persistence_surface;
 mod privacy_surface;
 mod registry;
+mod startup;
 mod string_decoding;
 mod triage_report;
 
@@ -324,6 +325,17 @@ impl ReportLimits {
     pub fn new(requested: Option<usize>) -> Self {
         Self { per_section: requested.unwrap_or(DEFAULT_SECTION_LIMIT).clamp(1, MAX_SECTION_LIMIT) }
     }
+
+    /// `requested` findings per section, refused outside 1..=`MAX_SECTION_LIMIT` (default `DEFAULT_SECTION_LIMIT`):
+    /// what the MCP workflows take, so a caller asking for more is told rather than silently clamped.
+    pub fn checked(requested: Option<usize>) -> Result<Self, String> {
+        match requested {
+            Some(count) if !(1..=MAX_SECTION_LIMIT).contains(&count) => {
+                Err(format!("max_per_section must be 1..={MAX_SECTION_LIMIT}"))
+            }
+            _ => Ok(Self::new(requested)),
+        }
+    }
 }
 
 impl Default for ReportLimits {
@@ -351,6 +363,21 @@ pub(crate) fn api_matches(pattern: &str, name: &str) -> bool {
 /// The value of the first `(pattern, value)` entry of `table` that `name` matches (see `api_matches`).
 pub(crate) fn match_api<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     names::find_pattern(table, name).copied()
+}
+
+/// How a report names the library of an import its format does not attribute: an ELF lists the libraries it needs
+/// (`DT_NEEDED`), not which one defines each symbol, so the import is from one of those. `None` without that list.
+pub(crate) fn unattributed_library(binary: &rampage_loaders::Binary) -> Option<String> {
+    const LISTED: usize = 6;
+    let rampage_loaders::Details::Elf(details) = &binary.details else { return None };
+    let listed = details.needed.iter().take(LISTED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let more = details.needed.len().saturating_sub(LISTED);
+    match details.needed.len() {
+        0 => None,
+        1 => Some(format!("{listed} (the only needed library)")),
+        _ if more > 0 => Some(format!("one of {listed} and {more} more")),
+        _ => Some(format!("one of {listed}")),
+    }
 }
 
 /// References read per traced item when looking for the functions that use it.
@@ -456,6 +483,8 @@ impl<'p> Tracer<'p> {
         targets.dedup();
         // Checked once for every reference below, not once per lookup.
         let analysis = self.project.analysis().ok();
+        // An import's slot lists its stub's callers too, which the stub (a target as well) lists again.
+        let mut seen = std::collections::BTreeSet::new();
         for &target in &targets {
             let page = match self.project.xrefs(XrefQuery::To(target), None, Some(REFERENCES_PER_ITEM)) {
                 Ok(page) => page,
@@ -468,7 +497,7 @@ impl<'p> Tracer<'p> {
             if page.total > page.items.len() {
                 users.truncated = true;
             }
-            for row in page.items {
+            for row in page.items.into_iter().filter(|row| seen.insert((row.from, row.to))) {
                 // A PLT stub or the API's own body referencing it is plumbing, not a user.
                 if let Some(function) = analysis.and_then(|analysis| analysis.function_containing(row.from))
                     && targets.binary_search(&function).is_err()
@@ -513,6 +542,7 @@ impl<'p> Tracer<'p> {
         let project = self.project;
         let mut section = Section::new(title, limits);
         let mut seen = BTreeSet::new();
+        let unattributed = unattributed_library(&project.binary).unwrap_or_else(|| "an unrecorded library".to_owned());
         for import in &project.binary.imports {
             let Some((area, scope)) = area(&import.name) else { continue };
             if !seen.insert(import.name.as_str()) {
@@ -528,40 +558,48 @@ impl<'p> Tracer<'p> {
             targets.extend(project.resolve(&import.name).ok());
             let mut found = self.users(&targets);
             let Some(evidence) = found.evidence_within(scope) else { continue };
-            let library = import.library.as_deref().unwrap_or("an unrecorded library");
-            let mut finding = Finding::new(
-                "list_imports",
-                Confidence::Observed,
-                format!("imports `{}` from {library} ({area})", import.name),
-            )
-            .evidence(evidence);
+            let library = import.library.clone().unwrap_or_else(|| unattributed.clone());
+            // A library the format does not record per import is inferred, not observed.
+            let confidence = if import.library.is_some() { Confidence::Observed } else { Confidence::High };
+            let mut finding =
+                Finding::new("list_imports", confidence, format!("imports `{}` from {library} ({area})", import.name))
+                    .evidence(evidence);
             if let Some(&address) = targets.first() {
                 finding = finding.at(address);
             }
             section.push(finding);
             self.record(&found, &format!("calls `{}` ({area})", import.name));
         }
-        for symbol in &project.binary.symbols {
-            if symbol.kind != SymbolKind::Function
-                || !project.binary.is_code(symbol.address)
-                || seen.contains(symbol.name.as_str())
-            {
+        // Functions by name: the user's names (renames, identify_functions matches applied), which are all a Raw
+        // project has, then symbols at addresses the user has not renamed.
+        let user_names = project.annotations().names().clone();
+        let named = user_names.iter().map(|(&address, name)| (address, name.as_str())).chain(
+            project
+                .binary
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.kind == SymbolKind::Function && !user_names.contains_key(&symbol.address))
+                .map(|symbol| (symbol.address, symbol.name.as_str())),
+        );
+        let mut seen: BTreeSet<String> = seen.into_iter().map(str::to_owned).collect();
+        for (address, name) in named {
+            if !project.binary.is_code(address) || seen.contains(name) {
                 continue;
             }
-            let Some((area, scope)) = area(&symbol.name) else { continue };
-            seen.insert(symbol.name.as_str());
-            let mut found = self.users(&[symbol.address]);
+            let Some((area, scope)) = area(name) else { continue };
+            seen.insert(name.to_owned());
+            let mut found = self.users(&[address]);
             let Some(evidence) = found.evidence_within(scope) else { continue };
             section.push(
                 Finding::new(
                     "list_functions",
                     Confidence::Observed,
-                    format!("contains function `{}` ({area}), statically linked or local", symbol.name),
+                    format!("contains function `{name}` ({area}), statically linked or local"),
                 )
-                .at(symbol.address)
+                .at(address)
                 .evidence(evidence),
             );
-            self.record(&found, &format!("calls `{}` ({area})", symbol.name));
+            self.record(&found, &format!("calls `{name}` ({area})"));
         }
         section
     }
@@ -734,6 +772,11 @@ mod tests {
             let finding = section.findings.iter().find(|finding| finding.source == source);
             let finding = finding.unwrap_or_else(|| panic!("{name}: {section:#?}"));
             assert!(finding.evidence[0].ends_with("references from discovered functions"), "{finding:#?}");
+            // Each call site once: an import's slot lists its stub's callers, which the stub lists again.
+            if let Some(stub) = project.symbol_address("puts@plt") {
+                let calls = project.xrefs(XrefQuery::To(stub), None, None).unwrap().total;
+                assert!(finding.evidence[0].starts_with(&format!("{calls} ")), "{calls}: {finding:#?}");
+            }
         }
     }
 
@@ -807,6 +850,9 @@ mod tests {
     fn limits_are_clamped() {
         assert_eq!(ReportLimits::new(Some(0)).per_section, 1);
         assert_eq!(ReportLimits::new(Some(10_000)).per_section, MAX_SECTION_LIMIT);
+        assert!(ReportLimits::checked(Some(0)).is_err() && ReportLimits::checked(Some(MAX_SECTION_LIMIT + 1)).is_err());
+        assert_eq!(ReportLimits::checked(None).unwrap().per_section, DEFAULT_SECTION_LIMIT);
+        assert_eq!(ReportLimits::checked(Some(MAX_SECTION_LIMIT)).unwrap().per_section, MAX_SECTION_LIMIT);
         assert_eq!(ReportLimits::default().per_section, DEFAULT_SECTION_LIMIT);
     }
 

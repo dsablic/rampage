@@ -25,12 +25,24 @@ const SUM_BLOCK: usize = 32;
 const ENTROPY_SAMPLE: usize = 64 << 10;
 /// Payload bytes CRC-32 is computed over in one call; past this, only byte sums are checked.
 const MAX_CRC_BYTES: usize = 64 << 20;
+/// Payload bytes one call may sample for entropy. A filesystem image is full of small words that fit as sizes next
+/// to fill runs, so without a budget the samples alone took 27 s over 64 MiB.
+const MAX_ENTROPY_BYTES: usize = 256 << 20;
 
 /// One header word, with its file offset and value.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct HeaderWord {
     pub offset: u64,
     pub value: u32,
+}
+
+/// Two adjacent header words and their sum.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SizeSum {
+    /// The first word's offset; the second follows it.
+    pub offset: u64,
+    pub words: [u32; 2],
+    pub value: u64,
 }
 
 /// A header word that equals a checksum of the payload.
@@ -61,8 +73,18 @@ pub struct ContainerCandidate {
     pub checksum_field: Option<ChecksumField>,
     /// What the payload end coincides with: `range_end`, `fill_run`, `next_candidate` or `none`.
     pub payload_end: &'static str,
-    /// Header words larger than the payload by at most 128:1: candidate decoded sizes for a decode or probe.
+    /// The codec whose stream header starts the payload (gzip, xz, zlib after a trial inflate of its first 4 KiB, or
+    /// lzma), as decode_file_range names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_codec: Option<&'static str>,
+    /// Header words larger than the payload by at most 128:1: candidate decoded sizes for a decode or probe. Words
+    /// whose low 16 bits are zero (a version or flags word as often as a size) come last.
     pub decoded_size_candidates: Vec<HeaderWord>,
+    /// Sums of two adjacent header words (an offset and a length: the last part of parts laid end to end), offered
+    /// after the single words: the first word is a decoded-size candidate that also stands earlier in the header
+    /// (the earlier part's size), and the second is smaller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decoded_size_sums: Vec<SizeSum>,
     /// The header window's other words, uninterpreted (a load address or flags may be among them).
     pub other_header_words: Vec<HeaderWord>,
     /// The names of the checks that passed.
@@ -77,10 +99,14 @@ struct Sums<'a> {
     crc_budget: std::cell::Cell<usize>,
     crc_bytes: std::cell::Cell<u64>,
     crc_exhausted: std::cell::Cell<bool>,
+    /// Entropy samples taken, by payload start and sample end.
+    entropy: std::cell::RefCell<std::collections::HashMap<(usize, usize), f64>>,
+    entropy_budget: std::cell::Cell<usize>,
+    entropy_exhausted: std::cell::Cell<bool>,
 }
 
 impl<'a> Sums<'a> {
-    fn new(bytes: &'a [u8], max_crc_bytes: usize) -> Self {
+    fn new(bytes: &'a [u8], max_crc_bytes: usize, max_entropy_bytes: usize) -> Self {
         let mut prefix = Vec::with_capacity(bytes.len() / SUM_BLOCK + 1);
         let mut total = 0u32;
         prefix.push(0);
@@ -94,7 +120,27 @@ impl<'a> Sums<'a> {
             crc_budget: std::cell::Cell::new(max_crc_bytes),
             crc_bytes: std::cell::Cell::new(0),
             crc_exhausted: std::cell::Cell::new(false),
+            entropy: std::cell::RefCell::default(),
+            entropy_budget: std::cell::Cell::new(max_entropy_bytes),
+            entropy_exhausted: std::cell::Cell::new(false),
         }
+    }
+
+    /// Entropy of the payload's first [`ENTROPY_SAMPLE`] bytes, each sample taken once; 0 (not packed) once the
+    /// call's sampling budget cannot cover it.
+    fn payload_entropy(&self, payload: usize, end: usize) -> f64 {
+        let end = end.min(payload + ENTROPY_SAMPLE);
+        if let Some(&found) = self.entropy.borrow().get(&(payload, end)) {
+            return found;
+        }
+        let Some(left) = self.entropy_budget.get().checked_sub(end - payload) else {
+            self.entropy_exhausted.set(true);
+            return 0.0;
+        };
+        self.entropy_budget.set(left);
+        let found = entropy(&self.bytes[payload..end]);
+        self.entropy.borrow_mut().insert((payload, end), found);
+        found
     }
 
     /// The CRC-32 of `start..end`, or `None` when the call's CRC budget cannot cover it.
@@ -122,11 +168,6 @@ impl<'a> Sums<'a> {
     }
 }
 
-/// Entropy of the payload's first [`ENTROPY_SAMPLE`] bytes.
-fn sample_entropy(bytes: &[u8], payload: usize, end: usize) -> f64 {
-    entropy(&bytes[payload..end.min(payload + ENTROPY_SAMPLE)])
-}
-
 fn read(bytes: &[u8], at: usize, big: bool) -> Option<u32> {
     let word: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
     Some(if big { u32::from_be_bytes(word) } else { u32::from_le_bytes(word) })
@@ -146,7 +187,7 @@ pub(crate) fn candidates(
     fill_starts: &BTreeSet<usize>,
     limits: SearchLimits,
 ) -> (Vec<ContainerCandidate>, ContainerSearch) {
-    let sums = Sums::new(bytes, limits.max_crc_bytes);
+    let sums = Sums::new(bytes, limits.max_crc_bytes, limits.max_entropy_bytes);
     // A header may start exactly at a region start or at the aligned word holding it. The range start goes last,
     // so it is examined first.
     let mut queue: Vec<usize> = seeds.iter().rev().flat_map(|&seed| [seed, seed & !3]).collect();
@@ -187,6 +228,7 @@ pub(crate) fn candidates(
         seed_limit_reached,
         crc_bytes: sums.crc_bytes.get(),
         crc_budget_exhausted: sums.crc_exhausted.get(),
+        entropy_budget_exhausted: sums.entropy_exhausted.get(),
     };
     (found, search)
 }
@@ -196,11 +238,12 @@ pub(crate) fn candidates(
 pub(crate) struct SearchLimits {
     pub max_seeds: usize,
     pub max_crc_bytes: usize,
+    pub max_entropy_bytes: usize,
 }
 
 impl Default for SearchLimits {
     fn default() -> Self {
-        Self { max_seeds: MAX_SEEDS, max_crc_bytes: MAX_CRC_BYTES }
+        Self { max_seeds: MAX_SEEDS, max_crc_bytes: MAX_CRC_BYTES, max_entropy_bytes: MAX_ENTROPY_BYTES }
     }
 }
 
@@ -215,6 +258,8 @@ pub struct ContainerSearch {
     pub crc_bytes: u64,
     /// A CRC-32 was skipped because the 64 MiB per-call budget could not cover it; byte sums were still checked.
     pub crc_budget_exhausted: bool,
+    /// A payload was taken as not packed unsampled because the 256 MiB per-call entropy-sampling budget was spent.
+    pub entropy_budget_exhausted: bool,
 }
 
 fn inside(candidate: &ContainerCandidate, offset: u64, at: usize) -> bool {
@@ -260,7 +305,7 @@ fn at_seed(
                     })
                 });
                 let mut packed = None;
-                let mut packed_entropy = || *packed.get_or_insert_with(|| sample_entropy(bytes, payload, end));
+                let mut packed_entropy = || *packed.get_or_insert_with(|| sums.payload_entropy(payload, end));
                 let try_crc = (boundary != "none" || has_decoded) && packed_entropy() >= PACKED_ENTROPY;
                 let checksum = checksum(bytes, offset, window, payload, size_at, end, sums, big, try_crc);
                 if checksum.is_none() && boundary == "none" {
@@ -311,6 +356,27 @@ fn at_seed(
                 if !decoded.is_empty() {
                     checks.push("decoded_size_word_present");
                 }
+                // Parts laid end to end: an (offset, length) pair whose offset is also an earlier part's size ends at
+                // the total, which a single word may not state.
+                let sums: Vec<SizeSum> = decoded
+                    .iter()
+                    .filter_map(|first| {
+                        let at = usize::try_from(first.offset - offset).ok()?;
+                        let second = read(bytes, at + 4, big).filter(|_| at + 8 <= payload && at + 4 != size_at)?;
+                        let value = u64::from(first.value) + u64::from(second);
+                        let repeated =
+                            decoded.iter().any(|other| other.offset < first.offset && other.value == first.value);
+                        // A round first word is a version or flags word as often as a size.
+                        (repeated
+                            && first.value & 0xffff != 0
+                            && second > 0
+                            && second < first.value
+                            && value <= u64::from(size) * MAX_RATIO)
+                            .then_some(SizeSum { offset: first.offset, words: [first.value, second], value })
+                    })
+                    .collect();
+                // A round word (low half zero) is a version or flags word as often as a size.
+                decoded.sort_by_key(|word| word.value & 0xffff == 0);
                 let rank = u8::from(checksum.is_some()) * 4 + u8::from(boundary != "none") * 2 + u8::from(packed_ok);
                 let header =
                     checksum.map_or(size_at as u64 + offset, |field| field.offset.min(offset + size_at as u64));
@@ -323,7 +389,10 @@ fn at_seed(
                     size_field: HeaderWord { offset: offset + size_at as u64, value: size },
                     checksum_field: checksum,
                     payload_end: boundary,
+                    payload_codec: crate::compression_probe::framed_codec(&bytes[payload..])
+                        .map(crate::decode_codecs::name),
                     decoded_size_candidates: decoded,
+                    decoded_size_sums: sums,
                     other_header_words: others,
                     checks_passed: checks,
                 };
@@ -391,10 +460,26 @@ pub(crate) fn hint(candidate: ContainerCandidate) -> LayoutHint {
         end => evidence.push(format!("the payload ends at a boundary ({end})")),
     }
     evidence.push(format!("payload entropy {:.2} bits/byte", candidate.payload_entropy_bits_per_byte));
+    if let Some(codec) = candidate.payload_codec {
+        evidence.push(format!(
+            "the payload starts with a {codec} stream header: decode_file_range with codec {codec}, offset {:#x}, \
+             length {} (a wrong expected_output_size is refused with the decoded size)",
+            candidate.payload_offset, candidate.payload_length
+        ));
+    }
     if let Some(word) = candidate.decoded_size_candidates.first() {
         evidence.push(format!(
-            "word at {:#x} ({}) is a candidate decoded size for probe_compression or decode_file_range",
+            "word at {:#x} ({}) is a candidate decoded size for probe_compression or decode_file_range; a declared \
+             size can leave out data the stream also holds (bytes after an Intel HEX end record, say), so a decode \
+             refused for its size names the real one to retry with",
             word.offset, word.value
+        ));
+    }
+    if let Some(sum) = candidate.decoded_size_sums.first() {
+        evidence.push(format!(
+            "the adjacent words at {:#x} ({} and {}) sum to {}: an offset and a length, the first also an earlier \
+             part's size, so the parts may end at the sum; try it after the single words",
+            sum.offset, sum.words[0], sum.words[1], sum.value
         ));
     }
     LayoutHint {
@@ -403,6 +488,7 @@ pub(crate) fn hint(candidate: ContainerCandidate) -> LayoutHint {
         evidence,
         cortex_m: None,
         container: Some(candidate),
+        structure: None,
     }
 }
 

@@ -48,6 +48,24 @@ pub enum SearchMode {
     FunctionsReferencing {
         reference: SearchReference,
     },
+    Field {
+        offset: i64,
+        #[serde(default)]
+        access: SearchFieldAccess,
+        /// Only stores of this constant (two's complement for a negative one).
+        #[serde(default)]
+        value: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchFieldAccess {
+    #[default]
+    Any,
+    Read,
+    Write,
+    Address,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
@@ -57,7 +75,10 @@ pub enum SearchValue {
     Signed(i64),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// Deserialized from the object form, from a bare number or numeric string (`"0x3f800000"`, `-1`) standing for the
+// object's `value`, and with `value` itself given bare; a wrong shape names the fields and an example. (A `//`
+// comment: a doc comment would land in the tool schema.)
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchImmediate {
     pub value: SearchValue,
@@ -68,9 +89,99 @@ pub struct SearchImmediate {
     pub include_addresses: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+const IMMEDIATE_SHAPE: &str = "immediate is {\"value\": {\"kind\": \"unsigned\" or \"signed\", \"value\": N}, \
+     \"width_bits\"?: 8/16/32/64, \"include_displacements\"?: bool, \"include_addresses\"?: bool} or a bare value, e.g. \
+     {\"value\": {\"kind\": \"unsigned\", \"value\": 1000}, \"width_bits\": 32}, \"0x3e8\" or -1";
+
+/// A number, or a decimal, `0x` hex or negative numeric string, as a [`SearchValue`]: none for anything else, an
+/// error for a number that does not fit 64 bits.
+pub(crate) fn bare_search_value(value: &serde_json::Value) -> Result<Option<SearchValue>, String> {
+    let out_of_range = |text: &dyn std::fmt::Display| format!("immediate {text} is out of range for 64 bits");
+    match value {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .map(SearchValue::Unsigned)
+            .or_else(|| number.as_i64().map(SearchValue::Signed))
+            .map(Some)
+            .ok_or_else(|| out_of_range(number)),
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            let (negative, digits) = match text.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, text),
+            };
+            let digits = digits.replace('_', "");
+            let (radix, digits) = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+                Some(hex) => (16, hex),
+                None => (10, digits.as_str()),
+            };
+            if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
+                return Ok(None);
+            }
+            let magnitude = u64::from_str_radix(digits, radix).map_err(|_| out_of_range(&text))?;
+            if !negative {
+                return Ok(Some(SearchValue::Unsigned(magnitude)));
+            }
+            let signed = if magnitude == 1 << 63 {
+                i64::MIN
+            } else {
+                -i64::try_from(magnitude).map_err(|_| out_of_range(&text))?
+            };
+            Ok(Some(SearchValue::Signed(signed)))
+        }
+        _ => Ok(None),
+    }
+}
+
+impl<'de> Deserialize<'de> for SearchImmediate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Form {
+            value: serde_json::Value,
+            width_bits: Option<u16>,
+            #[serde(default)]
+            include_displacements: bool,
+            #[serde(default)]
+            include_addresses: bool,
+        }
+        let bare = |value: SearchValue| Self {
+            value,
+            width_bits: None,
+            include_displacements: false,
+            include_addresses: false,
+        };
+        let input = serde_json::Value::deserialize(deserializer)?;
+        if let Some(value) = bare_search_value(&input).map_err(D::Error::custom)? {
+            return Ok(bare(value));
+        }
+        // The value object itself (`{"kind": "unsigned", "value": 1000}`) given as the immediate.
+        if input.get("kind").is_some() {
+            return serde_json::from_value(input)
+                .map(bare)
+                .map_err(|error| D::Error::custom(format!("immediate value: {error}; {IMMEDIATE_SHAPE}")));
+        }
+        let form: Form =
+            serde_json::from_value(input).map_err(|error| D::Error::custom(format!("{error}; {IMMEDIATE_SHAPE}")))?;
+        let value = match bare_search_value(&form.value).map_err(D::Error::custom)? {
+            Some(value) => value,
+            None => serde_json::from_value(form.value)
+                .map_err(|error| D::Error::custom(format!("immediate value: {error}; {IMMEDIATE_SHAPE}")))?,
+        };
+        Ok(Self {
+            value,
+            width_bits: form.width_bits,
+            include_displacements: form.include_displacements,
+            include_addresses: form.include_addresses,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchStringEncoding {
+    #[default]
     Utf8,
     Utf16Le,
     Utf16Be,
@@ -79,10 +190,21 @@ pub enum SearchStringEncoding {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SearchReference {
-    Address { target: u64 },
-    String { text: String, encoding: SearchStringEncoding },
-    Import { name: String, library: Option<String> },
-    Constant { immediate: SearchImmediate },
+    Address {
+        target: u64,
+    },
+    String {
+        text: String,
+        #[serde(default)]
+        encoding: SearchStringEncoding,
+    },
+    Import {
+        name: String,
+        library: Option<String>,
+    },
+    Constant {
+        immediate: SearchImmediate,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -104,7 +226,7 @@ pub struct SearchRange {
 #[serde(default, deny_unknown_fields)]
 pub struct SearchBudget {
     pub scan_bytes: u64,
-    /// Conservative byte comparisons for literal/wildcard search; regex charges haystack bytes per search.
+    // Conservative byte comparisons for literal/wildcard search; regex charges haystack bytes per search.
     pub match_work: u64,
     pub instructions: u64,
     pub results: usize,
@@ -204,6 +326,7 @@ pub enum SearchHitEvidence {
     Instruction,
     Reference,
     ReferencingFunction,
+    FieldAccess,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +349,14 @@ pub struct SearchHit {
     /// field): where the base came from, as on `xrefs` rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<crate::BaseEvidence>,
+    /// For a byte or text hit outside every function (a literal-pool word, a constant in data): the function whose
+    /// code reads the word holding it, or a doubleword or quadword load covering it (`vldr d16` of two equal
+    /// floats), when discovery recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_by: Option<SearchFunctionContext>,
+    /// For a field search: the function's reads, writes and address formations of the field, with sample sites.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<crate::search_code::FieldAccessSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,14 +427,17 @@ pub struct SearchReport {
     pub scanned_bytes: u64,
     pub scanned_instructions: u64,
     pub scanned_references: u64,
+    /// The scan stopped early (budget, cancellation, hit cap); an instruction scan that reached every block with
+    /// some evidence missing is not truncated (`total_is_exact` false, `stop_reason` incomplete_evidence).
     pub truncated: bool,
     pub cancelled: bool,
     pub stop_reason: SearchStopReason,
     pub budget: SearchBudgetEvidence,
     pub invalid_utf16_units: u64,
     pub utf16_trailing_bytes: u64,
-    /// When a budget or cancellation stopped a byte/text scan: the first address whose matches were not searched.
-    /// Searching again with `range.start` here (and the same end) continues the scan.
+    /// When a budget or cancellation stopped a scan: the first address whose matches were not searched (for an
+    /// instruction scan, the first instruction site; hits in blocks overlapping it may repeat). Searching again
+    /// with `range.start` here (and the same end) continues the scan.
     #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
     pub resume_at: Option<u64>,
     /// The first [`MAX_UNSCANNED_RANGES`] mapped ranges, from `resume_at` on, that the stopped scan left
@@ -314,7 +448,34 @@ pub struct SearchReport {
     pub unscanned_range_count: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub unscanned_bytes: u64,
+    /// For an immediate search no instruction matched: the aligned words of mapped bytes holding the value (a
+    /// literal-pool constant is loaded, not encoded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_words: Option<DataWords>,
     pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DataWords {
+    /// Bytes per word: 4, or 8 for a value wider than 32 bits.
+    pub width: u8,
+    /// The word's bytes in the image's byte order, as a `bytes` search pattern.
+    pub pattern: String,
+    pub total: usize,
+    pub total_is_exact: bool,
+    /// Words of those checked that code loads.
+    pub loaded: usize,
+    /// The first words code loads (or, when none is, the first words), with the loading function.
+    pub words: Vec<DataWord>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DataWord {
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_by: Option<SearchFunctionContext>,
 }
 
 impl Project {
@@ -352,7 +513,11 @@ pub(crate) fn validate_query(query: &SearchQuery) -> Result<(), ApiError> {
         || budget.results == 0
         || budget.results > MAX_SEARCH_RESULTS
     {
-        return Err(invalid("search budget is zero or exceeds a public maximum"));
+        return Err(ApiError::Invalid(format!(
+            "search budget fields must be at least 1 and at most: scan_bytes {MAX_SEARCH_SCAN_BYTES}, match_work \
+             {MAX_SEARCH_MATCH_WORK}, instructions {MAX_SEARCH_INSTRUCTIONS}, results {MAX_SEARCH_RESULTS} (the \
+             defaults); a scan stopped at a budget gives resume_at to continue from"
+        )));
     }
     Ok(())
 }
@@ -369,6 +534,56 @@ pub(crate) fn function_context(
 ) -> Option<SearchFunctionContext> {
     let address = analysis.function_containing(address)?;
     Some(function_context_for_owner(project, address))
+}
+
+/// The function whose code reads the word holding `address` (at it, or at the 4-byte word it falls in, or on a
+/// 64-bit image the 8-byte one): never a neighbouring word's user.
+pub(crate) fn loading_function(
+    project: &Project,
+    analysis: &crate::project::Analysis,
+    address: u64,
+) -> Option<SearchFunctionContext> {
+    let wide = project.binary.arch.default_pointer_size() == Some(8);
+    let word = address & !3;
+    let words = [address, word, if wide { address & !7 } else { word }];
+    let owner_of = |word: u64, covers: &dyn Fn(u64) -> bool| {
+        analysis
+            .program
+            .xrefs_to(word)
+            .iter()
+            .filter(|xref| covers(xref.from))
+            .find_map(|xref| analysis.function_containing(xref.from))
+    };
+    let direct = words
+        .iter()
+        .enumerate()
+        .filter(|&(index, word)| !words[..index].contains(word))
+        .find_map(|(_, &word)| owner_of(word, &|_| true));
+    // A later word of a doubleword or quadword literal load (`vldr d16`, `ldrd`, `ldr q0`), whose reference is to
+    // its first word: a pool of two equal floats is two hits of the same constant.
+    let owner = direct.or_else(|| {
+        (1..=3u64).find_map(|back| {
+            let first = word.checked_sub(4 * back)?;
+            owner_of(first, &|from| literal_load_width(project, from) > 4 * back)
+        })
+    })?;
+    Some(function_context_for_owner(project, owner))
+}
+
+/// The bytes the PC-relative literal load at `at` reads, from its disassembly: 8 for an ARM `vldr dN` or `ldrd`
+/// and an AArch64 `ldr dN`/`ldr xN`, 16 for an AArch64 `ldr qN`, else 4.
+fn literal_load_width(project: &Project, at: u64) -> u64 {
+    let Ok(lines) = project.disassemble(Some(&format!("{at:#x}")), 1) else { return 4 };
+    let Some(line) = lines.first() else { return 4 };
+    let mut parts = line.text.split_whitespace();
+    let mnemonic = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let register = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let mnemonic = mnemonic.split('.').next().unwrap_or_default();
+    match (mnemonic, register.chars().next()) {
+        ("ldrd", _) | ("vldr" | "ldr", Some('d')) | ("ldr", Some('x')) => 8,
+        ("ldr", Some('q')) => 16,
+        _ => 4,
+    }
 }
 
 fn function_context_for_owner(project: &Project, address: u64) -> SearchFunctionContext {
@@ -439,7 +654,13 @@ fn native_kind(mode: &SearchMode) -> Result<crate::search_code::CodeSearchKind, 
                 },
             )?),
         }),
-        _ => return Err(invalid("native backend needs immediate, instruction or function-reference mode")),
+        SearchMode::Field { offset, access, value } => {
+            if value.is_some() && matches!(access, SearchFieldAccess::Read | SearchFieldAccess::Address) {
+                return Err(invalid("a field value filter keeps stores: pass it with access write or any"));
+            }
+            CodeSearchKind::Field { offset: *offset, access: *access, value: *value }
+        }
+        _ => return Err(invalid("native backend needs immediate, instruction, field or function-reference mode")),
     })
 }
 
@@ -486,6 +707,7 @@ fn native_report(project: &Project, query: &SearchQuery) -> Result<(SearchReport
             unscanned_ranges: Vec::new(),
             unscanned_range_count: 0,
             unscanned_bytes: 0,
+            data_words: None,
             limitations: vec![
                 "Only production-discovered instruction boundaries and retained references are searched.".into(),
                 "Native discovery/cache initialization is not interruptible; cancellation is checked \
@@ -528,9 +750,22 @@ fn search_native(
     report.scanned_references = code.examined_references;
     report.cancelled = code.cancelled;
     report.stop_reason = code.stop_reason;
-    report.truncated = code.total_is_lower_bound;
+    report.resume_at = code.resume_at;
+    // Truncated means stopped early (a budget, cancellation or the hit cap): a scan that reached every block but
+    // lacked some evidence (typed operands, a decodable block) is finished, its total a lower bound only.
+    let finished = code.stop_reason == SearchStopReason::Complete
+        || code.stop_reason == SearchStopReason::IncompleteEvidence && code.resume_at.is_none();
+    report.truncated = !finished;
     report.budget.match_work = code.match_work;
     report.limitations.extend(code.limitations);
+    if code.stop_reason == SearchStopReason::IncompleteEvidence && finished {
+        report.limitations.push(
+            "The scan finished (truncated false, no resume_at): it reached every block in range, but the evidence \
+             counted above was missing for some instructions, so the total is a lower bound; searching again does \
+             not change it."
+                .into(),
+        );
+    }
     for hit in code.hits {
         if control.cancelled() {
             report.cancelled = true;
@@ -543,7 +778,7 @@ fn search_native(
         let function = query.include_context.then(|| function_context_for_owner(project, hit.function));
         report.hits.push(SearchHit {
             address: hit.address,
-            size: if matches!(query.mode, SearchMode::FunctionsReferencing { .. }) {
+            size: if matches!(query.mode, SearchMode::FunctionsReferencing { .. } | SearchMode::Field { .. }) {
                 0
             } else {
                 (hit.bytes.len() / 2) as u64
@@ -554,11 +789,13 @@ fn search_native(
             evidence: match query.mode {
                 SearchMode::Immediate { .. } => SearchHitEvidence::Immediate,
                 SearchMode::Instruction { .. } => SearchHitEvidence::Instruction,
+                SearchMode::Field { .. } => SearchHitEvidence::FieldAccess,
                 _ => SearchHitEvidence::ReferencingFunction,
             },
             target: hit.evidence.target,
             reference_kinds: vec![],
             base: None,
+            field: hit.field,
             code: Some(SearchCodeEvidence {
                 site: hit.site,
                 native_function: hit.function,
@@ -568,10 +805,129 @@ fn search_native(
                 flow: hit.flow,
                 native: hit.evidence,
             }),
+            loaded_by: None,
         });
+    }
+    // Only a scan that reached every discovered block says no instruction encodes the value.
+    if let SearchMode::Immediate { immediate } = &query.mode
+        && report.total == 0
+        && matches!(report.stop_reason, SearchStopReason::Complete | SearchStopReason::IncompleteEvidence)
+        && report.resume_at.is_none()
+    {
+        report.data_words = data_words(project, query.range, immediate, &spans, control)?;
     }
     bytes_source_check(&project.binary)?;
     Ok(report)
+}
+
+/// How many of `checked` some code loads, and the words to list: the first loaded ones, or (when no code loads
+/// any) the first unloaded ones.
+fn listed_words(checked: Vec<DataWord>) -> (usize, Vec<DataWord>) {
+    let (loaded, unloaded): (Vec<DataWord>, Vec<DataWord>) =
+        checked.into_iter().partition(|word| word.loaded_by.is_some());
+    let count = loaded.len();
+    let mut words = if loaded.is_empty() { unloaded } else { loaded };
+    words.truncate(MAX_DATA_WORDS_LISTED);
+    (count, words)
+}
+
+/// Aligned data words an immediate search without instruction hits still checks.
+const MAX_DATA_WORD_SCAN_BYTES: u64 = 256 * 1024 * 1024;
+/// Data words listed, and words a loading function is looked up for.
+const MAX_DATA_WORDS_LISTED: usize = 8;
+const MAX_DATA_WORDS_CHECKED: usize = 4096;
+
+/// The aligned words of mapped image bytes that hold an immediate no instruction encodes: on a load-store target
+/// a constant that does not fit an instruction (a float, an address) sits in a literal pool and is loaded.
+fn data_words(
+    project: &Project,
+    range: Option<SearchRange>,
+    immediate: &SearchImmediate,
+    spans: &[bytes::ByteSpan],
+    control: &SearchControl<'_>,
+) -> Result<Option<DataWords>, ApiError> {
+    let (value, fits_32) = match immediate.value {
+        SearchValue::Unsigned(value) => (value, value <= u64::from(u32::MAX)),
+        SearchValue::Signed(value) => (value as u64, i32::try_from(value).is_ok()),
+    };
+    let width: usize = match immediate.width_bits {
+        Some(64) => 8,
+        Some(bits) if bits <= 32 && fits_32 => 4,
+        Some(_) => return Ok(None),
+        None if fits_32 => 4,
+        None => 8,
+    };
+    // Zero and other tiny values fill data everywhere, and all-ones words fill erased flash; neither says anything
+    // about a constant.
+    let word_mask = if width == 4 { u64::from(u32::MAX) } else { u64::MAX };
+    if value & word_mask < 0x100 || value & word_mask == word_mask {
+        return Ok(None);
+    }
+    let big_endian = project.binary.big_endian;
+    let word: Vec<u8> = match (width, big_endian) {
+        (4, false) => (value as u32).to_le_bytes().to_vec(),
+        (4, true) => (value as u32).to_be_bytes().to_vec(),
+        (_, false) => value.to_le_bytes().to_vec(),
+        (_, true) => value.to_be_bytes().to_vec(),
+    };
+    let image = project.binary.image_bytes();
+    let mut found = Vec::new();
+    let mut total = 0usize;
+    let mut scanned = 0u64;
+    let mut complete = true;
+    'spans: for span in spans {
+        let (start, end) = match range {
+            Some(range) => (span.address.max(range.start), (span.address + span.size).min(range.end)),
+            None => (span.address, span.address + span.size),
+        };
+        let mut address = start.next_multiple_of(width as u64);
+        while address + width as u64 <= end {
+            if scanned >= MAX_DATA_WORD_SCAN_BYTES {
+                complete = false;
+                break 'spans;
+            }
+            if scanned.is_multiple_of(1 << 20) && control.cancelled() {
+                return Ok(None);
+            }
+            scanned += width as u64;
+            let offset = (span.image_offset + (address - span.address)) as usize;
+            if image.get(offset..offset + width) == Some(&word[..]) {
+                total += 1;
+                if found.len() < MAX_DATA_WORDS_CHECKED {
+                    found.push(address);
+                }
+            }
+            address += width as u64;
+        }
+    }
+    if total == 0 {
+        return Ok(None);
+    }
+    let analysis = project.analysis()?;
+    let mut checked = Vec::with_capacity(found.len());
+    for &address in &found {
+        if control.cancelled() {
+            return Ok(None);
+        }
+        checked.push(DataWord { address, loaded_by: loading_function(project, analysis, address) });
+    }
+    let (loaded, words) = listed_words(checked);
+    let pattern = rampage_arch::hex::bytes(&word);
+    Ok(Some(DataWords {
+        width: width as u8,
+        pattern: pattern.clone(),
+        total,
+        total_is_exact: complete,
+        loaded,
+        words,
+        note: format!(
+            "no instruction encodes this value, but {total} aligned data word{} hold{} it ({loaded} read by code: a \
+             literal-pool constant is loaded, not encoded); search mode {{\"kind\": \"bytes\", \"pattern\": \
+             \"{pattern}\"}} lists every copy with loaded_by",
+            if total == 1 { "" } else { "s" },
+            if total == 1 { "s" } else { "" },
+        ),
+    }))
 }
 
 fn search_references(
@@ -635,6 +991,8 @@ fn search_references(
                 code: None,
                 reference_kinds: kinds,
                 base,
+                loaded_by: None,
+                field: None,
             });
         }
     }

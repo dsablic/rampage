@@ -1,4 +1,4 @@
-//! `privacy_surface`: what a binary can capture (microphone, camera, screen, input devices) and where it can send it
+//! `privacy_surface`: what a binary can capture (audio input, camera, screen, input devices) and where it can send it
 //! (network, files), the call paths between capture and send ranked by evidence, and what starts each capture
 //! (program start, a timer, a network command, user input). It reports evidence of capability and reachability,
 //! never intent, and never that anything runs.
@@ -36,7 +36,8 @@ impl Medium {
 
     fn label(self) -> &'static str {
         match self {
-            Medium::Microphone => "microphone",
+            // A capture PCM may be a microphone or a line or instrument input: the API cannot tell them apart.
+            Medium::Microphone => "audio input",
             Medium::Camera => "camera",
             Medium::Screen => "screen",
             Medium::Input => "input devices",
@@ -527,7 +528,7 @@ impl Workflow for PrivacySurface {
     }
 
     fn description(&self) -> &'static str {
-        "Map capture and send as evidence: microphone, camera, screen and input-device sources (ALSA/tinyalsa/\
+        "Map capture and send as evidence: audio input, camera, screen and input-device sources (ALSA/tinyalsa/\
          PulseAudio, V4L2 and framebuffer ioctls, device paths, Android audio/camera classes; a capture-direction \
          flag or ioctl code at the call raises evidence from `name` to `argument`), network and file sinks with the \
          endpoints they name, call paths between them ranked by evidence, and what reaches each capture (program \
@@ -549,7 +550,7 @@ impl Workflow for PrivacySurface {
     fn options(&self, input: Value) -> Result<WorkflowOptions, String> {
         let args: PrivacyArgs = crate::tools::arguments(input)?;
         let _ = (args.cursor, args.max_files, args.timeout_ms);
-        Ok(WorkflowOptions { limits: ReportLimits::new(args.max_per_section), ..WorkflowOptions::default() })
+        Ok(WorkflowOptions { limits: ReportLimits::checked(args.max_per_section)?, ..WorkflowOptions::default() })
     }
 
     fn run(&self, project: &Project, options: &WorkflowOptions) -> Result<WorkflowReport, ApiError> {
@@ -944,7 +945,7 @@ impl Project {
         let senders = survey.sinks.values().filter(|hits| hits.iter().any(|hit| hit.kind != SinkKind::File)).count();
         let writers = survey.sinks.len() - senders;
         report.summary.push(if survey.sources.is_empty() && unreferenced.total == 0 {
-            "No microphone, camera, screen or input-device capture was observed.".to_owned()
+            "No audio-input, camera, screen or input-device capture was observed.".to_owned()
         } else {
             format!(
                 "{} capture sources in {} functions ({}); {} functions can send over the network or a socket and {} \
@@ -1050,16 +1051,13 @@ impl Project {
         if let Some(entry) = binary.entry {
             roots.insert(entry, Root::Entry);
         }
-        let width = usize::from(binary.arch.pointer_size().unwrap_or(8));
-        for section in
-            binary.sections.iter().filter(|section| section.name == ".init_array" || section.name == ".ctors")
-        {
-            let Some(bytes) = binary.read(section.address, section.size) else { continue };
-            for chunk in bytes.chunks_exact(width) {
-                let value = read_word(chunk, binary.big_endian);
-                if value != 0 && value != u64::MAX && binary.is_code(value) {
-                    roots.entry(value).or_insert(Root::Constructor);
-                }
+        // The loader's initializer list: section-less images and position-independent ones (whose slots hold 0
+        // until relative relocations fill them) included.
+        for initializer in &binary.initializers.entries {
+            let value =
+                if binary.arch == rampage_arch::Arch::Arm { initializer.address & !1 } else { initializer.address };
+            if binary.is_code(value) {
+                roots.entry(value).or_insert(Root::Constructor);
             }
         }
         roots

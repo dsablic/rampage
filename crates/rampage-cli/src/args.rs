@@ -247,6 +247,9 @@ pub(crate) struct StringsArgs {
     /// Only strings containing this text (case-insensitive)
     #[arg(long)]
     pub(crate) contains: Option<String>,
+    /// Only strings of this shape
+    #[arg(long, value_parser = ["path", "device", "url", "format"])]
+    pub(crate) kind: Option<String>,
 }
 
 #[derive(Args)]
@@ -478,7 +481,7 @@ pub(crate) struct RecordFindingArgs {
     #[arg(long)]
     pub(crate) text: Option<String>,
     /// Address or name it concerns
-    #[arg(long)]
+    #[arg(long, visible_alias = "at")]
     pub(crate) address: Option<String>,
     /// Address or name inside the function it concerns
     #[arg(long)]
@@ -531,7 +534,7 @@ pub(crate) struct ListFindingsArgs {
     #[arg(long, value_parser = ledger_value::<rampage_api::LedgerStatus>)]
     pub(crate) status: Option<rampage_api::LedgerStatus>,
     /// Only entries at this address or name
-    #[arg(long)]
+    #[arg(long, visible_alias = "at")]
     pub(crate) address: Option<String>,
     /// Only entries in the function containing this address or name
     #[arg(long)]
@@ -717,6 +720,24 @@ pub(crate) struct McpArgs {
     pub(crate) require_worker: bool,
     #[command(flatten)]
     pub(crate) flywheel: FlywheelArgs,
+    #[command(subcommand)]
+    pub(crate) command: Option<McpCommand>,
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum McpCommand {
+    /// List the MCP tools a server with every group enabled serves (debug and flywheel tools need their own flags):
+    /// name, group and description; with a name, that tool's arguments. Serving flags do not apply
+    Tools(McpToolsArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct McpToolsArgs {
+    /// The tool whose description and arguments to print
+    pub(crate) name: Option<String>,
+    /// Only the tools of this group (core, detection, types, runtime, diagnostics, dotnet, android, carve, formats)
+    #[arg(long)]
+    pub(crate) group: Option<String>,
 }
 
 /// The flywheel's opt-in tools (docs/flywheel.md).
@@ -841,6 +862,110 @@ impl LayoutArgs {
     }
 }
 
+/// `binary fs-list`: `--image-offset` and `--image-length` place the image inside the file.
+#[derive(Args)]
+pub(crate) struct FsListArgs {
+    /// Any file holding a filesystem image or archive
+    pub(crate) file: PathBuf,
+    /// Entry path to a nested image, outermost first (repeatable), such as system.img in an OTA payload
+    #[arg(long, value_name = "ENTRY")]
+    pub(crate) inner: Vec<String>,
+    /// Only entries at or below this path
+    #[arg(long)]
+    pub(crate) prefix: Option<String>,
+    /// Entries to skip, for paging (next_offset of the previous page)
+    #[arg(long)]
+    pub(crate) offset: Option<usize>,
+    /// Entries per page (1..=1000, default 200)
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Files and bytes per directory, the largest files, extensions and setuid files instead of entries
+    #[arg(long)]
+    pub(crate) summary: bool,
+}
+
+/// `binary fs-extract`: `--image-offset` and `--image-length` place the image inside the file.
+#[derive(Args)]
+pub(crate) struct FsExtractArgs {
+    pub(crate) file: PathBuf,
+    /// A new or empty directory, whose parent exists
+    #[arg(long)]
+    pub(crate) output_dir: PathBuf,
+    /// An entry or directory to write (repeatable; default all)
+    #[arg(long = "path", value_name = "ENTRY")]
+    pub(crate) paths: Vec<String>,
+    /// Entry path to a nested image, outermost first (repeatable)
+    #[arg(long, value_name = "ENTRY")]
+    pub(crate) inner: Vec<String>,
+    /// Total bytes written (default 4 GiB, at most 64 GiB)
+    #[arg(long, value_parser = rampage_api::parse_file_offset)]
+    pub(crate) max_bytes: Option<u64>,
+    /// Entries written (default 100000)
+    #[arg(long)]
+    pub(crate) max_files: Option<u64>,
+    /// Bytes per file (default 2 GiB)
+    #[arg(long, value_parser = rampage_api::parse_file_offset)]
+    pub(crate) max_file_bytes: Option<u64>,
+    /// Decompressed bytes per input byte past 64 MiB (default 1000, at most 100000)
+    #[arg(long)]
+    pub(crate) max_ratio: Option<u64>,
+}
+
+/// `binary endpoints`: `--image-offset` and `--image-length` place a filesystem image inside the file.
+#[derive(Args)]
+pub(crate) struct EndpointsArgs {
+    /// An executable or other file, a directory, or a filesystem image
+    pub(crate) file: PathBuf,
+    /// An image nested in FILE whose members to scan, outermost first (repeatable), as `fs-list --inner`
+    #[arg(long, value_name = "ENTRY")]
+    pub(crate) inner: Vec<String>,
+    /// next_cursor of the previous page of a directory or image scan
+    #[arg(long)]
+    pub(crate) cursor: Option<String>,
+    /// Files scanned per call (default 200, at most 5000)
+    #[arg(long)]
+    pub(crate) max_files: Option<usize>,
+    /// Time budget in ms (default 20000, at most 120000)
+    #[arg(long)]
+    pub(crate) timeout_ms: Option<u64>,
+    /// Find referencing functions: true or false (default true for a file, false for a directory or image)
+    #[arg(long)]
+    pub(crate) xrefs: Option<bool>,
+    /// Emulate candidate string decoders and read their output
+    #[arg(long)]
+    pub(crate) decode: bool,
+    /// Only rows of this kind (repeatable): url, host, ip, local, pin, certificate, package
+    #[arg(long = "kind", value_name = "KIND")]
+    pub(crate) kinds: Vec<String>,
+    /// Endpoint rows returned (default 100, at most 500)
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+}
+
+#[derive(Args)]
+pub(crate) struct LockMechanismsArgs {
+    pub(crate) file: PathBuf,
+    /// Only this category: signature_verification, mac_verification, challenge_response, device_binding,
+    /// anti_rollback, debug_lock or feature_lock
+    #[arg(long)]
+    pub(crate) category: Option<String>,
+    /// Mechanisms to skip, for paging
+    #[arg(long)]
+    pub(crate) offset: Option<usize>,
+    /// Mechanisms per page (default 10, at most 50)
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+}
+
+/// `binary integrity-checks` reports only: fixing stored values is an annotation write, for `function batch` or MCP.
+#[derive(Args)]
+pub(crate) struct IntegrityChecksArgs {
+    pub(crate) file: PathBuf,
+    /// Skip confirming matches by running the image's CRC routine in emulation
+    #[arg(long)]
+    pub(crate) no_emulate: bool,
+}
+
 #[derive(Args)]
 pub(crate) struct ProbeCompressionArgs {
     pub(crate) file: PathBuf,
@@ -880,7 +1005,8 @@ impl ProbeCompressionArgs {
 #[derive(Args)]
 pub(crate) struct DecodeFileArgs {
     pub(crate) file: PathBuf,
-    /// Explicit decoder selection: lzss-4k, lzss (with --lzss) or lz4-block (no format guessing)
+    /// Explicit decoder selection: lzss-4k, lzss (with --lzss), lz4-block, lz4-frame, lzo1x, lzop or gzip (no
+    /// format guessing)
     #[arg(long)]
     pub(crate) codec: rampage_api::ContentCodec,
     /// Codec lzss only: every variant parameter as JSON, as probe-compression prints it, e.g.
@@ -888,13 +1014,18 @@ pub(crate) struct DecodeFileArgs {
     /// "offset_mode":"ring_position"}
     #[arg(long)]
     pub(crate) lzss: Option<String>,
+    /// Codec sysex only: the message framing and unpacking as JSON, as file-layout's sysex_stream hint prints it,
+    /// e.g. {"header_length":8,"trailer_length":2,"unpack":"seven_bit_words","message_prefix":"f00001020304"}
+    #[arg(long)]
+    pub(crate) sysex: Option<String>,
     /// Original-file byte offset, in hex or decimal
     #[arg(long, value_parser = rampage_api::parse_file_offset)]
     pub(crate) offset: u64,
     /// Encoded range length, at most 8 MiB
     #[arg(long, value_parser = rampage_api::parse_file_offset)]
     pub(crate) length: u64,
-    /// Analyst-supplied decoded stopping size, at most 16 MiB (not a discovered stream boundary)
+    /// Analyst-supplied decoded size, at most 16 MiB: where LZSS and lz4-block stop, where the end of lz4-frame,
+    /// lzo1x, lzop and gzip must fall
     #[arg(long, value_parser = rampage_api::parse_file_offset)]
     pub(crate) expected_output_size: u64,
     /// Initial ring write position; default 4078 (0xfee) for lzss-4k, zero otherwise
@@ -934,6 +1065,12 @@ impl DecodeFileArgs {
         Ok(rampage_api::DecodeFileRequest {
             codec: self.codec,
             lzss,
+            sysex: self
+                .sysex
+                .as_deref()
+                .map(serde_json::from_str::<rampage_api::SysexParameters>)
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("--sysex is not valid sysex parameters: {error}"))?,
             offset: self.offset,
             length: usize::try_from(self.length).map_err(|_| anyhow::anyhow!("decode length exceeds host width"))?,
             expected_output_size: usize::try_from(self.expected_output_size)
@@ -954,8 +1091,8 @@ impl DecodeFileArgs {
 #[command(group(clap::ArgGroup::new("direction").required(true)))]
 pub(crate) struct XrefsArgs {
     pub(crate) file: PathBuf,
-    /// List references to this address or name
-    #[arg(long, group = "direction")]
+    /// List references to this address or name (--at is the same, as other commands name their target)
+    #[arg(long, visible_alias = "at", group = "direction")]
     pub(crate) to: Option<String>,
     /// List references made by this function, or by the instruction at this address
     #[arg(long, group = "direction")]

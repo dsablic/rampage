@@ -63,6 +63,8 @@ struct State<'a> {
     exact: bool,
     max_steps: u64,
     bytes: Vec<u8>,
+    /// Output before this index belongs to an earlier independent block that matches may not reach.
+    floor: usize,
     consumed: usize,
     steps: u64,
     stats: ScanStats,
@@ -115,7 +117,7 @@ impl State<'_> {
         let high = self.byte()?;
         let distance = usize::from(low) | (usize::from(high) << 8);
         let length = self.length(token & 15, cancelled)? + MIN_MATCH;
-        if distance == 0 || distance > self.bytes.len() {
+        if distance == 0 || distance > self.bytes.len() - self.floor {
             return Err(Fault::Stop(ScanEnd::InvalidToken, DecodeError::InvalidReference));
         }
         if length > self.target - self.bytes.len() {
@@ -150,6 +152,7 @@ fn run(
         exact,
         max_steps,
         bytes: Vec::new(),
+        floor: 0,
         consumed: 0,
         steps: 0,
         stats: ScanStats::default(),
@@ -194,4 +197,44 @@ fn run(
     }
     let consumed = if exact { state.consumed } else { sequence_end };
     Ok(Scan { bytes: state.bytes, consumed, steps: state.steps, end, stats: state.stats })
+}
+
+/// Decodes one whole LZ4 block (as an LZ4 frame holds it) onto the end of `bytes`, never past `limit` total bytes.
+/// Matches may reach back to `floor`: the block's start for independent blocks, zero for linked ones. The block
+/// must end with its literals exactly at the end of `input`.
+pub(crate) fn decode_block_into(
+    input: &[u8],
+    bytes: Vec<u8>,
+    floor: usize,
+    limit: usize,
+    steps: u64,
+    max_steps: u64,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<u8>, u64), DecodeError> {
+    let mut state = State {
+        input,
+        target: limit,
+        exact: true,
+        max_steps,
+        bytes,
+        floor,
+        consumed: 0,
+        steps,
+        stats: ScanStats::default(),
+    };
+    loop {
+        take_step(&mut state.steps, max_steps, cancelled)?;
+        match state.sequence(cancelled) {
+            Ok(true) => break,
+            Ok(false) => {}
+            // In a frame the limit is the block maximum or the budget, not a size the caller expects.
+            Err(Fault::Stop(ScanEnd::OutputLimit, _)) => return Err(DecodeError::OutputLimitExceeded),
+            Err(Fault::Fatal(error) | Fault::Stop(_, error)) => return Err(error),
+        }
+    }
+    if state.consumed != input.len() {
+        // The output reached `limit` with block bytes left over.
+        return Err(DecodeError::OutputLimitExceeded);
+    }
+    Ok((state.bytes, state.steps))
 }

@@ -126,7 +126,7 @@ impl Project {
 
     /// For a Raw Cortex-M project opened without an entry (no vector_table, start record or entry), the Reset
     /// handler of a vector table at the start of its primary code region, when one checks out there.
-    fn raw_reset_vector(&self) -> Option<u64> {
+    pub(crate) fn raw_reset_vector(&self) -> Option<u64> {
         let raw = self.binary.raw_code_image()?;
         if !raw.profile().m_profile() {
             return None;

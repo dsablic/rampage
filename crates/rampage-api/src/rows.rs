@@ -11,6 +11,10 @@ use crate::annotations::Field;
 pub struct FunctionsQuery {
     /// Only functions whose name contains this text (case-insensitive).
     pub name_contains: Option<String>,
+    /// Lowest start address.
+    pub from: Option<String>,
+    /// Start addresses below this.
+    pub to: Option<String>,
     /// Rows to skip.
     pub offset: Option<usize>,
     /// Most rows to return.
@@ -33,6 +37,8 @@ pub struct StringsQuery {
     pub min_len: Option<usize>,
     /// Only strings containing this text (case-insensitive).
     pub contains: Option<String>,
+    /// Only strings of this shape; device: names a /dev/ node.
+    pub kind: Option<rampage_capabilities::text_kinds::TextKind>,
     /// Rows to skip.
     pub offset: Option<usize>,
     /// Most rows to return.
@@ -340,6 +346,13 @@ pub struct RawSummary<'a> {
     pub esp: Option<&'a rampage_loaders::esp::EspImage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_table: Option<&'a rampage_loaders::raw_vectors::VectorTable>,
+    /// A/R profiles with `vector_table`: the eight exception vector slots, each with its branch, handler, state and
+    /// verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception_vectors: Option<&'a rampage_loaders::raw_exceptions::ExceptionVectors>,
+    /// A/R profiles without `vector_table`: that no vectors were read, and how to read them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception_vectors_note: Option<&'static str>,
     /// Pointer tables found when seeding from them was requested, or ran automatically (`automatic`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pointer_tables: Option<RawPointerTables<'a>>,
@@ -366,6 +379,16 @@ pub struct RawSummary<'a> {
     /// Why the reopen with inferred CRC seeds could not be admitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inferred_seeds_refused: Option<&'a str>,
+}
+
+/// `exception_vectors_note` of an A/R-profile Raw image opened without `vector_table`.
+pub const EXCEPTION_VECTORS_NOT_READ: &str = "no exception vectors read: pass vector_table in raw (true for the table \
+                                              at the base, or its address) to read the eight slots and seed their \
+                                              handlers";
+
+/// The note for a Raw image whose A/R exception vectors were not read; none on other profiles or when they were.
+pub fn exception_vectors_note(raw: &rampage_loaders::RawCodeImage) -> Option<&'static str> {
+    (raw.profile().a_profile() && raw.exception_vectors().is_none()).then_some(EXCEPTION_VECTORS_NOT_READ)
 }
 
 /// The record pass of a Raw Cortex-M discovery, summarised.
@@ -425,7 +448,7 @@ pub struct RawCoverage {
 
 /// Why a Cortex-M Raw project whose selector left `pointer_tables` unset scanned for pointer tables: discovery
 /// from the entry, seeds, vector table, scatter-load jump and data records found fewer than one function per 16 KiB
-/// of code, or bodies covering under an eighth of it.
+/// of code, or bodies covering under a quarter of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PointerTablesAuto {
     /// Functions discovery found before the scan.
@@ -464,6 +487,11 @@ pub struct ImportRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub slot: Option<u64>,
+    /// The stub code calls the import through (an ELF PLT entry), when there is one: `xrefs` `to` it, or to the
+    /// import's name, lists the callers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "rampage_arch::hex::optional_address")]
+    pub stub: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

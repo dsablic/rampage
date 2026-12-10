@@ -35,3 +35,21 @@ fn an_address_formed_into_a_pool_the_function_loads_from_is_data() {
     assert!(program.function_at(BASE + 0xc).is_none());
     assert_eq!(program.xrefs_to(BASE + 0xc).len(), 2);
 }
+
+/// Fourth field run: a stripped ARM library's Thumb virtual methods, named only by vtable slots with the Thumb bit,
+/// were decoded as A32 (or not seeded at all), since the loader knows no Thumb code there.
+#[test]
+fn a_seed_with_a_stated_mode_decodes_in_it() {
+    // 0: A32 bx lr; 4: Thumb `movs r0, #1; bx lr`, which reads as one A32 word otherwise.
+    let bytes: Vec<u8> = BX_LR.to_le_bytes().into_iter().chain([0x01, 0x20, 0x70, 0x47]).collect();
+    let memory = FlatMemory { base: BASE, bytes };
+    let facts = crate::discover::ReturnFacts { seed_modes: [(BASE + 4, true)].into(), ..Default::default() };
+    let program =
+        crate::discover::discover_with_noreturn(&memory, || decoder_for(Arch::Arm).unwrap(), &[BASE, BASE + 4], &facts);
+    let thumb = program.function_at(BASE + 4).expect("the Thumb seed");
+    assert_eq!(thumb.blocks.iter().map(|block| block.end - block.start).sum::<u64>(), 4);
+    assert!(program.code_modes.contains(&(BASE + 4, true)), "{:?}", program.code_modes);
+    // Without the mode the same bytes decode as A32.
+    let plain = discover(&memory, || decoder_for(Arch::Arm).unwrap(), &[BASE, BASE + 4]);
+    assert!(!plain.code_modes.contains(&(BASE + 4, true)), "{:?}", plain.code_modes);
+}

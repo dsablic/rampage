@@ -262,6 +262,27 @@ fn any_loader_warning_suppresses_all_targets_but_preserves_bytes_words_and_impor
 }
 
 #[test]
+fn an_unwind_table_warning_suppresses_targets_only_for_the_words_it_names() {
+    let mut binary = native(false);
+    binary.warnings.push("ARM EHABI: unsupported inline unwind descriptor at 0x2004".into());
+    let report = inspect_native_data(&binary, &DataQuery { address: 0x1000, size: 16, word_size: None }).unwrap();
+    assert!(!report.pointer_targets_suppressed);
+    assert!(report.words.iter().all(|word| word.interpretation != "loader_warnings_pointer_targets_suppressed"));
+    // Tenth field run: an image's unwind warnings came back on every read; one about other code is counted only.
+    let diagnostics = &report.loader_diagnostics;
+    assert_eq!((diagnostics.warnings_total, diagnostics.elsewhere, diagnostics.warnings.len()), (1, 1, 0));
+    assert!(!diagnostics.truncated);
+    binary.warnings.push("ARM EHABI: unsupported inline unwind descriptor at 0x1008".into());
+    let report = inspect_native_data(&binary, &DataQuery { address: 0x1000, size: 16, word_size: None }).unwrap();
+    assert!(report.pointer_targets_suppressed);
+    let diagnostics = &report.loader_diagnostics;
+    assert_eq!((diagnostics.warnings_total, diagnostics.elsewhere, diagnostics.warnings.len()), (2, 1, 1));
+    assert!(diagnostics.warnings[0].message.ends_with("0x1008"));
+    // The loader writes its unwind-table warnings with this prefix (its own tests pin that every one does).
+    assert_eq!(rampage_loaders::ARM_EHABI_WARNING_PREFIX, "ARM EHABI: ");
+}
+
+#[test]
 fn loader_diagnostic_count_and_utf8_text_caps_report_exact_display_truncation() {
     let mut binary = native(false);
     binary.warnings = (0..MAX_LOADER_WARNINGS + 5).map(|index| format!("owned warning {index}")).collect();

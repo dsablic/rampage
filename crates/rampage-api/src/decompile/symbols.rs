@@ -192,6 +192,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.extend(got_functions);
     operations.extend(cortex_m_operations(project));
     operations.extend(mips_pic_operations(&project.binary));
+    operations.extend(arm_elf_operations(&project.binary));
     // A relocatable object's read-only data holds its link-time values once relocations are applied (its GOT, literal
     // pools and pointer tables point at the layout's addresses), as a statically linked image's does: it folds. A
     // field whose relocation was left unapplied holds the file's bytes instead, so it never folds.
@@ -205,7 +206,106 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     }
     operations.extend(xtensa_operations(&project.binary));
     operations.extend(virtual_tables(project, annotations));
+    operations.extend(known_strings(project, &analysis.program));
     Ok(operations)
+}
+
+/// Shortest string (in characters) code may point at to read as a literal: a short tag (`"LED"`) is still text
+/// where the code points at its first byte.
+const MIN_KNOWN_STRING: usize = 2;
+
+/// Longest string registered, its NUL included (the native limit).
+const MAX_KNOWN_STRING: usize = 4096;
+
+/// The strings code points at (a data reference to their first byte), so a constant passed to a callee whatever
+/// its prototype says (none, a variadic argument, an integer parameter callee inference derived), or stored, reads
+/// as the literal where the string's bytes are read-only (flash, `.rodata`, an executable segment or `.rdata`). A
+/// headered image registers its read-only strings only, and none in a Go image, whose literals run together
+/// unterminated; a Raw image registers those in every region too, a copied RAM region's included, whose strings
+/// read by name (`s_ready_20000100`) since their bytes may change. Integer parameters take a string's address only
+/// where the image's constants may be addresses ([`Memory::lowest_immediate_address`]).
+fn known_strings(project: &Project, program: &rampage_analysis::discover::Program) -> Option<WorkerOperation> {
+    use rampage_analysis::memory::Memory;
+    let packed = project
+        .known_strings
+        .get_or_init(|| rampage_decompiler::worker::pack_strings(&referenced_strings(project, program)));
+    (!packed.is_empty()).then(|| WorkerOperation::Strings {
+        packed: packed.clone(),
+        integer_floor: project.binary.lowest_immediate_address(),
+    })
+}
+
+/// The C string at the start of `bytes`: its length in bytes without the NUL, when a NUL ends it within
+/// [`MAX_KNOWN_STRING`] bytes and it is text (UTF-8 with no control character but tab, newline and carriage return,
+/// at least [`MIN_KNOWN_STRING`] characters and one printable ASCII character that is not a space).
+fn c_string(bytes: &[u8]) -> Option<usize> {
+    let length = bytes.iter().take(MAX_KNOWN_STRING).position(|&byte| byte == 0)?;
+    let text = std::str::from_utf8(&bytes[..length]).ok()?;
+    let allowed = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    let shaped = text.chars().all(allowed)
+        && text.chars().count() >= MIN_KNOWN_STRING
+        && text.bytes().any(|byte| byte.is_ascii_graphic());
+    shaped.then_some(length)
+}
+
+/// [`known_strings`]' list, `(address, length with the NUL)` by address: each data reference's target that starts a
+/// C string ([`c_string`]) in a read-only region (any region of a Raw image), outside discovered instructions where
+/// code regions hold constants ([`Project::instruction_spans`]).
+fn referenced_strings(project: &Project, program: &rampage_analysis::discover::Program) -> Vec<(u64, u64)> {
+    use rampage_analysis::discover::XrefKind;
+    let binary = &project.binary;
+    // Go keeps its literals unterminated and back to back (a length travels with each pointer), so a run of text
+    // there is many literals, and a pointer into it no C string.
+    if binary.go_table.is_some() {
+        return Vec::new();
+    }
+    let raw = binary.raw_code_image().is_some();
+    let width = u64::from(binary.arch.default_pointer_size().unwrap_or(4));
+    let spans = project.instruction_spans();
+    // A load of the bytes themselves (`ldr r0, [pc, #8]` of the pool word 0x00636261) reads a constant that only
+    // looks like text: a string no longer than a load takes is no string where code loads it.
+    let mut decoder = None;
+    let mut loads_contents = |address: u64| {
+        let decoder = decoder.get_or_insert_with(|| {
+            let mut decoder = crate::decoder::project_decoder(project).ok();
+            if let Some(decoder) = decoder.as_mut()
+                && binary.has_code_modes()
+            {
+                decoder.set_code_modes(&program.code_modes);
+            }
+            decoder
+        });
+        let Some(decoder) = decoder.as_mut() else { return false };
+        program.xrefs_to(address).iter().filter(|xref| xref.kind == XrefKind::Data).any(|xref| {
+            let Some(code) = binary.read_to_segment_end(xref.from) else { return false };
+            let insn = decoder.decode_with_memory(code, xref.from, &|at, size| binary.read_pointer(at, size));
+            insn.accesses && insn.data_ref == Some(address)
+        })
+    };
+    let mut targets: Vec<u64> =
+        program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Data).map(|xref| xref.to).collect();
+    targets.dedup();
+    targets
+        .into_iter()
+        .filter_map(|address| {
+            let segment = binary.segment_containing(address)?;
+            if segment.perms.write && !raw {
+                return None;
+            }
+            let bytes = binary.read_to_segment_end(address)?;
+            let length = c_string(bytes)?;
+            let text = std::str::from_utf8(&bytes[..length]).ok()?;
+            if let Some(spans) = &spans
+                && !crate::project::text_outside_instructions(spans, address, length as u64, text.chars().count())
+            {
+                return None;
+            }
+            // The terminator belongs to the string.
+            let length = length as u64 + 1;
+            let constant = length <= 2 * width && loads_contents(address);
+            (!constant).then_some((address, length))
+        })
+        .collect()
 }
 
 /// MIPS code that reaches its GOT through `$gp` (position-independent Linux userland, built with `-mabicalls`):
@@ -240,6 +340,21 @@ pub(super) fn mips_pic_operations(binary: &rampage_loaders::Binary) -> Vec<Worke
         operations.push(WorkerOperation::ReadOnlyRange { first, last, read_only: true });
     }
     operations
+}
+
+/// A 32-bit ARM ELF executable or library (not Cortex-M firmware, which [`cortex_m_operations`] covers, nor a
+/// relocatable object): its code reaches every float, double and address constant through a literal pool after the
+/// function, in the read-only executable segment, so loads from read-only mappings fold to the values they hold.
+/// Without it a pool float read as `fRam002437f8` rather than `0.97f`. As for MIPS, a Linux image's read-only segments
+/// hold code and constants that neither the dynamic linker nor the program writes (relocated data, `.data.rel.ro`
+/// and the GOT are in the writable segment); a text relocation would only rebase a pool word by the load bias, and
+/// rampage shows link-time addresses.
+pub(super) fn arm_elf_operations(binary: &rampage_loaders::Binary) -> Vec<WorkerOperation> {
+    let arm_elf = binary.arch == rampage_arch::Arch::Arm
+        && binary.format == rampage_loaders::Format::Elf
+        && binary.relocated().is_none()
+        && !cortex_m_firmware(binary);
+    if arm_elf { vec![WorkerOperation::FoldReadOnly { enabled: true }] } else { Vec::new() }
 }
 
 /// A MIPS image's global GOT entries for functions it defines: a shared library calls its exported functions
@@ -906,6 +1021,13 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::DataRegion { first, last, prefix } => engine
                 .add_data_region(first, last, &prefix)
                 .map_err(|error| failure(first, "name data region", error))?,
+            WorkerOperation::Strings { packed, integer_floor } => {
+                let strings = rampage_decompiler::worker::unpack_strings(&packed)
+                    .map_err(|error| failure(0, "add strings", error))?;
+                engine
+                    .add_strings(&strings, integer_floor)
+                    .map_err(|error| failure(strings.first().map_or(0, |string| string.0), "add strings", error))?
+            }
             WorkerOperation::VolatileRange { first, last } => {
                 engine.add_volatile_range(first, last).map_err(|error| failure(first, "mark volatile range", error))?
             }
@@ -1081,6 +1203,7 @@ mod tests {
                 seeds: vec![],
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             };
             Project::new(rampage_loaders::Binary::from_raw_code(vec![0; 4], options).unwrap())
         };
@@ -1098,6 +1221,39 @@ mod tests {
                 WorkerOperation::VolatileRange { first: 0xe000_0000, last: 0xffff_ffff },
             ]
         ));
+    }
+
+    /// Headered images register the C strings their code references in read-only memory, newlines included, and
+    /// none in a Go image; the PE fixture's error message reads as a literal through a callee without a prototype.
+    #[test]
+    fn headered_images_register_their_referenced_read_only_strings() {
+        let open = |path: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(path);
+            Project::new(rampage_loaders::Binary::open(path).unwrap())
+        };
+        let registered = |project: &Project| referenced_strings(project, &project.analysis().unwrap().program);
+        for path in ["bin/hello-x64.elf", "bin/hello-x64.exe", "bin/hello-arm.elf"] {
+            let project = open(path);
+            let strings = registered(&project);
+            assert!(!strings.is_empty(), "{path}");
+            for &(address, length) in &strings {
+                let segment = project.binary.segment_containing(address).unwrap();
+                assert!(!segment.perms.write, "{path} {address:#x}");
+                assert_eq!(project.binary.read(address + length - 1, 1), Some(&[0][..]), "{path} {address:#x}");
+            }
+        }
+        let pe = open("bin/hello-x64.exe");
+        let strings = registered(&pe);
+        let text = |address: u64| {
+            let &(_, length) = strings.iter().find(|string| string.0 == address).unwrap();
+            String::from_utf8(pe.binary.read(address, length - 1).unwrap().to_vec()).unwrap()
+        };
+        // A runtime message ends in a newline, which the printable-run scan stops at.
+        assert_eq!(text(0x1_4002_935b), "Mingw-w64 runtime failure:\n");
+        assert_eq!(text(0x1_4002_92e3), "Address %p has no image-section");
+        let code = pe.decompile(0x1_4000_1b80).unwrap().code;
+        assert!(code.contains("(\"Address %p has no image-section\","), "{code}");
+        assert!(registered(&open("bin/hello-go-x64.elf")).is_empty());
     }
 
     /// M-profile ELF executables get the Cortex-M settings by their build attributes; A-profile ARM Linux

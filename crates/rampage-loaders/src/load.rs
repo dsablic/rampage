@@ -86,6 +86,15 @@ pub struct Binary {
     /// Candidate function starts from format metadata, sorted; unwind ranges can include function fragments.
     #[serde(serialize_with = "rampage_arch::hex::addresses")]
     pub function_starts: Vec<u64>,
+    /// 32-bit ARM ELF: every `.ARM.exidx` range in code, whatever its descriptor (so not only the admitted
+    /// `function_starts`), sorted by start, with whether the range has an `.ARM.extab` entry of its own (so holds
+    /// one function: linkers merge only adjacent equal inline descriptors) and is Thumb; each table's covered code
+    /// ends with a range of no single function. Empty without a table.
+    #[serde(skip)]
+    pub arm_exidx_ranges: Vec<crate::ExidxRange>,
+    /// The functions the loader runs before the entry logic, in run order (ELF and Mach-O).
+    #[serde(skip)]
+    pub initializers: crate::Initializers,
     /// Architectures present in the file: several for a universal Mach-O, otherwise just `arch`.
     pub slices: Vec<Arch>,
     /// Problems with optional metadata that did not prevent loading.
@@ -310,8 +319,10 @@ impl Binary {
             import_slots: Vec::new(),
             exports: Vec::new(),
             function_starts: raw.seeds().to_vec(),
+            arm_exidx_ranges: Vec::new(),
+            initializers: crate::Initializers::default(),
             slices: vec![arch],
-            warnings: raw.vector_table_hint().into_iter().collect(),
+            warnings: raw.warnings(),
             details: Details::None,
             big_endian: raw.profile().big_endian(),
             thumb: raw.thumb_ranges(),
@@ -372,6 +383,7 @@ impl Binary {
                 seeds: Vec::new(),
                 vector_table: None,
                 pointer_tables: false,
+                vector_table_search: false,
             },
         )?;
         binary.entry = self.entry;
@@ -491,7 +503,7 @@ impl Binary {
             || !self.imports.is_empty()
             || !self.import_slots.is_empty()
             || !self.exports.is_empty()
-            || self.warnings.iter().ne(raw.vector_table_hint().iter())
+            || self.warnings != raw.warnings()
             || !matches!(&self.details, Details::None)
             || self.overlay.is_some()
             || self.global_pointer.is_some()
@@ -589,6 +601,8 @@ impl Binary {
             sections,
             thumb,
             function_starts,
+            arm_exidx_ranges: Vec::new(),
+            initializers: crate::Initializers::default(),
             symbols: Vec::new(),
             imports: Vec::new(),
             import_slots: Vec::new(),
@@ -1169,7 +1183,26 @@ impl Binary {
                     .collect::<Result<_, object::Error>>()
             })
             .unwrap_or_else(|error| {
-                warnings.push(format!("import table unreadable: {error}"));
+                let error = error.to_string();
+                // The directory named its libraries, but the hint/name RVAs its thunks hold point nowhere: bytes
+                // changed after linking, as an installer's call/jump (E8/E9) filter or a packer leaves them.
+                let transformed = format == Format::Pe
+                    && matches!(
+                        error.as_str(),
+                        "Invalid PE import thunk address"
+                            | "Missing PE import thunk hint"
+                            | "Missing PE import thunk name"
+                    );
+                warnings.push(if transformed {
+                    format!(
+                        "import table unreadable: {error}. The import directory parses but its thunks point outside \
+                         the image, so the file was likely transformed after linking (an installer's call/jump \
+                         filter on extracted executables, or a packer): undo that transform, or find the original \
+                         file"
+                    )
+                } else {
+                    format!("import table unreadable: {error}")
+                });
                 Vec::new()
             });
 
@@ -1344,6 +1377,8 @@ impl Binary {
             import_slots,
             exports,
             function_starts: Vec::new(),
+            arm_exidx_ranges: Vec::new(),
+            initializers: crate::Initializers::default(),
             slices,
             warnings,
             details,
@@ -1381,6 +1416,7 @@ impl Binary {
             archive_member: None,
         };
         binary.code_ranges = code_ranges(&binary.sections, &binary.segments);
+        binary.initializers = crate::initializers::read(&binary, dynamic.as_ref());
         if arch == Arch::Xtensa && xtensa_abi_note.is_none() {
             binary.xtensa_call0 = xtensa_prologue_vote(&binary);
         }
@@ -1398,6 +1434,7 @@ impl Binary {
         }
         if let Some(tables) = arm_exidx_tables {
             let (starts, warnings) = starts::arm_exidx(&binary, &tables);
+            binary.arm_exidx_ranges = starts::arm_exidx_ranges(&binary, &tables);
             function_starts.extend(starts);
             binary.warnings.extend(warnings);
         }
@@ -1552,6 +1589,13 @@ impl Binary {
 
     pub fn is_code(&self, address: u64) -> bool {
         self.code_range_containing(address).is_some()
+    }
+
+    /// Whether this image's code ranges may also hold its constants: a Raw image, Xtensa firmware (ESP8266 builds
+    /// keep strings in executable flash), or an ELF without section headers (`sstrip`), whose code ranges are whole
+    /// executable segments and keep `.rodata` in the R-X one.
+    pub fn code_holds_data(&self) -> bool {
+        self.raw.is_some() || self.arch == Arch::Xtensa || (self.format == Format::Elf && self.sections.is_empty())
     }
 
     /// File-backed bytes from `address` to the end of its code range, or `None` when `address` is not code.
@@ -2691,6 +2735,7 @@ mod tests {
             seeds: vec![],
             vector_table: None,
             pointer_tables: false,
+            vector_table_search: false,
         };
         let binary = Binary::from_raw_code(vec![0x30, 0x41], options.clone()).unwrap();
         crate::raw::IDENTITY_HASHES.with(|count| count.set(0));

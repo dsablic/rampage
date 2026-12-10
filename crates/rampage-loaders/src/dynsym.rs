@@ -301,6 +301,10 @@ pub(crate) struct Dynamic {
     pub(crate) relocations: Vec<Relocation>,
     /// Constructors and destructors: `DT_INIT`, `DT_FINI` and the pointers in the init, preinit and fini arrays.
     pub(crate) constructors: Vec<u64>,
+    /// The preinit array, `DT_INIT` and the init array, kept apart and in order.
+    pub(crate) initializers: DynamicInitializers,
+    /// The values relative relocations store, by the address they fill.
+    pub(crate) relative_addends: std::collections::BTreeMap<u64, u64>,
     pub(crate) warnings: Vec<String>,
     pub(crate) is_64: bool,
     /// The file offset just past the program header table.
@@ -326,7 +330,9 @@ pub(crate) fn read(data: &[u8], symbols: bool) -> Option<Dynamic> {
         }
     }
     dynamic.relocations = relocations(&image, &mut dynamic.warnings);
-    dynamic.constructors = constructors(&image, &dynamic.relocations);
+    dynamic.relative_addends = relative_addends(&image, &dynamic.relocations);
+    dynamic.constructors = constructors(&image, &dynamic.relative_addends);
+    dynamic.initializers = initializers(&image, &dynamic.relative_addends);
     dynamic.headers_end = image.headers_end;
     dynamic.tables = tables(&image);
     Some(dynamic)
@@ -518,32 +524,69 @@ fn relocations(image: &Image, warnings: &mut Vec<String>) -> Vec<Relocation> {
     found
 }
 
-/// `DT_INIT`, `DT_FINI` and the pointers in the preinit, init and fini arrays. A slot that holds 0 because a
-/// `RELA` relative relocation fills it takes the relocation's addend; slots holding 0 or all ones are skipped.
-fn constructors(image: &Image, relocations: &[Relocation]) -> Vec<u64> {
-    let mut found: Vec<u64> = [DT_INIT, DT_FINI].into_iter().filter_map(|tag| image.value(tag)).collect();
-    let size = image.pointer_size();
+/// The values `RELA` relative relocations (no symbol) store, by the address they fill.
+fn relative_addends(image: &Image, relocations: &[Relocation]) -> std::collections::BTreeMap<u64, u64> {
     let all_ones = if image.is_64 { u64::MAX } else { u64::from(u32::MAX) };
-    let addends: std::collections::BTreeMap<u64, u64> = relocations
+    relocations
         .iter()
         .filter(|relocation| relocation.symbol == 0 && relocation.kind != 0)
         .filter_map(|relocation| Some((relocation.offset, relocation.addend? as u64 & all_ones)))
-        .collect();
+        .collect()
+}
+
+/// The pointers in the array `tag` names (`size_tag` its size in bytes), in order: a slot that holds 0 because a
+/// relative relocation fills it takes the relocation's addend; slots holding 0 or all ones are skipped. `None`
+/// when the dynamic section has no such array.
+fn pointer_array(
+    image: &Image,
+    tag: u64,
+    size_tag: u64,
+    addends: &std::collections::BTreeMap<u64, u64>,
+) -> Option<Vec<u64>> {
+    let size = image.pointer_size();
+    let all_ones = if image.is_64 { u64::MAX } else { u64::from(u32::MAX) };
+    let (array, bytes) = (image.value(tag)?, image.value(size_tag)?);
+    let wanted = usize::try_from(bytes / size).unwrap_or(usize::MAX).min(MAX_ARRAY_ENTRIES);
+    let mut found = Vec::new();
+    for index in 0..image.readable(array, size, wanted) {
+        let Some(slot) = element(array, index as u64, size) else { break };
+        let Some(stored) = image.read(slot, size as usize) else { break };
+        let value = if stored == 0 { addends.get(&slot).copied().unwrap_or(0) } else { stored };
+        if value != 0 && value != all_ones {
+            found.push(value);
+        }
+    }
+    Some(found)
+}
+
+/// `DT_INIT`, `DT_FINI` and the pointers in the preinit, init and fini arrays (see [`pointer_array`]).
+fn constructors(image: &Image, addends: &std::collections::BTreeMap<u64, u64>) -> Vec<u64> {
+    let mut found: Vec<u64> = [DT_INIT, DT_FINI].into_iter().filter_map(|tag| image.value(tag)).collect();
     let arrays =
         [(DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ), (DT_INIT_ARRAY, DT_INIT_ARRAYSZ), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ)];
     for (tag, size_tag) in arrays {
-        let (Some(array), Some(bytes)) = (image.value(tag), image.value(size_tag)) else { continue };
-        let wanted = usize::try_from(bytes / size).unwrap_or(usize::MAX).min(MAX_ARRAY_ENTRIES);
-        for index in 0..image.readable(array, size, wanted) {
-            let Some(slot) = element(array, index as u64, size) else { break };
-            let Some(stored) = image.read(slot, size as usize) else { break };
-            let value = if stored == 0 { addends.get(&slot).copied().unwrap_or(0) } else { stored };
-            if value != 0 && value != all_ones {
-                found.push(value);
-            }
-        }
+        found.extend(pointer_array(image, tag, size_tag, addends).unwrap_or_default());
     }
     found
+}
+
+/// What the dynamic section says runs before the program's entry logic, in the dynamic linker's order.
+#[derive(Debug, Default)]
+pub(crate) struct DynamicInitializers {
+    /// `DT_PREINIT_ARRAY`'s pointers (an executable's only).
+    pub(crate) preinit_array: Option<Vec<u64>>,
+    /// `DT_INIT`: `_init`, which runs a `.ctors` table through the toolchain's startup files.
+    pub(crate) init: Option<u64>,
+    /// `DT_INIT_ARRAY`'s pointers.
+    pub(crate) init_array: Option<Vec<u64>>,
+}
+
+fn initializers(image: &Image, addends: &std::collections::BTreeMap<u64, u64>) -> DynamicInitializers {
+    DynamicInitializers {
+        preinit_array: pointer_array(image, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, addends),
+        init: image.value(DT_INIT),
+        init_array: pointer_array(image, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, addends),
+    }
 }
 
 #[cfg(test)]

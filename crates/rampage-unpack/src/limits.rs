@@ -95,6 +95,21 @@ impl Budget {
         }
     }
 
+    /// Starts a fresh count for a caller that reads members one at a time and keeps none of them: the bytes charged
+    /// so far and the call's compression-ratio meter. Each member is then held to the limits on its own, and one
+    /// refused as a bomb does not refuse the members read after it.
+    ///
+    /// The ratio meter is the thread's, shared with any enclosing call: restart only a budget whose outer layers
+    /// are already read in full (spooled), as `with_image` leaves them.
+    pub fn restart(&mut self) {
+        self.bytes = 0;
+        METER.with(|cell| {
+            if let Some(meter) = cell.get() {
+                cell.set(Some(Meter { input: 0, output: 0, refused: false, ..meter }));
+            }
+        });
+    }
+
     /// Charges one more written file, directory or link.
     pub fn charge_file(&mut self) -> Result<()> {
         if self.files >= self.limits.max_files {
@@ -199,6 +214,18 @@ mod tests {
         let _scope = MeterScope::new(10);
         account(1, RATIO_FLOOR).unwrap();
         assert!(account(0, 1).is_err());
+    }
+
+    #[test]
+    fn a_restart_clears_the_byte_count_and_a_tripped_meter() {
+        let _scope = MeterScope::new(10);
+        let mut budget = Budget::new(Limits { max_total_bytes: 10, ..Limits::default() });
+        budget.charge_bytes(10).unwrap();
+        assert!(account(1, RATIO_FLOOR + 100).is_err());
+        budget.restart();
+        assert!(tripped().is_none());
+        budget.charge_bytes(10).unwrap();
+        account(1, 5).unwrap();
     }
 
     #[test]

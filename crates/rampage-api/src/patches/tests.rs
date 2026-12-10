@@ -1183,6 +1183,7 @@ fn version_1_and_2_records_still_apply() {
         seeds: vec![],
         vector_table: None,
         pointer_tables: false,
+        vector_table_search: false,
     };
     let raw = Arc::new(Project::new(Binary::from_raw_code(vec![0x30, 0x41, 0, 0], options).unwrap()));
     let outcome = raw.patch_bytes(0x1002, &[0, 0], &[0x12, 0x34], true).unwrap();

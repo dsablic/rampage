@@ -234,6 +234,10 @@ pub struct LayoutHint {
     pub cortex_m: Option<CortexMVectors>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<crate::layout_containers::ContainerCandidate>,
+    /// A recognised container's parsed structure: a DfuSe image's targets and elements, an IFF container's chunks,
+    /// a SysEx run's framing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<crate::layout_formats::LayoutStructure>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -340,6 +344,9 @@ pub fn file_layout(path: &Path, request: &FileLayoutRequest) -> Result<FileLayou
     Ok(report)
 }
 
+/// ARM `zImage` hints a range reports at most; each decodes its kernel once.
+const MAX_ZIMAGE_HINTS: usize = 4;
+
 /// Bytes the digests of a range's ESP image hints read in all.
 const ESP_DIGEST_BUDGET: u64 = 64 << 20;
 
@@ -347,7 +354,14 @@ const ESP_DIGEST_BUDGET: u64 = 64 << 20;
 /// image at the start of the file, each with the `raw` selector that opens it.
 fn esp_hints(bytes: &[u8]) -> Vec<LayoutHint> {
     use rampage_loaders::esp;
-    let hint = |kind, offset, evidence| LayoutHint { kind, offset, evidence, cortex_m: None, container: None };
+    let hint = |kind, offset, evidence| LayoutHint {
+        kind,
+        offset,
+        evidence,
+        cortex_m: None,
+        container: None,
+        structure: None,
+    };
     let image_evidence = |image: &esp::EspImage| {
         let mut evidence = vec![format!(
             "{} image: entry {:#x}, {} segments, {} ABI, checksum {}{}",
@@ -445,6 +459,17 @@ pub(crate) fn layout(
 
     let (regions, mut hints, boundaries) = regions_and_hints(bytes, offset, parameters, &mut summary, &mut bounds);
     if parameters.hints {
+        let formats = crate::layout_formats::hints(bytes, offset, source_size);
+        // A DfuSe element's bytes start after its 8-byte header: a size word there is no component header of its own.
+        let elements: Vec<u64> = formats
+            .iter()
+            .filter_map(|hint| match &hint.structure {
+                Some(crate::layout_formats::LayoutStructure::Dfuse(image)) => Some(image),
+                _ => None,
+            })
+            .flat_map(|image| image.elements().map(|(_, element)| element.data_offset))
+            .collect();
+        merge_hints(&mut hints, &mut bounds.hints, formats);
         let (found, mut search) = crate::layout_containers::candidates(
             bytes,
             offset,
@@ -454,10 +479,99 @@ pub(crate) fn layout(
         );
         search.seed_limit_reached |= boundaries.occupied_truncated;
         bounds.container_search = Some(search);
-        merge_hints(&mut hints, &mut bounds.hints, found.into_iter().map(crate::layout_containers::hint).collect());
+        let found = found.into_iter().filter(|candidate| {
+            elements.iter().all(|&start| {
+                candidate.payload_offset == start
+                    || candidate.payload_offset + candidate.payload_length <= start
+                    || candidate.header_offset >= start
+            })
+        });
+        merge_hints(&mut hints, &mut bounds.hints, found.map(crate::layout_containers::hint).collect());
         if offset == 0 {
             merge_hints(&mut hints, &mut bounds.hints, esp_hints(bytes));
         }
+        let zimages = crate::zimage::scan(bytes, offset, MAX_ZIMAGE_HINTS);
+        let zimage_hints = zimages.iter().map(|image| LayoutHint {
+            kind: "arm_zimage",
+            offset: image.offset,
+            evidence: crate::zimage::evidence(image),
+            cortex_m: None,
+            container: None,
+            structure: None,
+        });
+        merge_hints(&mut hints, &mut bounds.hints, zimage_hints.collect());
+        let imx_hints =
+            rampage_loaders::imx::scan(bytes, offset, crate::imx_boot::MAX_IMX_HINTS).into_iter().map(|image| {
+                LayoutHint {
+                    kind: "imx_boot_image",
+                    offset: offset + image.ivt_offset,
+                    evidence: crate::imx_boot::evidence(&image, bytes.len() as u64, offset),
+                    cortex_m: None,
+                    container: None,
+                    structure: None,
+                }
+            });
+        merge_hints(&mut hints, &mut bounds.hints, imx_hints.collect());
+        let environments = crate::uboot_env::scan(bytes, offset, crate::uboot_env::MAX_ENV_HINTS);
+        let environment_hints = environments.iter().map(|environment| LayoutHint {
+            kind: "uboot_environment",
+            offset: environment.offset,
+            evidence: crate::uboot_env::evidence(environment),
+            cortex_m: None,
+            container: None,
+            structure: None,
+        });
+        merge_hints(&mut hints, &mut bounds.hints, environment_hints.collect());
+    }
+    // A filesystem image or archive is read as files, not as a byte layout: say so first.
+    if parameters.hints
+        && let Some(format) = rampage_unpack::detect_bytes(&bytes[..bytes.len().min(1088)])
+            .or_else(|| rampage_unpack::detect_slice(bytes))
+    {
+        hints.insert(
+            0,
+            LayoutHint {
+                kind: "filesystem_image",
+                offset,
+                evidence: vec![if format == rampage_unpack::Format::DeviceTree {
+                    format!(
+                        "a device tree (or FIT image) starts here: fs_list{} lists its nodes and properties with \
+                         decoded values, and fs_extract writes the values out",
+                        if offset == 0 { String::new() } else { format!(" with image_offset {offset}") }
+                    )
+                } else if format == rampage_unpack::Format::InnoSetup {
+                    format!(
+                        "an Inno Setup installer starts here (its loader's offset table names the setup data): \
+                         fs_list{} lists the files it installs and fs_extract writes them, or any tool opens one \
+                         in place as `<installer>::<path>`",
+                        if offset == 0 { String::new() } else { format!(" with image_offset {offset}") }
+                    )
+                } else {
+                    format!(
+                        "the magic numbers of a filesystem image or archive ({}) start here: fs_list{} lists its \
+                         files (summary: true says where its bytes are), and endpoint_inventory and fs_extract read \
+                         its members; this byte layout sees only its blocks",
+                        format.name(),
+                        if offset == 0 { String::new() } else { format!(" with image_offset {offset}") }
+                    )
+                }],
+                cortex_m: None,
+                container: None,
+                structure: None,
+            },
+        );
+        bounds.hints.total += 1;
+        if hints.len() > MAX_HINTS {
+            // The last hint of another kind gives way: vector-table hints are not displaced.
+            let at = hints
+                .iter()
+                .rposition(|hint| hint.kind != "cortex_m_vector_table_candidate")
+                .expect("the filesystem_image hint itself is of another kind");
+            let dropped = hints.remove(at);
+            bounds.hints.next_offset =
+                Some(bounds.hints.next_offset.map_or(dropped.offset, |next| next.min(dropped.offset)));
+        }
+        bounds.hints.returned = hints.len();
     }
     let entropy = entropy_report(bytes, offset, parameters, &mut summary, &mut bounds);
     let string_clusters = clusters(bytes, offset, parameters, &mut summary, &mut bounds.string_clusters);
@@ -474,16 +588,26 @@ pub(crate) fn layout(
             next = Some(next.map_or(at, |next| next.min(at)));
         }
     }
-    if !explicit_length && end < source_size {
+    // The whole-file walk moves on by the range: following the first cut list instead would advance a fragmented
+    // image (a filesystem's small blocks fill `regions` in its first 64 KiB) too little to ever reach its end. Each
+    // cut list's own `bounds` entry still says where it stopped.
+    let walking = !explicit_length && end < source_size;
+    if walking {
         truncated.push("range");
-        next = Some(next.map_or(end, |next| next.min(end)));
+        next = Some(end);
     }
     let continuation = next.map(|next| LayoutContinuation {
         offset: next,
         length: if explicit_length { end - next } else { (source_size - next).min(MAX_LAYOUT_BYTES) },
         truncated,
-        note: "Call again with this offset and length and the same parameters. Lists restart there, so items at or \
-               after the offset may repeat, and entropy blocks are aligned to the new offset.",
+        note: if walking {
+            "Call again with this offset and length and the same parameters for the next part of the file. A list \
+             cut off in this part stops at its bounds.<list>.next_offset: give that offset, with the length up to \
+             this continuation's offset, to read the rest of it."
+        } else {
+            "Call again with this offset and length and the same parameters. Lists restart there, so items at or \
+             after the offset may repeat, and entropy blocks are aligned to the new offset."
+        },
     });
 
     FileLayoutReport {
@@ -504,7 +628,7 @@ pub(crate) fn layout(
         bounds,
         continuation,
         limitations: vec![
-            "Offsets are original-file byte offsets. Nothing is mapped, loaded, decoded, extracted or executed.",
+            "Offsets are original-file byte offsets. Nothing is mapped, loaded, extracted or executed.",
             "Fill means a run of one repeated byte at least min_fill_run long; shorter runs stay in occupied regions.",
             "Entropy flags are statistics, not proof of compression or encryption; low entropy is not proof of padding.",
             "String clusters are dense printable runs, not a full string list; use list_strings for every string.",
@@ -513,6 +637,8 @@ pub(crate) fn layout(
              byte sum or CRC-32, or a packed payload ending at a boundary); field roles are inferred, not known, and \
              nothing is decoded. Hand its payload range and decoded-size candidates to probe_compression.",
             "Hashes bind the selected bytes as read; reads are not atomic and are not an authenticity proof.",
+            "An arm_zimage hint decodes the kernel inside (in memory, within a budget) for its size and version \
+             banner; its decode arguments go to decode_file_range or write_decoded_range.",
         ],
     }
 }
@@ -638,6 +764,29 @@ fn record<T>(bound: &mut ListBound, items: &mut Vec<T>, limit: usize, offset: u6
     }
 }
 
+/// The words at `index` read as a Cortex-M vector table: an initial SP word-aligned in SRAM or CCM, a Reset word
+/// that `code` takes for a Thumb handler, and at least [`MIN_HANDLER_WORDS`] further words of which half or more
+/// are zero or `code`. Returns the SP, Reset, the further words checked and those plausible.
+pub(crate) fn cortex_m_table(
+    bytes: &[u8],
+    index: usize,
+    code: impl Fn(u32) -> bool,
+) -> Option<(u32, u32, usize, usize)> {
+    let sp = word(bytes, index)?;
+    let reset = word(bytes, index + 4)?;
+    if sp % 4 != 0 || !sram_or_ccm(sp) || !code(reset) {
+        return None;
+    }
+    let handlers: Vec<u32> = (2..16).map_while(|slot| word(bytes, index + slot * 4)).collect();
+    let plausible = handlers.iter().filter(|&&handler| handler == 0 || code(handler)).count();
+    (handlers.len() >= MIN_HANDLER_WORDS && plausible * 2 >= handlers.len()).then_some((
+        sp,
+        reset,
+        handlers.len(),
+        plausible,
+    ))
+}
+
 fn word(bytes: &[u8], index: usize) -> Option<u32> {
     bytes.get(index..index + 4).map(|word| u32::from_le_bytes(word.try_into().unwrap()))
 }
@@ -654,32 +803,21 @@ fn thumb_code(value: u32) -> bool {
 /// (or CCM) region and the reset handler an odd (Thumb) code-region address, with at least four following
 /// exception words in the range, at least half of them zero or odd code-region addresses.
 fn cortex_m_candidate(bytes: &[u8], index: usize, offset: u64) -> Option<LayoutHint> {
-    let sp = word(bytes, index)?;
-    let reset = word(bytes, index + 4)?;
-    if sp % 4 != 0 || !sram_or_ccm(sp) || !thumb_code(reset) {
-        return None;
-    }
-    let handlers: Vec<u32> = (2..16).map_while(|slot| word(bytes, index + slot * 4)).collect();
-    let plausible = handlers.iter().filter(|&&handler| handler == 0 || thumb_code(handler)).count();
-    if handlers.len() < MIN_HANDLER_WORDS || plausible * 2 < handlers.len() {
-        return None;
-    }
+    let (sp, reset, checked, plausible) = cortex_m_table(bytes, index, thumb_code)?;
     Some(LayoutHint {
         kind: "cortex_m_vector_table_candidate",
         offset: offset + index as u64,
         evidence: vec![
             format!("word {sp:#010x} is word-aligned in the Cortex-M SRAM/CCM address range, like an initial SP"),
             format!("next word {reset:#010x} is odd (Thumb bit) and below 0x20000000, like a reset handler"),
-            format!(
-                "{plausible} of {} following exception words are zero or odd code-region addresses",
-                handlers.len()
-            ),
+            format!("{plausible} of {checked} following exception words are zero or odd code-region addresses"),
         ],
         container: None,
+        structure: None,
         cortex_m: Some(CortexMVectors {
             initial_sp: sp.into(),
             reset_handler: reset.into(),
-            handler_words_checked: handlers.len(),
+            handler_words_checked: checked,
             handler_words_plausible: plausible,
         }),
     })

@@ -3,7 +3,7 @@
 //! `class_evidence`. Everything is read once at load (`Binary::msvc_metadata`); these views only page it, with
 //! every row capped so one function's tables can never exceed a page.
 
-use rampage_analysis::classes::ClassRecovery;
+use rampage_analysis::classes::{ClassRecovery, CompactRttiClass};
 use rampage_arch::Arch;
 use rampage_loaders::Format;
 use rampage_loaders::msvc::{self, EhFunction, ThrowInfo};
@@ -25,6 +25,8 @@ const VFTABLE_PAGE_BUDGET: usize = 24_000;
 pub const DEFAULT_VFTABLE_LIMIT: usize = 16;
 /// Bytes the RTTI class page of `class_evidence` may take.
 const RTTI_CLASS_PAGE_BUDGET: usize = 16_000;
+/// Bytes a compact RTTI class page (name, vtable, slot count; up to the maximum of 200 rows) may take.
+const COMPACT_RTTI_PAGE_BUDGET: usize = 24_000;
 pub const DEFAULT_RTTI_CLASS_LIMIT: usize = 50;
 pub const MAX_RTTI_CLASS_LIMIT: usize = 200;
 
@@ -286,7 +288,9 @@ impl Project {
         if detail_offset > 0 && function.is_none() {
             return Err(ApiError::Invalid("detail_offset pages one function's tables; set `function` too".to_owned()));
         }
-        let limit = limit.clamp(1, MAX_LIMIT);
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(ApiError::Invalid(format!("exception_handlers limit must be 1..={MAX_LIMIT}")));
+        }
         let empty = msvc::EhReport::default();
         let report = self.binary.msvc_metadata().map_or(&empty, |metadata| &metadata.exceptions);
         let program = &self.analysis()?.program;
@@ -370,23 +374,120 @@ impl Project {
     }
 
     /// Class evidence with one byte-capped page of MSVC vftables and one of RTTI classes.
-    pub fn class_evidence(&self, vftables: ClassPage, rtti_classes: ClassPage) -> Result<ClassRecovery, ApiError> {
+    /// `contains` keeps the classes, RTTI classes and vftables whose name holds it (case ignored, any base
+    /// counting for an RTTI class), and `method` those whose vtable has a slot targeting it, before paging; the
+    /// totals count what they kept.
+    pub fn class_evidence(
+        &self,
+        vftables: ClassPage,
+        rtti_classes: ClassPage,
+        contains: Option<&str>,
+        method: Option<u64>,
+        compact: bool,
+    ) -> Result<ClassRecovery, ApiError> {
+        if !(1..=MAX_LIMIT).contains(&vftables.limit) {
+            return Err(ApiError::Invalid(format!("class_evidence vftable_limit must be 1..={MAX_LIMIT}")));
+        }
+        if !(1..=MAX_RTTI_CLASS_LIMIT).contains(&rtti_classes.limit) {
+            return Err(ApiError::Invalid(format!(
+                "class_evidence rtti_class_limit must be 1..={MAX_RTTI_CLASS_LIMIT}"
+            )));
+        }
         let mut recovery = rampage_analysis::classes::recover(&self.binary);
-        let all = std::mem::take(&mut recovery.vftables);
-        let limit = vftables.limit.clamp(1, MAX_LIMIT);
-        let window = fit_window(all.into_iter().skip(vftables.offset), limit, VFTABLE_PAGE_BUDGET)?;
+        let index = (!compact)
+            .then(|| crate::class_roles::ClassIndex::new(&self.binary, &recovery.rtti_classes, &recovery.classes));
+        let mut filtered = false;
+        if let Some(method) = method {
+            recovery.classes.retain(|class| class.slots.iter().any(|slot| slot.target == Some(method)));
+            recovery.rtti_classes.retain(|class| class.slots.contains(&method));
+            recovery.vftables.retain(|table| table.slots.contains(&method));
+            filtered = true;
+        }
+        if let Some(needle) = contains.map(str::to_lowercase).filter(|needle| !needle.is_empty()) {
+            let matches = |name: &str| name.to_lowercase().contains(&needle);
+            recovery.classes.retain(|class| matches(&class.name));
+            recovery.rtti_classes.retain(|class| matches(&class.name) || class.bases.iter().any(|base| matches(base)));
+            recovery.vftables.retain(|table| matches(&table.class));
+            // Rows whose own name holds the text come before those that only mention it (a namespace, a template
+            // argument such as `Slot<float, Name>`, a base): the wrappers can outnumber the class asked for.
+            recovery.classes.sort_by_key(|class| name_rank(&class.name, &needle));
+            recovery.rtti_classes.sort_by_key(|class| name_rank(&class.name, &needle));
+            recovery.vftables.sort_by_key(|table| name_rank(&table.class, &needle));
+            filtered = true;
+        }
+        if filtered {
+            recovery.recount_rtti();
+            recovery.vftables_total = recovery.vftables.len();
+        }
+        let mut all = std::mem::take(&mut recovery.vftables);
+        if compact {
+            for table in &mut all {
+                table.truncated |= !table.slots.is_empty();
+                table.slots.clear();
+            }
+            for class in &mut recovery.classes {
+                class.slots.clear();
+            }
+        }
+        let window = fit_window(all.into_iter().skip(vftables.offset), vftables.limit, VFTABLE_PAGE_BUDGET)?;
         let next = vftables.offset.saturating_add(window.items.len());
         recovery.vftables_offset = vftables.offset;
         recovery.vftables_next_offset = (next < recovery.vftables_total).then_some(next);
         recovery.vftables = window.items;
-        let all = std::mem::take(&mut recovery.rtti_classes);
-        let limit = rtti_classes.limit.clamp(1, MAX_RTTI_CLASS_LIMIT);
-        let window = fit_window(all.into_iter().skip(rtti_classes.offset), limit, RTTI_CLASS_PAGE_BUDGET)?;
-        let next = rtti_classes.offset.saturating_add(window.items.len());
+        let all = std::mem::take(&mut recovery.rtti_classes).into_iter().skip(rtti_classes.offset);
+        let shown = if compact {
+            let window = fit_window(all.map(CompactRttiClass::from), rtti_classes.limit, COMPACT_RTTI_PAGE_BUDGET)?;
+            let shown = window.items.len();
+            recovery.rtti_classes_compact = Some(window.items);
+            shown
+        } else {
+            let mut listed: Vec<_> = all.take(rtti_classes.limit).collect();
+            if let Some(index) = &index {
+                let warnings = self.describe_classes(&mut listed, index);
+                recovery.warnings.extend(warnings);
+            }
+            for class in &mut listed {
+                class.detail.slots_cut = class.slots.len().saturating_sub(rampage_analysis::rtti::MAX_LISTED_SLOTS);
+                class.slots.truncate(rampage_analysis::rtti::MAX_LISTED_SLOTS);
+            }
+            let window = fit_window(listed, rtti_classes.limit, RTTI_CLASS_PAGE_BUDGET)?;
+            recovery.rtti_classes = window.items;
+            recovery.rtti_classes.len()
+        };
+        let next = rtti_classes.offset.saturating_add(shown);
         recovery.rtti_classes_offset = rtti_classes.offset;
         recovery.rtti_classes_next_offset = (next < recovery.rtti_classes_total).then_some(next);
-        recovery.rtti_classes = window.items;
         Ok(recovery)
+    }
+}
+
+/// Where a row named `name` sorts for the lowercase filter `needle`: 0 when its own name (the last `::` part,
+/// template arguments left out) holds it, 1 when the name outside template arguments does (a namespace), 2
+/// otherwise (only a template argument or a base mentions it).
+fn name_rank(name: &str, needle: &str) -> u8 {
+    let mut outer = String::with_capacity(name.len());
+    let mut depth = 0usize;
+    for character in name.chars() {
+        match character {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => outer.push(character),
+            _ => {}
+        }
+    }
+    let outer = outer.to_lowercase();
+    // A qualified needle (`dsp::delay`) is compared with as many trailing `::` parts.
+    let parts = needle.matches("::").count() + 1;
+    let own = match outer.rmatch_indices("::").nth(parts - 1) {
+        Some((at, _)) => &outer[at + 2..],
+        None => outer.as_str(),
+    };
+    if own.contains(needle) {
+        0
+    } else if outer.contains(needle) {
+        1
+    } else {
+        2
     }
 }
 
@@ -405,6 +506,17 @@ impl ClassPage {
 #[cfg(test)]
 mod tests {
     use rampage_loaders::Binary;
+
+    #[test]
+    fn rows_named_by_the_filter_rank_before_template_wrappers() {
+        assert_eq!(super::name_rank("dsp::Delay", "delay"), 0);
+        assert_eq!(super::name_rank("DelayLine<float>", "delay"), 0);
+        assert_eq!(super::name_rank("delay::Unit", "delay"), 1);
+        assert_eq!(super::name_rank("Slot<float, dsp::Delay>", "delay"), 2);
+        assert_eq!(super::name_rank("Param<Delay>::Holder", "delay"), 2);
+        assert_eq!(super::name_rank("app::dsp::Delay", "dsp::delay"), 0);
+        assert_eq!(super::name_rank("dsp::Delay::Tap", "dsp::delay"), 1);
+    }
     use rampage_loaders::msvc::{CatchHandler, TryBlock, UnwindAction};
 
     use super::*;

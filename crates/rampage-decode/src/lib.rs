@@ -3,12 +3,18 @@
 use std::error::Error;
 use std::fmt;
 
+mod checksum;
 pub mod encode;
+mod frames;
 mod lz4;
+mod lzo;
 mod lzss;
 pub mod probe;
 
+pub use checksum::adler32;
+pub use frames::{Lz4Frame, Lzop};
 pub use lz4::Lz4Block;
+pub use lzo::{LZO1X_WINDOW, Lzo1x};
 pub use lzss::{FlagOrder, Lzss, OffsetMode, ReferenceLayout, Scan, ScanEnd, ScanStats};
 
 pub trait Decoder {
@@ -24,6 +30,8 @@ pub trait Decoder {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeOptions {
+    /// The decoded size to stop at or, for a stream with its own end, the size that end must fall at. Zero lets
+    /// a stream with its own end stop there at any size within the budgets.
     pub expected_output_size: usize,
     pub max_output_size: usize,
     /// Nonzero maximum ratio against the entire supplied input, including trailing bytes.
@@ -82,6 +90,12 @@ pub enum DecodeError {
     WorkLimitExceeded,
     Cancelled,
     AllocationFailure,
+    /// A container header or stream marker is malformed or names a feature that is not supported.
+    InvalidHeader,
+    /// A container's checksum does not match the bytes it covers.
+    ChecksumMismatch,
+    /// A stream with its own end decoded to this many bytes, not to the expected output size.
+    StreamSize(usize),
 }
 
 impl fmt::Display for DecodeError {
@@ -97,6 +111,15 @@ impl fmt::Display for DecodeError {
             Self::WorkLimitExceeded => "decoder work limit exceeded",
             Self::Cancelled => "decoding cancelled",
             Self::AllocationFailure => "decoder output allocation failed",
+            Self::InvalidHeader => "invalid or unsupported stream header",
+            Self::ChecksumMismatch => "stream checksum does not match",
+            Self::StreamSize(size) => {
+                return write!(
+                    formatter,
+                    "the stream ends after {size} decoded bytes, not at the expected output size; \
+                     pass expected_output_size {size} if that is the intended stream"
+                );
+            }
         };
         formatter.write_str(message)
     }
@@ -116,6 +139,20 @@ impl Decoder for Lzss4k {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Decoded, DecodeError> {
         Lzss::classic_4k(self.initial_write_offset, self.dictionary_fill).decode(input, options, cancelled)
+    }
+}
+
+/// The most output a stream with its own end may produce: the output budget and the expansion ratio over `input`.
+pub fn stream_limit(input: &[u8], options: &DecodeOptions) -> usize {
+    options.max_output_size.min(input.len().saturating_mul(options.max_expansion_ratio))
+}
+
+/// Refuses a stream that ended at a size other than the expected one (if any), naming the size it decoded to.
+pub fn check_stream_size(size: usize, options: &DecodeOptions) -> Result<(), DecodeError> {
+    match options.expected_output_size {
+        0 => Ok(()),
+        expected if expected == size => Ok(()),
+        _ => Err(DecodeError::StreamSize(size)),
     }
 }
 

@@ -37,7 +37,7 @@ fn constant_arguments_confirm_capture_and_exclude_playback() {
         let report = fixture(name);
         let sources = section(&report, "Capture sources");
         for (needles, detail) in [
-            (["`record_loop`", "ALSA PCM stream for capture (microphone)"], "stream = 1 (SND_PCM_STREAM_CAPTURE)"),
+            (["`record_loop`", "ALSA PCM stream for capture (audio input)"], "stream = 1 (SND_PCM_STREAM_CAPTURE)"),
             (["`grab_frame`", "VIDIOC_STREAMON ioctl (camera)"], "request 0x40045612"),
             (["`grab_frame`", "VIDIOC_DQBUF ioctl (camera)"], "request 0xc0585611"),
             (["`listen_on_request`", "tinyalsa PCM for capture"], "flags = 0x10000000 (sets PCM_IN)"),
@@ -213,7 +213,7 @@ fn ambiguous_evidence_is_marked_and_ranked_lower() {
 #[test]
 fn a_program_without_capture_says_so() {
     let report = report(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/hello-x64.elf"));
-    assert_eq!(report.summary[0], "No microphone, camera, screen or input-device capture was observed.");
+    assert_eq!(report.summary[0], "No audio-input, camera, screen or input-device capture was observed.");
     assert!(report.sections.iter().all(|section| section.total == 0), "{report:#?}");
 }
 

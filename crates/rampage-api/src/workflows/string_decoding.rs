@@ -408,7 +408,7 @@ impl Workflow for StringDecoding {
     fn options(&self, input: Value) -> Result<WorkflowOptions, String> {
         let args: StringDecodingArgs = crate::tools::arguments(input)?;
         Ok(WorkflowOptions {
-            limits: ReportLimits::new(args.max_per_section),
+            limits: ReportLimits::checked(args.max_per_section)?,
             evaluate: args.evaluate.unwrap_or(false),
             ..WorkflowOptions::default()
         })

@@ -10,6 +10,7 @@ pub use crate::decode_codecs::{
     ContentCodec, LzssFlagOrder, LzssOffsetMode, LzssParameters, LzssReferenceLayout, default_initial_write_offset,
 };
 use crate::decode_codecs::{dictionary_size, end_limitation, provider, variant_limitation};
+pub use crate::decode_sysex::{SysexParameters, SysexUnpack};
 use crate::range_source as source;
 
 pub const MAX_DECODE_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -24,6 +25,8 @@ pub struct DecodeFileRequest {
     pub codec: ContentCodec,
     /// Required for, and only for, codec `lzss`.
     pub lzss: Option<LzssParameters>,
+    /// Required for, and only for, codec `sysex`.
+    pub sysex: Option<SysexParameters>,
     pub offset: u64,
     pub length: usize,
     pub expected_output_size: usize,
@@ -59,6 +62,8 @@ pub struct DecodeReceipt {
     pub codec: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lzss: Option<LzssParameters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sysex: Option<SysexParameters>,
     pub dictionary_size: usize,
     pub initial_write_offset: u16,
     pub dictionary_fill: u8,
@@ -112,10 +117,30 @@ fn validate(request: &DecodeFileRequest) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Decoded bytes as preview text: printable ASCII as itself, every other byte as `.`.
+pub(crate) fn preview_ascii(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| if (0x20..=0x7e).contains(&byte) { char::from(byte) } else { '.' }).collect()
+}
+
 /// Explicit bounded file-range decoding. The returned content is memory-owned; this function writes no file.
 pub fn decode_file_range(path: &Path, request: &DecodeFileRequest) -> Result<DecodedContent, ApiError> {
     validate(request)?;
-    let decoder = provider(request.codec, request.lzss, request.initial_write_offset, request.dictionary_fill)?;
+    let decoder: Box<dyn rampage_decode::Decoder> = match (request.codec, &request.sysex) {
+        (ContentCodec::Sysex, Some(parameters)) => {
+            if request.lzss.is_some() || request.initial_write_offset != 0 || request.dictionary_fill != 0 {
+                return Err(invalid("codec sysex takes only its sysex parameters"));
+            }
+            Box::new(crate::decode_sysex::Sysex::new(parameters.clone()).map_err(ApiError::Invalid)?)
+        }
+        (ContentCodec::Sysex, None) => {
+            return Err(invalid(
+                "codec sysex needs `sysex`: {\"header_length\", \"trailer_length\", \"unpack\", \"message_prefix\"} \
+                 (file_layout's sysex_stream hint gives them)",
+            ));
+        }
+        (_, Some(_)) => return Err(invalid("sysex parameters apply only to codec sysex")),
+        (codec, None) => provider(codec, request.lzss, request.initial_write_offset, request.dictionary_fill)?,
+    };
     if serde_json::to_vec(path).map_err(|_| invalid("decode source path is not JSON-serializable"))?.len() > 4096 {
         return Err(invalid("decode source path exceeds the receipt budget"));
     }
@@ -155,7 +180,8 @@ pub fn decode_file_range(path: &Path, request: &DecodeFileRequest) -> Result<Dec
         source_observation: "revalidated_non_atomic_file_range",
         codec: decoder.id(),
         lzss: request.lzss,
-        dictionary_size: dictionary_size(request.codec, request.lzss),
+        sysex: request.sysex.clone(),
+        dictionary_size: dictionary_size(request.codec, request.lzss, &input, &options),
         initial_write_offset: request.initial_write_offset,
         dictionary_fill: request.dictionary_fill,
         expected_output_size: request.expected_output_size,
@@ -164,7 +190,11 @@ pub fn decode_file_range(path: &Path, request: &DecodeFileRequest) -> Result<Dec
         input_consumed: decoded.consumed,
         trailing_input_bytes: input.len() - decoded.consumed,
         input_fully_consumed: decoded.consumed == input.len(),
-        completion: "expected_output_size_reached",
+        completion: if request.codec.self_terminating() {
+            "stream_end_reached"
+        } else {
+            "expected_output_size_reached"
+        },
         steps: decoded.steps,
         max_output_bytes: MAX_DECODE_OUTPUT_BYTES,
         max_expansion_ratio: MAX_DECODE_EXPANSION_RATIO,
@@ -175,10 +205,7 @@ pub fn decode_file_range(path: &Path, request: &DecodeFileRequest) -> Result<Dec
             offset: request.preview_offset,
             size: preview.len(),
             hex: rampage_arch::hex::bytes(preview),
-            ascii: preview
-                .iter()
-                .map(|&byte| if (0x20..=0x7e).contains(&byte) { char::from(byte) } else { '.' })
-                .collect(),
+            ascii: preview_ascii(preview),
             next_offset: (!preview.is_empty() && end < decoded.bytes.len()).then_some(end),
         },
         limitations: vec![

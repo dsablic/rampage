@@ -15,6 +15,9 @@ lz4_flex = { version = "0.11.6", default-features = false, features = ["std", "s
 ruzstd = "0.9.0"
 lzo = "0.1.4"
 bzip2-rs = "0.1.2"
+# Already in the tree through flate2: Inno Setup's header blocks and offset table carry CRC-32s.
+crc32fast = "1.5.2"
+sha1.workspace = true
 sha2.workspace = true
 serde.workspace = true
 tempfile = "3.27.0"

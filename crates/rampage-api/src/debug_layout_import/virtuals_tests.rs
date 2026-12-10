@@ -69,6 +69,8 @@ fn recovery(tables: Vec<ClassEvidence>) -> ClassRecovery {
         rtti_classes_total: 0,
         rtti_classes_offset: 0,
         rtti_classes_next_offset: None,
+        rtti_vtables_total: 0,
+        rtti_classes_compact: None,
         warnings: Vec::new(),
         limitations: Vec::new(),
     }

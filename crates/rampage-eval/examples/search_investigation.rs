@@ -114,6 +114,7 @@ fn independent_truth(root: &Path) -> Result<Value> {
         name_contains: Some("main".into()),
         offset: Some(0),
         limit: Some(1000),
+        ..FunctionsQuery::default()
     })?;
     let same_name: Vec<_> = functions.items.iter().filter(|row| row.name == listing.name).collect();
     if functions.total != functions.items.len() || same_name.len() != 1 || same_name[0].address != listing.address {

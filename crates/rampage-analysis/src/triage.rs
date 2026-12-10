@@ -190,6 +190,107 @@ pub fn triage_with_code(binary: &Binary, regions: &[CodeRegion]) -> Triage {
     triage
 }
 
+/// What a section's entropy suggests: packing for a code section, compressed or encrypted contents for a large data
+/// section, nothing otherwise.
+fn entropy_hint(section: &SectionTriage, structured: Option<StructuredWords>) -> Option<String> {
+    if section.entropy <= HIGH_ENTROPY {
+        return None;
+    }
+    // A section's own kind decides: ARM and older x86 links map .rodata into the executable segment, whose
+    // permissions say nothing about what the section holds. Permissions decide for a section of no kind, and for
+    // data in a writable and executable segment, where a packer's stub unpacks its payload.
+    let executable = match section.kind {
+        SectionKind::Code => true,
+        SectionKind::Other => section.perms.contains('x'),
+        _ => section.perms == "rwx",
+    };
+    if executable && section.file_size >= 512 {
+        return Some(format!(
+            "code section {} has entropy {:.2}: packed or encrypted code is likely",
+            section.name, section.entropy
+        ));
+    }
+    let large_data =
+        matches!(section.kind, SectionKind::ReadOnlyData | SectionKind::Data) && section.file_size >= LARGE_DATA;
+    if let Some(words) = structured.filter(|words| large_data && words.share() >= STRUCTURED_SHARE) {
+        return Some(format!(
+            "data section {} ({} bytes) has entropy {:.2}, but {}% of its 32-bit words read as float constants \
+             ({}%), text ({}%) or addresses in the image ({}%): tables of numbers and names (coefficients, \
+             lookup curves, vtables), not compressed data",
+            section.name,
+            section.file_size,
+            section.entropy,
+            (words.share() * 100.0).round(),
+            words.percent(words.floats),
+            words.percent(words.text),
+            words.percent(words.addresses),
+        ));
+    }
+    large_data.then(|| {
+        format!(
+            "data section {} ({} bytes) has entropy {:.2}: it holds compressed or encrypted data (embedded \
+                 files, assets, tables) and is not marked as code; file_layout or carve over its file range finds \
+                 what is inside",
+            section.name, section.file_size, section.entropy
+        )
+    })
+}
+
+/// Share of a data section's words that, read as float constants, text or image addresses, make its high entropy
+/// a table's rather than compressed data's. Random bytes give about a fifth (mostly the float range).
+const STRUCTURED_SHARE: f64 = 0.6;
+
+/// A data section's 32-bit words by what they read as, over an evenly spread sample.
+#[derive(Debug, Clone, Copy, Default)]
+struct StructuredWords {
+    words: usize,
+    floats: usize,
+    text: usize,
+    addresses: usize,
+}
+
+impl StructuredWords {
+    /// Words sampled at most.
+    const SAMPLE: usize = 1 << 18;
+
+    /// The counts with words read in the image's own data byte order: a big-endian image's tables read as noise
+    /// little-endian.
+    fn of(bytes: &[u8], big_endian: bool, mapped: impl Fn(u64) -> bool) -> Self {
+        Self::read(bytes, &mapped, if big_endian { u32::from_be_bytes } else { u32::from_le_bytes })
+    }
+
+    fn read(bytes: &[u8], mapped: &impl Fn(u64) -> bool, order: fn([u8; 4]) -> u32) -> Self {
+        let words = bytes.len() / 4;
+        let step = words.div_ceil(Self::SAMPLE).max(1);
+        let mut counts = Self::default();
+        for index in (0..words).step_by(step) {
+            let chunk: [u8; 4] = bytes[index * 4..index * 4 + 4].try_into().unwrap_or_default();
+            let word = order(chunk);
+            counts.words += 1;
+            if chunk.iter().all(|&byte| byte == 0 || byte == b'\n' || (0x20..0x7f).contains(&byte)) && word != 0 {
+                counts.text += 1;
+            } else if word & 0x7fff_ffff == 0 || (100..=154).contains(&((word >> 23) & 0xff)) {
+                // Zero or |x| in about 1e-8..1e8: a constant a program would hold.
+                counts.floats += 1;
+            } else if mapped(u64::from(word)) {
+                counts.addresses += 1;
+            }
+        }
+        counts
+    }
+
+    fn share(self) -> f64 {
+        (self.floats + self.text + self.addresses) as f64 / self.words.max(1) as f64
+    }
+
+    fn percent(self, part: usize) -> f64 {
+        (part as f64 * 100.0 / self.words.max(1) as f64).round()
+    }
+}
+
+/// The size from which a data section's high entropy is worth a hint.
+const LARGE_DATA: u64 = 64 << 10;
+
 fn hints(binary: &Binary, triage: &Triage) -> Vec<String> {
     let mut hints = Vec::new();
     if let Some(embedded) = binary.embedded {
@@ -213,15 +314,24 @@ fn hints(binary: &Binary, triage: &Triage) -> Vec<String> {
         ));
     }
     for section in &triage.sections {
-        let executable = section.perms.contains('x') || section.kind == SectionKind::Code;
         let end = section.address.saturating_add(section.size);
         let judged =
             triage.encrypted_or_packed_code.iter().any(|region| (section.address..end).contains(&region.address));
-        if executable && !judged && section.file_size >= 512 && section.entropy > HIGH_ENTROPY {
-            hints.push(format!(
-                "code section {} has entropy {:.2}: packed or encrypted code is likely",
-                section.name, section.entropy
-            ));
+        if !judged {
+            let structured = (section.entropy > HIGH_ENTROPY && section.file_size >= LARGE_DATA)
+                .then(|| {
+                    binary
+                        .sections
+                        .iter()
+                        .find(|found| found.address == section.address && found.name == section.name)
+                        .and_then(|found| binary.section_file_bytes(found))
+                })
+                .flatten()
+                .map(|bytes| {
+                    let big_endian = binary.target().data_big_endian;
+                    StructuredWords::of(bytes, big_endian, |word| binary.segment_containing(word).is_some())
+                });
+            hints.extend(entropy_hint(section, structured));
         }
         // Mach-O object files put every section in one rwx segment by convention.
         let object_file = matches!(&binary.details, Details::MachO(macho) if macho.file_type == "object");
@@ -298,7 +408,73 @@ fn hints(binary: &Binary, triage: &Triage) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::entropy;
+    use super::*;
+
+    fn entropy_hint_of(section: &SectionTriage) -> Option<String> {
+        entropy_hint(section, None)
+    }
+
+    /// Fourth field run: an 8.6 MB `.rodata` of float tables, RTTI names and vtables was called compressed.
+    #[test]
+    fn float_tables_are_not_called_compressed() {
+        let section = SectionTriage {
+            name: ".rodata".to_owned(),
+            address: 0x1000,
+            size: 1 << 20,
+            file_size: 1 << 20,
+            kind: SectionKind::ReadOnlyData,
+            perms: "r--".to_owned(),
+            entropy: 7.25,
+        };
+        let floats: Vec<u8> = (0..4096).flat_map(|i| (0.001f32 * i as f32 + 0.37).to_le_bytes()).collect();
+        let words = StructuredWords::of(&floats, false, |_| false);
+        let hint = entropy_hint(&section, Some(words)).unwrap();
+        assert!(hint.contains("float constants") && !hint.contains("compressed or encrypted"), "{hint}");
+        // Pseudo-random bytes stay compressed data.
+        let mut state = 0x1234_5678u32;
+        let noise: Vec<u8> = (0..16384)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let words = StructuredWords::of(&noise, false, |_| false);
+        assert!(words.share() < STRUCTURED_SHARE, "{words:?}");
+        assert!(entropy_hint(&section, Some(words)).unwrap().contains("compressed or encrypted"));
+        // A big-endian image's float table reads as structured in its own byte order.
+        let big: Vec<u8> = (0..4096).flat_map(|i| (0.001f32 * i as f32 + 0.37).to_be_bytes()).collect();
+        let little = StructuredWords::of(&big, false, |_| false);
+        assert!(little.share() < STRUCTURED_SHARE, "{little:?}");
+        let words = StructuredWords::of(&big, true, |_| false);
+        assert!(words.share() >= STRUCTURED_SHARE, "{words:?}");
+    }
+
+    /// Field gap: an ARM program's .rodata, in the r-x segment, was called packed code for its compressed assets.
+    #[test]
+    fn a_section_kind_decides_between_packed_code_and_compressed_data() {
+        let section = |name: &str, kind, perms: &str| SectionTriage {
+            name: name.to_owned(),
+            address: 0x1000,
+            size: 1 << 20,
+            file_size: 1 << 20,
+            kind,
+            perms: perms.to_owned(),
+            entropy: 7.5,
+        };
+        let rodata = entropy_hint_of(&section(".rodata", SectionKind::ReadOnlyData, "r-x")).unwrap();
+        assert!(rodata.starts_with("data section .rodata") && !rodata.contains("packed"), "{rodata}");
+        // Review: data in an rwx segment is where a packer unpacks: still a packing signal.
+        assert!(entropy_hint_of(&section(".data", SectionKind::Data, "rwx")).unwrap().contains("packed"));
+        assert!(entropy_hint_of(&section(".text", SectionKind::Code, "r-x")).unwrap().contains("packed"));
+        assert!(entropy_hint_of(&section("seg", SectionKind::Other, "r-x")).unwrap().contains("packed"));
+        assert_eq!(entropy_hint_of(&section("seg", SectionKind::Other, "rw-")), None);
+        assert_eq!(
+            entropy_hint_of(&SectionTriage { entropy: 6.0, ..section(".text", SectionKind::Code, "r-x") }),
+            None
+        );
+    }
 
     #[test]
     fn entropy_spans_zero_to_eight_bits() {

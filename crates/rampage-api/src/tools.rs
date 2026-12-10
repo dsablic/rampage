@@ -160,7 +160,7 @@ impl Group {
                 "Scan files for embedded executables/containers, inventory ",
                 "standalone ZIP32 metadata without extraction, and list and extract firmware filesystem images ",
                 "(SquashFS, ext2/3/4, Android sparse and OTA payloads, cpio, tar, UBI/UBIFS), inventory the network endpoints of a ",
-                "binary or extracted tree as a router blocklist, and map what a binary can capture (microphone, camera, ",
+                "binary or extracted tree as a router blocklist, and map what a binary can capture (audio input, camera, ",
                 "screen, input) and send (privacy_surface), and diff two versions of an update (diff_firmware)."
             ),
             Group::Formats => {
@@ -328,16 +328,22 @@ struct CarveArgs {
 #[derive(serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ClassEvidenceArgs {
-    /// MSVC vftables to skip, for paging.
+    /// MSVC vftables to skip.
     vftable_offset: Option<usize>,
-    /// MSVC vftables per page, 1..=100 (default 16), additionally bounded to 24000 JSON bytes.
+    /// MSVC vftables per page (default 16, compact 100).
     #[schemars(range(min = 1, max = 100))]
     vftable_limit: Option<usize>,
-    /// RTTI classes to skip, for paging.
+    /// RTTI classes to skip.
     rtti_class_offset: Option<usize>,
-    /// RTTI classes per page, 1..=200 (default 50), additionally bounded to 16000 JSON bytes.
+    /// RTTI classes per page (default 50, compact 200).
     #[schemars(range(min = 1, max = 200))]
     rtti_class_limit: Option<usize>,
+    /// Class or base name substring.
+    contains: Option<String>,
+    /// A function: the classes whose vtable holds it.
+    method: Option<String>,
+    /// Drop slot lists; RTTI rows as name, vtable, slot_count.
+    compact: Option<bool>,
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
@@ -440,6 +446,13 @@ struct FsListArgs {
     /// Entries per page, 1..=1000 (default 200).
     #[schemars(range(min = 1, max = 1000))]
     limit: Option<usize>,
+    /// Files and bytes per directory, largest files, extensions and setuid files instead of entries.
+    summary: Option<bool>,
+    /// Member files to return as text instead of entries (1..=16, links followed; binary files refused with a hex
+    /// head); offset/limit then page each file's lines.
+    read: Option<Vec<String>>,
+    /// With read: false returns the lines without their numbers.
+    line_numbers: Option<bool>,
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
@@ -514,6 +527,13 @@ struct QueryDebuggerArgs {
 struct EndpointInventoryArgs {
     /// An executable or other file, or a directory such as fs_extract's output_dir.
     path: std::path::PathBuf,
+    /// Images nested in the file, outermost first, as fs_list takes them: the last one's members are scanned. A
+    /// scan lists the images among its members under nested_images, each with the inner that reaches it.
+    #[serde(default)]
+    inner: Vec<String>,
+    /// Byte offset of the image in the file, as fs_list takes it.
+    image_offset: Option<crate::FileOffset>,
+    image_length: Option<crate::FileOffset>,
     /// next_cursor of the previous page of a directory scan.
     cursor: Option<String>,
     /// Files scanned per call (default 200, at most 5000).
@@ -608,6 +628,42 @@ fn image_at(
     Ok(rampage_unpack::At { offset: offset.map_or(0, |offset| offset.0), length: length.map(|length| length.0) })
 }
 
+/// `fs_list`'s and `fs_extract`'s image: as given, or, with no image_offset in a file that starts with no
+/// filesystem, the one `carve` validates in it (as a member path reads it), with a note saying so.
+fn filesystem_at(
+    path: &std::path::Path,
+    offset: Option<crate::FileOffset>,
+    length: Option<crate::FileOffset>,
+) -> Result<(rampage_unpack::At, crate::EmbeddedAt), String> {
+    if offset.is_none() && length.is_none() {
+        let located = crate::embedded_filesystem(path)?;
+        let at = match located {
+            crate::EmbeddedAt::Carved(offset) => rampage_unpack::At { offset, length: None },
+            _ => rampage_unpack::At::default(),
+        };
+        return Ok((at, located));
+    }
+    Ok((image_at(offset, length)?, crate::EmbeddedAt::AsGiven))
+}
+
+/// `outcome` with what [`filesystem_at`] found: a note on a result read at a carved filesystem, the carved offsets
+/// on an executable's refusal.
+fn with_located(outcome: Result<Value, String>, located: crate::EmbeddedAt) -> Result<Value, String> {
+    match (outcome, located) {
+        (Ok(mut result), crate::EmbeddedAt::Carved(offset)) => {
+            if let Some(object) = result.as_object_mut() {
+                let note = format!(
+                    "the file starts with no filesystem: image_offset {offset} is the one carve validates in it"
+                );
+                object.insert("image_offset_from".to_owned(), Value::String(note));
+            }
+            Ok(result)
+        }
+        (Err(error), crate::EmbeddedAt::Mention(mention)) => Err(format!("{error}; {mention}")),
+        (outcome, _) => outcome,
+    }
+}
+
 /// Every tool that works without a loaded binary.
 /// The longest decoder and Sleigh window deadline, in milliseconds.
 const MAX_DECODE_TIMEOUT_MS: u64 = 10_000;
@@ -620,8 +676,8 @@ pub fn file_tools() -> Vec<FileTool> {
             name: "inspect_sleigh",
             description: "Disassemble an explicit file window with a bundled Sleigh processor profile, for code no \
                 loader opens, and optionally discover functions in it (discover with 1..32 seeds, window at most 4 \
-                KiB; listing at most 64 KiB). To analyse such code with every tool instead, open it as a Raw project \
-                with `raw`. offset, length and base_address map the window: addresses, bases and seeds are internal \
+                KiB; listing at most 64 KiB). To use every tool on it, open it as a Raw project (`raw`). offset, \
+                length and base_address map the window: addresses, bases and seeds are internal \
                 BYTE coordinates even for word-addressed processors, so never multiply them. Unknown or gated flow is \
                 reported, not followed. include_pcode adds p-code (use smaller listing pages). No C decompilation.",
             input_schema: sleigh_file_schema(),
@@ -688,14 +744,13 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Core,
             name: "decode_file_range",
-            description: "Decode an explicit file range with a named codec, no executable header needed: lzss-4k, lzss \
-                (every variant parameter in `lzss`, as probe_compression's decode_arguments give them) or lz4-block. \
-                expected_output_size is required: there is no end marker or auto-detection (probe_compression finds \
-                the parameters; write_decoded_range writes the output to a file). Returns hashes, consumed/trailing \
-                counts, a preview at decoded offsets (not source offsets or load addresses), open_as_raw (a `raw` \
-                selector for the decoded bytes as code; see next), base_candidates (Cortex-M load addresses with \
-                evidence) and, when words before the range hold its length and decoded size, container_record. Limits: \
-                8 MiB in, 16 MiB out, 128:1.",
+            description: "Decode a file range with a named codec: lzss-4k, lzss (every \
+                variant parameter in `lzss`, as probe_compression gives them), lz4-block, lz4-frame, lzo1x, lzop, \
+                gzip, zlib, lzma, lzma2, xz, sysex. expected_output_size is required (a wrong one is \
+                refused naming the right one). Returns hashes, consumed/trailing counts, a preview, open_as_raw (a \
+                `raw` selector for the decoded bytes; see next), base_candidates (Cortex-M load addresses) \
+                and, when words before the range give its length and decoded size, container_record. Limits: 8 MiB \
+                in, 16 MiB out, 128:1.",
             input_schema: schema::<DecodeFileArgs>(),
             handler: |_, input| {
                 if input.to_string().len() > 16_384 {
@@ -767,11 +822,12 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Core,
             name: "probe_compression",
-            description: "Find decoder parameters for a compressed stream of unknown variant in an explicit file range \
-                (at most 8 MiB), such as a file_layout compressed_component_candidate's payload: sweeps LZSS variants \
-                and LZ4 block within a work budget. Give expected_output_size when a header states it; only then can a \
-                candidate be confident. Each ranked candidate has decode_arguments for decode_file_range and \
-                open_as_raw (a `raw` selector for its decoded bytes). Evidence, not identification.",
+            description: "Find decoder parameters for a compressed stream in a file range (at most 8 MiB), such as a \
+                file_layout compressed_component_candidate's payload: a gzip/xz/zlib/LZMA header at the start decodes \
+                as framed_stream; else LZSS variants and LZ4 block are swept. Give expected_output_size when a header \
+                states it; only then is a candidate confident. Each candidate has decode_arguments for \
+                decode_file_range and open_as_raw (a `raw` selector for its decoded bytes). Evidence, not \
+                identification.",
             input_schema: probe_compression_schema(),
             handler: |_, mut input| {
                 if input.to_string().len() > 16_384 {
@@ -791,11 +847,11 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Core,
             name: "file_layout",
-            description: "Map any file, such as headerless firmware, without a loader, as a first look: fill and \
-                occupied regions (SHA-256 and entropy each), per-block entropy with high and low spans, printable \
-                string clusters, the whole SHA-256, and hints such as Cortex-M vector-table candidates and \
+            description: "Map any file (headerless firmware too) without a loader: fill and occupied regions \
+                (hash, entropy), per-block entropy with high and low spans, printable string clusters, the whole \
+                SHA-256, and evidence hints such as Cortex-M vector-table candidates and \
                 compressed_component_candidate (a header-checked payload with decoded-size words for \
-                probe_compression). Hints are evidence, not a mapping. At most 64 MiB per call (offset/length); capped \
+                probe_compression). At most 64 MiB per call (offset/length); capped \
                 lists give totals and `continuation` the next call. Use list_strings for every string, \
                 inspect_raw_code or inspect_sleigh to decode a region, decode_file_range to decompress one.",
             input_schema: file_layout_schema(),
@@ -818,9 +874,8 @@ pub fn file_tools() -> Vec<FileTool> {
             group: Group::Core,
             name: "inspect_data",
             description: "Inspect 1..1024 image bytes at an address or name (or in a `raw` project) as hex, ASCII and \
-                4/8-byte words with what each word may point to, without discovery. Gaps and unreadable bytes stay \
-                explicit; words are candidates, not proven pointers. view summary omits the hex/ASCII previews; lower \
-                size if the output is too large. read_data (types) renders typed fields.",
+                4/8-byte words (pointer candidates, plausible floats), without discovery. view summary omits the \
+                hex/ASCII previews. read_data (types) renders typed fields.",
             input_schema: schema::<InspectDataArgs>(),
             handler: |_, input| {
                 if input.to_string().len() > 16_384 {
@@ -858,6 +913,10 @@ pub fn file_tools() -> Vec<FileTool> {
                 let word_size = args.word_size.filter(|width| matches!(width, 4 | 8));
                 let report = crate::inspect_native_data(&binary, &crate::DataQuery { address, size, word_size })
                     .map_err(|error| error_chain(&error))?;
+                let zero_fill = report.spans.iter().any(|span| span.status == crate::DataStatus::ZeroFill);
+                let initialised = report.spans.iter().any(|span| {
+                    span.status == crate::DataStatus::Stored && span.permissions.is_some_and(|perms| perms.write)
+                });
                 let value = serde_json::to_value(report).map_err(|error| error.to_string())?;
                 let mut value = project_tool_view(value, ToolViewKind::InspectData, args.view)
                     .map_err(|error| error_chain(&error))?;
@@ -867,6 +926,21 @@ pub fn file_tools() -> Vec<FileTool> {
                 }
                 if let Some(width) = args.word_size.filter(|_| word_size.is_none()) {
                     value["requested_word_size"] = serde_json::json!(width);
+                }
+                if zero_fill {
+                    value["zero_fill_note"] = serde_json::json!(format!(
+                        "zero-fill (.bss) bytes hold nothing until the program writes them: read_data at {address:#x} \
+                         names the functions that store there and the constants they store"
+                    ));
+                } else if initialised
+                    && let Some(note) = loader_filled_note(&binary, address, address.saturating_add(size as u64))
+                {
+                    value["initial_value_note"] = Value::from(note);
+                } else if initialised {
+                    value["initial_value_note"] = serde_json::json!(format!(
+                        "writable data stored in the file: these are its initial values, which the program may \
+                         change; read_data at {address:#x} names the stores the analysis records there"
+                    ));
                 }
                 Ok(value)
             },
@@ -923,19 +997,41 @@ pub fn file_tools() -> Vec<FileTool> {
             group: Group::Carve,
             name: "fs_list",
             description: "List a firmware filesystem image (SquashFS, ext2/3/4, Android sparse, OTA payload.bin, cpio, \
-                          tar, ZIP/APK, UBI/UBIFS) in any file: path, type, size, mode, link per entry, paged. image_offset reads one \
-                          embedded in a larger file; inner opens nested images (an OTA partition, a UBI volume, an image file).",
+                          tar, ZIP/APK, UBI/UBIFS, device tree, Inno Setup 6 installer) in any file: path, type, size, mode, link per entry, paged. image_offset reads one \
+                          embedded in a larger file; inner opens nested images (an OTA partition, a UBI volume, an image file). read \
+                          returns member files as text (init scripts, configuration), several per call.",
             input_schema: schema::<FsListArgs>(),
             handler: |_, input| {
                 let args: FsListArgs = arguments(input)?;
-                crate::fs_list(&crate::FsListQuery {
+                let (at, located) = filesystem_at(&args.path, args.image_offset, args.image_length)?;
+                if let Some(paths) = args.read {
+                    if args.prefix.is_some() || args.summary.is_some() {
+                        return Err("read takes member paths: pass it without prefix or summary".into());
+                    }
+                    let outcome = crate::fs_read(&crate::FsReadQuery {
+                        path: args.path,
+                        at,
+                        inner: args.inner.unwrap_or_default(),
+                        paths,
+                        offset: args.offset.unwrap_or(0),
+                        limit: args.limit,
+                        raw: !args.line_numbers.unwrap_or(true),
+                    });
+                    return with_located(outcome, located);
+                }
+                if args.line_numbers.is_some() {
+                    return Err("line_numbers applies to read".into());
+                }
+                let outcome = crate::fs_list(&crate::FsListQuery {
                     path: args.path,
-                    at: image_at(args.image_offset, args.image_length)?,
+                    at,
                     inner: args.inner.unwrap_or_default(),
                     prefix: args.prefix,
                     offset: args.offset.unwrap_or(0),
                     limit: args.limit,
-                })
+                    summary: args.summary.unwrap_or(false),
+                });
+                with_located(outcome, located)
             },
         },
         FileTool {
@@ -948,9 +1044,10 @@ pub fn file_tools() -> Vec<FileTool> {
             input_schema: schema::<FsExtractArgs>(),
             handler: |_, input| {
                 let args: FsExtractArgs = arguments(input)?;
-                crate::fs_extract(&crate::FsExtractQuery {
+                let (at, located) = filesystem_at(&args.path, args.image_offset, args.image_length)?;
+                let outcome = crate::fs_extract(&crate::FsExtractQuery {
                     path: args.path,
-                    at: image_at(args.image_offset, args.image_length)?,
+                    at,
                     inner: args.inner.unwrap_or_default(),
                     output_dir: args.output_dir,
                     paths: args.paths.unwrap_or_default(),
@@ -958,7 +1055,8 @@ pub fn file_tools() -> Vec<FileTool> {
                     max_files: args.max_files,
                     max_file_bytes: args.max_file_bytes.map(|bytes| bytes.0),
                     max_ratio: args.max_ratio,
-                })
+                });
+                with_located(outcome, located)
             },
         },
         FileTool {
@@ -1025,8 +1123,8 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Carve,
             name: "endpoint_inventory",
-            description: "Network endpoints in a binary or a firmware tree (path: file or directory, e.g. fs_extract's \
-                          output_dir): URLs, hosts, IPs, cert pins, certificates. Noise filtered; local and package \
+            description: "Network endpoints in a binary or a firmware tree (path: file, directory, or a filesystem image \
+                          read member by member; inner reaches nested images): URLs, hosts, IPs, cert pins, certificates. Noise filtered; local and package \
                           names labelled; grouped by domain and file, with string addresses, referencing functions \
                           and networking callers. Directories page by cursor.",
             input_schema: schema::<EndpointInventoryArgs>(),
@@ -1034,6 +1132,8 @@ pub fn file_tools() -> Vec<FileTool> {
                 let args: EndpointInventoryArgs = arguments(input)?;
                 crate::endpoint_inventory(&crate::InventoryQuery {
                     path: args.path,
+                    inner: args.inner,
+                    at: image_at(args.image_offset, args.image_length)?,
                     cursor: args.cursor,
                     max_files: args.max_files,
                     timeout_ms: args.timeout_ms,
@@ -1157,12 +1257,13 @@ pub fn file_tools() -> Vec<FileTool> {
             group: Group::Carve,
             name: "carve",
             description: "Scan any file (firmware, installer, dump, archive) for embedded executables and containers \
-                (ELF, PE, Mach-O, zip, gzip, xz, zstd, LZMA, bzip2, LZ4, lzop, squashfs, ext, UBI, UBIFS, JFFS2, \
+                (ELF, PE, Mach-O, zip, gzip, zlib, xz, zstd, LZMA, bzip2, LZ4, lzop, squashfs, ext, UBI, UBIFS, JFFS2, \
                 CramFS, FAT, Android sparse/boot, OTA, cpio, tar, uImage, TRX, DTB, MBR, GPT, UEFI): each \
                 candidate's offset, kind, header facts and estimated extent, with confidence validated or \
                 magic_only. Inside ext, UBI, tar, cpio and zip only validated candidates are listed, inside \
                 compressed images (squashfs, UBIFS, JFFS2, ...) only validated executables; the image's notes count \
-                the rest. Inside TRX, DTB, MBR, GPT, FAT and UEFI containers all are listed, each marked. Pass an executable's offset as image_offset to analyze it in place. Nothing is extracted or \
+                the rest. Inside TRX, DTB, MBR, GPT, FAT and UEFI containers all are listed, each marked. Pass an executable's offset as image_offset to analyze it in place. Nothing is extracted; only a \
+                zlib stream's first 4 KiB and a uImage payload (for its decode_file_range arguments) are \
                 decompressed. Paged with offset/limit; `more` says whether another page follows; the scan stops at \
                 4096 candidates.",
             input_schema: schema::<CarveArgs>(),
@@ -1273,7 +1374,7 @@ fn sleigh_file_schema() -> Value {
 
 /// Project tools that serve a Raw Project opened with [`crate::Session::open_raw`]: each returns a result or an
 /// explicit typed refusal on Raw input. Clients offer the `raw` selector only on these.
-pub const RAW_CAPABLE_TOOLS: [&str; 34] = [
+pub const RAW_CAPABLE_TOOLS: [&str; 35] = [
     "binary_info",
     "list_functions",
     "disassemble",
@@ -1308,6 +1409,7 @@ pub const RAW_CAPABLE_TOOLS: [&str; 34] = [
     "triage",
     "triage_report",
     "find_main",
+    "network_surface",
 ];
 
 /// File tools that take a `raw` selector in place of their native-image arguments, reading the Raw image without a
@@ -1433,14 +1535,15 @@ struct FunctionGraphArgs {
     /// summary/code views: first block of a fitted page (the previous page's blocks_next_offset).
     #[serde(default)]
     block_offset: usize,
+    /// 1-64: transitive callees and imports instead of the graph; no view/block_offset.
+    reach_depth: Option<u32>,
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
 struct FunctionSummaryArgs {
     /// Numeric address string or existing symbol, import, export, analyst or sub_<hex> name.
     at: String,
-    #[serde(default)]
-    view: ToolView,
+    view: Option<ToolView>,
     /// summary/code views: first graph block of a fitted page (the previous page's graph.blocks_next_offset).
     #[serde(default)]
     block_offset: usize,
@@ -1510,19 +1613,26 @@ pub fn annotation_batch_page(project: &Project, entries: &[crate::AnnotationBatc
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum DecompileAt {
+    One(String),
+    Several(Vec<String>),
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
 struct DecompileToolArgs {
-    /// Exact address or existing name. Default behavior resolves the containing function.
-    at: String,
-    /// Assert this exact entry and use bounded local context, without whole-program discovery.
+    /// Address or name (of its containing function), or a list of up to 16.
+    at: DecompileAt,
+    /// Assert this exact entry; bounded local context, no whole-program discovery.
     #[serde(default)]
     exact_entry: bool,
-    /// Decompile even inside code judged encrypted or packed (refused by default); the result carries a warning.
+    /// Decompile inside code judged encrypted or packed (refused by default), with a warning.
     #[serde(default)]
     explore_encrypted: bool,
-    /// full (default), code (C and diagnostics) or summary (no C text).
+    /// code (default: C and diagnostics), full (adds the token array) or summary (no C text).
     #[serde(default)]
-    view: DecompileView,
-    /// With view=code, the page (0-based) of a function whose C is too long for one result.
+    view: Option<DecompileView>,
+    /// With view=code: the 0-based page of C too long for one result.
     page: Option<usize>,
 }
 
@@ -1559,6 +1669,9 @@ struct DecodeFileArgs {
     codec: crate::ContentCodec,
     /// Every variant parameter: required for codec lzss, refused for the others.
     lzss: Option<crate::LzssParameters>,
+    #[serde(default)]
+    #[schemars(schema_with = "sysex_schema")]
+    sysex: Option<crate::SysexParameters>,
     /// Original-file byte offset of the encoded stream.
     offset: crate::FileOffset,
     /// Encoded bytes, 1..=8388608.
@@ -1586,6 +1699,9 @@ struct WriteDecodedArgs {
     codec: crate::ContentCodec,
     /// Every variant parameter: required for codec lzss, refused for the others.
     lzss: Option<crate::LzssParameters>,
+    #[serde(default)]
+    #[schemars(schema_with = "sysex_schema")]
+    sysex: Option<crate::SysexParameters>,
     /// Original-file byte offset of the encoded stream.
     offset: crate::FileOffset,
     /// Encoded bytes, 1..=8388608.
@@ -1603,10 +1719,19 @@ struct WriteDecodedArgs {
     output_path: std::path::PathBuf,
 }
 
+/// The `sysex` argument's schema: an object, its fields left to file_layout's hint and docs/decoding.md (a full
+/// schema would cost the core catalog several hundred bytes).
+fn sysex_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["object", "null"]
+    })
+}
+
 /// The decode parameters decode_file_range and write_decoded_range share.
 struct DecodeSource {
     codec: crate::ContentCodec,
     lzss: Option<crate::LzssParameters>,
+    sysex: Option<crate::SysexParameters>,
     offset: crate::FileOffset,
     length: crate::FileOffset,
     expected_output_size: crate::FileOffset,
@@ -1621,6 +1746,7 @@ impl DecodeSource {
         Ok(crate::DecodeFileRequest {
             codec: self.codec,
             lzss: self.lzss,
+            sysex: self.sysex.clone(),
             offset: self.offset.0,
             length: usize::try_from(self.length.0).map_err(|_| "decode length exceeds host width")?,
             expected_output_size: usize::try_from(self.expected_output_size.0)
@@ -1656,6 +1782,7 @@ impl DecodeFileArgs {
         DecodeSource {
             codec: self.codec,
             lzss: self.lzss,
+            sysex: self.sysex.clone(),
             offset: self.offset,
             length: self.length,
             expected_output_size: self.expected_output_size,
@@ -1671,6 +1798,7 @@ impl WriteDecodedArgs {
         DecodeSource {
             codec: self.codec,
             lzss: self.lzss,
+            sysex: self.sysex.clone(),
             offset: self.offset,
             length: self.length,
             expected_output_size: self.expected_output_size,
@@ -2051,6 +2179,122 @@ struct ImportDebugTypesArgs {
     limit: Option<usize>,
 }
 
+/// Runtime writers listed on a read of zero-fill bytes.
+const MAX_LISTED_RUNTIME_WRITERS: usize = 32;
+
+/// Adds to a read of zero-fill bytes the stores that fill them at run time: each zero-fill span of the window
+/// (`[start, end)`, in address order) is queried on its own, so stored bytes between them are never counted.
+fn runtime_writers_view(project: &Project, value: &mut Value, spans: &[(u64, u64)]) -> Result<(), ApiError> {
+    let (Some(&(first, _)), Some(&(_, last))) = (spans.first(), spans.last()) else { return Ok(()) };
+    let mut writers = Vec::new();
+    let mut more = false;
+    for &(start, end) in spans {
+        let (found, cut) = project.runtime_writers(start, end)?;
+        writers.extend(found);
+        more |= cut;
+    }
+    let total = writers.len();
+    let listed: Vec<_> = writers.into_iter().take(MAX_LISTED_RUNTIME_WRITERS).collect();
+    value["runtime_writers"] = serde_json::to_value(&listed).map_err(|error| ApiError::Invalid(error.to_string()))?;
+    value["runtime_writers_note"] = Value::from(if total == 0 {
+        format!(
+            "these bytes are zero-fill (.bss): the image holds nothing there, and no store the analysis records \
+             writes them; xrefs to={first:#x} lists every reference"
+        )
+    } else {
+        format!(
+            "these bytes are zero-fill (.bss): the program fills them at run time. {total} store{} the analysis \
+             records write{} zero-fill bytes in {first:#x}..{last:#x}{}; value is the constant stored when the \
+             store's block fixes it",
+            if total == 1 { "" } else { "s" },
+            if total == 1 { "s" } else { "" },
+            if total > listed.len() || more { " (the list is cut; xrefs to= gives every reference)" } else { "" }
+        )
+    });
+    Ok(())
+}
+
+/// Sections the loader writes before the program runs (relocated pointers, import slots, constructor lists).
+const LOADER_FILLED_SECTIONS: &[&str] = &[
+    ".got",
+    ".got.plt",
+    ".plt.got",
+    ".data.rel.ro",
+    ".data.rel",
+    ".init_array",
+    ".fini_array",
+    ".preinit_array",
+    ".ctors",
+    ".dtors",
+    ".dynamic",
+    ".idata",
+    "__got",
+    "__la_symbol_ptr",
+    "__nl_symbol_ptr",
+    "__mod_init_func",
+    "__auth_got",
+    "__const",
+];
+
+/// When `first..last` lies in a section the loader fills (relocations, imports), what its file bytes are: not the
+/// values the program reads, so no "initial value" note applies.
+fn loader_filled_note(binary: &rampage_loaders::Binary, first: u64, last: u64) -> Option<String> {
+    let section = binary.sections.iter().find(|section| {
+        section.address < last
+            && first < section.address.saturating_add(section.size)
+            && LOADER_FILLED_SECTIONS.iter().any(|name| {
+                section.name == *name || section.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
+            })
+    })?;
+    // Only writable spans reach here, so a Mach-O __const is the relocated __DATA one, not __TEXT's.
+    Some(format!(
+        "{} is filled in by the loader (relocated pointers, import slots): the file holds link-time values or \
+         placeholders, not what the program reads; xrefs from={first:#x} names the targets the analysis resolves",
+        section.name
+    ))
+}
+
+/// Adds to a read of initialised writable data (stored in the file) that its bytes are the file's initial values,
+/// with the stores the analysis records into them, when there are any: a global read through a literal otherwise
+/// looked constant.
+fn initial_values_view(project: &Project, value: &mut Value, spans: &[(u64, u64)]) -> Result<(), ApiError> {
+    let (Some(&(first, _)), Some(&(_, last))) = (spans.first(), spans.last()) else { return Ok(()) };
+    if let Some(note) = loader_filled_note(&project.binary, first, last) {
+        value["initial_value_note"] = Value::from(note);
+        return Ok(());
+    }
+    let mut writers = Vec::new();
+    let mut more = false;
+    for &(start, end) in spans {
+        let (found, cut) = project.runtime_writers(start, end)?;
+        writers.extend(found);
+        more |= cut;
+    }
+    let total = writers.len();
+    let listed: Vec<_> = writers.into_iter().take(MAX_LISTED_RUNTIME_WRITERS).collect();
+    if total > 0 {
+        value["runtime_writers"] =
+            serde_json::to_value(&listed).map_err(|error| ApiError::Invalid(error.to_string()))?;
+    }
+    value["initial_value_note"] = Value::from(if total == 0 {
+        format!(
+            "writable data stored in the file: the values shown are its initial values, and no store the analysis \
+             records writes {first:#x}..{last:#x} (a store through a computed pointer is not seen; xrefs to={first:#x} \
+             lists every reference)"
+        )
+    } else {
+        format!(
+            "writable data stored in the file: the values shown are its initial values. {total} store{} the \
+             analysis records write{} {first:#x}..{last:#x} at run time{}; value is the constant stored when the \
+             store's block fixes it",
+            if total == 1 { "" } else { "s" },
+            if total == 1 { "s" } else { "" },
+            if total > listed.len() || more { " (the list is cut; xrefs to= gives every reference)" } else { "" }
+        )
+    });
+    Ok(())
+}
+
 pub(crate) fn data_typing_view(result: &impl Serialize) -> Result<Value, ApiError> {
     let value = serde_json::to_value(result).map_err(|error| ApiError::Invalid(error.to_string()))?;
     if value.to_string().len() > MAX_RESULT_CHARS {
@@ -2138,8 +2382,142 @@ struct EntryDiagnosticsArgs {
     limit: Option<usize>,
 }
 
+/// Functions one decompile call takes.
+const MAX_DECOMPILE_FUNCTIONS: usize = 16;
+/// JSON bytes a multi-function result may take, under the tool result cap.
+const DECOMPILE_LIST_BYTES: usize = MAX_RESULT_CHARS - 2_000;
+/// Wall-clock time after which a multi-function call decompiles no further function, naming the rest in `next`.
+const DECOMPILE_LIST_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn decompile_tool(project: &Project, args: DecompileToolArgs) -> Result<Value, ApiError> {
-    let (address, thumb_note) = project.thumb_code_address(project.resolve(&args.at)?);
+    match &args.at {
+        DecompileAt::One(at) => decompile_one(project, at, &args),
+        DecompileAt::Several(list) => decompile_several(project, list, &args),
+    }
+}
+
+/// Several functions' code views in one result, in the order given: each as `decompile` returns it (with `at`), or
+/// its error; those that do not fit the result budget are named in `remaining` for the next call. A function too long
+/// to share a result is left for a call of its own, which pages its C.
+fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArgs) -> Result<Value, ApiError> {
+    if list.is_empty() || list.len() > MAX_DECOMPILE_FUNCTIONS {
+        return Err(ApiError::Invalid(format!("at takes 1..={MAX_DECOMPILE_FUNCTIONS} addresses or names")));
+    }
+    if args.page.is_some() {
+        return Err(ApiError::Invalid("page applies to one function: pass at as a single address".into()));
+    }
+    let started = std::time::Instant::now();
+    let mut functions: Vec<Value> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    let mut alone = Vec::new();
+    let mut timed_out = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut decompiled = std::collections::HashSet::new();
+    for at in list {
+        // Entries naming one function (a name and its address, Thumb bit or not) are decompiled once.
+        let resolved = project.resolve(at).map(|address| project.thumb_code_address(address).0);
+        if let Ok(address) = resolved
+            && !seen.insert(address)
+        {
+            continue;
+        }
+        if !remaining.is_empty() {
+            remaining.push(at.clone());
+            continue;
+        }
+        if started.elapsed() >= DECOMPILE_LIST_TIME {
+            timed_out = true;
+            remaining.push(at.clone());
+            continue;
+        }
+        let mut row = match resolved.and_then(|_| decompile_one(project, at, args)) {
+            Ok(value) => value,
+            Err(error) => serde_json::json!({ "error": error.to_string() }),
+        };
+        // An address inside a function (or with a stray Thumb bit) decompiles the function another entry named.
+        if let Some(entry) = row.get("address").and_then(Value::as_str)
+            && !decompiled.insert(entry.to_owned())
+        {
+            continue;
+        }
+        let paged = row.get("code_page").is_some_and(|page| page["pages"] != 1);
+        if let Some(object) = row.as_object_mut() {
+            // The variables and structure rows take twice the C's bytes; a list is read for its C, so they are
+            // counted here and given by a call for the one function.
+            if let Some(Value::Array(variables)) = object.remove("variables") {
+                object.insert("variables_count".to_owned(), Value::from(variables.len()));
+            }
+            object.remove("structure_metadata");
+            object.insert("at".to_owned(), Value::from(at.as_str()));
+        }
+        if paged || row.to_string().len() > DECOMPILE_LIST_BYTES {
+            alone.push(at.clone());
+            continue;
+        }
+        functions.push(row);
+        // The result as built, measured: past the budget, the last function waits for the next call.
+        if decompile_list_result(&functions, &remaining, &alone, args, timed_out).to_string().len()
+            > DECOMPILE_LIST_BYTES
+        {
+            functions.pop();
+            remaining.push(at.clone());
+        }
+    }
+    // Names in `remaining` and `decompile_alone` can be long: drop functions until the whole result fits.
+    let mut result = decompile_list_result(&functions, &remaining, &alone, args, timed_out);
+    while result.to_string().len() > DECOMPILE_LIST_BYTES
+        && let Some(last) = functions.pop()
+    {
+        if let Some(at) = last.get("at").and_then(Value::as_str) {
+            remaining.insert(0, at.to_owned());
+        }
+        result = decompile_list_result(&functions, &remaining, &alone, args, timed_out);
+    }
+    Ok(result)
+}
+
+/// A multi-function decompile result: the functions, and (when some are left) a `next` call that continues with the
+/// same view and options.
+fn decompile_list_result(
+    functions: &[Value],
+    remaining: &[String],
+    alone: &[String],
+    args: &DecompileToolArgs,
+    timed_out: bool,
+) -> Value {
+    let mut result = serde_json::json!({ "functions": functions, "returned": functions.len() });
+    if functions.iter().any(|row| row.get("variables_count").is_some()) {
+        result["omitted"] =
+            Value::from("variables and structure_metadata of each function: decompile it alone for them");
+    }
+    if !remaining.is_empty() {
+        let mut next = serde_json::json!({ "at": remaining });
+        if let Some(view) = args.view {
+            next["view"] = serde_json::to_value(view).unwrap_or(Value::Null);
+        }
+        if args.exact_entry {
+            next["exact_entry"] = Value::Bool(true);
+        }
+        if args.explore_encrypted {
+            next["explore_encrypted"] = Value::Bool(true);
+        }
+        result["next"] = next;
+        result["next_note"] = Value::from(if timed_out {
+            "the call's time budget is spent: decompile with these arguments continues"
+        } else {
+            "the result budget is full: decompile with these arguments continues"
+        });
+    }
+    if !alone.is_empty() {
+        result["decompile_alone"] = serde_json::json!(alone);
+        result["decompile_alone_note"] =
+            Value::from("these functions' C is too long to share a result: decompile each alone, which pages it");
+    }
+    result
+}
+
+fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Result<Value, ApiError> {
+    let (address, thumb_note) = project.thumb_code_address(project.resolve(at)?);
     let value = if args.exact_entry {
         serde_json::to_value(project.decompile_entry(&crate::DecompileEntryRequest {
             address,
@@ -2151,6 +2529,9 @@ fn decompile_tool(project: &Project, args: DecompileToolArgs) -> Result<Value, A
         serde_json::to_value(project.decompile(address)?)
     };
     let mut value = value.map_err(|error| ApiError::Invalid(format!("decompilation serialization: {error}")))?;
+    // In the tool's view only: the cached decompilation keeps Ghidra's C as it came.
+    crate::unreachable_blocks::collapse(&mut value);
+    crate::inline_strings::annotate(&mut value, project.binary.target().data_big_endian);
     value["decompiler"] = Value::from(decompiler_mode(project));
     if let Some(region) = project.encrypted_region_at(address).filter(|_| args.explore_encrypted) {
         value["warning"] = Value::from(format!(
@@ -2158,7 +2539,10 @@ fn decompile_tool(project: &Project, args: DecompileToolArgs) -> Result<Value, A
             region.explain()
         ));
     }
-    let mut value = crate::tool_views::project_decompilation(value, args.view, args.page)?;
+    let mut value = match args.view {
+        Some(view) => crate::tool_views::project_decompilation(value, view, args.page)?,
+        None => crate::tool_views::default_decompilation_view(value, args.page)?,
+    };
     if let Some(next) = decompilation_hint(&value, address) {
         value["next"] = Value::String(next);
     }
@@ -3133,7 +3517,7 @@ fn fitted(report: Result<WorkflowReport, ApiError>) -> Result<WorkflowReport, Ap
     })
 }
 
-fn page_limit(limit: Option<usize>) -> Option<usize> {
+pub(crate) fn page_limit(limit: Option<usize>) -> Option<usize> {
     Some(limit.unwrap_or(DEFAULT_PAGE).min(1000))
 }
 
@@ -3203,16 +3587,16 @@ pub fn tools() -> Vec<Tool> {
             "Carry the saved annotations (names, comments, signatures, types, globals) of an analyzed build `from` \
              over to this build. Functions are matched one-to-one, each with a method and confidence (see \
              min_confidence); evidence fitting several counterparts is reported as ambiguous, never guessed. Previews \
-             by default; apply=true writes the transfers as undoable batches with a provenance entry in the findings \
-             ledger. `list` pages transfers, matches, changed, added, removed or ambiguous functions.",
+             by default; apply=true writes undoable batches with a findings-ledger provenance entry. `list` pages \
+             transfers, matches, changed, added, removed or ambiguous functions.",
             |project, request: crate::TransferRequest| project.transfer_annotations(&request),
         )
         .annotates(),
         tool(
             Group::Core,
             "assemble",
-            "Assemble literal assembly at `at` into a byte proposal for this binary's target; nothing is patched or \
-             written. One instruction per line, at most 64 instructions and 4096 output bytes. Supported: x86/x64 \
+            "Assemble text at `at` into proposed bytes for this target; nothing is patched. One instruction per \
+             line, at most 64 instructions and 4096 output bytes. Supported: x86/x64 \
              register MOV/CMP, NOP/RET and numeric branches; little-endian AArch64 MOV/MOVZ/CMP, NOP/RET and numeric \
              branches. Labels, directives, memory operands, symbolic targets and other architectures are refused per \
              line. Returns bytes_hex and canonical_disassembly.",
@@ -3221,13 +3605,12 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "search",
-            "Search the image. mode.kind: bytes (hex with nibble wildcards), text (ascii, utf16_le or utf16_be; \
-             literal or regex), immediate (numeric operand value), instruction (mnemonic/operand globs), references \
-             (exact target) or functions_referencing (an address, string, import or constant), e.g. \
-             {\"mode\":{\"kind\":\"functions_referencing\",\"reference\":\
-             {\"kind\":\"string\",\"text\":\"hello\",\"encoding\":\"utf8\"}}}. \
-             offset/limit (1..1000) page hits; a scan that stopped early gives stop_reason and, for bytes/text, \
-             resume_at to continue from.",
+            "Search the image. mode.kind: bytes (hex with nibble wildcards), text (literal or regex), immediate \
+             (numeric operand value), instruction (mnemonic/operand globs), references (exact target), \
+             functions_referencing (an address, string, import or constant) or field (functions reading/writing \
+             [reg, #offset]), e.g. \
+             {\"mode\":{\"kind\":\"functions_referencing\",\"reference\":{\"kind\":\"string\",\"text\":\"hello\"}}}. \
+             offset/limit page hits; an early stop gives resume_at.",
             |project, request: crate::SearchRequest| project.search_page(&request),
         ),
         tool(
@@ -3246,16 +3629,21 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "function_summary",
-            "Structural summary of a function (blocks, references, calls), not C: decompile gives C. view summary or \
-             code adds `callees` (call targets with counts) and pages a large function as whole rows (block_offset, \
-             reference_offset, callee_offset; follow *_next_offset); code adds instructions and partial structural \
-             pseudocode. full (default) refuses when oversized.",
+            "A function at a glance, not C: size, blocks, calls (named, imports marked), strings, data, constants and \
+             notable instructions. view summary/code/full give the block graph instead, paged as whole rows \
+             (block_offset, reference_offset, callee_offset; follow *_next_offset); code adds instructions.",
             |project, arguments: FunctionSummaryArgs| {
                 let (at, thumb_note) = project.thumb_code_address(project.resolve(&arguments.at)?);
+                let Some(view) = arguments.view else {
+                    if arguments.block_offset != 0 || arguments.reference_offset != 0 || arguments.callee_offset != 0 {
+                        return Err(ApiError::Invalid("the *_offset arguments page a view: pass view too".into()));
+                    }
+                    return project.function_brief(at).map(|value| with_note(value, thumb_note));
+                };
                 let summary = project.function_summary(at)?;
                 let entry = summary.graph.address;
                 let mut value = serde_json::to_value(summary).map_err(|error| ApiError::Invalid(error.to_string()))?;
-                if arguments.view != ToolView::Full && value["references"]["total"].as_u64() > Some(1000) {
+                if view != ToolView::Full && value["references"]["total"].as_u64() > Some(1000) {
                     // The native summary keeps the first 1000 references; the compact views page and derive
                     // callees from all of them.
                     let all = project.xrefs(XrefQuery::From(entry), None, None)?;
@@ -3267,7 +3655,7 @@ pub fn tools() -> Vec<Tool> {
                     reference_offset: arguments.reference_offset,
                     callee_offset: arguments.callee_offset,
                 };
-                project_function_summary(value, arguments.view, pages).map(|value| with_note(value, thumb_note))
+                project_function_summary(value, view, pages).map(|value| with_note(value, thumb_note))
             },
         ),
         tool(
@@ -3275,17 +3663,14 @@ pub fn tools() -> Vec<Tool> {
             "decompile",
             "Decompile the function containing `at` to C with the embedded Ghidra decompiler, with its recovery \
              diagnostics. exact_entry=true decompiles from exactly `at` with local context only (little-endian \
-             x86/x64/AArch64). view: full (default), code (C and diagnostics without token/structure payloads) or \
-             summary (no C text). An oversized summary or code view keeps fewer evidence rows (counted); C too long \
-             for one result is paged with `page` (view=code), and the refusal says how many pages. Nothing is \
-             truncated. `decompiler` says whether it ran in the supervised worker or in-process.",
+             x86/x64/AArch64). `at` may be a list (C only). Oversized views keep fewer evidence rows (counted); long C is paged with `page`. Nothing is truncated.",
             decompile_tool,
         ),
         tool(
             Group::Core,
             "evaluate_function",
             "Experimental. Run a function on arguments and return its result: use it for any \"what does f return \
-             for X\" question instead of working loops or bit operations out from decompiled code. A p-code \
+             for X\" question instead of tracing decompiled code by hand. A p-code \
              interpreter over the bundled Sleigh specifications (x86/x86-64 with SSE/AVX2, AArch64, ARM/Thumb, MIPS, \
              PowerPC, RISC-V, Xtensa); nothing runs natively. Calls inside the image are followed; common C library \
              imports are modelled. `result` (first) holds the value when it returned; `stop` says why the run \
@@ -3294,8 +3679,8 @@ pub fn tools() -> Vec<Tool> {
             |project, request: crate::evaluate::EvaluateRequest| {
                 let report = serde_json::to_value(project.evaluate_function(&request)?)
                     .map_err(|error| ApiError::Invalid(error.to_string()))?;
-                // evaluate_function clears the Thumb bit on Cortex-M only; say so where it did.
-                let note = if project.binary.m_profile() {
+                // evaluate_function clears the Thumb bit on Cortex-M and Raw Thumb-2 only; say so where it did.
+                let note = if crate::evaluate::thumb_bit_names_code(&project.binary) {
                     project.thumb_code_address(project.resolve(&request.at)?).1
                 } else {
                     None
@@ -3332,22 +3717,27 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "class_evidence",
-            "C++ class evidence: named Itanium vtables/RTTI with validated code slots, RTTI classes with their direct \
-             bases (Itanium and MSVC), and MSVC vftables of x86/x64 PEs (class, subobject offset, slot targets); not \
-             inferred layouts. RTTI classes page with rtti_class_offset/rtti_class_limit (default 50, follow \
-             rtti_classes_next_offset), vftables with vftable_offset/vftable_limit (default 16, follow \
-             vftables_next_offset).",
+            "C++ class evidence: named Itanium vtables, RTTI classes with direct bases (Itanium ones \
+             with primary vtable slots), and MSVC vftables (class, subobject offset, slots); not layouts. Page with \
+             rtti_class_offset/limit and vftable_offset/limit (follow *_next_offset); filter with \
+             contains (class or base name; own names first) or method (a vtable slot).",
             |project, arguments: ClassEvidenceArgs| {
-                use crate::cpp_exceptions::ClassPage;
+                use crate::cpp_exceptions::{ClassPage, MAX_LIMIT, MAX_RTTI_CLASS_LIMIT};
+                let compact = arguments.compact.unwrap_or(false);
+                let rtti_default = if compact { MAX_RTTI_CLASS_LIMIT } else { ClassPage::RTTI_CLASSES.limit };
+                let vftable_default = if compact { MAX_LIMIT } else { ClassPage::VFTABLES.limit };
                 project.class_evidence(
                     ClassPage {
                         offset: arguments.vftable_offset.unwrap_or(0),
-                        limit: arguments.vftable_limit.unwrap_or(ClassPage::VFTABLES.limit),
+                        limit: arguments.vftable_limit.unwrap_or(vftable_default),
                     },
                     ClassPage {
                         offset: arguments.rtti_class_offset.unwrap_or(0),
-                        limit: arguments.rtti_class_limit.unwrap_or(ClassPage::RTTI_CLASSES.limit),
+                        limit: arguments.rtti_class_limit.unwrap_or(rtti_default),
                     },
+                    arguments.contains.as_deref(),
+                    arguments.method.as_deref().map(|method| project.resolve(method)).transpose()?,
+                    compact,
                 )
             },
         ),
@@ -3462,7 +3852,7 @@ pub fn tools() -> Vec<Tool> {
             Group::Detection,
             "capabilities",
             "Likely behaviors (networking, process creation and injection, anti-debugging, cryptography, \
-             filesystem/registry, input capture) inferred from imports and strings. Triage evidence, not proof \
+             filesystem/registry, input capture, device and sysfs control) inferred from imports and strings. Triage evidence, not proof \
              the behavior executes.",
             |project, _: Nothing| Ok(project.capabilities()),
         ),
@@ -3692,9 +4082,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "list_functions",
-            "Functions found by analysis, sorted by address, with size, blocks and instruction counts. Filter with \
-             name_contains; paginated with offset and limit (default 100). unexplored_code lists code regions \
-             judged encrypted or packed, which discovery skips.",
+            "Discovered functions by address with size, blocks and instructions. Filter with name_contains or \
+             from..to; page with offset/limit (default 100). unexplored_code: regions judged encrypted or packed.",
             |project, mut query: FunctionsQuery| {
                 query.limit = page_limit(query.limit);
                 project.functions_page(&query)
@@ -3725,12 +4114,22 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "function_graph",
-            "Control-flow graph of the function containing an address or name: basic blocks with disassembly, and \
-             edges (unconditional, taken, not_taken, switch) indexing into them. A call that never returns ends its \
-             block, with `noreturn` listed or inferred. full (default) refuses when oversized; summary and code page \
-             whole blocks with their edges (block_offset; follow blocks_next_offset).",
+            "Control-flow graph of the function containing an address or name: blocks with disassembly and edges \
+             (unconditional, taken, not_taken, switch) indexing them. A noreturn call (listed or inferred) ends its \
+             block. full (default) refuses when oversized; summary and code page whole blocks with their edges \
+             (block_offset; follow blocks_next_offset). reach_depth: transitive callees and imports instead.",
             |project, arguments: FunctionGraphArgs| {
                 let (at, thumb_note) = project.thumb_code_address(project.resolve(&arguments.at)?);
+                if let Some(depth) = arguments.reach_depth {
+                    if arguments.view != ToolView::Full || arguments.block_offset != 0 {
+                        return Err(ApiError::Invalid(
+                            "reach_depth replaces the graph: pass it without view or block_offset".into(),
+                        ));
+                    }
+                    let value = serde_json::to_value(project.function_reach(at, depth)?)
+                        .map_err(|error| ApiError::Invalid(error.to_string()))?;
+                    return Ok(with_note(value, thumb_note));
+                }
                 let value = serde_json::to_value(project.function_graph(at)?)
                     .map_err(|error| ApiError::Invalid(error.to_string()))?;
                 project_function_graph(value, arguments.view, arguments.block_offset)
@@ -3769,9 +4168,9 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "list_strings",
-            "Printable strings with their addresses. Filter with `contains` (match_address is where the text matches); \
-             paginated. Go string data is not NUL-terminated: a Go run referenced at several addresses carries a note, \
-             and a match its go_literal bounds; use those, never count offsets into a run by hand.",
+            "Printable strings with their addresses. Filter with `contains` (match_address is where it matches) or \
+             `kind`; paginated. A Go run (not NUL-terminated) referenced at several addresses carries a note and a \
+             match its go_literal bounds: use those, never count offsets by hand.",
             |project, mut query: StringsQuery| {
                 query.limit = page_limit(query.limit);
                 Ok(project.string_rows(&query))
@@ -3969,10 +4368,31 @@ pub fn tools() -> Vec<Tool> {
             "Read a bounded data window of the image or a snapshot with its typed fields, array elements and strings \
              (from apply_data_type), keeping raw bytes, backing status and byte order. Pointers are not followed.",
             |project, args: ReadDataArgs| {
-                data_typing_view(
-                    &project
-                        .read_data(&crate::TypedDataQuery { address: project.resolve(&args.at)?, size: args.size })?,
-                )
+                let report =
+                    project.read_data(&crate::TypedDataQuery { address: project.resolve(&args.at)?, size: args.size })?;
+                let zero_fill: Vec<(u64, u64)> = report
+                    .raw
+                    .spans
+                    .iter()
+                    .filter(|span| span.status == crate::DataStatus::ZeroFill)
+                    .map(|span| (span.address, span.address.saturating_add(span.size as u64)))
+                    .collect();
+                let initialised: Vec<(u64, u64)> = report
+                    .raw
+                    .spans
+                    .iter()
+                    .filter(|span| {
+                        span.status == crate::DataStatus::Stored && span.permissions.is_some_and(|perms| perms.write)
+                    })
+                    .map(|span| (span.address, span.address.saturating_add(span.size as u64)))
+                    .collect();
+                let mut value = data_typing_view(&report)?;
+                if !zero_fill.is_empty() {
+                    runtime_writers_view(project, &mut value, &zero_fill)?;
+                } else if !initialised.is_empty() {
+                    initial_values_view(project, &mut value, &initialised)?;
+                }
+                Ok(value)
             },
         ),
         tool(
@@ -4477,7 +4897,64 @@ fn fit_committed_result(value: Value) -> Value {
     })
 }
 
-pub use arguments::{admitted_arguments, check_arguments, check_tool_arguments, normalize_arguments};
+pub use arguments::{
+    admitted_arguments, check_arguments, check_tool_arguments, normalize_arguments, normalize_tool_arguments,
+    with_arguments_note,
+};
+
+/// A page of results (`total`, `offset`, `items`) over [`MAX_RESULT_CHARS`], fitted as [`crate::FittedPage`] is: the
+/// leading whole items that fit, `byte_capped: true`, and `next_offset` (`null` past the last item). Unlike a
+/// `FittedPage`, a page that fits as it is gains neither field. `false` (and `value` unchanged) when it is no such
+/// page, or dropping items would not help: not even the first item fits, or all of them do and the rest of the page
+/// is what is too large.
+fn fit_page(value: &mut Value) -> bool {
+    let (Some(offset), Some(total)) =
+        (value.get("offset").and_then(Value::as_u64), value.get("total").and_then(Value::as_u64))
+    else {
+        return false;
+    };
+    if value.get("next_offset").is_some() {
+        return false;
+    }
+    let Some(mut items) = value.get_mut("items").and_then(Value::as_array_mut).map(std::mem::take) else {
+        return false;
+    };
+    // The page without its items, with the largest paging fields, sets the items' budget.
+    value["next_offset"] = serde_json::json!(total);
+    value["byte_capped"] = Value::Bool(true);
+    let fits = crate::rows::item_budget(&*value)
+        .and_then(|budget| crate::rows::fit_window(items.iter(), usize::MAX, budget))
+        .ok()
+        .filter(|window| window.byte_capped)
+        .map(|window| window.items.len());
+    let object = value.as_object_mut().expect("a page is an object");
+    let Some(fits) = fits else {
+        object.remove("next_offset");
+        object.remove("byte_capped");
+        object.insert("items".to_owned(), Value::Array(items));
+        return false;
+    };
+    items.truncate(fits);
+    let next = offset.saturating_add(fits as u64);
+    object.insert("next_offset".to_owned(), if next < total { serde_json::json!(next) } else { Value::Null });
+    object.insert("items".to_owned(), Value::Array(items));
+    true
+}
+
+/// A tool's JSON result as the text sent: a page over [`MAX_RESULT_CHARS`] fitted ([`fit_page`]), and anything still
+/// over it cut, with [`TRUNCATION_MARKER`] at the end.
+pub fn result_text(mut value: Value) -> String {
+    let mut text = value.to_string();
+    if text.len() > MAX_RESULT_CHARS && fit_page(&mut value) {
+        text = value.to_string();
+    }
+    if text.len() > MAX_RESULT_CHARS {
+        let cut = (0..=MAX_RESULT_CHARS).rev().find(|&index| text.is_char_boundary(index)).unwrap_or(0);
+        text.truncate(cut);
+        text.push_str(TRUNCATION_MARKER);
+    }
+    text
+}
 
 fn dispatch(
     tools: &[Tool],
@@ -4499,13 +4976,13 @@ fn dispatch(
     }
     match run(tool, input) {
         Ok(value) => {
-            let value = if tool.effect == Effect::Annotations { fit_committed_result(value) } else { value };
-            let mut text = value.to_string();
-            if text.len() > MAX_RESULT_CHARS && tool.effect != Effect::Annotations && name != "import_debug_layouts" {
-                let cut = (0..=MAX_RESULT_CHARS).rev().find(|&index| text.is_char_boundary(index)).unwrap_or(0);
-                text.truncate(cut);
-                text.push_str(TRUNCATION_MARKER);
-            }
+            let text = if tool.effect == Effect::Annotations {
+                fit_committed_result(value).to_string()
+            } else if name == "import_debug_layouts" {
+                value.to_string()
+            } else {
+                result_text(value)
+            };
             (text, false)
         }
         Err(error) if name == "import_pdb_names" => (pdb_import_error(&error, apply_requested), true),
@@ -4517,6 +4994,28 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page over the budget (a field run's `list_strings` of long, escape-heavy strings) keeps the items that fit
+    /// and stays valid JSON, instead of being cut mid-string; a page whose first item is too large is left to the cut.
+    #[test]
+    fn an_oversized_page_keeps_whole_items_and_names_the_next_offset() {
+        let text = "\\\"\u{1}".repeat(400);
+        let items: Vec<Value> = (0..1000).map(|index| serde_json::json!({ "index": index, "text": text })).collect();
+        let mut page = serde_json::json!({ "total": 5000, "offset": 2000, "items": items });
+        assert!(fit_page(&mut page));
+        let kept = page["items"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 1000, "{kept}");
+        assert_eq!(page["next_offset"], 2000 + kept);
+        assert_eq!(page["byte_capped"], true);
+        let encoded = page.to_string();
+        assert!(encoded.len() <= MAX_RESULT_CHARS, "{}", encoded.len());
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), page);
+
+        let mut single = serde_json::json!({ "total": 1, "offset": 0, "items": ["x".repeat(MAX_RESULT_CHARS)] });
+        let before = single.clone();
+        assert!(!fit_page(&mut single));
+        assert_eq!(single, before);
+    }
 
     #[test]
     fn sleigh_input_budget_streams_escaped_bytes_and_stops_before_visiting_later_fields() {

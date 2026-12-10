@@ -7,6 +7,9 @@ autotests = false
 
 [dependencies]
 
+[dev-dependencies]
+lzo = "0.1.4"
+
 [[test]]
 name = "integration"
 path = "tests/integration.rs"

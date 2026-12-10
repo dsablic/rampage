@@ -324,6 +324,745 @@ decoded code.
   `file_layout`, `carve`, ...) without annotations, which the MCP spec treats as possibly destructive; give them
   `read_only(true)`.
 
+### Gaps from the eleventh run: appliance app, MIPS router userland and Cortex-M after the search and startup waves (2026-12-10)
+
+Every tenth-run fix held. The questions themselves did not get cheaper (about 52, 36 and 46 calls): what costs now
+is reading many functions one at a time, missing control flow, and arguments the decompiler gets wrong.
+
+- [ ] **microMIPS (and MIPS32) inline jump tables are not followed**: a `getopt` switch (`lh`/`addu`/`jrc` over a
+  halfword table) decodes as bad instructions, so `main` ends after 198 bytes and every function reached only from
+  the switch has no xrefs. Recognise PC-relative halfword/word tables on MIPS and microMIPS as switch edges;
+  `inspect_jump_table` is AArch64-only: extend it to ARM32 and MIPS; `find_main` should flag a candidate whose
+  body ends in undecodable bytes.
+- [x] **No way to read a text file inside an image**: reading 16 init scripts took 16 `list_strings` calls that split
+  and trim lines. Add a bounded text read of a member (`fs_read` or an `fs_extract`-free option).
+  Done: `fs_list` `read` (1..16 paths; numbered lines or `line_numbers: false`, offset/limit per file, ~50 KB a call,
+  links followed, binary files refused with a hex head, per-path errors; relative to `<image>::<dir>` or beside
+  `<image>::<file>`). On the router image the 16 init scripts came back in one call (two of them cut by the byte cap
+  with `next_offset`). Left: non-UTF-8 encodings are shown lossily; binary judged from the first 8 KiB.
+- [x] **One function per `decompile` call**: a class's overrides took about 25 calls. Take several addresses (or a
+  class's override slots) in one call within the result budget.
+  Done: `at` takes a list of up to 16; `functions` holds each code view (variables counted, structure rows left out)
+  or its error, `next` holds the continuing call for those past the result or 60-second budget, `decompile_alone`
+  those whose C needs pages. Left: the class form (decompile a class's `overrides` slots by class name from
+  `class_evidence`) is not done; the list is decompiled serially, and MCP request cancellation is not threaded into
+  project tools, so a function already decompiling runs to its own limit.
+- [ ] **Hard-float ARM prototypes come out wrong**: a constructor taking `(this, name, blockSize, float, float)`
+  decompiled with `this` as the third parameter and the floats first. Show the argument registers (core and VFP)
+  set at a call site, and check the prototype derivation for VFP arguments.
+- [ ] **`function_graph` reach stops at virtual calls**: reach from a base method that calls through `this`'s vtable
+  found nothing; resolve `[vtable + slot]` calls through the class's RTTI vtable when the object's class is known
+  (or list the candidate overrides).
+- [x] **Field search cannot filter by stored value**: a ready flag set to 1 at offset 0 is lost among every `[reg]`
+  store. Accept a stored constant (`value`) in `field` mode.
+  Done: `value` keeps stores whose block fixes the stored constant (p-code `store_values`, compared at the store's
+  width); unfixed ones are counted in a limitation. Whole ARM app, offset 0 value 1: 37 functions in two resumed
+  calls (about 19,000 stores with an unfixed value left out), including a sound routine's `strb` of 1. In the
+  512-byte range named in the run there is no such store among discovered blocks: the thread body there begins with
+  an ARM `ldrls pc, [pc, r0, lsl #2]` switch whose cases are not discovered (jump-table work). Left: values set in
+  an earlier block, passed in or set by an earlier conditional instruction are not followed; pair and
+  store-multiple stores are counted, not matched.
+- [x] **`function_summary` returns a block graph**, not a summary: trim it to calls, strings, constants and size, or
+  point at `function_graph`.
+  Done: the default is a brief (size, blocks, calls with imports marked, strings, data, constants, notable
+  instructions); `view=full/summary/code` keep the graph. On the ARM app a function whose full view was refused
+  (over 60 KB) now summarises in 4.2 KB.
+- [x] **A finished scan reports `truncated: true`** (`incomplete_evidence` with no `resume_at`) where only typed
+  operand evidence is missing: separate "scan finished, some evidence missing" from "stopped early".
+  Done: `truncated` is true only for a stop (budget, cancellation, hit cap); a finished scan with evidence missing
+  keeps `incomplete_evidence` and `total_is_exact: false` with a limitation saying it finished.
+- [x] **`find_main`'s initializer section is empty without saying why** in the section (the reason is in the summary).
+  Done: the section holds one finding with the counts (reference none, no discovered function).
+- [x] **An initialised `.data` global read through a literal** shows no writer and no note that its value is the
+  file's initial value.
+  Done: `read_data` on stored writable bytes adds `initial_value_note` and `runtime_writers` when any;
+  `inspect_data` adds the note.
+
+### Gaps from the tenth run: the same firmware questions after the class, search and discovery waves (2026-12-10)
+
+The constructor, slot roles, inline strings, call reach, runtime writers and next-stream fixes held on the real
+files; the delay-unit question no longer needs a constructor hunt. Calls went up for startup and protocol questions
+because the run went deeper (wait-flag writer, knob value encoding), and these gaps cost the most:
+
+- [x] **`search` immediate on a large ARM app stops at `match_work_budget` with `scanned_bytes: 0` and no
+  `resume_at`**, at 45M of the 67M match-work limit, whole image or a 8 MB range alike; only a 128 KB range
+  completes. A stop that made no progress must say why and give a way on (`resume_at`, or a smaller range).
+  Done: block preparation (about 45 M work) and the per-search mode map no longer charge before decoding; the scan
+  walks the analysis' block index. Whole image: 1,000,000 instructions then one resume (0.6 s) to the end. Unknown
+  mode/lookahead no longer ends a scan; a budget too small for one instruction says so.
+- [x] **No field-access search by offset**: which functions read or write `[reg, #off]` (a `this` field), grouped by
+  function with read/write, so "who sets this flag / allocates this buffer" is one call. Also `search` instruction
+  operands are matched in the decoder's decimal form (`#1472`), so `*#0x5c0*` finds nothing: accept hex.
+  Done: `search` mode `field` (offset, access any/read/write/address) with per-function counts and sample sites;
+  operand globs try both radixes. Remains: no base-register or type tracking (any register at that offset is
+  listed), so a sub-object member needs the sub-object offset searched too, and a flag set through a pointer loaded
+  from the field (`ldr r0, [r4, #off]; str r1, [r0]`) is found only as a read of the field; second words of pairs,
+  register offsets and `ldm`/`stm` are not matched.
+- [x] **No startup view**: the static initialisers (`.init_array` / `.ctors` in order, with what each references),
+  then `main`'s calls in order with the strings, devices and files each callee references. Assembling it took about
+  25 calls of string filtering and xrefs. Done in `find_main`: a "Static initializers" section (the loader's
+  list: ELF dynamic preinit/init/`.ctors`/init_array with relative-relocation addends, sections without a dynamic
+  section, Mach-O `__mod_init_func` and `__init_offsets`; each labelled with its table index and run position) with the
+  strings each initializer and its direct callees (tail jumps included) reference, device nodes/paths/URLs first,
+  those initializers listed first and the ones referencing nothing counted; each of main's calls into the image lists
+  its callee's strings the same way. On the app: 795 initializers, 276 with strings, the 12 naming devices or paths
+  first (both device-node initializers in the first page); main's model-building callee shows its 48 strings. Left: PE TLS callbacks and MSVC/MinGW CRT
+  initializer tables, inline (immediate-built) strings without a decompile.
+- [x] **`list_strings` caps at about 650 rows** with no path filter: a `kind` filter (paths, device nodes, URLs,
+  format strings) and paging that reaches all matches. Done: the 650 was the page's byte budget (`byte_capped`,
+  `next_offset` already reached every match); `kind` = path, device, url or format filters before paging.
+- [x] **`decompile` defaults to `view: "full"`** (a 50 KB token array): default to the code view and keep tokens on
+  request. Done: no `view` is the code view (page 0 with a `view_note` when the C is longer than a page).
+- [x] **`class_evidence` `contains` matches template wrappers** (`Slot<..., Name>` rows outnumber the real classes):
+  rank or filter rows whose own name matches over rows that only mention it as a template argument. Done: ranked
+  (own unqualified name, then namespace, then template argument or base only), stable within each rank.
+- [x] **`read_data` accepted an unknown `length`** while other tools refuse unknown arguments with a did-you-mean;
+  check and make it consistent. Done: `length` is a documented MCP alias of `size` (the read used it); results now
+  say so in `arguments_note`, and the agent and desktop assistant take the same aliases instead of refusing.
+- [x] **EHABI loader warnings repeat on every `read_data`** result: say them once per session or summarise. Done:
+  data reads list only loader warnings concerning the bytes read; EHABI ones about other code are counted in
+  `loader_diagnostics.elsewhere` (`binary_info` lists them). Data inspection was the only result attaching them.
+- [x] **GPIO and other sysfs control through `system("echo ... > /sys/...")`** is not surfaced by `capabilities`:
+  read shell commands passed to `system`/`popen` for device paths. Done: `device-shell-control` (shell command
+  strings naming `/dev/` or `/sys/` paths beside a command runner) and `device-files` (whole device/sysfs path
+  strings beside a file opener), category `hardware`. Left: tying the string to the call (an xref from a function
+  that calls the runner) and commands assembled at run time.
+
+### Gaps from the ninth run: general firmware questions on a stripped ARM C++ appliance app (2026-12-09)
+
+Every eighth-run fix held. The run then asked three general questions of the appliance app (a DSP unit's class to
+its code; what the app needs at startup; the app's side of a UART protocol) and counted the friction.
+
+- [x] **C++ constructors are missed, so a vtable's xrefs find only the destructors.** The constructor sits in an
+  undiscovered gap; its vtable store loads the address from a literal pool. From a class's vtable, find every
+  instruction that writes it (pool loads included, in gaps too) and offer the enclosing prologue as a function;
+  `class_evidence` should name the constructors and destructors. Done (32-bit ARM): pool words in gaps equal to a
+  vtable's address point (or its start, Clang's `ldr` + `add #8`) seed the `push {…, lr}` the load follows, when
+  that push follows a boundary, straight-line code runs to the load, no earlier branch in the gap targets it and
+  no single-function `.ARM.exidx` range holds it; `class_evidence` lists `constructors` and `destructors`
+  (functions storing the vptr at offset 0). The app's constructor is found and its vtable has three xrefs; its
+  functions went 14,192 to 18,444 (493 starts offered: 400 at exidx range starts, 93 in mergeable ranges, none
+  inside one function's range). Left: leaf constructors with no `push`, PIC loads (`ldr` + `add rN, pc`),
+  MOVW/MOVT pairs, AArch64 and x86 (`adrp`/`lea` in gaps).
+- [x] **Discover only the new starts.** The constructor search's starts reran full discovery, doubling the image's
+  analysis (5 s to 12.8 s). Done: `discover::try_extend` explores the new starts on top of the finished discovery
+  (kept by `try_discover_extensible`), with each frozen function whose blocks the new code touches (a new start in
+  or right after a block, a branch target inside one, overlapping blocks) explored again; it declines (full
+  discovery) on a code-mode conflict, a cycling mode assignment, a newly inferred noreturn callee a frozen function
+  reaches, a function inferred noreturn whose paths change, or a shared tail left with one jumper. Identical to
+  full discovery on the image and on every fixture extension (a test drops every n-th start, or one, from 13 ARM
+  fixtures and extends by them; about 2% decline, all on new noreturn callees). The image's function list: 12.8 s
+  to 6.3 s, peak memory 1.2 GB to 0.71 GB. Left: a newly inferred noreturn callee could cut frozen callers short
+  instead of declining, if what their dead code contributed were tracked.
+  Left: each discovery still runs two whole rounds when it infers noreturn callees (2.8 s and 2.6 s on that image,
+  most of it phase 1's five mode-settling passes); field-flow and vtable-load scans were cheap wins (1.4 s to 0.15 s,
+  0.5 s to 0.1 s).
+- [x] **Constants seed starts strictly inside one function's `.ARM.exidx` range.** Done: a constant or formed
+  address strictly inside a range with its own `.ARM.extab` entry is no code pointer; such ranges are also seeded
+  whatever their personality (the loader admitted only compact ones, so `__gxx_personality_v0` functions were
+  unseeded). On the image 31 values were refused and its 28 false interior starts are gone; the split static
+  initializer is one function; 1,343 more functions in all (14,192 then 18,444, now 19,759). Left: 3 starts remain
+  strictly inside own-entry ranges, all branch targets of Thumb code misdecoded from an odd constant in an
+  inline-descriptor range (branch and call targets are not refused); exception landing pads are not explored, so a
+  function only cleanup code calls (`__cxa_end_cleanup`) is missed (two such on a zig ARM C++ build, where
+  constants had seeded the pads); no committed ARM32 fixture has personality-routine extab entries, so the
+  recall/precision numbers (0.956/0.757 to 0.961/0.935) come from a scratch build.
+- [x] **No slot roles or base/derived difference.** For a class, list each slot with whether it overrides the base
+  (same slot in the base vtable), and tag destructors (D1/D0), `this`-adjusting thunks and pure/empty slots. Done:
+  `slot_roles` with slot-number ranges (inherited, overrides, added, pure, empty, thunks) and the D1/D0 pair, read
+  for the listed rows only, against the primary base by typeinfo. Left: named-symbol `classes` rows get none;
+  secondary vtables (and their thunks) are not read, so a thunk role shows only in a primary table; a stripped
+  image's pure-virtual handler is not recognized without its name; the owned fixture's destructors are trivial,
+  so the D1/D0 pair, thunks and pure slots have unit-test coverage only.
+- [x] **`class_evidence` lists 32 of a 40-slot vtable** while the documented limit is 64; and `read_data` drops
+  every pointer interpretation in an image with any EHABI loader warning. List all slots (or say how many were
+  cut); keep pointer targets independent of unrelated loader warnings. Done: the row cap was a separate
+  32-slot constant; it is 64 with `slots_cut`. EHABI warnings suppress pointer targets only for a range holding an
+  address they name.
+- [x] **Short strings built from immediates** (`std::string` SSO: `x = 0x7665642f; y = 0x7974742f; ...` for a device
+  path) read as integers in decompiled C and are not found by string search. Render consecutive little-endian
+  immediate stores that spell printable text as a literal (comment or substitution), and let string search see
+  them. Done for decompiled C: a string comment after the run (two or more adjacent stores, five or more printable
+  characters, image byte order). Left: string search does not see them (they exist only in decompiled C; a
+  scan would need a per-function store pass over all code); MOVW/MOVT-built words and stores through a register
+  base other than `*(T *)(base + off)` are not read.
+- [x] **`search` stops at its instruction budget without saying where to raise it**: a 16 MB binary scanned 4 MB, and
+  a raised budget was refused as "exceeds a public maximum" without the maximum. Name the maximum, and page the scan
+  (`resume_at`) or scan all discovered code within the deadline. Done: the refusal names every maximum; an
+  instruction scan stopped by a budget gives `resume_at` (the first site not searched) and the page's `scan_resume`
+  the `range` to search next. On the appliance app the immediate search took two calls (1,000,000 then 173,439
+  instructions, about 1 s each with a warm cache) and finished. Left: the maxima are unchanged, so one call still
+  covers about 4 MB of ARM code (match work runs out at the same point as instructions). Review fixes: instructions
+  before the range start are not charged, a resume never skips a block or repeats the previous stop, and only
+  budget or cancellation stops give `resume_at`; sites near `resume_at` may repeat across calls.
+- [x] **No transitive call closure**: which functions and imports a function reaches (bounded depth/count), to know
+  what a harness must stub. Add it (a `function_graph` mode or a `function_summary` option). Done: `function_graph`
+  `reach_depth` (1..=64), breadth first, each function once: imports with shortest-path depth and caller, internal
+  count with the nearest 100, unknown targets, depth-limited count. On the app the DSP process function reaches two
+  functions and a libm import at depth 2 (0.1 s); a larger root reaches 149 functions and 80 imports. Review fixes:
+  imports only loaded from their slot are marked `read_only`, lists and names are fitted to the result, and view or
+  block_offset with reach_depth are refused. Left: unresolved indirect calls (virtual, function pointers) are not
+  followed; on RISC targets a slot loaded into a register and called there reads as `read_only`.
+- [x] **Data written only at run time is invisible**: `read_data` on a `.bss` global shows zero fill; the function
+  that stores constants there is not named. On bss/zero-fill reads, list the functions that store to the address.
+  Done: `read_data` over zero-fill lists `runtime_writers` (recorded direct and base-plus-offset stores, function,
+  width, and the constant when the store's block fixes it); `inspect_data` adds a `zero_fill_note`. Left: values set
+  in an earlier block or passed in are not given; stores through computed pointers are not found. Review fixes:
+  a store-multiple keeps its first store into the window, each block is decoded once, and each zero-fill span of a
+  window is queried on its own.
+- [x] **`load_records`: the next stream's offset** must be derived from `trailing_bytes`; give
+  `next_stream_offset` in `binary_info`, and point at `file_layout`'s stream hints. Done (`next_stream_offset` and
+  `trailing_note`; checked on all three streams of the payload).
+- [x] **`search` argument shapes**: errors should carry a minimal example for `reference` (`{"kind":"string",
+  "text":...}`), `immediate`, and point `list_functions` `start`/`end` to `from`/`to`. Done: a misshaped `mode` gets
+  its kind's example (or the kinds), mode fields outside `mode` the envelope, a string reference's `encoding`
+  defaults to utf8, and a tool with a `from`/`to` range maps `start`/`end` to them.
+- [x] **An `immediate` search for a float constant finds nothing** when the constant lives in a literal pool (it is
+  loaded, not encoded): say so and point at the bytes form (and `loaded_by`). Done: with no instruction hit the
+  search lists `data_words` (aligned words holding the value, the loading function of each, the `bytes` pattern);
+  1000.0f on the Cortex-M DFU: 9 words, 8 loaded by code. Review fixes: loaded words are listed however many
+  unloaded ones come first, only after a finished scan, and all-ones words are skipped. Left: values below 0x100
+  are not checked.
+
+### Gaps from the eighth run: the same six inputs after the Cortex-A, load-record, Inno Setup and decompiler waves (2026-12-09)
+
+Every seventh-run fix held on the real files (load-record streams 745 functions, the copy-table HEX image 866,
+Inno Setup extraction with a clean DLL import table, two-argument `listen`, string literals in Raw decompiles).
+
+- [x] **String arguments render as integers in some calls and literals in others**, in the same function, on ELF,
+  PE and Raw alike: a pointer-sized argument to a callee without a `char *` parameter stays a bare address even when
+  it points at a NUL-terminated string `list_strings` knows (in a read-only or R-X region). Render such constants as
+  literals (or a string comment) whatever the callee's prototype says. Done: two causes. The string registration
+  was Raw-only (headered images had no `char[]` symbols, so an untyped or variadic argument stayed an address),
+  and callee inference locks a parameter the callee uses as an integer (`uint4`), where Ghidra's ActionConstantPtr
+  refuses every constant. Strings are now read at each data reference's target (NUL-terminated, line breaks
+  allowed; headered: read-only segments only, none for Go) and registered on every format; a derived (never a
+  given) pointer-sized integer parameter takes a constant at the exact start of a registered string where the
+  image's constants may be addresses. Real files: the Cortex-A stream's three progress messages to one display
+  routine, the ARM app's 11 progress messages and a `printf` argument, the PE plugin's 26 calls in one function
+  (parameter names, file names through vtable calls) read as literals. Remains: a string reached at an offset or
+  through a computed address, a headered image's strings in writable data, UTF-16 strings, and C strings in a
+  program that embeds Go stay addresses.
+- [x] **No references into copied RAM regions.** In a Raw image with a copy table, a literal-pool word pointing at a
+  string in a copied, non-executable region gets no xref (`xrefs` `to` and `functions_referencing` return 0; only a
+  byte `search` finds the pool word). Pool loads should resolve into any mapped region. Done: the region was mapped;
+  discovery trusted no address-sized constant at all because a copy (ITCM code at 0x400) put code below 64 KiB,
+  which reads as an image based at zero. A Raw image based at 64 KiB or above now keeps constants above its low
+  code copies (at least 64 KiB), and an unconditional jump into another, non-adjacent Raw region (a veneer into
+  the ITCM copy) is a tail call, so the veneer no longer absorbs its target. The HEX image: the pool word's xref,
+  `functions_referencing` on the task name, the decompiled `s_<name>_<address>` (copied RAM is writable, so a
+  name rather than the literal); 866 to 1,566 functions. `list_strings` already listed the region's strings.
+  Remains: a copied region that holds only constants (initialised data copied to external RAM) still maps
+  writable, so its strings never read as literals. Of 13 earlier function starts the first run lost, none had a
+  reference from discovered code (their pointer words sit in ITCM veneers only undiscovered code calls): the
+  first pass's record round now finds them, and the automatic reopen judged its carried starts more strictly than
+  the round (a `push {..., lr}` only), dropping leaves that follow a function's end; carried starts now pass the
+  round's own test (11 of the 13 back; two sit inside a neighbour that now runs into them).
+- [x] **A load-record stream for another instruction set opens empty and silent**: entry None, 0 functions, no
+  warning. Warn when the entry is not in any loaded run or the stream's addresses suggest another core family, and
+  word the `file_layout` hint so it doesn't imply every stream is ARM. Done: the entry was parsed and refused as
+  outside every mapped code run (`raw.records.start_address` said `outside_code`; nothing else did). A record file
+  whose start address lies in none of its runs now warns (the address, the runs, "may hold code for another
+  processor" for a load stream; "may name boot ROM" for HEX/SREC), and the hint marks such a stream and asks for the profile of the processor it is for. Remains: no
+  detection of the stream's instruction set itself (a stream whose entry lies in its runs is not flagged).
+- [x] **`fs_list` on a firmware file doesn't find an embedded filesystem** that member paths and `carve` find (it
+  needs `image_offset`), and `fs_list` on `<image>::<directory>` sends the caller back to that failing call. Scan
+  like the member path does; list a directory's children. Done: without `image_offset`, a file that starts with
+  no filesystem is read at the one top-level filesystem carve validates with an extent inside the file (carve's
+  offsets cached per image, shared with member paths; archives inside a kept filesystem dropped),
+  `image_offset_from` says so; several are refused with each offset and format; an executable keeps its refusal,
+  which names the carved offsets. `fs_list`
+  (`fs_extract`) on `<image>::<directory>` lists (writes) it; other tools name that call. Router image: listed
+  at 2346859 with no arguments; `::usr/sbin` lists its 24 entries.
+- [x] **A bare member path doesn't search nested images**: `<img>::home/root/app` fails where the file sits in an
+  ext4 inside a ZIP inside the image; suggest the full nested path (the "did you mean" covers only one layer).
+  Done: the search goes three levels deep, breadth first (four images per layer, eight and 128 heads in all,
+  256 MiB each, one budget), a level only when no image on the level above holds the member. The real image (ZIP, ZIP, ext4) now gets the full
+  three-step path in 0.3 s. Remains: a member deeper than three levels, or behind an image over 256 MiB, gets only
+  the refusal.
+- [x] **`class_evidence` on stripped ELF**: `vftables_total` 0 and empty `classes` while the RTTI rows carry about a
+  thousand vtables with slots; the totals should count them. A compact mode (name + vtable) would cut paging over
+  1,000+ classes from 30 calls; `rtti_class_limit` above the maximum should be refused or say it was clamped.
+  Done: `rtti_vtables_total` (the stripped app: 1,286 of 1,388 classes); `compact: true` gives
+  `rtti_classes_compact` rows (name, vtable, slot count), 200 a page by default (7 calls for the app, 16.7 KB a
+  page), vftables without slot lists; limits above 200/100 are refused. `classes` stays empty there (named vtables
+  sit in relocation-filled RELRO, not read).
+- [x] **`find_main` on Cortex-A Raw images**: no startup model; the entry's last call before its endless loop was the
+  init/main. `binary_info` showed no exception-vector key when no table was read (say so instead of omitting).
+  Done: on both A/R profiles the entry's last unconditional call before its endless loop, or one that never returns
+  (medium; conditional calls skipped, earlier calls not asked, so an init with a spinning fatal path does not win),
+  else the largest callee called once (low); the load-record stream's real init is found at medium, with the system
+  setup and argument registers as evidence. `raw.exception_vectors_note` says when none were read.
+  Remains: an entry that reaches its C code by a jump or a register, or startup run by an earlier stage.
+- [ ] Minor: `search` `immediate` given as a string errors without naming the object's fields; long runs of
+  consecutive peripheral stores (pad-mux setup) could collapse; a decompile can lead with dozens of "Removing
+  unreachable block" comments; bundled peripheral names (licence-checked sources listed under the fifth run).
+  Done: `immediate` (and its `value`) is taken bare (`"0x3f800000"`, `1000`, `-1`) and a wrong shape names the
+  fields with an example; four or more consecutive unreachable-block warnings collapse to one line in the decompile
+  tool (count + first three addresses; the cached C is unchanged). Remains: the peripheral-store runs (no narrow
+  safe collapse: the stores differ by register and value, and folding them hides which pads are set; a summary
+  count in decompile output would need a store classifier per peripheral map) and the bundled peripheral names.
+
+### Gaps from the seventh run: six inputs after the codec and container waves (2026-12-09)
+
+An effects unit's SysEx update, a chunked update container with an Intel HEX image, a DfuSe image of an RTOS
+handheld (graded against its symbol file), a router factory image, an installer-wrapped plugin and a stripped ARM
+C++ appliance app.
+
+- [x] **Record-format Raw images with several regions ignore `vector_table`'s boot-header path and search.** An
+  Intel HEX whose first record run is only a 512-byte flash configuration block (the i.MX RT IVT and the vector
+  table sit in later runs) refuses `vector_table: true` ("no reset table was found in the first 64 KiB either"),
+  and an explicit `vector_table` address in a later run fails "must be inside the mapped range" naming only the
+  first run. The flat binary of the same image works. Read the boot header, search, and check explicit addresses
+  across every mapped region in the window. Done: the search reads a zero-filled window over every code region
+  starting in its 64 KiB (the boot header's IVT included) and re-reads the table from its own region; an explicit
+  address is read in the code region holding it; handlers in any code region are accepted. The real image now
+  opens with `vector_table: true` and with the table's address (0x60001460).
+- [x] **Function discovery undercounts on Cortex-M firmware that dispatches through tables, and says nothing.**
+  The DfuSe image: 1,760 functions by default, 6,812 with `raw.pointer_tables: true` (7,144 in its symbol file);
+  a 4.6 MB image found 29 and its automatic pointer-table scan accepted no table. The automatic scan triggers
+  only below an absolute density. Make the trigger relative to the image, and when the scan did not run or
+  accepted nothing while coverage is low, have `list_functions`/`binary_info` suggest `raw.pointer_tables: true`
+  with the coverage figure. Done: sparse is now bodies under a quarter of the code-like bytes (was an eighth; the
+  DfuSe image covered a fifth): 1,760 to 6,810 functions with nothing given. No Cortex-M fixture changed its
+  functions or gained a false start (measured against the fixtures' ELF symbols; no eval gate covers Raw
+  discovery). Between a quarter and a half, in images of 64 KiB or more, `next` suggests `pointer_tables: true`
+  with the coverage. A scan that accepted no table names the vector table's handlers outside every mapped region.
+- [x] **Sparse Cortex-M images whose code runs from another address.** The 4.6 MB Intel HEX image (29 functions,
+  7 of 4,588 KiB covered) has handlers in ITCM and at 0x8002xxxx, outside every record run: its code is copied
+  (or linked) elsewhere, and the scatter-load follow mapped only an 8.7 KiB ITCM copy. Done: the image is XIP (its
+  boot data covers the flash itself); startup copies from a table of (load, start, end) entries, and the follow
+  stopped after the jump into the first ITCM copy (the loop calls copied code before it copies the rest). A table
+  in the mapped bytes listing a copy the follow saw exactly is now read as the copy table, its other entries mapped
+  (code where a reset-table handler or the jump lands, RAM otherwise; `copy_table`/`table_entry` reported): the vector table's copy at VTOR, more ITCM
+  code, DTCM data and two external-RAM images; 29 to 866 functions. Record input takes `from` on a run (map a run
+  at another address by hand). Remains: an image copied without such a table (or by an earlier stage or a boot
+  ROM) still gets only the note: no base is voted from where handlers and literal-pool pointers would land (a trial
+  vote on this image picked the right run by 102 to 14 of 352 sampled pointers, so it is feasible); copy-table
+  entries outside SRAM always map as code, so initialised data copied to external RAM reads as code; the
+  pointer-table scan accepts a table's targets only in the region holding it.
+- [x] **A decoded-size candidate excludes bytes after an Intel HEX end record.** `file_layout`/`carve` offered
+  the hex body's size (to `:00000001FF`) for a zlib payload that decodes to about 90 KB more (binary trailing
+  data after the end record). Say in the hint that a declared size can exclude trailing data. Done: the
+  decoded-size evidence says so and that a refused decode names the real size. Done since: `decoded_size_sums`
+  offers the sum of two adjacent words (an offset and a length) when the first also stands earlier in the header
+  as a part's size, ranked after the single words; on the sample it is the decoded size.
+- [x] **`detect_tools` on a ZIP** says "Unknown file magic ... ZIP archive" and names `fs_list`/`fs_extract` but
+  not the `<zip>::<member>` path form that works. Name the member path in every "is an archive" message. Done:
+  the ZIP and filesystem-image guidance both name `<image>::<member path>`.
+- [x] **`endpoint_inventory` skips UCI-style config files** (`config <type> '<name>'` / `option <key> '<value>'`
+  / `list ...`) and shell scripts under `etc/board.d/` as "neither an executable nor configuration-like text".
+  Recognise UCI syntax and shebang scripts as configuration-like so their ports and hosts are scanned. Done:
+  files under `etc/config/` or opening with a `config` section, and shell fragments whose first line sources a
+  library (`. /lib/...`; the board scripts have no `#!`) or lie under `etc/board.d/`, are text; the router image went from 84 to 96
+  endpoints, the web server's `0.0.0.0:80`/`:443` among them.
+- [x] **A nested member path's error doesn't name the missing layer.** `<image>::<inner.ext4.zip>::home/root/app`
+  says only that `fs_list` lists the paths, when the right path is `<image>::<inner.zip>::<image.ext4>::...`.
+  When the member is missing and the container holds one (or a few) filesystem images, suggest the path through
+  that image. Done: the nested images that hold the member are suggested as "did you mean" (partitions, or among
+  the first 64 files those whose first 4 KiB start an image, only disk images inside a filesystem; at most four
+  opened, of at most 256 MiB each, each copied once).
+- [x] **Cortex-A/R Thumb-2 and A32 Raw profiles with function discovery.** The decoded SysEx payload's main code
+  is Cortex-A Thumb-2 startup (`mrc p15`); only `inspect_raw_code` read it, 4 KiB at a time. Done: profile
+  `ARM:LE:32:v8T` (alias `cortex-a-thumb`; Thumb start, A32 through `blx`, `ldr pc` literals and even code pointers
+  to cond-AL A32 code), A-profile `vector_table` on both A/R profiles (eight `b`/`ldr pc` slots at the base or a
+  given address, handlers seeded in their state), Thumb-pointer tables with the A-profile decoder, and T32 `blx` at
+  a halfword address now counts from the word-aligned PC (it was 2 bytes off). The decoder already decoded the
+  system instructions (MRC/MCR, CPS, SRS/RFE, banked MRS/MSR, barriers, VFP). On the payload's code records
+  flattened into one image with the header's entry: 722 functions (556 open with `push`), against 392 with the
+  Cortex-M profile (6 from discovery). Remains: `find_main` has no model of Cortex-A startup (mode stacks set,
+  init calls, then a loop through `adr lr`); Thumb exception vectors (`SCTLR.TE`)
+  and `mov pc`/`subs pc` slots are not read; `bx`/`blx` through a register is followed only via a loaded
+  constant; mapping a record image needed one region per record (more than 16), so the payload was flattened by
+  hand (since done: `format: load_records`, below).
+- [x] **A generic load-record table hint in `file_layout`.** The decoded SysEx payload carries records `{tag,
+  address, size, 0}` after a magic word, with zero-fill records (size and no data). Recognising this shape
+  generically needs more samples to keep false positives down: record the shape, the magic, and how data offsets
+  follow the table. Done: the payload is three streams back to back (one per core), each a first block (the entry,
+  the stream's length) then 16-byte block headers whose bytes XOR to zero (the second byte is a checksum), fill
+  blocks (flag 0x100) repeating their argument word (not always zero: the hand-flattening zero-filled pointer
+  fills), the last stream ending at the file's end. Raw `format: load_records` maps one stream at `offset`;
+  `file_layout` lists each stream with that selector only when every header checks and the blocks end exactly at
+  the stated length (at least three). Record files with more runs than the region cap are merged across their
+  smallest gaps (at most 256 KiB, reported); a load stream's alignment gaps (up to 64 bytes) always merge and its
+  entry's run is the primary region. 745 functions with `cortex-a-thumb` over the main stream (722 from the
+  hand-flattened image). Remains: other boot-stream layouts (no checksum byte, another header order) are not read.
+- [x] **Coverage counts data-only record runs.** 4 KiB chunks at least half 0x00/0xff that no discovered block
+  starts in leave the code-like bytes (sparse trigger, partial-coverage `next`), as fill runs already did. Remains:
+  dense data (compressed assets, text) still counts.
+- [x] **Inno Setup extraction and MIPS16e argument counts.** Both done: Inno Setup under "Inno Setup installers"
+  (sixth run), MIPS16e in the entry below.
+- [x] **MIPS16e argument counts** (the second half of the entry above). Prototypes were applied through the GOT
+  (`perror`, `socket`, `fcntl` were typed); `listen` had none, so its third argument was a leftover register.
+  Done: socket and name-resolution prototypes (`bind`, `listen`, `accept`, `setsockopt`, `gai_strerror`, ...);
+  `listen(iVar3,0x40)`. Remains: any other libc call missing from the built-in table reads its arguments from
+  registers the same way (no import type library beyond that table on Linux).
+
+### Gaps from the sixth run: a router factory image and a Windows plugin installer (2026-12-08)
+
+- [x] **No strings from an ELF without section headers** (`sstrip`ped MIPS programs): `list_strings` returns 0
+  while `strings` finds hundreds, so `triage_report`, `network_surface` and `find_main` see no strings either.
+  Scan the loadable segments when there are no sections. Done: an image without code sections scans its R-X
+  segment as a Raw image's code (`Binary::code_holds_data`); 0 to 399 strings on the section-less program.
+- [x] **Inno Setup installers**: `detect_tools` names Inno Setup but `fs_list` cannot list it. List and extract
+  6.x file data (the `zlb\x1a` LZMA2 stream after the `rDlPt` offset table, the setup file table) and undo its
+  call-instruction filter on executables; until undone, the extracted DLL's imports read as invalid thunks.
+  Done: `fs_list`/`fs_extract`/member paths read 6.0–6.4 installers (format `inno_setup`), filter undone and
+  SHA-1 checked. On the installer-wrapped plugin (6.3.0, one LZMA2 chunk) all 7 files match their SHA-1, and
+  the x64 DLL goes from 0 imports with the invalid-thunk warning to 243 with none. Remains: 5.x and 6.5+
+  layouts, encrypted data, external slices; 6.0–6.2 and 6.4 layouts are unverified on real installers.
+- [x] **LZMA, LZMA2 and xz codecs** for `decode_file_range` (a uImage's LZMA kernel needed Python), and a
+  uImage payload decode like the zImage path. Done: codecs `lzma`, `lzma2` and `xz` (lzma-rust2's streams, same
+  budgets); `carve`'s uImage notes give the payload's decoded size and `decode_file_range` arguments when its
+  header names gzip or LZMA; a `zImage`'s xz kernel, or LZMA kernel of unknown size, decodes too.
+- [x] **`image::member` behind a vendor header**: the member path finds no filesystem when the SquashFS starts at
+  an offset `carve` already reports. Follow the carve candidate, or accept an offset in the path; `endpoint_inventory`
+  refuses `image_offset`. Done: the member path follows the one validated filesystem carve finds (or the one of
+  several holding the member) and `member_of` names its `image_offset` (carved offsets cached per image); `endpoint_inventory` takes
+  `image_offset`.
+- [x] **Invalid PE import thunks** say nothing about why; suggest a transformed extraction (installer filter).
+  Done: the warning says the file was likely transformed after linking (call/jump filter or packer).
+- [x] **MIPS16e dynamic ELF**: imports show "an unrecorded library", and `network_surface` reports 0 references to
+  `listen`/`bind`/`setsockopt` that the decompiled code calls. Done: the `$s0` copy of the global pointer stays
+  function-wide past `restore`, and past a GOT load through it into itself when the next read is the call through
+  it (discovery decoded the epilogue first and forgot it); any other read first drops it, so a loop over a
+  GOT-addressed object makes no false GOT references. Reports say "one of" the `DT_NEEDED` libraries (ELF has no
+  per-symbol library; symbol versioning, which glibc builds carry and musl ones do not, could attribute some
+  imports but is not read).
+- [x] **`class_evidence` on PE** warns that named vtable evidence needs ELF or Mach-O while returning MSVC vftables
+  with slots; word the warning for what PE does report. Done: a limitation says MSVC tables are `vftables`; the
+  named-vtable limitations are left out on PE.
+- [x] **`list_strings` JSON** carried a raw control character that a client's parser rejected; escape it. Done:
+  serde escaped every string; the cause was a page over the 60,000-byte budget cut mid-JSON (10 of 24 pages on the
+  installer-extracted DLL). Pages now keep the items that fit, with `byte_capped` and `next_offset`, and a string
+  row holds at most 16,384 characters (`text_chars` gives the whole length), so paging always advances.
+
+### Gaps from the fifth run: four firmware images of different kinds (2026-12-08)
+
+An effects unit's DSP update as MIDI SysEx, a pedal's chunked update, a Cortex-M4 DfuSe image of an open-source
+handheld (graded against its symbol file: `main`, `SVC_Handler`, `Reset_Handler` right; 1,760 of 7,144 functions
+found) and the appliance update again. Every fourth-run fix held but one (below). Checked before listing.
+
+- [x] **`inspect_data` on an i.MX image inside an image** (`update::u-boot.imx`) still refused: the Raw default
+  ran on the `image::member` spelling, before staging. Done: it runs again on the staged file.
+- [x] **DfuSe (`.dfu`) containers.** `triage`/`binary_info` say "Unknown file magic", `carve` finds nothing, and
+  `file_layout` offers a compressed-component candidate 16 bytes off the real payload (prefix 11 + target 274 +
+  element 8 = 293), whose vector table then fails. Parse DfuSe (and the plain DFU suffix): targets, elements with
+  their load addresses, and a `raw` selector per element.
+  Done: `carve` `dfuse` (targets, elements, suffix CRC) and `dfu_suffix`; `file_layout` `dfuse_image` with a `raw`
+  selector per element (`cortex-m` + `vector_table` when it starts with a table), the off-by-16 candidate dropped;
+  raw-capable tools open a one-element Cortex-M file by path (the handheld's image: entry 0x8011650).
+- [x] **zlib streams.** `decode_file_range` has gzip but not zlib (`78 01/5e/9c/da`, checksum-checked header);
+  `carve` misses a zlib stream; `file_layout` found the container but not the codec. Add the codec, a carve
+  candidate and a probe_compression match. Done: codec `zlib`; `carve` reports `zlib` after a 4 KiB trial inflate;
+  `probe_compression` decodes it as `framed_stream`; `file_layout` names `payload_codec`.
+- [x] **IFF/RIFF-style chunked containers** (`FORM` + 4-char type, then tag+length chunks): list the chunks and
+  their payloads instead of reading tags as numbers. `file_layout`'s decoded-size candidates included a version
+  word (`0x03830000`); the real size was the two size words summed. Partly done: words whose low 16 bits are zero
+  now come last among decoded-size candidates; summing adjacent size words is not tried (no general rule tells
+  which pairs, and a zlib/gzip/xz/lzma payload's decode now names its size in one retry).
+  Done: `file_layout` `iff_container` (chunks with tag, offset, length, payload offset and payload codec) and a
+  `carve` `iff` candidate that encloses its contents. Summing size words stays untried (above).
+- [x] **Raw size cap of 4 MiB** refused a 5.1 MB decoded image and a 4.7 MB Intel HEX image. Raise it (or let
+  string and layout tools read past it as file bytes, as `list_strings` already does for headerless files).
+  Done: 64 MiB for the native profiles (nothing but sizing depended on 4 MiB; analyses keep their budgets), record
+  text 192 MiB. The session's 64 MiB of retained Raw input is unchanged.
+- [x] **7-bit packed payloads** (MIDI SysEx): every byte < 0x80 is a strong hint; recognise SysEx framing
+  (`F0 <manufacturer> ... F7`, per-message checksums) and offer the common unpackings (8-to-7 with a high-bit byte;
+  5 bytes to one 32-bit word, low group first).
+  Done: `carve` `sysex`, `file_layout` `sysex_stream` (prefix, commands, lengths, checksum rule, counter and length
+  fields) with arguments for the `sysex` codec (`eight_to_seven`, `_lsb`, `seven_bit_words`, `none`). The `sysex`
+  argument is an untyped object in the schema (catalog budget); Raw `decode` lists the codec but refuses it. A
+  run over the 8 MiB decode input limit is given in parts; carve finds a run only at 0 or after an F7. Per-message checksums are reported, not checked.
+- [ ] **Raw coverage on a large Cortex-M image**: 1,760 of 7,144 functions (25%) in a 771 KB RTOS firmware. Find
+  what the misses are (pointer tables, callbacks in RTOS task/timer structures, function-pointer arrays in flash).
+- [x] **A vector table not at the image base** (an NXP boot image's IVT at base+0x1000, its vector table at
+  +0x1460): `vector_table: true` reads only the base. Scan for a table (or follow the IVT's entry) and recognise
+  the FlexSPI config block (`FCFB`) and IVT (`D1 00 20 4x`) as i.MX RT boot structures.
+  Done: `true` reads the i.MX RT boot header and searches the first 64 KiB (`raw.vector_table.located`); a
+  Thumb-entry IVT is named an i.MX RT boot header with a `cortex-m` selector, and such a flash image opens by path;
+  the base check takes the IVT's address as the base. Intel HEX text with a binary blob after the end record loads.
+  The search takes a table off the base only when its Reset is the IVT entry, or when it is 128-byte aligned with
+  empty reserved slots and more than three handlers. A DfuSe file over 65 MiB is not recognised by path.
+  Remains: in an Intel HEX/S-record file whose first run is only the FCFB (512 bytes), `vector_table: true` reads
+  the primary region only, so the table in the next run is not found (the start-address record still gives the
+  entry). Searching every code region within 64 KiB of the base would cover it.
+- [ ] **Cortex-M profile on Cortex-A Thumb-2 code** decodes without complaint; a `mrc p15` in the reset path should
+  say "this is A-profile". Peripheral blocks are unnamed without an SVD (bundle the common STM32 families' maps?).
+  Partly done: `binary_info` warns when the straight-line reset path holds A/R-profile instructions (MRC/MCR p15,
+  CPS with a mode, SRS/RFE, banked MRS/MSR, ...). The A-profile Thumb-2 profile is done
+  (`ARM:LE:32:v8T`, which the warning now names). Remains: the bundled peripheral maps. Not bundled yet because
+  licences differ per vendor and were not verified: candidates to check are the RP2040 SVD in pico-sdk
+  (BSD-3-Clause) and Espressif's SVDs (Apache-2.0); ST's and NXP's need each file's own licence read (the
+  cmsis-svd-data collection notes one per vendor) before any STM32 family is bundled.
+- [x] **Decompiled Raw code shows string pointers as integers** (`sub_8001234(0x8004560)`) though `list_strings`
+  and `xrefs` know the string there. Done: a Raw image's referenced strings (two characters or more) are char
+  arrays to the decompiler while their bytes are read-only: `sub_8001234("LED")`; where the use is a byte pointer
+  (`uint1 *`) it prints a symbol named for the text, `(uint1 *)s_hard_fault_800028e`. Headered images were not
+  changed (their prototypes type `.rodata` text); a string in writable memory stays an integer. Remains: Ghidra
+  prints a literal only through a char pointer, so a `uint1 *` callee parameter gets the symbol, not the text.
+- [x] **`network_surface` refuses Raw projects.** Done: it is Raw-capable; strings and capability tags apply, and
+  functions count by the names `rename` or `identify_functions` gave them (on every image now, not only symbols).
+- [x] **`class_evidence` default output** is dominated by skipped-vtable warnings and limitations; count them.
+  Done: one warning per skip reason with its count and first three addresses; architecture-specific limitations
+  only for that architecture.
+- [x] **`search` `loaded_by`** found the loader for one of two literal-pool hits of the same constant; check the
+  other (`xrefs_to` the word, Thumb pools). Done: the second word of a doubleword/quadword literal load (`vldr d16`
+  of two equal floats) names its loader. Remains: a pool whose loader discovery never reached has none; on the
+  Cortex-M4 image the loader of a `1000.0` pool word sits after a Thumb `tbh` switch, and **ARM/Thumb switch tables
+  (`tbb`/`tbh`, `ldr pc, [pc, rN, lsl #2]`) are not resolved by discovery at all** (`Kind::Jump(None)`), so every
+  case body is missing; the aarch32 decoder needs the comparison bounds AArch64 tracks (`a64/flow.rs` `Bound`) and
+  a `jump_table` (base pc+4, shift 1, 1- or 2-byte entries). Biggest remaining Cortex-M recall gap (147 of 754 KiB
+  covered on that image).
+- [x] **A float stored as an integer literal** in decompiled C (`field_0x8 = 0x2e158899;`). The `field_0x8` is a
+  `recover_classes` structure field, typed only as bytes. Done: a field some member's decompilation types as a
+  float (a VFP load or store) and none as a pointer is `float`/`double` in the class structure, so stores to it
+  print as floats. Remains: a field only ever stored as an integer (no member reads it as a float) stays an
+  integer; globals and locals get no such cross-function float evidence.
+
+### Gaps from the fourth run on the same appliance update (2026-12-08, DSP focus)
+
+Every fix from the third run held up; member paths carried the whole run. Checked before listing.
+
+- [x] **First ARM PLT stub named 4 bytes early.** `snd_pcm_writei@plt` sat on PLT0's trailing literal word
+  (0x15240), so xrefs to the import found only a data read; its callers call 0x15244.
+  Done: the stub scan skips a leading ARM word that uses no r12/ip, pc or lr; analysis version 19.
+- [x] **C++ classes on stripped ARM Linux.** `class_evidence` lists 1388 RTTI names but no vtables ("Skipped named
+  vtable ...: vtable is not mapped read-only data": `.data.rel.ro` sits in the RW segment under GNU_RELRO), so no
+  class gets its methods, and `recover_classes` took 127 s for 81 anonymous classes. Accept RELRO vtables; link
+  type_info → vtable → slots; time-box `recover_classes`.
+  Done: RTTI vtables give each class its vtable and slots in class_evidence (`method` finds a method's class); their slots seed discovery (8,340 → 14,144 functions; recover_classes 152 → 1,254 vtables, 116 s); RELRO named vtables are read.
+- [x] **`class_evidence` has no name filter** (an agent paged 1388 classes in ~15 calls); add `contains`.
+  Done: `contains` and `method`.
+- [x] **Float constants in decompiled code show as `fRam002437f8`**, not their literal-pool values; and
+  `read_data`/`inspect_data` have no float view. Fold read-only float loads to literals.
+  Done: ARM ELF folds read-only loads; inspect_data words carry `as_float`.
+- [x] **Tiny or extensionless text files** (a 7-byte `release-version`) fail with "Could not read file magic"
+  in `list_strings`; the file-bytes fallback should take that error too (or a plain text reader for members).
+  Done: a file shorter than any magic counts as headerless.
+- [x] **`inspect_data`/`read_data` refuse a bare i.MX image** that `binary_info` and `list_strings` open as Raw
+  unasked ("unsupported native image required for metadata inspection"); give them the same auto-open.
+  Done: inspect_data opens it with the i.MX selector unasked.
+- [x] **`archive_inventory` on a symlink** still says only "Too many levels of symbolic links".
+  Done: the refusal names the link's target and the file to pass.
+- [x] **`decompile` default view overflows** on a large function and needs a retry with `view=code`; fall back to
+  the code view instead of refusing.
+  Done: no view asked falls back to code (paged) with a view_note.
+- [x] **`rampage mcp tools search` shows `mode: object`** without the mode variants (`kind: bytes` with
+  `pattern`, ...); print nested object/oneOf arguments. Byte-search hits in literal pools carry no function: name
+  the function whose code loads the pool word.
+  Done: help prints object shapes; byte hits carry `loaded_by`.
+- [x] **`triage_report` notable strings** were ~25 of 127 copies of one build-host path prefix; collapse by prefix.
+  Done: 3 per leading directory, then a count.
+- [x] **Triage calls a float-table `.rodata` "compressed or encrypted"**: 8.6 MB of RTTI names, JSON and float
+  tables at 7.2 bits/byte. Check for float-table structure before suggesting compression.
+  Done: structured-word shares (floats, text, addresses) replace the claim.
+- [x] **`list_functions` has no address-range filter** (the DSP code clusters in one range).
+  Done: `from`/`to`.
+
+- [x] **Thumb virtual methods in a stripped ARM shared library are not seeded** (review of the fixes above): a
+  vtable slot with the Thumb bit is accepted only where the loader already knows the code is Thumb (exports, or an
+  odd entry), and the slot list stops at the first refusal. Discovery needs a per-seed mode (`ReturnFacts` or a seed
+  type carrying it) and an ELF C++ fixture with RTTI (none exists; the goldens cover only Mach-O classes).
+  Done: `ReturnFacts::seed_modes`; a Thumb-bit slot is a Thumb seed; past a zero slot word a table is read up to
+  the next header (`later_slots`, no slot numbers; three zeros in a row, or a zero with no header after it, end the
+  table); a Thumb-bit word inside a function symbol outside the Thumb ranges is refused; fixture
+  `thumb-classes-arm.so` (5 to 17 functions). Remains: `class_evidence` slot lists still stop at the zero word
+  (later slots only seed discovery); the loader keeps no `$a` ranges, so in an image whose function symbols are
+  stripped but whose mapping symbols are not, an odd word can still be taken as Thumb inside ARM code.
+- [x] **Big-endian float tables** still read as compressed in triage (`StructuredWords` reads little-endian).
+  Done: words are read in the image's data byte order.
+
+### Gaps from the third run on the same appliance update (2026-12-08, after the fixes above)
+
+All twelve fixes above held up in a Sonnet rerun. Checked by hand before listing; claims that did not reproduce
+are left out (`list_imports` already filters with `contains`).
+
+- [x] **`binary_info` on a bare i.MX image lost its boot facts.** Since raw-capable tools open such a file unasked,
+  `binary_info` returns the Raw project and `opened_with`, but no longer the IVT/DCD/HAB lines (CSF present or not,
+  unsigned) the refusal carried, so the agent fell back to `xxd`. Put those evidence lines in `opened_with`.
+  Done: `opened_with.facts` lists them (the HAB line among them).
+- [x] **`triage_report` notable strings ignore endpoint noise.** Its "domain-like name" findings list `d.Br`,
+  `D.Eu` and Go import paths (`Z9google.golang.org/...`) that `endpoint_inventory` already files as noise. Share
+  the classifier, or drop what it calls noise.
+  Done: a domain the endpoint classifier files as identifier, import-path or file-name noise is left out; a
+  `go_package` whose length byte is `%` was missed by both and is import-path noise now. 128 notable strings left.
+- [x] **A cold write into a full analysis store is slow.** The agent's 23 s `triage_report` was real: 4.0 s with
+  the store off or empty, 19.6 s on a copy of a full (1 GiB, 380k entries) store.
+  Done: eviction's `ORDER BY last_used, key` scanned and sorted the table each step (0.14 s); an index on both
+  columns makes it 6 ms, and the cold run 4.0 s on the full store.
+- [x] **File tools on a symlink say `Too many levels of symbolic links (os error 62)`.** Opening without following
+  links is deliberate, but the error should say the path is a symlink and name its target to pass instead
+  (`file_layout` on an extracted firmware link to a versioned file beside it).
+  Done: the byte-range tools (the ones that refuse links) say `<path> is a symbolic link to <target>` and name the
+  resolved file to pass, or that the target does not resolve here (a link into the image's own paths).
+- [x] **`inner` on analysis tools.** Only `fs_list`, `fs_extract` and `endpoint_inventory` take `inner`; every
+  binary inside a nested image must be extracted before `lock_mechanisms`, `binary_info` and the rest can read it.
+  Weigh against the tool-list budget (perhaps a member path on the existing `raw`/image selectors).
+  Done: `path` takes `image::inner...::member` on every MCP tool, with no schema change; the member is staged
+  once by key under `rampage/members` (links inside followed), `member_of` says so, and `inner` on a tool
+  without it names the spelling. The daemon in the doubly nested rootfs opens in 0.4 s.
+- [x] **U-Boot default environment.** `list_strings` finds no `bootcmd`/`bootargs` in a U-Boot image, so whether
+  the kernel is verified at boot stayed unknown. Recognise the built-in default environment (NUL-separated
+  `name=value` pairs) and report it, e.g. as a `file_layout` hint.
+  Done: `file_layout` hint `uboot_environment` (21 variables here; `bootcmd` boots with `bootz`, no
+  `hab_auth_img`). `list_strings` had missed them because discovery decoded U-Boot's text as A32 and strings
+  inside instructions were dropped: runs of 16+ characters now stay (318 -> 1295 strings).
+- [x] **`find_main` on Cortex-M** returned no candidate for a small STM32-class image (222 functions) whose reset
+  handler runs a standard startup; follow reset → `__libc_init_array`/copy loops → the final call.
+  Done: not a heuristic gap. With `vector_table: true` find_main already names `sub_8000120` (copy and zero
+  loops, a setup call, then main before the endless loop); the run opened it without, so there was no entry.
+  find_main now says the image starts with a vector table, gives its Reset handler, and names the selector change.
+
+### Gaps from the rerun on the same appliance update (2026-12-08)
+
+A Sonnet rerun after the section below was done reached every finding with rampage alone (no fallback tools for
+extraction or analysis, 31 tool calls). These are the gaps it still hit, most costly first.
+
+- [x] **Strings over a decoded kernel.** `list_strings` with `raw` is capped at 4 MiB (`Raw length must be
+  1..=4194304 bytes for ARM:LE:32:v7`), so a 7.5 MB decoded kernel could not be searched for `verity`,
+  `MODULE_SIG` or the command line; the agent fell back to `grep`. Offer a strings scan of a file range (or a
+  decoded range) without a Raw project and its size cap.
+  Done: a headerless file without a format of its own is read as its bytes by `list_strings` (MCP) and `string list`
+  (CLI), rows by `file_offset`; the 7.5 MB decoded kernel answers in 0.6 s (no `verity`; command line found).
+- [x] **`endpoint_inventory` through nested images.** On a ZIP update holding boot images and a nested ZIP with an
+  ext4 rootfs it scanned 0 files: members that are neither executables nor config text are ignored, nothing
+  recurses into the nested ZIP or ext4, and `inner` is refused (`unknown field inner`). Recurse into nested
+  images, or accept `inner` as `fs_list` does.
+  Done: `inner` accepted (tool and CLI `--inner`); a scan lists images among its members under `nested_images` with
+  the `inner` reaching each. On the update: outer zip names the nested zip, which names the ext4; scanning it at
+  depth two pages 50 files in 0.3 s.
+- [x] **Device-tree blobs.** No tool reads a `.dtb`: `fs_list`, `binary_info` and `triage_report` reject it
+  (`Unknown file magic`), so `model`, `chosen/bootargs` and nodes were unreachable. Recognise FDT (magic
+  0xd00dfeed) and list nodes and properties. Also `docs/mcp.md` and `docs/cli-reference.md` name device trees as
+  containers, which sent the agent to `fs_list`; fix that wording.
+  Done: `Format::DeviceTree` in rampage-unpack (nodes as directories, properties as files, decoded value as each
+  note; model, compatible and bootargs in the layer notes). On the board's .dtb: 249 nodes, 1142 properties,
+  `chosen/bootargs` read in one `fs_list` call. The wording now says `fs_list` reads only the device tree among
+  those containers.
+- [x] **`find_main` on 32-bit ARM.** "The `__libc_start_main` heuristic models x86-64, AArch64 and MIPS argument
+  registers only, not arm": nothing found on a stripped armhf glibc program. Model r0 (main) for ARM.
+  Done: r0/a1 modelled, and an ARM literal-pool load is read through; on the 17 MB armhf program main comes back
+  at medium confidence (`ldr r0, <pool>; bl __libc_start_main@plt`). Fixture: start-arm*.elf (clang + lld).
+- [x] **First `triage_report` on a large binary.** 34 s on a 17 MB armhf ELF (later tools 0.1–1.7 s). Profile;
+  report what it is waiting on, or return a partial report by a deadline.
+  Done: `triage_report` alone was 0.7 s; the wait was the first whole-program analysis (function discovery), where
+  each start's ARM decoder rebuilt the round's mode map. Shared per round: 24.5 s to 3.8 s cold on that binary.
+- [x] **`triage_report` packing warning.** ".rodata has entropy 7.22: packed or encrypted code is likely" and
+  "Packing or protection signals were seen" on an ordinary stripped C++/protobuf program, steering toward
+  `analysis_diagnostics`. Check what the high-entropy rodata is and require more than section entropy before
+  saying packed.
+  Done: the hint took the r-x segment's permissions over the section's kind (`read_only_data`); now the kind
+  decides. 8.6 MB of high-entropy `.rodata` is reported as compressed or encrypted data, and the summary says no
+  packing signal matched.
+- [x] **`endpoint_inventory` protobuf noise.** Descriptor fragments still listed as hosts: `google.protobuf.api.name`,
+  `enum.name`, `field.name`, `7C::7`, `::7`, `com.google.protobufB`, and Go package paths (`github.com`,
+  `google.golang.org`). Classify by evidence (descriptor bytes around them, no scheme, dotted identifiers).
+  Done: member names under a type label are identifiers, import paths (bare or with the go_package tag) a new
+  `import_path` noise, short IPv6 scraps dropped, `java_package` trimmed. On the program: 0 hosts, 0 IPs left.
+- [x] **`integrity_checks` CRC-8 survivor.** On a U-Boot image one CRC-8/SMBUS "valid" match over the whole image
+  survives the chance filter (score 0.4, low) while 25 others are omitted. Find out why it was kept (code-bound?)
+  and whether that evidence is real.
+  Done: not real. The "reference" was the CRC-32 routine's literal-pool load of its table pointer; the stored byte
+  was a byte of that pool word. The CRC routine's own literal-pool slots no longer count as referenced
+  constants (their values do); its callers' slots still do, where an expected value may be patched in.
+- [x] **`xrefs` to an import.** `xrefs` takes no import name as its target (`to_import` is refused), and
+  `list_imports` gives no address to pass for `system`, so the agent found the `system()` caller through string
+  xrefs. Accept an import name (or its PLT/GOT address) as the target.
+  Done: `to` already took `system` (it resolves to `system@plt`); the refusal of `to_import` now says so,
+  `list_imports` gives the `stub`, and `to` the GOT slot adds the stub's callers (10 rows for `system`).
+- [x] **List the MCP tools from the CLI.** No command lists the tools and their argument schemas (the agent tried
+  `rampage mcp tools`, then read docs and `invalid arguments` errors). Add one.
+  Done: `rampage mcp tools [NAME] [--group G]` (and `server serve tools`), text or `--json`.
+- [x] **Apply the raw selector a refusal names.** `lock_mechanisms` and `integrity_checks` on a bare i.MX boot image
+  fail with `Unknown file magic` and print the exact `raw` selector to use. When the recognizer is sure (an IVT
+  that fills the file), open it that way, saying so, instead of refusing.
+  Done: MCP raw-capable tools open such a file (IVT 0x40, length filling it) with that selector and add
+  `opened_with` {raw, reason}; IVT 0x41+ (maybe 8M AArch64) and boot-media dumps still refuse.
+- [x] **`fs_extract` on boot images.** It reports `executables: []` for a U-Boot image, a zImage and a DTB: right
+  for ELF, but it could name them as boot images (i.MX, zImage, FDT) with the tool that reads each.
+  Done: `boot_images` [{path, format, read_with}] (and `boot_images_total`), only when there are any; the
+  package's U-Boot, zImage and DTB are all three named.
+
+### Gaps from a run on a packaged ARM-Linux + Cortex-M appliance update (2026-12-07)
+
+A consumer audio-appliance update: a plain ZIP (rootfs member stored, the rest deflated) holding a nested rootfs
+zip (one ext4 image), a U-Boot i.MX boot image, a `zImage` and a DTB. The target is an i.MX6 Quad (Cortex-A9)
+running RT Linux 4.18 (Yocto); one large ARM userspace binary does all the signal processing, and a Cortex-M0
+(mbed) on a UART handles the front panel and is reflashed by `stm32flash` from the Linux side. No manifest, hash
+or signature in the package; integrity is ZIP CRC-32 plus the flasher read-back only. A Sonnet run reached these
+facts but fell back to standard tools in several places.
+
+- [x] **LZO codec for `decode_file_range`.** `carve` finds the kernel's compressed stream, but there is no LZO
+  decoder, so the `zImage` payload could not be decompressed. Add LZO (and confirm LZ4/LZOP, listed below under
+  carve wave 2, actually decode, not just tag).
+  Done: carve only tagged LZ4 frames and lzop; nothing decoded them. `decode_file_range` (and `raw.decode`) now
+  take `lzo1x` (raw), `lzop` (checksums verified) and `lz4-frame` (frames, linked blocks, and the legacy kernel
+  format), each stopping at its own end; a wrong `expected_output_size` is refused with the decoded size.
+- [x] **`zImage` awareness.** No kernel version or compression method reported. Recognise the ARM `zImage` wrapper
+  (magic `0x016f2818`), name the decompressor, and expose the compressed payload offset/size as a `decode` selector.
+  Done: `carve` tags `arm_zimage`; `file_layout` hints the compression, payload range, decoded size, `Linux version`
+  banner and `decode_file_range` arguments; `binary_info`'s refusal says the same. Added a `gzip` codec so the common
+  case decodes; xz/zstd/LZMA kernels are located only (add when a sample needs them).
+- [x] **i.MX boot-image (IVT/HAB) recognizer.** The U-Boot image read as "Unknown file magic" until a raw profile
+  was supplied by hand, and `carve` emitted noisy uImage false hits inside it. Parse the IVT/boot-data/DCD header,
+  report the load address and entry, and read the HAB signature pointer (0 = unsigned) instead of guessing. Seed a
+  raw ARM project from the parsed load address.
+  Done: `rampage_loaders::imx` parses IVT, boot data, DCD and the CSF pointer; `carve` tags `imx_boot_image` and
+  leaves magic-only hits inside it out; `file_layout` hints and `binary_info` guidance give a `raw` selector. That
+  needed an A32 Raw profile: `ARM:LE:32:v7` (alias `arm`), native decoder, ARM state only (no Thumb-2 builds).
+- [x] **`endpoint_inventory` on a large ARM binary.** On the ~17 MB userspace binary one run exited with no reply
+  and a retry ran over 5 min before being killed; it also returned nothing on the whole ~113 MB rootfs. Needs a
+  budget/deadline and a partial result, and a directory/rootfs mode that walks members instead of one blob.
+  Done: analysis waits until `timeout_ms` on a helper thread, then strings come back untraced (the analysis keeps
+  going into the store; the 17 MB binary: 3.1 s with a 3 s budget, then 0.2 s in full). A filesystem image is read
+  member by member (the real ext4: 87 files in the first 20 s page, paged by cursor).
+- [x] **CLI parity for the unpack/inspect tools.** `fs_list`, `fs_extract`, `lock_mechanisms`, `integrity_checks`
+  and `endpoint_inventory` are MCP-only; the run had to hand-write a JSON-RPC client. Expose them on the CLI (the
+  acceptance drivers want them too).
+  Done: `binary fs-list`, `fs-extract`, `endpoints`, `lock-mechanisms`, `integrity-checks` (JSON output; the last
+  two raw-capable). `integrity-checks` reports only: fixing stays with MCP's `fix` and its receipts.
+- [x] **`fs_list` summary mode.** It dumps up to 200 entries as one JSON blob with no counts/kinds summary; add a
+  summary like other list tools.
+  Done: `summary: true` gives files and bytes per directory (one level below `prefix`), the 25 largest files,
+  extensions and setuid/setgid files. On the real 4,368-file rootfs it is 4.4 KB and names the 17 MB program first.
+- [x] **`lock_mechanisms` / `integrity_checks` on raw U-Boot.** `lock_mechanisms` found 0 functions on the raw
+  U-Boot image; `integrity_checks` returned low-confidence noise. Check against a correctly loaded i.MX boot image
+  (depends on the recognizer above).
+  Done: loaded at its IVT address, discovery found only 102 of ~1,200 A32 functions (U-Boot calls through pointer
+  tables). `pointer_tables` now reads A32 tables, automatic when sparse: 1,676 functions (2,447 before a review kept data out); `lock_mechanisms` analyses
+  93 and finds no lock (the image is unsigned), with the CRC checks listed as non-locks. `integrity_checks` dropped
+  chance 8-bit matches (25 omitted, with a note) and the zero sums of zero bytes; it names the CRC-16 and CRC-32
+  routines.
+- [x] **Speed on the large binary.** CLI `function xrefs` took ~42 s and `function decompile` ~29 s per call on the
+  ~17 MB binary; profile and cache (the store should help once warm).
+  Done: with the analysis stored, `function xrefs` takes 0.04 s (the 42 s was discovery without a store; release
+  builds keep one by default). A cold `function decompile` spent 7 of its 8.5 s writing the 17 MB image to the
+  worker through a pipe refilled every 5 ms; the pipes now `poll`: 1.6 s, and 0.05 s once stored.
+- [x] **CLI flag consistency.** `function xrefs --to` vs `function decompile --at`: pick one convention for a target
+  address across subcommands.
+  Done: `--at` everywhere: `function xrefs --at` aliases `--to` (direction stays explicit with `--from`), and the
+  findings commands alias `--at` to `--address`.
+- [x] **`--raw-json` help lists profile names.** The help for the raw profile selector does not enumerate the
+  available profile names.
+  Done: the long help (`--help`, not `-h`) lists each language ID with up to three aliases, from the alias table.
+- [x] **Raw Cortex-M0 RAM sizing from the vector table.** The RAM segment is sized from observed references, not the
+  initial stack pointer in the vector table's first word; use the SP when present.
+  Done: an accepted table's SP maps the SRAM from its 16 MiB block start up to the SP as unbacked RAM around the
+  other regions (`initial_sp` source). On the front-panel image (SP 0x20002000) the 8 KiB of SRAM is now mapped;
+  only the 404 bytes of copied data were before.
+- [x] **`layout` cap above 64 MiB.** `file_layout` stops at 64 MiB on large images; raise or page it (the rootfs
+  here is ~153 MB).
+  Done: it already paged, but the whole-file continuation followed the first cut list, here regions after 64 KiB,
+  so it could not cover the image; it now moves on by 64 MiB, the cut list keeping its own bounds offset. A
+  `filesystem_image` hint points at `fs_list`, and budgeted, memoized entropy samples took the call from 28 s to
+  2.5 s.
+- [x] **Wording nits.** `privacy_surface` calls a line/instrument input a "microphone"; `network_surface` flags
+  protobuf documentation URLs as high-confidence endpoints. Classify by evidence, and widen the audio-input label.
+  Done: native capture is `audio input`; a URL quoted in a message is medium, a documentation link there low and
+  not networking evidence; protobuf type-URL prefixes are not hosts. On the 17 MB binary the two style-guide URLs
+  are low and no function is ranked as networking code (two were, for `type.googleapis.com`).
+
 ### Binwalk and unblob (2026-11-17)
 
 The agent runs showed `carve` and `file_layout` missing many container formats (no tags for ext4, Android sparse,
