@@ -106,6 +106,8 @@ pub(super) fn walk(
         decoder.reset();
         decoder.assume(&start_facts);
         let mut exit = None;
+        // A transfer whose delay slots (MIPS) run before it takes effect: the block's exit once they end it.
+        let mut delayed: Option<(u64, Flow)> = None;
         let mut address = block.start;
         while address < block.end {
             let Some(bytes) = memory.code_from(address) else { break };
@@ -118,9 +120,18 @@ pub(super) fn walk(
             }
             visit(index, &start_facts, &insn, &*decoder);
             let end = address + u64::from(insn.len);
+            let slots = decoder.instruction_delay_slots().unwrap_or(decoder.delay_slots());
+            let (exit_address, flow) = match delayed.take() {
+                Some(branch) if insn.flow == Flow::Next => branch,
+                _ => (address, insn.flow),
+            };
+            if slots > 0 && !matches!(insn.flow, Flow::Next | Flow::Invalid | Flow::Halt) {
+                delayed = Some((address, insn.flow));
+            }
             if end >= block.end {
-                let taken = matches!(insn.flow, Flow::ConditionalJump(_)).then(|| decoder.taken_facts()).flatten();
-                exit = Some(Exit { address, flow: insn.flow, end, fall_through: decoder.facts(), taken });
+                // A decoder with delay slots gives the taken path's facts after them.
+                let taken = matches!(flow, Flow::ConditionalJump(_)).then(|| decoder.taken_facts()).flatten();
+                exit = Some(Exit { address: exit_address, flow, end, fall_through: decoder.facts(), taken });
             }
             address = end;
         }
@@ -157,7 +168,12 @@ fn successors<'a>(function: &DiscoveredFunction, exit: &'a Exit) -> Vec<(u64, Op
         }
         // A block also ends where another starts, or after a call that does not return; the edge to the next block
         // in the latter case only weakens the facts there.
-        Flow::Next | Flow::Call(_) | Flow::IndirectCall => vec![(exit.end, fall_through)],
+        // A conditional switch dispatch (A32 `ldrls pc, ...`) also goes to its cases.
+        Flow::Next => {
+            let cases = function.switch_cases(exit.address).unwrap_or_default();
+            cases.iter().chain([&exit.end]).map(|&next| (next, fall_through)).collect()
+        }
+        Flow::Call(_) | Flow::IndirectCall => vec![(exit.end, fall_through)],
         Flow::Return | Flow::Halt | Flow::Invalid => Vec::new(),
     }
 }

@@ -1101,7 +1101,7 @@ pub fn jump_table(
     out: &mut impl Write,
     path: &Path,
     at: &str,
-    count: usize,
+    count: Option<usize>,
     relative_base: Option<&str>,
     options: &Options,
 ) -> Result<()> {

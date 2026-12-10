@@ -274,7 +274,7 @@ pub(crate) enum FunctionCommand {
     BuildSignatures(SignaturesArgs),
     /// Compare function starts with a versioned, image-hash-matched reference export
     Compare(CompareArgs),
-    /// Inspect an explicit ARM64 absolute64 or signed-relative32 jump table
+    /// Inspect a jump table: an explicit ARM64 one, a resolved switch's at its jump, or an ARM tbb/tbh/ldr pc/add pc dispatch's
     InspectTable(JumpTableArgs),
     /// Run a function on integer or buffer arguments with a p-code interpreter and print its result (experimental)
     Evaluate(crate::args::EvaluateArgs),

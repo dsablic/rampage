@@ -405,6 +405,7 @@ impl Registers {
             shift: 0,
             alignment: 1,
             target_width: if pointer == 4 { TargetWidth::Bits32 } else { TargetWidth::Bits64 },
+            isa_bit: false,
         })
     }
 }

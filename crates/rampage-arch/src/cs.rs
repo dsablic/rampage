@@ -6,6 +6,7 @@
 use capstone::arch::{self, ArchOperand, BuildsCapstone, BuildsCapstoneEndian, BuildsCapstoneExtraMode};
 use capstone::{Capstone, Endian, Insn, InsnGroupType};
 
+use crate::mips_switch::{self, Switches};
 use crate::track::{self, Tracker};
 use crate::{Arch, Disassembler, Flow, Insn as Decoded, Target, UnsupportedArch};
 
@@ -14,6 +15,8 @@ pub struct CapstoneDisassembler {
     pub(crate) engine: Capstone,
     /// Register values known within a straight-line run.
     pub(crate) tracker: Tracker,
+    /// 32-bit MIPS: the switch tables the run's register-indirect jumps dispatch through.
+    pub(crate) switches: Option<Switches>,
 }
 
 fn engine(arch: Arch, big_endian: bool) -> Option<Capstone> {
@@ -67,7 +70,9 @@ impl CapstoneDisassembler {
     pub fn new(target: &Target) -> Result<Self, UnsupportedArch> {
         let engine = engine(target.arch, target.big_endian).ok_or(UnsupportedArch(target.arch))?;
         let tracker = Tracker::new(target.arch, &engine, target.global_pointer, target.got.clone());
-        Ok(Self { target: target.clone(), engine, tracker })
+        let switches =
+            (target.arch == Arch::Mips).then(|| track::register_named(&engine, "zero")).flatten().map(Switches::new);
+        Ok(Self { target: target.clone(), engine, tracker, switches })
     }
 
     /// The smallest instruction, which is how far an undecodable one is skipped.
@@ -148,6 +153,41 @@ fn mips(mnemonic: &str, operands: &str, is_branch: bool) -> Option<Branch> {
         _ => return None,
     };
     branch(kind, false)
+}
+
+/// What a MIPS32 instruction does towards a switch dispatch ([`mips_switch`]).
+fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero: u16) -> mips_switch::Op {
+    use mips_switch::{Bound, Op};
+    use track::Operand::{Immediate as I, Memory as M, Register as R};
+    let load = |size, signed| match *operands {
+        [R(to), M { base, index: 0, disp }] => Op::Load { to, base, disp, size, signed },
+        _ => Op::Other,
+    };
+    match (mnemonic, operands) {
+        ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
+        ("sltiu", &[R(to), R(index), I(bound)]) => Op::SetBelow { to, index, bound: Bound::Immediate(bound as u64) },
+        ("sltu", &[R(to), R(index), R(bound)]) => Op::SetBelow { to, index, bound: Bound::Register(bound) },
+        ("beqz" | "bnez", &[R(flag), ..]) if matches!(flow, Flow::ConditionalJump(_)) => {
+            Op::Branch { flag, taken_if_zero: mnemonic == "beqz" }
+        }
+        ("beq" | "bne", &[R(left), R(right), ..])
+            if matches!(flow, Flow::ConditionalJump(_)) && (left == zero || right == zero) =>
+        {
+            Op::Branch { flag: if left == zero { right } else { left }, taken_if_zero: mnemonic == "beq" }
+        }
+        ("sll", &[R(to), R(from), I(amount)]) => {
+            u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount })
+        }
+        ("addu", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
+        // `addiu`/`ori` from `$zero` is how MIPS32 spells `li`.
+        ("addiu" | "ori", &[R(to), R(from), I(value)]) if from == zero => Op::Constant { to, value: value as u64 },
+        ("move", &[R(to), R(from)]) => Op::Move { to, from },
+        ("lw", _) => load(4, true),
+        ("lh", _) => load(2, true),
+        ("lhu", _) => load(2, false),
+        ("jr", &[R(register)]) if flow == Flow::IndirectJump => Op::Jump { register },
+        _ => Op::Other,
+    }
 }
 
 /// Typed MIPS operands: registers, semantic immediates (`lui`'s shifted into place, others as the instruction
@@ -412,6 +452,7 @@ fn link_use(arch: Arch, mnemonic: &str, operands: &str) -> LinkUse {
 
 impl Disassembler for CapstoneDisassembler {
     fn decode(&mut self, bytes: &[u8], address: u64) -> Decoded {
+        self.switches.iter_mut().for_each(Switches::clear_table);
         let invalid = Decoded {
             address,
             len: self.minimum_length(),
@@ -443,6 +484,18 @@ impl Disassembler for CapstoneDisassembler {
         let operands = track::operands(&detail);
         let writes = track::written_registers(arch, mnemonic, &detail, &operands);
         let is_call = matches!(flow, Flow::Call(_) | Flow::IndirectCall);
+        if let Some(switches) = &mut self.switches {
+            let op = if is_call {
+                mips_switch::Op::Call
+            } else {
+                mips32_switch_op(mnemonic, &operands, flow, switches.zero())
+            };
+            let tracker = &self.tracker;
+            let value = |register| tracker.value(register).map(|(value, _)| value);
+            // In an image that also holds MIPS16e code, an odd target enters it.
+            let isa_bit = self.target.mips16;
+            switches.step(op, &writes, address, &value, isa_bit, if isa_bit { 2 } else { 4 }, arch.delay_slots());
+        }
         let found = self.tracker.step(mnemonic, &operands, &writes, address, is_call);
         let flow = match (flow, found.branch_target) {
             (Flow::IndirectCall, Some(target)) => Flow::Call(target),
@@ -497,14 +550,35 @@ impl Disassembler for CapstoneDisassembler {
 
     fn reset(&mut self) {
         self.tracker.reset();
+        self.switches.iter_mut().for_each(Switches::reset);
     }
 
     fn begin_run(&mut self) {
         self.tracker.begin_run();
+        self.switches.iter_mut().for_each(Switches::reset);
     }
 
     fn begin_function(&mut self, entry: u64) {
         self.tracker.begin_function(entry);
+        self.switches.iter_mut().for_each(Switches::reset);
+    }
+
+    fn jump_table(&self) -> Option<crate::JumpTable> {
+        self.switches.as_ref().and_then(Switches::table)
+    }
+
+    fn facts(&self) -> Option<crate::RegisterFacts> {
+        self.switches.as_ref().map(|switches| crate::RegisterFacts::mips(switches.facts()))
+    }
+
+    fn taken_facts(&self) -> Option<crate::RegisterFacts> {
+        self.switches.as_ref().map(|switches| crate::RegisterFacts::mips(switches.taken_facts()))
+    }
+
+    fn assume(&mut self, facts: &crate::RegisterFacts) {
+        if let Some(switches) = &mut self.switches {
+            switches.assume(facts.mips_registers().cloned().unwrap_or_default());
+        }
     }
 
     fn delay_slots(&self) -> u8 {

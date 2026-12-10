@@ -82,7 +82,7 @@
     "firmware/elf-cortex-m-crc16.elf": "c4e7232697f35cebef6e3012b1ddc6ac6ff123a8115e2d941d53606f3a8f8b89",
     "firmware/elf-cortex-m-crc32.elf": "ab9e0f4d36f43232b0edebd91d78ffbcd4a6d48501217308e86848848f0af3c6",
     "firmware/embedded-libs-m0.elf": "565c32af78fec320f03ed04a9e210821cc54ab42adc8d973c8b4d6ba1d55c73f",
-    "firmware/embedded-libs-m4f.elf": "9c7aae87eccbc84a16bb71658ae95406150bb0f6d1acdd86e3842621c9ff192e",
+    "firmware/embedded-libs-m4f.elf": "69577e0ce6f913672cefa44ff38cd22aa627ac0b666f3ce90bd99bd4a4dc604c",
     "firmware/locks-negative-x64-sym.elf": "a374bf4e6bcae3665fa0a3165383e40cbd13e95fb857dedc28df39525fa69acd",
     "firmware/locks-negative-x64.elf": "184d3125191e648626ee7d345cdc7e785bd6569fcc6f5a1e249caa73758b1657",
     "firmware/locks-x64-O0-sym.elf": "d759a1f5c54c276144d8944ea7dca61cc0fd7bb20a48b3c1fd30de51b8780a46",

@@ -74,7 +74,7 @@ fn joined_switch_probe_factory_failure_is_not_an_empty_success() {
     assert_eq!(result.unresolved_jumps, [0]);
     let results = BTreeMap::from([(0, result)]);
     let fail = || Err::<Box<dyn Disassembler>, _>("joined open failed");
-    let resolved = joined_switches::resolve(&memory, &fail, &results, &assumed);
+    let resolved = joined_switches::resolve(&memory, &fail, &results, &assumed, &BTreeMap::new());
     assert!(matches!(resolved, Err("joined open failed")));
 }
 
@@ -128,7 +128,7 @@ fn joined_switch_worker_failure_after_a_successful_facts_probe_is_an_error() {
             Err("joined worker open failed")
         }
     };
-    let resolved = joined_switches::resolve(&memory, &late_failure, &results, &assumed);
+    let resolved = joined_switches::resolve(&memory, &late_failure, &results, &assumed, &BTreeMap::new());
     assert!(matches!(resolved, Err("joined worker open failed")));
     assert!(opens.load(Ordering::SeqCst) >= 2);
 }

@@ -373,8 +373,9 @@ pub(crate) struct JumpTableArgs {
     pub(crate) file: PathBuf,
     #[arg(long)]
     pub(crate) at: String,
+    /// Entries; not needed at a switch jump discovery resolved
     #[arg(long)]
-    pub(crate) count: usize,
+    pub(crate) count: Option<usize>,
     #[arg(long)]
     pub(crate) relative_base: Option<String>,
 }

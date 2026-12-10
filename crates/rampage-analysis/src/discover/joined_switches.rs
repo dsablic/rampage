@@ -25,11 +25,13 @@ pub(super) type Assumed = BTreeMap<(u64, u64), JumpTable>;
 
 /// For each function in `results`, the tables of the register-indirect jumps it left unresolved, and of the jumps
 /// it resolved by assuming `assumed`, that its register facts prove on every path through its current blocks.
+/// `modes` are the instruction-set modes discovery learned (MIPS16e beside MIPS32).
 pub(super) fn resolve<M, F, E>(
     memory: &M,
     new_decoder: &F,
     results: &BTreeMap<u64, Explored>,
     assumed: &Assumed,
+    modes: &BTreeMap<u64, bool>,
 ) -> Result<Assumed, E>
 where
     M: Memory,
@@ -51,6 +53,7 @@ where
     if !new_decoder()?.facts().is_some_and(|facts| facts.resolves_switches()) {
         return Ok(Assumed::new());
     }
+    let modes = std::sync::Arc::new(modes.clone());
     let joins =
         Joins::new(results.values().map(|result| &result.function), results.values().flat_map(|result| &result.xrefs));
     let tables: Result<Vec<Vec<_>>, E> = pending
@@ -62,6 +65,7 @@ where
                     Some(decoder) => decoder,
                     None => new_decoder()?,
                 };
+                decoder.set_shared_code_modes(&modes);
                 let tables = function_tables(memory, decoder.as_mut(), result, jumps, &joins)
                     .into_iter()
                     .map(|(jump, table)| ((result.function.address, jump), table))
@@ -86,7 +90,9 @@ fn function_tables(
     let wanted: BTreeSet<u64> = jumps.iter().copied().collect();
     let mut tables = BTreeMap::new();
     let settled = walk(memory, decoder, function, joins, |index, _, insn, decoder| {
-        let ends_block = insn.address + u64::from(insn.len) >= function.blocks[index].end;
+        // A jump's delay slots (MIPS) end the block after it.
+        let slots = u64::from(decoder.instruction_delay_slots().unwrap_or(decoder.delay_slots()));
+        let ends_block = insn.address + u64::from(insn.len) * (1 + slots) >= function.blocks[index].end;
         if ends_block && insn.flow == Flow::IndirectJump && wanted.contains(&insn.address) {
             tables.insert(insn.address, decoder.jump_table());
         }

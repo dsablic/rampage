@@ -3439,8 +3439,8 @@ fn compare_runtime_page(project: &Project, args: RuntimeComparisonArgs) -> Resul
 #[derive(serde::Deserialize, JsonSchema)]
 pub struct JumpTableArgs {
     pub at: String,
-    /// Exact analyst-specified entry count (1–4096).
-    pub count: usize,
+    /// Entry count (1–4096); a switch jump discovery resolved needs none.
+    pub count: Option<usize>,
     /// Base for signed 32-bit relative entries; absent selects absolute 64-bit pointers.
     pub relative_base: Option<String>,
 }
@@ -3616,8 +3616,9 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Diagnostics,
             "inspect_jump_table",
-            "Validate explicitly selected immutable ARM64 jump-table entries; \
-             does not guess index ranges or CFG edges.",
+            "Validate immutable jump-table entries: an ARM64 table at `at`, or the table of the dispatch jump at \
+             `at` (a switch discovery resolved, any architecture; ARM tbb/tbh/ldr pc/add pc). \
+             Does not guess index ranges or CFG edges.",
             |project, args: JumpTableArgs| {
                 project.inspect_jump_table(
                     project.resolve(&args.at)?,

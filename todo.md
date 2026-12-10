@@ -329,11 +329,19 @@ decoded code.
 Every tenth-run fix held. The questions themselves did not get cheaper (about 52, 36 and 46 calls): what costs now
 is reading many functions one at a time, missing control flow, and arguments the decompiler gets wrong.
 
-- [ ] **microMIPS (and MIPS32) inline jump tables are not followed**: a `getopt` switch (`lh`/`addu`/`jrc` over a
+- [x] **microMIPS (and MIPS32) inline jump tables are not followed**: a `getopt` switch (`lh`/`addu`/`jrc` over a
   halfword table) decodes as bad instructions, so `main` ends after 198 bytes and every function reached only from
   the switch has no xrefs. Recognise PC-relative halfword/word tables on MIPS and microMIPS as switch edges;
   `inspect_jump_table` is AArch64-only: extend it to ARM32 and MIPS; `find_main` should flag a candidate whose
   body ends in undecodable bytes.
+  Done: the code was MIPS16e, not microMIPS. MIPS32 absolute and `.gpword` tables and MIPS16e self-relative halfword
+  tables are followed, with range-check facts carried across blocks; 32-bit ARM `cmp; ldrls pc, [pc, Rm, lsl #2]`
+  and Thumb `cmp; bhi; tbb`/`tbh` too (a stripped A32 app gained 170 functions, 169 of them called or loaded as
+  pointers). `inspect_jump_table` reads any resolved switch from its dispatch and ARM inline tables with a count;
+  `find_main` flags a candidate that runs into undecodable bytes. Left: microMIPS is not decoded at all; ARM branch
+  tables (`addls pc`) and Clang's `adr` + `ldr pc, [rX, Rm, lsl #2]`; MIPS16e case code calling through a copy of
+  `$gp` made before the dispatch has no callee references; helpers reached only by a case's tail jump are absorbed
+  into the switch's function; an odd literal in newly reached A32 code can seed a false Thumb function.
 - [x] **No way to read a text file inside an image**: reading 16 init scripts took 16 `list_strings` calls that split
   and trim lines. Add a bounded text read of a member (`fs_read` or an `fs_extract`-free option).
   Done: `fs_list` `read` (1..16 paths; numbered lines or `line_numbers: false`, offset/limit per file, ~50 KB a call,

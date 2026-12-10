@@ -385,3 +385,32 @@ fn raw_mips_find_main_follows_the_branch_over_the_exception_vectors() {
     assert_eq!(candidate["address"], "0xbfc00500", "{report:#}");
     assert!(candidate["evidence"].to_string().contains("followed"), "{candidate:#}");
 }
+
+/// When the chosen entry's body runs into bytes that do not decode (an unrecognised inline table, say), the
+/// candidate says so: discovery stopped there and the rest of the function is missing.
+#[test]
+fn find_main_flags_a_candidate_that_runs_into_undecodable_bytes() {
+    let mut image = vec![0u8; 0x600];
+    let mut word = |offset: usize, value: u32| image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    word(0x000, 0x3c1d_8001); // lui $sp, 0x8001
+    word(0x004, 0x3c08_bfc0); // lui $t0, 0xbfc0
+    word(0x008, 0x2508_0500); // addiu $t0, $t0, 0x500
+    word(0x00c, 0x0100_0008); // jr $t0
+    word(0x500, 0x2402_0001); // li $v0, 1 (main)
+    word(0x504, 0x2403_0002); // li $v1, 2
+    word(0x508, 0x066d_00f9); // a reserved REGIMM encoding
+    let options = rampage_loaders::RawCodeOptions {
+        profile: rampage_loaders::RawProfile::Mips32Be,
+        base: 0xbfc0_0000,
+        entry: None,
+        seeds: vec![],
+        vector_table: None,
+        pointer_tables: false,
+        vector_table_search: false,
+    };
+    let project = Project::new(Binary::from_raw_code(image, options).unwrap());
+    let report = serde_json::to_value(project.find_main(rampage_api::ReportLimits::default(), false).unwrap()).unwrap();
+    let candidate = &report["sections"][0]["findings"][0];
+    assert_eq!(candidate["address"], "0xbfc00500", "{report:#}");
+    assert!(candidate["evidence"].to_string().contains("do not decode at 0xbfc00508"), "{candidate:#}");
+}

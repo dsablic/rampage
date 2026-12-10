@@ -33,6 +33,9 @@ pub struct MipsDisassembler {
     delay_slot: Option<(u64, u64)>,
     /// The delay slots of the MIPS16e instruction just decoded.
     delay_slots: Option<u8>,
+    /// The target a MIPS16e jump through a register just decoded goes to, when the register's value is known: a
+    /// long branch (`lw $v0, 8($pc); jr $v0`) loads it from a literal, which is no other function's entry.
+    jump_base: Option<u64>,
 }
 
 impl MipsDisassembler {
@@ -51,6 +54,7 @@ impl MipsDisassembler {
             sequential_mode: None,
             delay_slot: None,
             delay_slots: None,
+            jump_base: None,
         })
     }
 
@@ -118,6 +122,7 @@ impl MipsDisassembler {
     ) -> Insn {
         let Some(decoded) = mips16::decode(bytes, address, self.target().big_endian, delay_slot_of) else {
             self.inner.tracker.reset();
+            self.inner.switches.iter_mut().for_each(crate::mips_switch::Switches::reset);
             self.sequential_mode = Some((address.wrapping_add(2), true));
             return Insn {
                 address,
@@ -130,6 +135,7 @@ impl MipsDisassembler {
             };
         };
         let next = address.wrapping_add(u64::from(decoded.len));
+        self.step_switch(&decoded, address);
         let found = self.track(&decoded, address, read);
         let flow = match decoded.control {
             Control::Next => Flow::Next,
@@ -148,7 +154,11 @@ impl MipsDisassembler {
             }
             Control::Register { link, .. } => match found.branch_target {
                 Some(target) if link => Flow::Call(self.interwork(target)),
-                Some(target) => Flow::Jump(self.interwork(target)),
+                Some(target) => {
+                    let target = self.interwork(target);
+                    self.jump_base = Some(target);
+                    Flow::Jump(target)
+                }
                 None if link => Flow::IndirectCall,
                 None => Flow::IndirectJump,
             },
@@ -169,6 +179,38 @@ impl MipsDisassembler {
             immediate: found.immediate,
             conditional: false,
         }
+    }
+
+    /// Follows a MIPS16e instruction towards a switch dispatch, in the switch facts MIPS32 instructions share. Its
+    /// table's targets carry the ISA bit.
+    fn step_switch(&mut self, decoded: &mips16::Decoded, address: u64) {
+        use crate::mips_switch::{Bound, Op};
+        let id = |register: u8| self.registers[usize::from(register & 31)];
+        let op = match (decoded.effect, decoded.control) {
+            (_, Control::Call { .. } | Control::Register { link: true, .. }) => Op::Call,
+            (_, Control::Register { register, link: false }) => Op::Jump { register: id(register) },
+            (_, Control::Branch { conditional: true, .. }) if decoded.mnemonic.starts_with("bt") => {
+                Op::Branch { flag: id(mips16::T), taken_if_zero: decoded.mnemonic == "bteqz" }
+            }
+            (Effect::Constant { to, value }, _) => Op::Constant { to: id(to), value },
+            (Effect::Below { index, bound, register }, _) => Op::SetBelow {
+                to: id(mips16::T),
+                index: id(index),
+                bound: if register { Bound::Register(id(bound as u8)) } else { Bound::Immediate(bound) },
+            },
+            (Effect::ShiftLeft { to, from, amount }, _) => Op::ShiftLeft { to: id(to), from: id(from), amount },
+            (Effect::Add { to, left, right }, _) => Op::Add { to: id(to), left: id(left), right: id(right) },
+            (Effect::Move { to, from }, _) => Op::Move { to: id(to), from: id(from) },
+            (Effect::Memory { register, base, disp, size, store: false }, _) => {
+                Op::Load { to: id(register), base: id(base), disp, size, signed: decoded.mnemonic != "lhu" }
+            }
+            _ => Op::Other,
+        };
+        let writes: Vec<u16> = decoded.writes.iter().map(|&register| id(register)).collect();
+        let Some(switches) = &mut self.inner.switches else { return };
+        let tracker = &self.inner.tracker;
+        let value = |register| tracker.value(register).map(|(value, _)| value);
+        switches.step(op, &writes, address, &value, true, 2, decoded.delay_slots);
     }
 
     /// Follows a MIPS16e instruction in the shared register tracker, through its MIPS32 equivalent where it has one.
@@ -244,6 +286,7 @@ impl Disassembler for MipsDisassembler {
     fn decode_with_memory(&mut self, bytes: &[u8], address: u64, read: &dyn Fn(u64, u8) -> Option<u64>) -> Insn {
         self.switches.clear();
         self.delay_slots = None;
+        self.jump_base = None;
         let mips16 = self.is_mips16(address);
         self.decoded_in = Some((address, mips16));
         let delay_slot_of = self.delay_slot.take().filter(|&(at, _)| at == address).map(|(_, jump)| jump);
@@ -268,6 +311,30 @@ impl Disassembler for MipsDisassembler {
 
     fn base_access(&self) -> Option<crate::BaseAccess> {
         self.inner.base_access()
+    }
+
+    fn jump_table(&self) -> Option<crate::JumpTable> {
+        self.inner.jump_table()
+    }
+
+    fn indirect_jump_base(&self) -> Option<u64> {
+        self.jump_base
+    }
+
+    fn facts(&self) -> Option<crate::RegisterFacts> {
+        self.inner.facts()
+    }
+
+    fn taken_facts(&self) -> Option<crate::RegisterFacts> {
+        self.inner.taken_facts()
+    }
+
+    fn assume(&mut self, facts: &crate::RegisterFacts) {
+        self.inner.assume(facts);
+    }
+
+    fn learn_code_mode(&mut self, address: u64, mips16: bool) {
+        self.modes.learn(address, mips16);
     }
 
     fn reset(&mut self) {

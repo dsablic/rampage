@@ -8,6 +8,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- Discovery follows switch jump tables on MIPS and MIPS16e (absolute word tables, `.gpword` tables added to `$gp`,
+  and MIPS16e inline halfword tables relative to themselves, whose entries carry the ISA bit), bounded by an
+  unsigned range check even when it sits in an earlier block, and on 32-bit ARM (GCC's inline `cmp; ldrls pc,
+  [pc, Rm, lsl #2]` and Thumb `cmp; bhi; tbb`/`tbh`). Case code is explored, the table is data rather than a
+  function or instructions, and functions reached only from cases get their references.
+- `inspect_jump_table` (CLI `function inspect-table`) takes the dispatch jump of any switch discovery resolved and
+  reads its table with no `count`; on 32-bit ARM it also reads `tbb`/`tbh`, `ldr pc, [pc, Rm, lsl #2]` and
+  `add pc, pc, Rm, lsl #2` tables with a count. Results name the `dispatch`.
+- `find_main` says when the chosen candidate's body runs into bytes that do not decode, so code after them (an
+  unrecognised table or instruction) is missing from it.
 - `find_main` shows startup: a "Static initializers" section lists the functions the loader runs before main
   (ELF `DT_PREINIT_ARRAY`, `DT_INIT`, `.ctors`, `DT_INIT_ARRAY` in run order, relative relocations filling a
   PIE's or shared object's zero slots and the sections read when there is no dynamic section; Mach-O

@@ -863,6 +863,7 @@ impl Disassembler for XtensaDisassembler {
                         shift: 0,
                         alignment: 1,
                         target_width: TargetWidth::Bits32,
+                        isa_bit: false,
                     });
                 }
                 _ => {}

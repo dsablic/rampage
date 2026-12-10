@@ -654,8 +654,11 @@ where
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
-        known.retain(|start| !undecodable.contains(start));
-        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed)?;
+        // A start that a switch reads as its table (an earlier phase took its address for a code pointer) is data.
+        let tables: BTreeSet<u64> = results.values().flat_map(|result| result.switch_tables.iter().copied()).collect();
+        known.retain(|start| !undecodable.contains(start) && !tables.contains(start));
+        added.retain(|start| !tables.contains(start));
+        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
         rejected.extend(assumed.iter().filter(|&(jump, table)| proven.get(jump) != Some(table)).map(|(&jump, _)| jump));
         proven.retain(|jump, _| !rejected.contains(jump));
         if added.is_empty() && targets == branch_targets && known.len() == explored && proven == assumed {
@@ -848,6 +851,8 @@ struct Explored {
     exits: Exits,
     /// Register-indirect jumps left without successors.
     unresolved_jumps: Vec<u64>,
+    /// The addresses of the jump tables its switches dispatch through: data, never function starts.
+    switch_tables: Vec<u64>,
 }
 
 /// Explores the function at `start`. `all_branch_targets`, when given, lists every branch target in the program:
@@ -914,6 +919,7 @@ fn explore(
     let mut mode_hints = Vec::new();
     let mut resolved_flows = Vec::new();
     let mut switches = Vec::new();
+    let mut switch_tables = Vec::new();
     let mut unresolved_jumps = Vec::new();
     let mut decode_gates = Vec::new();
     let mut worklist = vec![start];
@@ -1046,7 +1052,51 @@ fn explore(
             }
             record_refs(&insn, &mut xrefs, &mut code_refs);
             let stops = never_returns(&insn, resolved);
+            // A switch dispatch: an indirect jump, or a conditional one that falls through to the default (A32
+            // `ldrls pc, [pc, rN, lsl #2]`), whose table the decoder read.
+            let dispatches = insn.flow == Flow::IndirectJump || (insn.flow == Flow::Next && insn.conditional);
+            let switch = if dispatches {
+                let straight = jump_table
+                    .filter(|table| all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins)));
+                straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
+                    let entries = switch_targets(memory, decoder, &table)?;
+                    Some((table, entries))
+                })
+            } else {
+                None
+            };
+            let switched = switch.is_some();
+            if let Some((dispatch, table)) = switch {
+                let guard = dispatch.guard;
+                // The table is data, not a code address the function forms.
+                code_refs.accessed.push(memory.code_address(dispatch.table));
+                switch_tables.push(memory.code_address(dispatch.table));
+                mode_hints.extend(switch_modes(memory, &dispatch).map(|(at, mode)| (address, at, mode)));
+                let mut cases = table.clone();
+                cases.sort_unstable();
+                cases.dedup();
+                for &target in &cases {
+                    xrefs.push(Xref { to: target, from: address, kind: XrefKind::Jump });
+                    branch_targets.push(target);
+                    if is_other_function(target) {
+                        exits.leave_to(target, noreturn);
+                    } else {
+                        worklist.push(target);
+                    }
+                }
+                switches.push(Switch { jump: address, cases, table, guard });
+            }
             match insn.flow {
+                Flow::Next if switched => {
+                    // The dispatch ends its block; the default follows it.
+                    if is_other_function(next) {
+                        exits.leave_to(next, noreturn);
+                    } else {
+                        fall_through = Some(next);
+                    }
+                    address = next;
+                    break;
+                }
                 Flow::Next => {
                     // A conditional return or indirect jump may leave the function here.
                     exits.returns |= insn.conditional;
@@ -1100,30 +1150,9 @@ fn explore(
                     break;
                 }
                 Flow::IndirectJump => {
-                    let straight = jump_table.filter(|table| {
-                        all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins))
-                    });
-                    let resolved = straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
-                        let entries = switch_targets(memory, decoder, &table)?;
-                        Some((table.guard, entries))
-                    });
-                    if let Some((guard, table)) = resolved {
-                        let mut cases = table.clone();
-                        cases.sort_unstable();
-                        cases.dedup();
-                        for &target in &cases {
-                            xrefs.push(Xref { to: target, from: address, kind: XrefKind::Jump });
-                            branch_targets.push(target);
-                            if is_other_function(target) {
-                                exits.leave_to(target, noreturn);
-                            } else {
-                                worklist.push(target);
-                            }
-                        }
-                        switches.push(Switch { jump: address, cases, table, guard });
-                    } else if stops {
+                    if !switched && stops {
                         exits.stops = true;
-                    } else {
+                    } else if !switched {
                         unresolved_jumps.push(address);
                         exits.returns = true;
                     }
@@ -1179,6 +1208,7 @@ fn explore(
         noreturn_calls,
         exits,
         unresolved_jumps,
+        switch_tables,
     }
 }
 
@@ -1241,12 +1271,24 @@ fn switch_targets(memory: &impl Memory, decoder: &mut dyn Disassembler, table: &
         .map(|index| {
             let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
             let target = table.target(raw)?;
+            // An entry's ISA bit says how its target decodes (MIPS16e beside MIPS32).
+            if let Some(mode) = table.target_mode(raw) {
+                decoder.learn_code_mode(target, mode);
+            }
             let bytes = memory.code_from(target)?;
             let instruction = decoder.decode(bytes, target);
             let gate = decoder.decode_gate();
             (gate.is_some() || instruction.flow != Flow::Invalid).then_some(target)
         })
         .collect::<Option<Vec<_>>>()
+}
+
+/// The instruction-set modes the entries of a table whose targets carry an ISA bit select, by target.
+fn switch_modes<'a>(memory: &'a impl Memory, table: &'a JumpTable) -> impl Iterator<Item = (u64, bool)> + 'a {
+    (0..table.entries).filter_map(move |index| {
+        let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
+        Some((table.target(raw)?, table.target_mode(raw)?))
+    })
 }
 
 /// Splits the block containing `address` so that a new block starts there. Misaligned decoding can leave smaller

@@ -200,7 +200,15 @@ impl Project {
         if xtensa {
             candidates.extend(self.esp_idf_main_candidates()?);
         }
-        let candidates = merge(candidates);
+        let mut candidates = merge(candidates);
+        if let Some(best) = candidates.first_mut()
+            && let Some(at) = self.undecodable_end(best.address)?
+        {
+            best.evidence.push(format!(
+                "Its body runs into bytes that do not decode at {at:#x}: discovery stopped there, so code after it \
+                 (an unrecognised jump table or instruction) is missing from this function."
+            ));
+        }
 
         let mut found = Section::new("Candidates", limits);
         for candidate in &candidates {
@@ -312,6 +320,33 @@ impl Project {
             "A candidate marks where the program's own code likely begins; it does not show what the code does.",
         );
         Ok(report)
+    }
+
+    /// The first address where the function at `address` falls through into bytes that do not decode, which ends
+    /// its body early.
+    fn undecodable_end(&self, address: u64) -> Result<Option<u64>, ApiError> {
+        let program = &self.analysis()?.program;
+        let Some(function) = program.function_at(address) else { return Ok(None) };
+        let window = 1 + usize::from(self.binary.arch.delay_slots());
+        for block in &function.blocks {
+            if function.blocks.iter().any(|other| other.start == block.end) || program.function_at(block.end).is_some()
+            {
+                continue;
+            }
+            // The block again, and the instruction after it, decoded in the block's instruction-set mode. A block
+            // that ends in a branch, or a call that never returns (with its delay slot), does not fall through.
+            let Ok(lines) = self.decode_lines(block.start, block.end.saturating_add(16), usize::MAX, None) else {
+                continue;
+            };
+            let Some(index) = lines.iter().position(|line| line.address >= block.end) else { continue };
+            let falls_through = lines[index.saturating_sub(window)..index]
+                .iter()
+                .all(|line| line.decode_gate.is_none() && line.flow == Flow::Next);
+            if falls_through && lines[index].address == block.end && lines[index].flow == Flow::Invalid {
+                return Ok(Some(block.end));
+            }
+        }
+        Ok(None)
     }
 
     fn symbol_candidates(&self) -> Vec<Candidate> {

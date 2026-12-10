@@ -122,8 +122,14 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   (`halt_baddata`). Constant search on MIPS matches typed immediates and `lui` pairs completed in one block
   (`loaded_constant`); other sequences are not matched. `integrity_checks` takes a 16-bit CRC polynomial immediate as
   evidence only in a function that also shifts by one bit and XORs, so a table-driven CRC-16 without a table in the
-  image is not found. Position-independent switch tables (`.gpword` entries added to `$gp`) are not recovered, so case
-  blocks reached only through them, and functions called only from those blocks, are missed. MIPS16e code copies the
+  image is not found. Switch tables are followed when an unsigned range check (`sltiu`/`sltu` with `beqz`/`bnez`, MIPS16e
+  `sltiu` with `bteqz`/`btnez`) bounds the index and the scaled index, table address and entry load reach the `jr`
+  through registers: absolute word tables, `.gpword` tables added to `$gp`, and MIPS16e halfword tables relative to
+  themselves, whose entries carry the ISA bit. The facts carry across a function's blocks, but not through memory or
+  across calls, and other range checks (a signed compare, a bound loaded from memory) leave the switch unresolved.
+  Case code that calls through a copy of the global pointer made before the dispatch (MIPS16e `move $v1, $gp`) has
+  no references to its callees, and a helper that cases reach only by a tail jump (`j f`) is taken for part of the
+  switch's function. MIPS16e code copies the
   global pointer into a callee-saved register (`move $s0, $gp`); that copy stays known in the function's later blocks
   past `restore` and past a load through it into itself (`lw $s0, %call16(f)($s0)`) when the next read of the register
   is the call through it, so GOT calls in blocks discovery decodes after an epilogue are references to their imports.
@@ -161,6 +167,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   that only the LSDA names (`__cxa_end_cleanup` in a static C++ runtime) is missed, where before a constant that
   happened to point at the pad could seed it. A start a branch or call reaches strictly inside such a range is
   still kept (a noreturn call's fall-through, or a branch from misdecoded code).
+- 32-bit ARM switches are followed only in GCC's inline forms, bounded by the compare right before the dispatch:
+  A32 `cmp Rm, #N; ldrls pc, [pc, Rm, lsl #2]` and Thumb `cmp Rm, #N; bhi default; tbb`/`tbh [pc, Rm]`. Branch
+  tables (`addls pc, pc, Rm, lsl #2`), tables addressed through a register (`adr r1, table; ldr pc, [r1, Rm, lsl
+  #2]`, as Clang emits), and a bound with any instruction between it and the dispatch are not followed;
+  `inspect_jump_table` with a count still reads the inline ones. A literal that happens to be an odd number in a
+  case newly reached can still seed a false Thumb function inside A32 code.
 - Decompiling 32-bit ARM ELF folds loads from read-only mappings too, so a literal-pool float or address reads as
   its value; the same `mprotect` caveat applies.
 - Decompiling MIPS position-independent code folds loads from read-only mappings, as on Cortex-M, besides the

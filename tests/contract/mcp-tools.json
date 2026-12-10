@@ -3530,8 +3530,8 @@
           "required": true
         },
         "count": {
-          "type": "integer",
-          "required": true
+          "type": "integer|null",
+          "required": false
         },
         "image_length": {
           "type": "integer|null|string",

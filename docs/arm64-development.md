@@ -167,3 +167,10 @@ way. FEAT_CSSC (ABS, CNT, CTZ, MIN/MAX), RMIF and SETF8/SETF16 remain barriers.
 non-writable memory and every target must be aligned, backed ARM64 code that decodes. The tool rejects partial,
 overflowing and invalid tables; it does not guess dispatch bounds or add CFG edges from analyst-supplied counts.
 `inspect_jump_table` exposes the same validation through the shared tool registry.
+
+`--at` may instead name a switch's dispatch jump that discovery resolved, on any architecture (x86, AArch64,
+32-bit ARM, MIPS and MIPS16e, Xtensa): the table, its bound and its encoding come from discovery's own
+recogniser, and `--count` is not needed. On 32-bit ARM, `--at` may also name an inline dispatch discovery did not
+bound (Thumb `tbb`/`tbh [pc, Rm]`, A32 `ldr pc, [pc, Rm, lsl #2]` and `add pc, pc, Rm, lsl #2`); its table
+follows the instruction and `--count` gives the entries. The result names the dispatch and the encoding
+(`relative8_shl1`, `absolute32_isa_bit`, `signed_relative16_isa_bit`, `branch_instructions`, ...).

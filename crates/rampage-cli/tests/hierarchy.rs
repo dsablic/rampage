@@ -442,7 +442,6 @@ fn new_required_and_conflicting_options_keep_clap_validation() {
         (&["xrefs"], &[MISSING]),
         (&["xrefs"], &[MISSING, "--to", "puts", "--from", "main"]),
         (&["compare"], &[MISSING]),
-        (&["jump-table"], &[MISSING, "--at", "0x3000"]),
         (&["jump-table"], &[MISSING, "--count", "2"]),
         (&["rename"], &[MISSING, "main"]),
         (&["rename"], &[MISSING, "main", "entry_name", "--clear"]),

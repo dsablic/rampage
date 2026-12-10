@@ -338,3 +338,58 @@ fn a_global_pointer_register_reloaded_through_itself_stays_only_for_a_call_throu
     let read = [&SETUP[..], &READ].concat();
     assert_eq!(later_reference(&read, &READ), None);
 }
+
+/// Switch jump tables (switch.c, built by build-switches.sh) are followed in both instruction sets: MIPS16e's inline
+/// halfword tables relative to themselves (entries carry the ISA bit), MIPS32 PIC `.gpword` tables relative to the
+/// global pointer and non-PIC absolute tables. The table is neither a function nor decoded as code, and
+/// `inspect_jump_table` at the jump reads the same table. Where discovery follows the cases' calls (MIPS32 PIC
+/// through `$gp`, non-PIC tail jumps), each helper gets its reference from `dispatch`; MIPS16e cases call through a
+/// copy of the global pointer made before the dispatch, which their blocks do not know. Non-PIC helpers reached only
+/// by those tail jumps are taken for part of `dispatch`, so that build is not held to the precision gate.
+#[test]
+fn switch_tables_are_followed_in_both_instruction_sets() {
+    for (name, encoding, follows_calls, precise) in [
+        ("switch16-gnu-mips", "signed_relative16_isa_bit", false, true),
+        ("switch-gnu-mips", "signed_relative32", true, true),
+        ("switch-gnu-mipsel", "absolute32", true, false),
+    ] {
+        let project = open(&format!("{name}.elf"));
+        let truth = truth(&format!("{name}-sym.elf"));
+        let dispatch = address(&truth, "dispatch");
+        let program = rampage_analysis::functions::analyze(&project.binary).unwrap();
+        let function = program.function_at(dispatch).unwrap();
+        let [switch] = &function.switches[..] else { panic!("{name}: switches {:?}", function.switches) };
+        // `case 'a'` to `case 'm'`: thirteen entries, the gaps going to the default.
+        assert_eq!(switch.table.len(), 13, "{name}");
+        let caller = project.function_name(dispatch);
+        let helpers = ["mode_add", "mode_xor", "mode_mul", "mode_sub", "mode_or", "mode_and", "mode_shl", "mode_neg"];
+        for helper in helpers.into_iter().filter(|_| follows_calls) {
+            let rows = project.xrefs(XrefQuery::To(address(&truth, helper)), None, None).unwrap();
+            assert!(
+                rows.items.iter().any(|row| row.from_function.as_deref() == Some(caller.as_str())),
+                "{name}: {helper} has no reference from {caller}"
+            );
+        }
+        if precise {
+            assert_precise(&project, &format!("{name}-sym.elf"));
+        }
+        let table = project.inspect_jump_table(switch.jump, None, None).unwrap();
+        assert_eq!(table.encoding, encoding, "{name}");
+        assert_eq!(table.entries.iter().map(|entry| entry.target).collect::<Vec<_>>(), switch.table, "{name}");
+        let bytes = table.address..table.address + table.entries.len() as u64 * (table.entries[1].slot - table.address);
+        for function in &program.functions {
+            assert!(
+                function.blocks.iter().all(|block| block.end <= bytes.start || bytes.end <= block.start),
+                "{name}: {:#x} decodes the table at {bytes:x?}",
+                function.address
+            );
+        }
+        let report =
+            serde_json::to_value(project.find_main(rampage_api::ReportLimits::default(), false).unwrap()).unwrap();
+        assert_eq!(
+            report["sections"][0]["findings"][0]["address"],
+            format!("{:#x}", address(&truth, "main")),
+            "{name}"
+        );
+    }
+}

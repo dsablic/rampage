@@ -217,7 +217,7 @@ impl Project {
     }
 
     /// Decodes up to `count` instructions from `start`, stopping before `end`.
-    fn decode_lines(
+    pub(crate) fn decode_lines(
         &self,
         start: u64,
         end: u64,

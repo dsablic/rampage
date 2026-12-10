@@ -4915,7 +4915,7 @@
         "--count": {
           "type": "value",
           "repeated": false,
-          "required": true
+          "required": false
         },
         "--image-length": {
           "type": "value",
@@ -5645,7 +5645,7 @@
         "--count": {
           "type": "value",
           "repeated": false,
-          "required": true
+          "required": false
         },
         "--image-length": {
           "type": "value",

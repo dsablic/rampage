@@ -1,0 +1,409 @@
+//! Switch jump tables in 32-bit MIPS code, MIPS32 and MIPS16e alike, followed through registers within a
+//! straight-line run. A range check sets a flag (`sltiu $v0, $a0, N`, or MIPS16e `sltiu $a0, N` into `$t8`), a
+//! branch on it leaves for the default (`beqz $v0` or `bteqz`), so the index is below `N` where execution falls
+//! through; the index is scaled (`sll`), added to the table's address (`addu`) and an entry loaded (`lw`, `lh`,
+//! `lhu`). The jump goes to the entry itself (an absolute table) or to the entry plus a base (`addu` of the global
+//! pointer for GCC's `.gpword` tables, of the table's own address for MIPS16e's halfword tables, whose entries carry
+//! the ISA bit). Register numbers are the shared tracker's (Capstone's) ids in both modes.
+
+use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
+
+/// What one instruction does, as far as recognising a switch needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Constant {
+        to: u16,
+        value: u64,
+    },
+    /// `to = index < bound` (unsigned).
+    SetBelow {
+        to: u16,
+        index: u16,
+        bound: Bound,
+    },
+    /// A conditional branch on `flag`: `beqz`/`bteqz` (`taken_if_zero`) or `bnez`/`btnez`.
+    Branch {
+        flag: u16,
+        taken_if_zero: bool,
+    },
+    ShiftLeft {
+        to: u16,
+        from: u16,
+        amount: u8,
+    },
+    Add {
+        to: u16,
+        left: u16,
+        right: u16,
+    },
+    Move {
+        to: u16,
+        from: u16,
+    },
+    Load {
+        to: u16,
+        base: u16,
+        disp: i64,
+        size: u8,
+        signed: bool,
+    },
+    /// `jr`/`jrc` through `register`: the dispatch.
+    Jump {
+        register: u16,
+    },
+    Call,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bound {
+    Immediate(u64),
+    Register(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Known {
+    Constant(u64),
+    /// Non-zero exactly when `index < entries`: the comparison at `guard`.
+    Below {
+        index: u16,
+        entries: u64,
+        guard: u64,
+    },
+    /// An index below `entries`.
+    Bounded {
+        entries: u64,
+        guard: u64,
+    },
+    Scaled {
+        entries: u64,
+        guard: u64,
+        shift: u8,
+    },
+    /// The address of entry `index`: `table + (index << shift)`.
+    Slot {
+        table: u64,
+        entries: u64,
+        guard: u64,
+        shift: u8,
+    },
+    /// A value loaded from such a slot.
+    Entry {
+        table: u64,
+        entries: u64,
+        guard: u64,
+        size: u8,
+        signed: bool,
+    },
+    /// An entry plus `base`.
+    Relative {
+        table: u64,
+        entries: u64,
+        guard: u64,
+        size: u8,
+        signed: bool,
+        base: u64,
+    },
+}
+
+/// What a run knows about registers at one point, sorted by register: the facts [`crate::RegisterFacts`] carries
+/// across joins.
+pub(crate) type Registers = Vec<(u16, Known)>;
+
+/// What holds on both of two paths that join.
+pub(crate) fn meet(a: &Registers, b: &Registers) -> Registers {
+    a.iter().filter(|entry| b.contains(entry)).copied().collect()
+}
+
+/// The run's switch facts, and the table the jump just decoded dispatches through.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Switches {
+    known: Registers,
+    /// Where the conditional branch decoded last is taken, and how many of its delay slots, which run on that path
+    /// too, are still to come.
+    taken: Option<(Registers, u8)>,
+    table: Option<JumpTable>,
+    /// Capstone's id of `$zero`.
+    zero: u16,
+}
+
+impl Switches {
+    pub(crate) fn new(zero: u16) -> Self {
+        Self { known: Vec::new(), taken: None, table: None, zero }
+    }
+
+    /// Capstone's id of `$zero`, which always reads zero.
+    pub(crate) fn zero(&self) -> u16 {
+        self.zero
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.known.clear();
+        self.taken = None;
+        self.table = None;
+    }
+
+    /// Forgets the table of the instruction decoded before, when the next one does not decode.
+    pub(crate) fn clear_table(&mut self) {
+        self.table = None;
+    }
+
+    /// The table the instruction last stepped dispatches through.
+    pub(crate) fn table(&self) -> Option<JumpTable> {
+        self.table
+    }
+
+    /// What the run knows on the fall-through path.
+    pub(crate) fn facts(&self) -> Registers {
+        let mut known = self.known.clone();
+        known.sort_unstable();
+        known
+    }
+
+    /// What the run knows where the conditional branch just decoded (with its delay slots) is taken.
+    pub(crate) fn taken_facts(&self) -> Registers {
+        let mut known = self.taken.as_ref().map_or_else(|| self.known.clone(), |(taken, _)| taken.clone());
+        known.sort_unstable();
+        known
+    }
+
+    /// Continues the run from `facts`, which hold on every path into the next instruction.
+    pub(crate) fn assume(&mut self, facts: Registers) {
+        self.known = facts;
+        self.taken = None;
+        self.table = None;
+    }
+
+    /// Follows the instruction at `address` before the address tracker steps it: `value` gives the registers'
+    /// values before it. `writes` are the registers it changes. A jump's table has targets with the ISA bit when
+    /// `isa_bit`, which must be `alignment`-aligned once it is cleared. A branch's `slots` are its delay slots.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self,
+        op: Op,
+        writes: &[u16],
+        address: u64,
+        value: &dyn Fn(u16) -> Option<u64>,
+        isa_bit: bool,
+        alignment: u64,
+        slots: u8,
+    ) {
+        self.table = None;
+        let zero = self.zero;
+        // A delay slot runs on the taken path too; after the last one, the taken path has left the run.
+        self.taken = match self.taken.take() {
+            Some((mut taken, left)) if left > 0 => {
+                apply(&mut taken, zero, op, writes, address, value, isa_bit, alignment);
+                Some((taken, left - 1))
+            }
+            _ => None,
+        };
+        if let Op::Branch { flag, taken_if_zero } = op {
+            let mut taken = self.known.clone();
+            if let Some(Known::Below { index, entries, guard }) = get(&self.known, zero, flag) {
+                // `beqz` falls through, and `bnez` is taken, where the flag is set: the index is in range.
+                let bounded = if taken_if_zero { &mut self.known } else { &mut taken };
+                set(bounded, zero, index, Known::Bounded { entries, guard });
+            }
+            self.taken = Some((taken, slots));
+            return;
+        }
+        self.table = apply(&mut self.known, zero, op, writes, address, value, isa_bit, alignment);
+    }
+}
+
+fn get(known: &Registers, zero: u16, register: u16) -> Option<Known> {
+    if register == zero {
+        return Some(Known::Constant(0));
+    }
+    known.iter().find(|(known, _)| *known == register).map(|&(_, known)| known)
+}
+
+/// A register's value: a constant this run set, else what `value` (the address tracker) knows.
+fn value_of(known: &Registers, zero: u16, register: u16, value: &dyn Fn(u16) -> Option<u64>) -> Option<u64> {
+    match get(known, zero, register) {
+        Some(Known::Constant(constant)) => Some(constant),
+        Some(_) => None,
+        None => value(register),
+    }
+}
+
+fn set(known: &mut Registers, zero: u16, register: u16, value: Known) {
+    if register == zero {
+        return;
+    }
+    known.retain(|(known, _)| *known != register);
+    known.push((register, value));
+}
+
+/// Steps `known` over one instruction other than a branch; returns the table a jump dispatches through.
+#[allow(clippy::too_many_arguments)]
+fn apply(
+    known: &mut Registers,
+    zero: u16,
+    op: Op,
+    writes: &[u16],
+    address: u64,
+    value: &dyn Fn(u16) -> Option<u64>,
+    isa_bit: bool,
+    alignment: u64,
+) -> Option<JumpTable> {
+    let entries = |count: Option<u64>| count.filter(|&count| count > 0 && count <= MAX_JUMP_TABLE_ENTRIES);
+    let read = |register| get(known, zero, register);
+    // What `left + right` holds when `left` is a scaled index or a loaded entry and `right` a known address.
+    let add = |left, right| match read(left)? {
+        Known::Scaled { entries, guard, shift } => {
+            let table = value_of(known, zero, right, value)?;
+            Some(Known::Slot { table, entries, guard, shift })
+        }
+        Known::Entry { table, entries, guard, size, signed } => {
+            let base = value_of(known, zero, right, value)?;
+            Some(Known::Relative { table, entries, guard, size, signed, base })
+        }
+        _ => None,
+    };
+    let mut table = None;
+    let result = match op {
+        Op::Constant { to, value } => Some((to, Known::Constant(value & 0xffff_ffff))),
+        Op::SetBelow { to, index, bound } => {
+            let count = match bound {
+                Bound::Immediate(bound) => Some(bound & 0xffff_ffff),
+                Bound::Register(register) => value_of(known, zero, register, value),
+            };
+            // A flag that replaces its index says nothing about the register afterwards.
+            entries(count).filter(|_| to != index).map(|entries| (to, Known::Below { index, entries, guard: address }))
+        }
+        Op::ShiftLeft { to, from, amount } => match read(from) {
+            Some(Known::Bounded { entries, guard }) if amount <= 3 => {
+                Some((to, Known::Scaled { entries, guard, shift: amount }))
+            }
+            _ => None,
+        },
+        Op::Add { to, left, right } => add(left, right).or_else(|| add(right, left)).map(|known| (to, known)),
+        Op::Move { to, from } => read(from).map(|known| (to, known)),
+        Op::Load { to, base, disp, size, signed } => match read(base) {
+            Some(Known::Slot { table, entries, guard, shift }) if u32::from(size) == 1 << shift && size >= 2 => {
+                let table = table.wrapping_add(disp as u64) & 0xffff_ffff;
+                Some((to, Known::Entry { table, entries, guard, size, signed }))
+            }
+            _ => None,
+        },
+        Op::Jump { register } => {
+            let dispatch = match read(register) {
+                // An absolute table holds whole addresses.
+                Some(Known::Entry { table, entries, guard, size: 4, signed }) => {
+                    Some((table, entries, guard, 4, signed, None))
+                }
+                Some(Known::Relative { table, entries, guard, size, signed, base }) => {
+                    Some((table, entries, guard, size, signed, Some(base)))
+                }
+                _ => None,
+            };
+            table = dispatch.map(|(table, entries, guard, entry_size, signed, base)| JumpTable {
+                guard,
+                table,
+                entry_size,
+                entries,
+                signed,
+                base,
+                shift: 0,
+                alignment,
+                target_width: TargetWidth::Bits32,
+                isa_bit,
+            });
+            None
+        }
+        Op::Call => {
+            known.clear();
+            None
+        }
+        Op::Branch { .. } | Op::Other => None,
+    };
+    // Forget the registers written, and range flags about them.
+    known.retain(|(register, value)| {
+        !writes.contains(register) && !matches!(value, Known::Below { index, .. } if writes.contains(index))
+    });
+    if let Some((register, value)) = result {
+        set(known, zero, register, value);
+    }
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ZERO: u16 = 1;
+    const A0: u16 = 5;
+    const V0: u16 = 3;
+    const V1: u16 = 4;
+    const T8: u16 = 25;
+    const GP: u16 = 29;
+
+    fn run(switches: &mut Switches, ops: &[(Op, &[u16])], isa_bit: bool) -> Option<JumpTable> {
+        let value = |register: u16| (register == GP).then_some(0x1_8000);
+        for (index, (op, writes)) in ops.iter().enumerate() {
+            switches.step(*op, writes, 0x1000 + 4 * index as u64, &value, isa_bit, if isa_bit { 2 } else { 4 }, 0);
+        }
+        switches.table()
+    }
+
+    #[test]
+    fn a_gp_relative_word_table_is_bounded_by_its_range_check() {
+        let mut switches = Switches::new(ZERO);
+        let ops: &[(Op, &[u16])] = &[
+            (Op::SetBelow { to: V0, index: A0, bound: Bound::Immediate(6) }, &[V0]),
+            (Op::Branch { flag: V0, taken_if_zero: true }, &[]),
+            (Op::ShiftLeft { to: V0, from: A0, amount: 2 }, &[V0]),
+            (Op::Constant { to: V1, value: 0x4000 }, &[V1]),
+            (Op::Add { to: V0, left: V1, right: V0 }, &[V0]),
+            (Op::Load { to: V0, base: V0, disp: 0x10, size: 4, signed: true }, &[V0]),
+            (Op::Add { to: V0, left: V0, right: GP }, &[V0]),
+            (Op::Jump { register: V0 }, &[]),
+        ];
+        let table = run(&mut switches, ops, false).unwrap();
+        assert_eq!((table.guard, table.table, table.entries, table.entry_size), (0x1000, 0x4010, 6, 4));
+        assert_eq!(table.base, Some(0x1_8000));
+        assert_eq!(table.target(0xffff_a000), Some(0x1_2000));
+    }
+
+    #[test]
+    fn a_halfword_table_relative_to_itself_carries_the_isa_bit() {
+        let mut switches = Switches::new(ZERO);
+        let ops: &[(Op, &[u16])] = &[
+            (Op::SetBelow { to: T8, index: V0, bound: Bound::Immediate(3) }, &[T8]),
+            (Op::Branch { flag: T8, taken_if_zero: true }, &[]),
+            (Op::ShiftLeft { to: V1, from: V0, amount: 1 }, &[V1]),
+            (Op::Constant { to: V0, value: 0x2000 }, &[V0]),
+            (Op::Add { to: V1, left: V0, right: V1 }, &[V1]),
+            (Op::Load { to: V1, base: V1, disp: 0, size: 2, signed: true }, &[V1]),
+            (Op::Add { to: V0, left: V0, right: V1 }, &[V0]),
+            (Op::Jump { register: V0 }, &[]),
+        ];
+        let table = run(&mut switches, ops, true).unwrap();
+        assert_eq!((table.table, table.entries, table.entry_size, table.base), (0x2000, 3, 2, Some(0x2000)));
+        assert_eq!((table.target(0x41), table.target_mode(0x41)), (Some(0x2040), Some(true)));
+        assert_eq!(table.target(0xfff1), Some(0x1ff0));
+    }
+
+    #[test]
+    fn no_table_without_a_fall_through_bound() {
+        // `bnez` falls through where the index is out of range; a rewritten index loses its flag.
+        for ops in [
+            &[(Op::Branch { flag: V0, taken_if_zero: false }, &[][..])][..],
+            &[(Op::Constant { to: A0, value: 9 }, &[A0][..]), (Op::Branch { flag: V0, taken_if_zero: true }, &[])],
+        ] {
+            let mut switches = Switches::new(ZERO);
+            let mut all = vec![(Op::SetBelow { to: V0, index: A0, bound: Bound::Immediate(6) }, &[V0][..])];
+            all.extend_from_slice(ops);
+            all.extend_from_slice(&[
+                (Op::ShiftLeft { to: V0, from: A0, amount: 2 }, &[V0][..]),
+                (Op::Constant { to: V1, value: 0x4000 }, &[V1]),
+                (Op::Add { to: V0, left: V1, right: V0 }, &[V0]),
+                (Op::Load { to: V0, base: V0, disp: 0, size: 4, signed: true }, &[V0]),
+                (Op::Jump { register: V0 }, &[]),
+            ]);
+            assert_eq!(run(&mut switches, &all, false), None);
+        }
+    }
+}

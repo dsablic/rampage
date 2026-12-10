@@ -18,7 +18,7 @@ const NAMES: [&str; 32] = [
 pub(crate) const SP: u8 = 29;
 pub(crate) const RA: u8 = 31;
 /// `$t8`, the condition register (`T`) that `slt`, `cmp` and their kin set and `bteqz`/`btnez` test.
-const T: u8 = 24;
+pub(crate) const T: u8 = 24;
 
 /// The ABI name of MIPS32 register `register`.
 pub(crate) fn register_name(register: u8) -> &'static str {
@@ -90,6 +90,13 @@ pub(crate) enum Effect {
     PcLoad {
         to: u8,
         address: u64,
+    },
+    /// `sltiu` (`bound` an immediate) and `sltu` (`bound` a register, `register` set): `T` is set exactly when
+    /// `index` is below the bound, unsigned.
+    Below {
+        index: u8,
+        bound: u64,
+        register: bool,
     },
 }
 
@@ -322,7 +329,13 @@ fn short(first: u16, address: u64, delay_slot_of: Option<u64>) -> Option<Decoded
             )
         }
         10 => plain(2, "slti", format!("{}, {}", reg(rx), imm(i64::from(imm8))), vec![T], Effect::None),
-        11 => plain(2, "sltiu", format!("{}, {}", reg(rx), imm(i64::from(imm8))), vec![T], Effect::None),
+        11 => plain(
+            2,
+            "sltiu",
+            format!("{}, {}", reg(rx), imm(i64::from(imm8))),
+            vec![T],
+            Effect::Below { index: rx, bound: u64::from(imm8), register: false },
+        ),
         12 => {
             let offset = signed(imm8, 8);
             match (first >> 8) & 7 {
@@ -420,7 +433,13 @@ fn register_register(first: u16, rx: u8, ry: u8) -> Option<Decoded> {
         }
         1 => plain(2, "sdbbp", ((first >> 5) & 0x3f).to_string(), Vec::new(), Effect::None),
         2 => two("slt", vec![T]),
-        3 => two("sltu", vec![T]),
+        3 => plain(
+            2,
+            "sltu",
+            format!("{}, {}", reg(rx), reg(ry)),
+            vec![T],
+            Effect::Below { index: rx, bound: u64::from(ry), register: true },
+        ),
         4 => shift("sllv"),
         5 => plain(2, "break", ((first >> 5) & 0x3f).to_string(), Vec::new(), Effect::None),
         6 => shift("srlv"),
@@ -504,7 +523,13 @@ fn extended(ext: u16, second: u16, address: u64, delay_slot_of: Option<u64>) -> 
             Effect::AddImmediate { to: rx, from: rx, value: s16 },
         ),
         10 if ri => plain(4, "slti", format!("{}, {}", reg(rx), imm(s16)), vec![T], Effect::None),
-        11 if ri => plain(4, "sltiu", format!("{}, {}", reg(rx), imm(s16)), vec![T], Effect::None),
+        11 if ri => plain(
+            4,
+            "sltiu",
+            format!("{}, {}", reg(rx), imm(s16)),
+            vec![T],
+            Effect::Below { index: rx, bound: s16 as u64 & 0xffff_ffff, register: false },
+        ),
         12 => match (second >> 8) & 7 {
             0 if ri => branch(4, "bteqz", String::new(), relative(s16), true),
             1 if ri => branch(4, "btnez", String::new(), relative(s16), true),

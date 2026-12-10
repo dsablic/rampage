@@ -12,6 +12,7 @@ mod flow;
 mod m_profile;
 mod operands;
 mod spec_types;
+pub mod switch;
 #[allow(clippy::all)]
 #[rustfmt::skip]
 mod t16_spec;

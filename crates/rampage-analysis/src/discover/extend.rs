@@ -314,9 +314,12 @@ where
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
-        known.retain(|start| !undecodable.contains(start));
-        active.retain(|start| !undecodable.contains(start));
-        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed)?;
+        // A start that a switch reads as its table (an earlier phase took its address for a code pointer) is data.
+        let tables: BTreeSet<u64> = results.values().flat_map(|result| result.switch_tables.iter().copied()).collect();
+        known.retain(|start| !undecodable.contains(start) && !tables.contains(start));
+        active.retain(|start| !undecodable.contains(start) && !tables.contains(start));
+        added.retain(|start| !tables.contains(start));
+        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
         rejected.extend(assumed.iter().filter(|&(jump, table)| proven.get(jump) != Some(table)).map(|(&jump, _)| jump));
         proven.retain(|jump, _| !rejected.contains(jump));
         let mut next_known = known.clone();

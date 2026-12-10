@@ -93,7 +93,7 @@ rampage binary analyze module.dylib --all-architectures --workflow triage-report
 | `function identify FILE [--db DB] [--apply]` | `identify` | Native/PAT matches; optional separate fuzzy candidates |
 | `function build-signatures FILE [--output DB]` | `signatures` | Named-function JSON from a binary or a static library (`.a`, `.lib`; relocation-exact patterns); separate fuzzy mode with `--fuzzy-request` |
 | `function compare FILE --reference JSON` | `compare` | Versioned, image-matched function-start comparison |
-| `function inspect-table FILE --at ADDRESS --count N` | `jump-table` | Explicit immutable ARM64 table validation |
+| `function inspect-table FILE --at ADDRESS [--count N]` | `jump-table` | Immutable jump-table validation: an explicit ARM64 table, a resolved switch's dispatch (any architecture), or a 32-bit ARM inline dispatch |
 | `function evaluate FILE --at ADDRESS [--arg VALUE]... [--return-bits N]` | | Run a function on arguments with a p-code interpreter (experimental; [details](mcp.md#inputs-paging-and-decompiler-tokens)) |
 | `function graph FILE --at ADDRESS` | `graph` | Native control-flow graph, complete or as a summary projection ([tool views](tool-views.md)) |
 | `function batch FILE [OPTIONS]` | `batch` | Atomic checked rename/comment/signature/type/global operations from JSON |

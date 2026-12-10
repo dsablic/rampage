@@ -9,6 +9,7 @@ pub mod hex;
 pub mod ir;
 mod mips;
 mod mips16;
+mod mips_switch;
 mod mrs;
 mod operand;
 pub mod registers;
@@ -405,6 +406,9 @@ pub struct JumpTable {
     pub alignment: u64,
     /// The width of the target address calculation, independent of the table entry size.
     pub target_width: TargetWidth,
+    /// Bit 0 of a computed target selects the instruction set (MIPS16e beside MIPS32) and is not part of the
+    /// address: it is cleared before the alignment check, and [`JumpTable::target_mode`] reports it.
+    pub isa_bit: bool,
 }
 
 impl JumpTable {
@@ -415,17 +419,29 @@ impl JumpTable {
 
     /// The target an entry whose raw, zero-extended value is `raw` selects, if it is aligned.
     pub fn target(&self, raw: u64) -> Option<u64> {
+        let target = self.computed(raw)?;
+        let target = if self.isa_bit { target & !1 } else { target };
+        target.is_multiple_of(self.alignment.max(1)).then_some(target)
+    }
+
+    /// For a table whose targets carry an ISA bit, the mode the entry `raw` selects (`true` for the alternate set,
+    /// MIPS16e); `None` otherwise.
+    pub fn target_mode(&self, raw: u64) -> Option<bool> {
+        self.isa_bit.then(|| self.computed(raw).map(|target| target & 1 == 1)).flatten()
+    }
+
+    /// The target address `raw` computes, before its ISA bit is cleared and its alignment checked.
+    fn computed(&self, raw: u64) -> Option<u64> {
         let bits = u32::from(self.entry_size) * 8;
         let value = if self.signed && bits < 64 { ((raw << (64 - bits)) as i64 >> (64 - bits)) as u64 } else { raw };
         let target = match self.base {
             Some(base) => base.wrapping_add(value.checked_shl(self.shift.into())?),
             None => value,
         };
-        let target = match self.target_width {
+        Some(match self.target_width {
             TargetWidth::Bits32 => target & 0xffff_ffff,
             TargetWidth::Bits64 => target,
-        };
-        target.is_multiple_of(self.alignment.max(1)).then_some(target)
+        })
     }
 }
 
@@ -457,6 +473,7 @@ enum Facts {
     A64(Box<a64::flow::Addresses>),
     Xtensa(Box<xtensa::Registers>),
     Aarch32(Box<aarch32::Aarch32Registers>),
+    Mips(Box<mips_switch::Registers>),
 }
 
 impl RegisterFacts {
@@ -466,6 +483,17 @@ impl RegisterFacts {
 
     fn aarch32(registers: aarch32::Aarch32Registers) -> Self {
         RegisterFacts(Facts::Aarch32(Box::new(registers)))
+    }
+
+    fn mips(registers: mips_switch::Registers) -> Self {
+        RegisterFacts(Facts::Mips(Box::new(registers)))
+    }
+
+    fn mips_registers(&self) -> Option<&mips_switch::Registers> {
+        match &self.0 {
+            Facts::Mips(registers) => Some(registers),
+            _ => None,
+        }
     }
 
     fn aarch32_registers(&self) -> Option<&aarch32::Aarch32Registers> {
@@ -483,7 +511,7 @@ impl RegisterFacts {
 
     /// Whether these facts carry switch bounds, indices and table bases ([`Disassembler::jump_table`]).
     pub fn resolves_switches(&self) -> bool {
-        matches!(self.0, Facts::X86(_) | Facts::A64(_) | Facts::Xtensa(_))
+        matches!(self.0, Facts::X86(_) | Facts::A64(_) | Facts::Xtensa(_) | Facts::Mips(_))
     }
 
     /// Whether any register holds a base that loads and stores can reach fields through.
@@ -505,6 +533,7 @@ impl RegisterFacts {
             (Facts::A64(a), Facts::A64(b)) => RegisterFacts(Facts::A64(Box::new(a.meet(b)))),
             (Facts::Xtensa(a), Facts::Xtensa(b)) => RegisterFacts(Facts::Xtensa(Box::new(xtensa::meet(a, b)))),
             (Facts::Aarch32(a), Facts::Aarch32(b)) => RegisterFacts(Facts::Aarch32(Box::new(a.meet(b)))),
+            (Facts::Mips(a), Facts::Mips(b)) => RegisterFacts::mips(mips_switch::meet(a, b)),
             // Facts from different decoders share nothing.
             _ => RegisterFacts(Facts::X86(Box::default())),
         }
@@ -588,6 +617,9 @@ pub trait Disassembler {
         let modes: Vec<(u64, bool)> = modes.iter().map(|(&at, &mode)| (at, mode)).collect();
         self.set_code_modes(&modes);
     }
+    /// Records the instruction-set mode at `address` that a resolved switch table's entry selects with its ISA bit
+    /// ([`JumpTable::target_mode`]), before the target is decoded. Modes learned from branches stay.
+    fn learn_code_mode(&mut self, _address: u64, _mode: bool) {}
     /// ARM instruction-set modes learned at code addresses (`true` means Thumb).
     fn code_modes(&self) -> Vec<(u64, bool)> {
         Vec::new()

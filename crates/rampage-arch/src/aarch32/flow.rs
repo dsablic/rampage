@@ -241,6 +241,10 @@ pub struct Aarch32Disassembler {
     /// When the instruction last decoded does not fall through: the registers known after it, which the next
     /// instruction decoded does not see. `None` when they are still in `registers`.
     exit_registers: Option<Registers>,
+    /// The bound a straight-line run proves for a switch dispatch's index.
+    guard: super::switch::Guard,
+    /// The table of the switch dispatch last decoded.
+    table: Option<crate::JumpTable>,
 }
 
 impl Aarch32Disassembler {
@@ -255,6 +259,8 @@ impl Aarch32Disassembler {
             modes: crate::code_modes::CodeModes::default(),
             switches: BTreeMap::new(),
             sequential_mode: None,
+            guard: super::switch::Guard::default(),
+            table: None,
         }
     }
 
@@ -637,6 +643,7 @@ impl Disassembler for Aarch32Disassembler {
         self.switches.clear();
         self.base_access = None;
         self.exit_registers = None;
+        self.table = None;
         let invalid = Insn {
             address,
             len: self.unit(address),
@@ -656,6 +663,7 @@ impl Disassembler for Aarch32Disassembler {
             self.it = advanced.in_block().then_some((next, advanced));
             self.sequential_mode = Some((next, thumb));
             self.registers = Registers::default();
+            self.guard = Default::default();
             return invalid;
         };
         let next = address.wrapping_add(u64::from(decoded.size()));
@@ -668,6 +676,8 @@ impl Disassembler for Aarch32Disassembler {
             let advanced = decoded.it.advance();
             advanced.in_block().then_some((next, advanced))
         };
+        let in_it = decoded.it.condition().is_some();
+        self.table = self.guard.step(bytes, address, decoded.set != Set::A32, self.target.big_endian, in_it);
         let found = self.track(&decoded, address, bytes, read);
         let (mut flow, mut conditional_transfer) = flow(&decoded, address);
         if decoded.mnemonic() == "LDR"
@@ -756,10 +766,17 @@ impl Disassembler for Aarch32Disassembler {
         self.registers = Registers::default();
         self.exit_registers = None;
         self.sequential_mode = None;
+        self.guard = Default::default();
+        self.table = None;
     }
 
     fn join(&mut self) {
         self.registers = Registers::default();
+        self.guard = Default::default();
+    }
+
+    fn jump_table(&self) -> Option<crate::JumpTable> {
+        self.table
     }
 
     fn set_code_modes(&mut self, modes: &[(u64, bool)]) {
@@ -770,6 +787,12 @@ impl Disassembler for Aarch32Disassembler {
     fn set_shared_code_modes(&mut self, modes: &std::sync::Arc<BTreeMap<u64, bool>>) {
         self.modes.set_shared(modes);
         self.switches.clear();
+    }
+
+    fn learn_code_mode(&mut self, address: u64, thumb: bool) {
+        if !self.target.m_profile {
+            self.modes.learn(address, thumb);
+        }
     }
 
     fn code_modes(&self) -> Vec<(u64, bool)> {
