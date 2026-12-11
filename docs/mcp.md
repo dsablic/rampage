@@ -489,7 +489,12 @@ as `/vGVN`), `device` (names a `/dev/` node, alone or inside a message or comman
 classified. Pages follow `next_offset` to the last match; a page ends early at its byte budget (`byte_capped`),
 never at a row cap.
 
-With `contains`, `list_strings` rows carry `match_address`, where the text matches inside the string. Go string
+`contains` takes one fragment or a list of up to 32 (`["/dev/", "/sys/class/gpio", "/etc/"]`), keeping strings
+that contain any of them, case-insensitively. `refs: true` adds to each row `refs`: `references` (code and data
+references into the string the analysis recorded), `functions_total` and the first four referencing
+`functions` by address (address and name), so one call answers which paths an app touches and where; it runs the
+cached analysis. With `contains`, `list_strings` rows carry `match_address`, where the first fragment found matches
+inside the string. Go string
 data is not NUL-terminated, so in a Go image a run that code references at more than one address carries a
 `note`, and a match its `go_literal` bounds: the last address code or a static `{ptr, len}` string header in data
 references at or before the match (with `start_is_match` saying whether that is the match itself, since
@@ -503,7 +508,9 @@ direct `calls` (target, name, count, and `import`/`library` when the target is a
 `calls_total` counts all) and the `imports` called; `indirect_calls` and `indirect_jumps`; the `strings` it
 references (by text) and its other `data` references (address and name); `constants` (immediates of at least 0x100
 that are no address in the image, with their uses); and `notable` instructions (indirect transfers, system calls
-and traps, system-register and interrupt control, barriers), each list at most 32 with a total. The block graph is
+and traps, system-register and interrupt control, barriers), each list at most 32 with a total; and `switches`,
+the switch tables discovery resolved (`dispatch`, the register-indirect jump `inspect_jump_table` takes; `cases`,
+the distinct targets; `entries`; `table`; `encoding` as `inspect_jump_table` names it). The block graph is
 `view=full` (as before this change), `summary` or `code`, or `function_graph`.
 `function_summary` with `view=summary` or `view=code` adds `callees` (distinct call targets with names and call
 counts, taken from all of the function's references, not only the 1,000 the native summary keeps) and refuses for
@@ -539,8 +546,16 @@ calling it on that path), `functions_reached` with the nearest 100 `functions`, 
 `depth_limited_functions` (functions at the depth limit that call further functions) and `truncated`. An import
 only read through its slot (`stdout`, `environ`, or a function loaded into a register to call there) is
 marked `read_only`; long names are cut and the lists shortened, the
-deepest entries first, to fit the result. `view` and `block_offset` are refused with `reach_depth`. Other indirect
-calls the analysis did not resolve are not followed; it lists what a harness running the function must stub.
+deepest entries first, to fit the result. `functions` are ordered by depth, direct calls before virtual ones, then
+address, and paged: `limit` rows (default 100, at most 1000, fewer when the result budget cuts them) from `offset`;
+`functions_next_offset` is the next page's `offset`, and imports are listed on the first page only. `virtual` picks
+which classes a call through `this`'s vtable resolves in: `all` (default, every table holding the calling method),
+`own_class` (the root method's own class: the tables holding it whose classes do not inherit it from a class that
+also holds it, so a base method's reach is not every override in the program; a note names the other vtables holding the method, since an abstract base's slot is often pure virtual), a vtable address (that table
+only), or `none`; with a class restriction only methods of those tables have their virtual calls followed, and
+`virtual_tables` names the tables used. `view` and `block_offset` are refused with `reach_depth`, and `offset`,
+`limit` and `virtual` without it. Other indirect calls the analysis did not resolve are not followed; it lists what
+a harness running the function must stub.
 
 `read_data` over zero-fill bytes (`.bss`, an unbacked RAM region) adds `runtime_writers`: each store the analysis
 records into the window (a direct reference or a base register plus an offset), with its function, width and the

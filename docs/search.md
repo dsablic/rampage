@@ -44,7 +44,7 @@ The native request contains a tagged `mode` object:
 | `instruction` | `mnemonic`, `operands` | Whole-field case-insensitive ASCII globs |
 | `references` | `target` | Retained references to the exact target VA; a hit reached through a base register plus an offset (a structure field) carries `base` |
 | `functions_referencing` | `reference` | Distinct native functions with matching retained evidence |
-| `field` | `offset`, `access`, `value` | Functions that read, write or form the address of `[reg, #offset]`, with counts and sample sites; `value` keeps only stores of that constant |
+| `field` | `offset`, `access`, `value`, `unknown_values` | Functions that read, write or form the address of `[reg, #offset]`, with counts and sample sites; `value` keeps only stores of that constant, `unknown_values` lists the undecided stores |
 
 Example byte request:
 
@@ -132,7 +132,9 @@ narrower store when it fits the width or is its sign extension (`-1` or `"0xffff
 store of 0xff); `0x101` matches no byte store. A pair or store-multiple (`stp`, `stm`) is counted as unknown. It implies writes (`access` `read` or
 `address` is refused); the counts and sites then cover only those stores. A store whose value comes from an
 argument, a load or another block is left out and counted in a limitation, so a function setting the flag from a
-register set before a branch is missed: search without `value` to see every store. The values come from the
+register set before a branch is missed: search without `value` to see every store, or add
+`"unknown_values": true` to list them after the matches as candidates: `value_unknown` holds their `total` and the
+first 100 `stores` by address (`site`, `function`, instruction `text`, and `value: "unknown"`). The values come from the
 target's p-code (the same evaluation as `read_data`'s `runtime_writers`); a target without it refuses the filter.
 
 Function-reference selectors include:
@@ -180,7 +182,8 @@ Limits are 1–1,000 rows per page. An interrupted scan reports a lower-bound to
 not a complete negative result.
 
 Default/public maxima are 256 MiB of scanned bytes, 64 Mi conservative matching-work units, 1,000,000
-instructions and 100,000 results. Byte patterns contain at most 4,096 bytes; regex compiled size and DFA
+instructions (8,000,000 in `field` mode, which only tests each instruction's text: about 4.5 s a million on a
+32-bit ARM image) and 100,000 results. Byte patterns contain at most 4,096 bytes; regex compiled size and DFA
 cache are each capped at 1 MiB. Mappings are also bounded. Reports distinguish instruction, source-byte,
 reference and matching-work counters rather than presenting them as physical I/O measurements.
 
@@ -194,7 +197,8 @@ A result-cap or text-run-limit stop gives no `resume_at`: a range cannot skip re
 would stop the scan again.
 
 An instruction scan (`immediate`, `instruction`, `field`, `functions_referencing`) walks discovered blocks in address order;
-on a large image (a 16 MB ARM application) the 1,000,000-instruction maximum stops it part way. Its report then
+on a large image (a 16 MB ARM application) the 1,000,000-instruction maximum stops it part way (a `field` scan's
+8,000,000 covers such an image in one call). Its report then
 gives `resume_at` (the stop site, or the start of a later block that begins below it, so no block is skipped) and
 the MCP page a `scan_resume` hint carrying the `range` to search next (`{"start": resume_at, "end": the same end, or
 the image's}`). A block overlapping the range start is decoded from its own start, but only instructions from the

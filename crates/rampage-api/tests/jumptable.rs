@@ -190,6 +190,12 @@ fn a_switch_proven_across_blocks_is_inspected_from_its_dispatch() {
     for count in [0, 4097] {
         assert!(project.inspect_jump_table(0x128, Some(count), None).is_err());
     }
+    // Twelfth field run: the function's summary names the dispatch to inspect.
+    let brief = project.function_brief(0x100).unwrap();
+    assert_eq!(
+        brief["switches"],
+        serde_json::json!([{"dispatch": "0x128", "cases": 2, "entries": 2, "table": "0x200", "encoding": "absolute32"}])
+    );
 }
 
 /// An odd literal that names Thumb code halfway into an A32 instruction an explored function decoded is a

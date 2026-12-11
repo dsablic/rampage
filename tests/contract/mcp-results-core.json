@@ -882,7 +882,8 @@
     "notable_total",
     "returns",
     "strings",
-    "strings_total"
+    "strings_total",
+    "switches"
   ],
   "inspect_data": [
     "address",

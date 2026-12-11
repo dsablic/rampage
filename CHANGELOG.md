@@ -37,7 +37,22 @@ see the [stability policy](docs/stability.md) for what the version promises.
   outside 1–4096 is refused); on 32-bit ARM it also reads `tbb`/`tbh`, `ldr pc, [pc, Rm, lsl #2]` and
   `add pc, pc, Rm, lsl #2` tables with a count. Results name the `dispatch`.
 - `find_main` says when the chosen candidate's body runs into bytes that do not decode, so code after them (an
-  unrecognised table or instruction) is missing from it.
+  unrecognised table or instruction) is missing from it, and shows its size (bytes and blocks) in the summary and
+  the candidate row.
+- `function_graph` reach pages its `functions` (`offset`, `limit`, `functions_next_offset`; imports on the first
+  page), orders them by depth with direct calls before virtual ones, and takes `virtual`: `all` (default),
+  `own_class` (only the root method's own class, from RTTI bases, with a note naming the other vtables holding it),
+  a vtable address, or `none`. On a stripped hard-float ARM application a virtual root reaching 341 functions
+  returned the first 100 with no way on; it now pages, and naming one class's vtable reached 6.
+- `function_summary`'s brief lists the function's resolved `switches` (`dispatch`, `cases`, `entries`, `table`,
+  `encoding`), so `inspect_jump_table` can be called on a dispatch directly.
+- `list_strings` `contains` takes a list of fragments (any matches, up to 32), and `refs: true` gives each row its
+  referencing functions (the first four, with counts). Four path prefixes on a 13 MB application came back with
+  their functions in one call instead of one call per prefix and a search per string.
+- `search` field mode defaults to (and allows) 8,000,000 instructions instead of 1,000,000: a whole 13 MB ARM
+  application (1.66 million instructions) is scanned in one call in about 7 s. `unknown_values: true` with `value`
+  lists the stores whose value their block does not fix as `value_unknown` candidates (the first 100, with a total)
+  after the matches.
 - `find_main` shows startup: a "Static initializers" section lists the functions the loader runs before main
   (ELF `DT_PREINIT_ARRAY`, `DT_INIT`, `.ctors`, `DT_INIT_ARRAY` in run order, relative relocations filling a
   PIE's or shared object's zero slots and the sections read when there is no dynamic section; Mach-O

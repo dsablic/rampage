@@ -247,7 +247,7 @@ impl Project {
 
 /// How a table's entries encode targets: `absolute32`, `signed_relative16`, with `_shl1` for scaled offsets and
 /// `_isa_bit` when bit 0 selects the instruction set.
-fn encoding(table: &rampage_arch::JumpTable) -> String {
+pub(crate) fn encoding(table: &rampage_arch::JumpTable) -> String {
     let kind = match table.base {
         Some(_) if table.signed => "signed_relative",
         Some(_) => "relative",

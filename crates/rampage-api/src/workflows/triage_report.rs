@@ -30,7 +30,7 @@ impl Workflow for TriageReport {
     fn description(&self) -> &'static str {
         "Guided first look in one bounded report: format and entry, hashes and packing hints, toolchain \
          signatures, capability tags, imports by library, notable strings (URLs, IPs, paths, registry keys), \
-         function count and library-signature matches (bundled and data-pack databases), with suggested next \
+         function count and library-signature matches, with suggested next \
          tool calls. Every finding names its \
          source primitive and confidence; evidence, not verdicts."
     }

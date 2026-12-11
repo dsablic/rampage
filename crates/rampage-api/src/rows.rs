@@ -35,14 +35,17 @@ pub struct ListQuery {
 pub struct StringsQuery {
     /// Minimum length in characters (default 4).
     pub min_len: Option<usize>,
-    /// Only strings containing this text (case-insensitive).
-    pub contains: Option<String>,
+    /// Only strings containing this text or any of a list (case-insensitive).
+    pub contains: Option<Fragments>,
     /// Only strings of this shape; device: names a /dev/ node.
     pub kind: Option<rampage_capabilities::text_kinds::TextKind>,
     /// Rows to skip.
     pub offset: Option<usize>,
     /// Most rows to return.
     pub limit: Option<usize>,
+    /// Add referencing functions (4, counted).
+    #[serde(default)]
+    pub refs: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,12 +186,17 @@ pub fn label(value: &impl Serialize) -> String {
     }
 }
 
-/// A case-insensitive substring filter; without a needle it matches everything.
-pub(crate) struct Matcher(Option<String>);
+/// A case-insensitive substring filter matching any of its needles; without needles it matches everything.
+pub(crate) struct Matcher(Option<Vec<String>>);
 
 impl Matcher {
     pub(crate) fn new(needle: Option<&str>) -> Self {
-        Self(needle.map(str::to_lowercase))
+        Self(needle.map(|needle| vec![needle.to_lowercase()]))
+    }
+
+    /// Matches text containing any of `fragments`.
+    pub(crate) fn any(fragments: Option<&Fragments>) -> Self {
+        Self(fragments.map(|fragments| fragments.0.iter().map(|needle| needle.to_lowercase()).collect()))
     }
 
     pub(crate) fn is_everything(&self) -> bool {
@@ -196,7 +204,74 @@ impl Matcher {
     }
 
     pub(crate) fn matches(&self, text: &str) -> bool {
-        self.0.as_deref().is_none_or(|needle| text.to_lowercase().contains(needle))
+        let Some(needles) = &self.0 else { return true };
+        let text = text.to_lowercase();
+        needles.iter().any(|needle| text.contains(needle.as_str()))
+    }
+
+    /// Where in `text` (a byte offset into its lowercase form) a needle first matches.
+    pub(crate) fn first_match(&self, text: &str) -> Option<usize> {
+        let text = text.to_lowercase();
+        self.0
+            .as_ref()?
+            .iter()
+            .filter(|needle| !needle.is_empty())
+            .filter_map(|needle| text.find(needle.as_str()))
+            .min()
+    }
+}
+
+/// One text fragment or several: a filter keeps text containing any of them (case-insensitive).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fragments(pub Vec<String>);
+
+impl From<&str> for Fragments {
+    fn from(text: &str) -> Self {
+        Self(vec![text.to_owned()])
+    }
+}
+
+impl From<String> for Fragments {
+    fn from(text: String) -> Self {
+        Self(vec![text])
+    }
+}
+
+impl<'de> Deserialize<'de> for Fragments {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(String),
+            Many(Vec<String>),
+        }
+        let fragments = match OneOrMany::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom("contains is a string or a list of strings"))?
+        {
+            OneOrMany::One(text) => vec![text],
+            OneOrMany::Many(texts) => texts,
+        };
+        if fragments.is_empty() || fragments.len() > MAX_FRAGMENTS {
+            return Err(serde::de::Error::custom(format!("contains lists 1..={MAX_FRAGMENTS} fragments")));
+        }
+        Ok(Self(fragments))
+    }
+}
+
+/// Fragments one `contains` list holds at most.
+pub const MAX_FRAGMENTS: usize = 32;
+
+impl schemars::JsonSchema for Fragments {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Fragments".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": ["string", "array"], "items": {"type": "string"}})
     }
 }
 

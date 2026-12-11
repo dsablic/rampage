@@ -18,8 +18,29 @@ const MAX_FUNCTION_INSTRUCTIONS: usize = 4096;
 /// Every known vtable's slots, and the tables each function is a slot of.
 pub(crate) struct VirtualIndex {
     tables: Vec<Vec<Option<u64>>>,
+    /// Each table's addresses (slot 0) and the classes (with their bases) it belongs to.
+    owners: Vec<TableOwners>,
     member_of: BTreeMap<u64, Vec<usize>>,
     width: u64,
+}
+
+/// Who a vtable (identical tables merged) belongs to.
+#[derive(Debug, Default, Clone)]
+struct TableOwners {
+    addresses: BTreeSet<u64>,
+    classes: BTreeSet<String>,
+    bases: BTreeSet<String>,
+}
+
+/// Which classes' tables a reach resolves calls through `this`'s vtable in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VirtualScope {
+    /// Every table holding the calling method.
+    All,
+    /// Only these tables (indices into the index), e.g. the root method's own class.
+    Tables(BTreeSet<usize>),
+    /// Calls through the vtable are not followed.
+    None,
 }
 
 /// One call through `this`'s vtable.
@@ -37,26 +58,43 @@ pub(crate) struct VirtualCall {
 impl VirtualIndex {
     pub(crate) fn new(binary: &rampage_loaders::Binary) -> Self {
         let recovery = rampage_analysis::classes::recover(binary);
-        let mut tables: Vec<Vec<Option<u64>>> = Vec::new();
+        let owners = |address: u64, class: &str, bases: &[String]| TableOwners {
+            addresses: BTreeSet::from([address]),
+            classes: (!class.is_empty()).then(|| class.to_owned()).into_iter().collect(),
+            bases: bases.iter().cloned().collect(),
+        };
+        let mut found: Vec<(Vec<Option<u64>>, TableOwners)> = Vec::new();
         for class in &recovery.rtti_classes {
-            if class.vtable.is_none() {
-                continue;
-            }
-            tables.push(if class.detail.numbered_slots.is_empty() {
+            let Some(vtable) = class.vtable else { continue };
+            let slots = if class.detail.numbered_slots.is_empty() {
                 class.slots.iter().copied().map(Some).collect()
             } else {
                 class.detail.numbered_slots.clone()
-            });
+            };
+            found.push((slots, owners(vtable, &class.name, &class.bases)));
         }
         for class in &recovery.classes {
-            tables.push(class.slots.iter().map(|slot| slot.target).collect());
+            found.push((class.slots.iter().map(|slot| slot.target).collect(), owners(class.address, &class.name, &[])));
         }
         for table in &recovery.vftables {
-            tables.push(table.slots.iter().copied().map(Some).collect());
+            found.push((table.slots.iter().copied().map(Some).collect(), owners(table.address, &table.class, &[])));
         }
-        tables.retain(|table| !table.is_empty());
-        tables.sort();
-        tables.dedup();
+        found.retain(|(table, _)| !table.is_empty());
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        // Identical tables are one table; their owners merge.
+        let mut tables: Vec<Vec<Option<u64>>> = Vec::new();
+        let mut table_owners: Vec<TableOwners> = Vec::new();
+        for (table, owner) in found {
+            if tables.last() == Some(&table) {
+                let last = table_owners.last_mut().expect("an owner per table");
+                last.addresses.extend(owner.addresses);
+                last.classes.extend(owner.classes);
+                last.bases.extend(owner.bases);
+            } else {
+                tables.push(table);
+                table_owners.push(owner);
+            }
+        }
         let mut member_of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (index, table) in tables.iter().enumerate() {
             for &target in table.iter().flatten() {
@@ -67,18 +105,59 @@ impl VirtualIndex {
             }
         }
         let width = u64::from(binary.arch.default_pointer_size().unwrap_or(8));
-        Self { tables, member_of, width }
+        Self { tables, owners: table_owners, member_of, width }
     }
 
-    /// Whether `function` is a slot of some vtable, so its `this` has a known set of classes.
-    pub(crate) fn is_method(&self, function: u64) -> bool {
-        self.member_of.contains_key(&function)
+    /// Whether `function` is a slot of a table `scope` admits, so its calls through `this`'s vtable resolve.
+    pub(crate) fn admits(&self, function: u64, scope: &VirtualScope) -> bool {
+        let holders = self.member_of.get(&function).map(Vec::as_slice).unwrap_or_default();
+        match scope {
+            VirtualScope::All => !holders.is_empty(),
+            VirtualScope::Tables(tables) => holders.iter().any(|index| tables.contains(index)),
+            VirtualScope::None => false,
+        }
     }
 
-    /// Slot `slot`'s targets in the tables holding `function`.
-    pub(crate) fn resolve(&self, function: u64, slot: usize) -> (Vec<u64>, usize) {
+    /// The tables of `function`'s own class: those holding it whose classes derive from no class whose table
+    /// holds it too (an inherited method's base class). Tables without base information count as own.
+    pub(crate) fn own_tables(&self, function: u64) -> BTreeSet<usize> {
+        let holders = self.member_of.get(&function).map(Vec::as_slice).unwrap_or_default();
+        let holder_classes: BTreeSet<&String> = holders.iter().flat_map(|&index| &self.owners[index].classes).collect();
+        let own: BTreeSet<usize> = holders
+            .iter()
+            .copied()
+            .filter(|&index| self.owners[index].bases.iter().all(|base| !holder_classes.contains(base)))
+            .collect();
+        if own.is_empty() { holders.iter().copied().collect() } else { own }
+    }
+
+    /// Every table holding `function`.
+    pub(crate) fn holder_tables(&self, function: u64) -> BTreeSet<usize> {
+        self.member_of.get(&function).into_iter().flatten().copied().collect()
+    }
+
+    /// The table whose slot 0 is at `address`.
+    pub(crate) fn table_at(&self, address: u64) -> Option<usize> {
+        self.owners.iter().position(|owner| owner.addresses.contains(&address))
+    }
+
+    /// The addresses of the tables `indices` name, for a reach view.
+    pub(crate) fn table_addresses(&self, indices: &BTreeSet<usize>) -> Vec<u64> {
+        indices.iter().flat_map(|&index| self.owners[index].addresses.iter().copied()).collect()
+    }
+
+    /// Slot `slot`'s targets in the tables holding `function` (those `scope` admits).
+    pub(crate) fn resolve(&self, function: u64, slot: usize, scope: &VirtualScope) -> (Vec<u64>, usize) {
         let mut targets = BTreeSet::new();
         for &index in self.member_of.get(&function).into_iter().flatten() {
+            let admitted = match scope {
+                VirtualScope::All => true,
+                VirtualScope::Tables(tables) => tables.contains(&index),
+                VirtualScope::None => false,
+            };
+            if !admitted {
+                continue;
+            }
             if let Some(Some(target)) = self.tables[index].get(slot) {
                 targets.insert(*target);
             }
@@ -293,8 +372,9 @@ impl Project {
         index: &VirtualIndex,
         function: u64,
         decoder: &mut dyn rampage_arch::Disassembler,
+        scope: &VirtualScope,
     ) -> Result<Vec<VirtualCall>, ApiError> {
-        if !index.is_method(function) {
+        if !index.admits(function, scope) {
             return Ok(Vec::new());
         }
         let Some(this) = this_register(&self.binary) else { return Ok(Vec::new()) };
@@ -327,7 +407,7 @@ impl Project {
             .filter(|(_, offset)| offset % index.width() == 0)
             .map(|(site, offset)| {
                 let slot = (offset / index.width()) as usize;
-                let (targets, cut) = index.resolve(function, slot);
+                let (targets, cut) = index.resolve(function, slot, scope);
                 VirtualCall { site, slot, targets, cut }
             })
             .collect())

@@ -116,12 +116,16 @@ impl Project {
     }
 }
 
-/// Functions a reach view lists by name; `functions_reached` counts them all.
-const MAX_REACH_LISTED_FUNCTIONS: usize = 100;
+/// Functions a reach page lists by default; `functions_reached` counts them all.
+pub const DEFAULT_REACH_LISTED_FUNCTIONS: usize = 100;
+/// The most functions one reach page lists (the result budget may cut it further).
+pub const MAX_REACH_LISTED_FUNCTIONS: usize = 1000;
 /// Imports a reach view lists; `imports_total` counts them all.
 const MAX_REACH_LISTED_IMPORTS: usize = 300;
 /// Functions a reach walk visits before it stops.
 const MAX_REACH_FUNCTIONS: usize = 50_000;
+/// Other vtables holding an `own_class` root that a reach note names.
+const MAX_LISTED_OTHER_TABLES: usize = 16;
 /// The deepest call path a reach walk follows.
 pub const MAX_REACH_DEPTH: u32 = 64;
 /// Bytes of a name a reach view lists; longer (C++) names are cut, marked with `...`.
@@ -146,7 +150,7 @@ fn fit_reach_lists(imports: &mut Vec<ReachedImport>, functions: &mut Vec<Reached
 }
 
 /// `name` cut to [`MAX_REACH_NAME_BYTES`] on a character boundary.
-fn reach_name(mut name: String) -> String {
+pub(crate) fn reach_name(mut name: String) -> String {
     if name.len() > MAX_REACH_NAME_BYTES {
         let mut end = MAX_REACH_NAME_BYTES;
         while !name.is_char_boundary(end) {
@@ -183,6 +187,39 @@ pub struct ReachedImport {
     pub read_only: bool,
 }
 
+/// Which classes' vtables a reach follows calls through `this`'s vtable in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReachVirtual {
+    /// Every class whose vtable holds the calling method.
+    #[default]
+    All,
+    /// Only the root method's own class: the tables holding it whose classes inherit it from no class that also
+    /// holds it, and methods of those tables.
+    OwnClass,
+    /// Only the vtable whose slot 0 is at this address.
+    Vtable(u64),
+    /// No calls through the vtable.
+    None,
+}
+
+/// How a reach walks and pages.
+#[derive(Debug, Clone, Copy)]
+pub struct ReachOptions {
+    /// 1..=[`MAX_REACH_DEPTH`].
+    pub max_depth: u32,
+    /// Function rows to skip.
+    pub offset: usize,
+    /// Function rows to list, at most [`MAX_REACH_LISTED_FUNCTIONS`].
+    pub limit: usize,
+    pub r#virtual: ReachVirtual,
+}
+
+impl ReachOptions {
+    pub fn depth(max_depth: u32) -> Self {
+        Self { max_depth, offset: 0, limit: DEFAULT_REACH_LISTED_FUNCTIONS, r#virtual: ReachVirtual::All }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReachedFunction {
     #[serde(serialize_with = "rampage_arch::hex::address")]
@@ -208,8 +245,17 @@ pub struct FunctionReach {
     pub imports_total: usize,
     /// Imports by depth, then name.
     pub imports: Vec<ReachedImport>,
-    /// The nearest internal functions, by depth then address.
+    /// Internal functions by depth, direct calls before virtual ones, then address: a page from
+    /// `functions_offset`.
     pub functions: Vec<ReachedFunction>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub functions_offset: usize,
+    /// Where the next page of `functions` starts (pass it as `offset`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functions_next_offset: Option<usize>,
+    /// With a class restriction: the vtables (slot 0) calls through `this`'s vtable resolve in.
+    #[serde(serialize_with = "rampage_arch::hex::addresses", skip_serializing_if = "Vec::is_empty")]
+    pub virtual_tables: Vec<u64>,
     /// Call targets that start no discovered function and are no import.
     pub unknown_targets: usize,
     /// Calls through `this`'s vtable in methods of known vtables, followed to the slot's targets.
@@ -254,8 +300,16 @@ impl Project {
     /// The functions and imports the function containing `address` reaches through direct calls and tail jumps,
     /// at most `max_depth` calls deep (1..=[`MAX_REACH_DEPTH`]).
     pub fn function_reach(&self, address: u64, max_depth: u32) -> Result<FunctionReach, ApiError> {
+        self.function_reach_with(address, ReachOptions::depth(max_depth))
+    }
+
+    /// [`Project::function_reach`] with paging of the function rows and a choice of the classes whose vtables
+    /// calls through `this`'s vtable resolve in.
+    pub fn function_reach_with(&self, address: u64, options: ReachOptions) -> Result<FunctionReach, ApiError> {
+        use crate::virtual_calls::VirtualScope;
         use rampage_analysis::discover::XrefKind;
         use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+        let max_depth = options.max_depth;
         if !(1..=MAX_REACH_DEPTH).contains(&max_depth) {
             return Err(ApiError::Invalid(format!("reach_depth must be 1..={MAX_REACH_DEPTH}")));
         }
@@ -279,6 +333,14 @@ impl Project {
         }
         // Calls through `this`'s vtable, in methods whose vtables are known.
         let virtual_index = crate::virtual_calls::VirtualIndex::new(&self.binary);
+        let scope = match options.r#virtual {
+            ReachVirtual::All => VirtualScope::All,
+            ReachVirtual::None => VirtualScope::None,
+            ReachVirtual::OwnClass => VirtualScope::Tables(virtual_index.own_tables(root)),
+            ReachVirtual::Vtable(table) => VirtualScope::Tables(std::collections::BTreeSet::from([virtual_index
+                .table_at(table)
+                .ok_or_else(|| ApiError::Invalid(format!("no known vtable has slot 0 at {table:#x}")))?])),
+        };
         let mut virtual_decoder = crate::decoder::project_decoder(self).ok();
         if let Some(decoder) = &mut virtual_decoder
             && self.binary.has_code_modes()
@@ -332,9 +394,9 @@ impl Project {
                 }
             }
             if let Some(decoder) = virtual_decoder.as_mut()
-                && virtual_index.is_method(function)
+                && virtual_index.admits(function, &scope)
             {
-                for call in self.virtual_calls(&virtual_index, function, decoder.as_mut())? {
+                for call in self.virtual_calls(&virtual_index, function, decoder.as_mut(), &scope)? {
                     virtual_calls += 1;
                     virtual_cut += call.cut;
                     for target in call.targets {
@@ -400,10 +462,16 @@ impl Project {
         let mut imports: Vec<ReachedImport> = imports.into_values().collect();
         imports.sort_by(|a, b| (a.depth, &a.name, a.address).cmp(&(b.depth, &b.name, b.address)));
         imports.truncate(MAX_REACH_LISTED_IMPORTS);
-        order.sort_unstable();
-        let mut functions: Vec<ReachedFunction> = order
+        // Nearest first; at one depth, direct calls before calls through the vtable.
+        order.sort_unstable_by_key(|&(depth, address)| (depth, virtual_targets.contains(&address), address));
+        let offset = options.offset.min(order.len());
+        // Later pages list functions only: the imports are on the first.
+        if offset > 0 {
+            imports.clear();
+        }
+        let mut functions: Vec<ReachedFunction> = order[offset..]
             .iter()
-            .take(MAX_REACH_LISTED_FUNCTIONS)
+            .take(options.limit.clamp(1, MAX_REACH_LISTED_FUNCTIONS))
             .map(|&(depth, address)| ReachedFunction {
                 address,
                 name: reach_name(self.function_name(address)),
@@ -412,6 +480,12 @@ impl Project {
             })
             .collect();
         fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
+        let next_offset = offset + functions.len();
+        let functions_next_offset = (next_offset < order.len()).then_some(next_offset);
+        let virtual_tables = match &scope {
+            VirtualScope::Tables(tables) => virtual_index.table_addresses(tables),
+            _ => Vec::new(),
+        };
         let mut notes = vec![
             "Direct calls, tail jumps, calls through import slots and, in methods of known vtables, calls through \
              this's vtable (to that slot in each class holding the method; virtual: true) are followed; other \
@@ -432,7 +506,39 @@ impl Project {
         if capped {
             notes.push(format!("The walk stopped at {MAX_REACH_FUNCTIONS} functions."));
         }
-        if imports.len() < imports_total {
+        if let Some(next) = functions_next_offset {
+            notes.push(format!("More functions: pass offset {next}."));
+        }
+        match options.r#virtual {
+            ReachVirtual::All => {}
+            ReachVirtual::None => notes.push("Calls through this's vtable were not followed (virtual none).".into()),
+            _ => notes.push(
+                "Calls through this's vtable resolve only in virtual_tables, in methods those tables hold; virtual \
+                 calls in other functions are not followed."
+                    .into(),
+            ),
+        }
+        // The root's own class may be an abstract base (its slot pure virtual): name the derived ones to pick.
+        if options.r#virtual == ReachVirtual::OwnClass {
+            let holders = virtual_index.table_addresses(&virtual_index.holder_tables(root));
+            let others: Vec<String> = holders
+                .iter()
+                .filter(|address| !virtual_tables.contains(address))
+                .map(|address| format!("{address:#x}"))
+                .collect();
+            if !others.is_empty() {
+                notes.push(format!(
+                    "{} other vtables hold this method (it is inherited there); pass one as virtual to follow that \
+                     class: {}{}.",
+                    others.len(),
+                    others.iter().take(MAX_LISTED_OTHER_TABLES).cloned().collect::<Vec<_>>().join(", "),
+                    if others.len() > MAX_LISTED_OTHER_TABLES { ", ..." } else { "" }
+                ));
+            }
+        }
+        if offset > 0 {
+            notes.push("Imports are listed on the first page (offset 0) only.".into());
+        } else if imports.len() < imports_total {
             notes.push(format!(
                 "{} of {imports_total} imports are listed, the nearest first; the deeper ones did not fit the \
                  result.",
@@ -447,10 +553,13 @@ impl Project {
             imports_total,
             truncated: depth_limited > 0
                 || capped
-                || imports_total > imports.len()
-                || functions_reached > functions.len(),
+                || offset == 0 && imports_total > imports.len()
+                || functions_next_offset.is_some(),
             imports,
             functions,
+            functions_offset: offset,
+            functions_next_offset,
+            virtual_tables,
             unknown_targets: unknown.len(),
             virtual_calls,
             depth_limited_functions: depth_limited,
@@ -462,6 +571,68 @@ impl Project {
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    /// tests/fixtures/src/vcall-classes.cpp: `Stage::run` calls `shape` through `this`'s vtable; `Smooth`
+    /// derives from `Stage`, inherits `run` and overrides `shape` (which calls a helper directly).
+    const STAGE_SHAPE: u64 = 0x20474;
+    const STAGE_RUN: u64 = 0x20480;
+    const SMOOTH_SHAPE: u64 = 0x204b8;
+
+    fn vcall_project() -> Project {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/vcall-classes-arm.elf");
+        Project::new(rampage_loaders::Binary::open(path).unwrap())
+    }
+
+    /// Twelfth field run: a virtual root's reach could not be paged, listed virtual targets before direct calls,
+    /// and followed every override in the program.
+    #[test]
+    fn reach_pages_orders_direct_first_and_keeps_to_one_class() {
+        let project = vcall_project();
+        let options = |r#virtual, offset, limit| ReachOptions { max_depth: 3, offset, limit, r#virtual };
+        let all = project.function_reach_with(STAGE_RUN, options(ReachVirtual::All, 0, 100)).unwrap();
+        let addresses = |reach: &FunctionReach| reach.functions.iter().map(|row| row.address).collect::<Vec<_>>();
+        assert!(addresses(&all).contains(&STAGE_SHAPE) && addresses(&all).contains(&SMOOTH_SHAPE), "{all:#?}");
+        let keys: Vec<(u32, bool)> = all.functions.iter().map(|row| (row.depth, row.r#virtual)).collect();
+        assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "depth, then direct before virtual: {keys:?}");
+        assert!(all.functions_next_offset.is_none() && all.virtual_tables.is_empty());
+
+        // One row a page: each page continues where the last stopped, and together they are the whole list.
+        let mut paged = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = project.function_reach_with(STAGE_RUN, options(ReachVirtual::All, offset, 1)).unwrap();
+            paged.extend(addresses(&page));
+            assert_eq!(page.functions_offset, offset);
+            if offset > 0 {
+                assert!(page.imports.is_empty(), "imports are on the first page only");
+            }
+            match page.functions_next_offset {
+                Some(next) => {
+                    assert!(page.truncated);
+                    offset = next;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(paged, addresses(&all));
+
+        // `run` is Stage's own: Smooth inherits it, so its own class is Stage alone.
+        let own = project.function_reach_with(STAGE_RUN, options(ReachVirtual::OwnClass, 0, 100)).unwrap();
+        assert!(addresses(&own).contains(&STAGE_SHAPE) && !addresses(&own).contains(&SMOOTH_SHAPE), "{own:#?}");
+        assert_eq!(own.virtual_tables.len(), 1, "{own:#?}");
+        assert!(own.notes.iter().any(|note| note.starts_with("1 other vtables hold this method")), "{own:#?}");
+        // Naming Smooth's vtable follows its override instead.
+        let index = crate::virtual_calls::VirtualIndex::new(&project.binary);
+        let smooth = index.table_addresses(&index.own_tables(SMOOTH_SHAPE));
+        let [smooth] = smooth[..] else { panic!("{smooth:x?}") };
+        let other = project.function_reach_with(STAGE_RUN, options(ReachVirtual::Vtable(smooth), 0, 100)).unwrap();
+        assert_eq!(addresses(&other), [SMOOTH_SHAPE], "{other:#?}");
+        assert_eq!(other.virtual_tables, [smooth]);
+        let none = project.function_reach_with(STAGE_RUN, options(ReachVirtual::None, 0, 100)).unwrap();
+        assert_eq!(none.virtual_calls, 0);
+        assert!(project.function_reach_with(STAGE_RUN, options(ReachVirtual::Vtable(0x10), 0, 100)).is_err());
+    }
 
     /// Review of the ninth-run fix: a reach view of many long C++ names could pass the result limit.
     #[test]

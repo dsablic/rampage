@@ -238,6 +238,8 @@ pub struct CodeSearchQuery {
     offset: usize,
     limit: usize,
     max_instructions: usize,
+    /// A field search with a value: list the stores whose value is not fixed in their block.
+    unknown_values: bool,
     max_hits: usize,
     max_bytes: u64,
     max_work: u64,
@@ -265,6 +267,7 @@ impl CodeSearchQuery {
             offset: 0,
             limit: 100,
             max_instructions: MAX_INSTRUCTIONS,
+            unknown_values: false,
             max_hits: MAX_HITS,
             max_bytes: crate::search::MAX_SEARCH_SCAN_BYTES,
             max_work: crate::search::MAX_SEARCH_MATCH_WORK,
@@ -289,12 +292,25 @@ impl CodeSearchQuery {
     }
 
     pub fn with_bounds(mut self, instructions: usize, hits: usize) -> Result<Self, ApiError> {
-        if instructions == 0 || instructions > MAX_INSTRUCTIONS || hits == 0 || hits > MAX_HITS {
-            return Err(invalid("code search bounds require 1..=1000000 instructions and 1..=100000 hits"));
+        let most = match self.kind {
+            CodeSearchKind::Field { .. } => crate::search::MAX_FIELD_SEARCH_INSTRUCTIONS as usize,
+            _ => MAX_INSTRUCTIONS,
+        };
+        if instructions == 0 || instructions > most || hits == 0 || hits > MAX_HITS {
+            return Err(invalid(&format!(
+                "code search bounds require 1..={most} instructions and 1..={MAX_HITS} hits"
+            )));
         }
         self.max_instructions = instructions;
         self.max_hits = hits;
         Ok(self)
+    }
+
+    /// With a field value filter: also list (up to [`MAX_UNKNOWN_VALUE_STORES`]) the stores whose value their block
+    /// does not fix.
+    pub fn with_unknown_values(mut self, unknown_values: bool) -> Self {
+        self.unknown_values = unknown_values;
+        self
     }
 
     pub fn with_scan_bounds(mut self, bytes: u64, work: u64) -> Result<Self, ApiError> {
@@ -391,6 +407,20 @@ pub struct CodeSearchReport {
     /// be reported again.
     pub resume_at: Option<u64>,
     pub limitations: Vec<String>,
+    /// With a field value filter and `unknown_values`: the first stores (by site) whose value is not fixed.
+    pub unknown_value_stores: Vec<UnknownValueStore>,
+    pub unknown_value_stores_total: usize,
+}
+
+/// Unknown-value stores a field search lists; the rest are counted.
+pub const MAX_UNKNOWN_VALUE_STORES: usize = 100;
+
+/// A field store whose stored value its block does not fix.
+#[derive(Serialize, Debug, Clone)]
+pub struct UnknownValueStore {
+    pub site: u64,
+    pub function: u64,
+    pub text: String,
 }
 
 impl Project {
@@ -447,6 +477,8 @@ fn cancelled_report(query: &CodeSearchQuery, limitation: &str) -> CodeSearchRepo
         hit_cap_reached: false,
         resume_at: None,
         limitations: vec![limitation.into()],
+        unknown_value_stores: Vec::new(),
+        unknown_value_stores_total: 0,
     }
 }
 
@@ -522,8 +554,9 @@ fn search_program(
     let mut fields: BTreeMap<u64, FieldAccessSummary> = BTreeMap::new();
     // With a value filter: the field stores found, kept once their stored constants are known.
     let mut valued: Vec<(FieldAccess, CodeSearchHit)> = Vec::new();
-    // Stores the filter left out because their block does not fix what they store.
+    // Stores the filter left out because their block does not fix what they store, and the first of them.
     let mut value_unknown = 0;
+    let mut unknown_value_stores: Vec<UnknownValueStore> = Vec::new();
     // Visited in (start, end, function, index) order. The block and instruction the scan is at, for `resume_at`
     // when it stops early.
     let blocks = match blocks {
@@ -967,7 +1000,16 @@ fn search_program(
                             kept.push((*found, hit.clone()));
                         }
                     }
-                    _ => unknown += 1,
+                    _ => {
+                        unknown += 1;
+                        if query.unknown_values && unknown_value_stores.len() < MAX_UNKNOWN_VALUE_STORES {
+                            unknown_value_stores.push(UnknownValueStore {
+                                site: hit.site,
+                                function: hit.function,
+                                text: hit.text.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1024,11 +1066,18 @@ fn search_program(
     if unresolved_flows != 0 {
         limitations.push(format!("{unresolved_flows} decoded indirect transfers lacked retained resolved flows."));
     }
-    if value_unknown != 0 {
+    if value_unknown != 0 && query.unknown_values {
+        limitations.push(format!(
+            "{value_unknown} stores to the field do not fix the value stored in their block (a value from an \
+             argument, a load, another block or a condition) or write several words (a pair, a store-multiple): \
+             value_unknown lists the first {} as candidates.",
+            unknown_value_stores.len()
+        ));
+    } else if value_unknown != 0 {
         limitations.push(format!(
             "{value_unknown} stores to the field were left out because their block does not fix the value stored \
              (a value from an argument, a load, another block or a condition) or they write several words (a pair, \
-             a store-multiple); search without value to see every store."
+             a store-multiple); unknown_values: true lists them as candidates."
         ));
     }
     if source_truncated {
@@ -1098,6 +1147,8 @@ fn search_program(
         hit_cap_reached: hit_cap,
         resume_at,
         limitations,
+        unknown_value_stores,
+        unknown_value_stores_total: value_unknown,
     })
 }
 
@@ -1968,7 +2019,7 @@ fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
-fn truncate_text(text: &mut String, limit: usize) -> bool {
+pub(crate) fn truncate_text(text: &mut String, limit: usize) -> bool {
     if text.len() <= limit {
         return false;
     }
@@ -3017,6 +3068,13 @@ mod tests {
         assert_eq!(one.hits[0].site, 0x1004);
         assert_eq!(field_summary(&one), (0, 1, 0), "only the store of 1 is counted");
         assert!(one.limitations.iter().any(|text| text.starts_with("1 stores to the field were left out")), "{one:?}");
+        assert!(one.unknown_value_stores.is_empty() && one.unknown_value_stores_total == 1);
+        // Twelfth field run: asked, the store of an unfixed value is listed as a candidate.
+        let kind = CodeSearchKind::Field { offset: 0, access: SearchFieldAccess::Any, value: Some(1) };
+        let candidates = project.search_code(&CodeSearchQuery::new(kind).unwrap().with_unknown_values(true)).unwrap();
+        assert_eq!(candidates.hits.len(), 1, "the matches are unchanged");
+        let sites: Vec<u64> = candidates.unknown_value_stores.iter().map(|store| store.site).collect();
+        assert_eq!(sites, [0x1010], "{candidates:?}");
         // A byte store matches a value that fits a byte, never one whose higher bits it would drop.
         let two = valued(2);
         assert_eq!(two.hits.first().map(|hit| hit.site), Some(0x100c), "{two:?}");

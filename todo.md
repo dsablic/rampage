@@ -338,19 +338,39 @@ about 38, half of them one string at a time.
 - [ ] **Call-site `args` stop at callee-saved copies**: a value moved into `r4`/`s16` earlier in the function and
   copied into an argument register before the call has `set_by` but no value. Follow register copies back within
   the function (bounded) to the constant, string or float.
-- [ ] **`function_graph` reach cannot be paged**: a virtual root reached 586 functions (166 at depth 1) and returned
+- [x] **`function_graph` reach cannot be paged**: a virtual root reached 586 functions (166 at depth 1) and returned
   the first 100 with `truncated: true` and no `offset`. Add `offset`/`limit` to the reach list, order direct callees
   before virtual ones, and let reach follow only one class's slot (the root's own class) when asked.
-- [ ] **No way from a function to its switch dispatches**: finding a `getopt` dispatch meant paging the graph; a
+  Done: `offset`/`limit` (default 100, at most 1000) page `functions` with `functions_next_offset` (imports on the
+  first page); rows go by depth, direct before virtual, then address. `virtual`: `all`, `own_class` (tables holding
+  the root whose RTTI bases do not hold it too), a vtable address, or `none`; `virtual_tables` names the tables
+  used, and with `own_class` a note lists the other vtables holding the method. On the app, depth 2 from the root:
+  341 functions in four pages; `own_class` picked the abstract base (its slot pure virtual, 4 functions) and named
+  the derived tables, and the derived class's vtable gave 6 functions including the override (whose callee reaches
+  the expected import at depth 3). Left: own-class judgement needs RTTI bases (tables without them all count as own); a direct
+  callee that is another class's method has its virtual calls left out under a restriction.
+- [x] **No way from a function to its switch dispatches**: finding a `getopt` dispatch meant paging the graph; a
   search for `jr` hit only returns. List switch dispatches (address, case count, layout) in `function_summary`, and
   show function size in `find_main`'s main row.
-- [ ] **Many strings, one call each**: "what must exist for this app to start" took nine `list_strings` and ten
+  Done: the brief's `switches` (`dispatch`, `cases`, `entries`, `table`, `encoding`; router main: one MIPS16e
+  switch, 36 cases over 57 entries); `find_main`'s summary and candidate row give bytes and blocks. Left: the
+  `view` forms (summary/code/full) do not list switches.
+- [x] **Many strings, one call each**: "what must exist for this app to start" took nine `list_strings` and ten
   `search` calls (device, file, sysfs and config paths, each then looked up for its referencing function). Accept
   several `contains` fragments in one call and give each string row its referencing functions (capped), so one call
   answers "which paths does this app touch, and where".
-- [ ] **Field search budget and unfixed values**: field mode over a 13 MB app stops at 1,000,000 instructions;
+  Done: `contains` takes a string or a list (any matches, 1..32); `refs: true` adds `refs` (references into the
+  string, `functions_total`, the first four functions). Four prefixes on the app: 41 rows with their functions in
+  one 0.1 s call (10 KB). Left: references come from the analysis' xrefs only (a string reached through a pointer
+  table in data shows the table's references, not the code's); the raw-file fallback ignores `refs`.
+- [x] **Field search budget and unfixed values**: field mode over a 13 MB app stops at 1,000,000 instructions;
   `value` drops 13,000 stores whose value is not fixed in the block. Raise the field-mode budget (a field search is
   cheap per instruction) and offer unfixed-value stores as candidate rows.
+  Done: field mode's default and maximum budget is 8,000,000 instructions; offset 0, value 1, write over the whole
+  app finished in one 7.2 s call (1.66 M instructions, 39 functions, the target function among them) where it
+  stopped at 1 M with `resume_at` before. `unknown_values: true` adds `value_unknown` (total 20,666, the first 100
+  stores by address, each `value: "unknown"`). Left: no wall-clock deadline (the budget bounds time, about 4.5 s a
+  million on ARM); candidates are listed by address, not ranked.
 - [ ] **Decompile output is mostly declarations**: four functions at 3-4 KB each, mostly local variable lines; offer
   a view without declarations (or with used-only declarations); multi-address decompile took 18-23 s for 8-10
   functions serially.

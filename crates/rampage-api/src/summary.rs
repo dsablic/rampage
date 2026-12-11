@@ -373,6 +373,24 @@ impl Project {
             .take(BRIEF_ROWS)
             .map(|(value, uses)| json!({"value": format!("{value:#x}"), "uses": uses}))
             .collect();
+        // The switches discovery resolved: each dispatch is what inspect_jump_table takes.
+        let switches: Vec<serde_json::Value> = analysis
+            .program
+            .function_at(graph.address)
+            .map(|function| function.switches.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .take(BRIEF_ROWS)
+            .map(|switch| {
+                json!({
+                    "dispatch": format!("{:#x}", switch.jump),
+                    "cases": switch.cases.len(),
+                    "entries": switch.layout.entries,
+                    "table": format!("{:#x}", switch.layout.table),
+                    "encoding": crate::jumptable::encoding(&switch.layout),
+                })
+            })
+            .collect();
         let mut brief = json!({
             "address": format!("{:#x}", graph.address),
             "name": graph.name,
@@ -394,6 +412,7 @@ impl Project {
             "constants_total": constants_total,
             "notable": notable,
             "notable_total": notable_total,
+            "switches": switches,
             "next": "view summary, code or full gives the block graph (function_graph is the graph tool); decompile \
                      gives C",
         });

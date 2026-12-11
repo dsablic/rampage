@@ -635,6 +635,7 @@ pub(super) fn search(
             unscanned_range_count: 0,
             unscanned_bytes: 0,
             data_words: None,
+            value_unknown: None,
             limitations: [
                 "Byte/text results are content matches, not evidence of execution or references.",
                 "Only stored mapped bytes are searched; overlay, virtual gaps and zero-fill are excluded.",

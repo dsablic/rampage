@@ -678,7 +678,7 @@ pub fn file_tools() -> Vec<FileTool> {
                 loader opens, and optionally discover functions in it (discover with 1..32 seeds, window at most 4 \
                 KiB; listing at most 64 KiB). To use every tool on it, open it as a Raw project (`raw`). offset, \
                 length and base_address map the window: addresses, bases and seeds are internal \
-                BYTE coordinates even for word-addressed processors, so never multiply them. Unknown or gated flow is \
+                BYTE coordinates even for word-addressed processors. Unknown or gated flow is \
                 reported, not followed. include_pcode adds p-code (use smaller listing pages). No C decompilation.",
             input_schema: sleigh_file_schema(),
             handler: |_, mut input| {
@@ -729,8 +729,8 @@ pub fn file_tools() -> Vec<FileTool> {
             group: Group::Core,
             name: "list_dir",
             description: "List a directory: each entry's name, kind (file, dir, symlink, other; links are never \
-                          followed), size and a format sniffed from its first bytes (elf, pe, macho, squashfs, ext, \
-                          cpio, tar, zip, gzip, ihex, srec, text, unknown, ...). Sorted by name, paged by cursor. \
+                          followed), size and a format sniffed from its first bytes (elf, pe, squashfs, zip, \
+                          text, ...). Sorted by name, paged by cursor. \
                           Start here when given a folder.",
             input_schema: schema::<ListDirArgs>(),
             handler: |_, input| {
@@ -744,8 +744,8 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Core,
             name: "decode_file_range",
-            description: "Decode a file range with a named codec: lzss-4k, lzss (every \
-                variant parameter in `lzss`, as probe_compression gives them), lz4-block, lz4-frame, lzo1x, lzop, \
+            description: "Decode a file range with a named codec: lzss-4k, lzss (parameters \
+                in `lzss`, from probe_compression), lz4-block, lz4-frame, lzo1x, lzop, \
                 gzip, zlib, lzma, lzma2, xz, sysex. expected_output_size is required (a wrong one is \
                 refused naming the right one). Returns hashes, consumed/trailing counts, a preview, open_as_raw (a \
                 `raw` selector for the decoded bytes; see next), base_candidates (Cortex-M load addresses) \
@@ -826,8 +826,7 @@ pub fn file_tools() -> Vec<FileTool> {
                 file_layout compressed_component_candidate's payload: a gzip/xz/zlib/LZMA header at the start decodes \
                 as framed_stream; else LZSS variants and LZ4 block are swept. Give expected_output_size when a header \
                 states it; only then is a candidate confident. Each candidate has decode_arguments for \
-                decode_file_range and open_as_raw (a `raw` selector for its decoded bytes). Evidence, not \
-                identification.",
+                decode_file_range and open_as_raw (a `raw` selector for its decoded bytes).",
             input_schema: probe_compression_schema(),
             handler: |_, mut input| {
                 if input.to_string().len() > 16_384 {
@@ -847,7 +846,7 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Core,
             name: "file_layout",
-            description: "Map any file (headerless firmware too) without a loader: fill and occupied regions \
+            description: "Map any file without a loader: fill and occupied regions \
                 (hash, entropy), per-block entropy with high and low spans, printable string clusters, the whole \
                 SHA-256, and evidence hints such as Cortex-M vector-table candidates and \
                 compressed_component_candidate (a header-checked payload with decoded-size words for \
@@ -1537,6 +1536,12 @@ struct FunctionGraphArgs {
     block_offset: usize,
     /// 1-64: transitive callees and imports instead of the graph; no view/block_offset.
     reach_depth: Option<u32>,
+    /// reach page start (functions_next_offset).
+    offset: Option<usize>,
+    /// reach page size (100).
+    limit: Option<usize>,
+    /// reach via this's vtable: all, own_class, none or a vtable.
+    r#virtual: Option<String>,
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
@@ -3584,9 +3589,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "transfer_annotations",
-            "Carry the saved annotations (names, comments, signatures, types, globals) of an analyzed build `from` \
-             over to this build. Functions are matched one-to-one, each with a method and confidence (see \
-             min_confidence); evidence fitting several counterparts is reported as ambiguous, never guessed. Previews \
+            "Carry the saved annotations of an analyzed build `from` over to this build. Functions are matched one-to-one, each with a method and confidence (see \
+             min_confidence); ambiguous matches are reported, never guessed. Previews \
              by default; apply=true writes undoable batches with a findings-ledger provenance entry. `list` pages \
              transfers, matches, changed, added, removed or ambiguous functions.",
             |project, request: crate::TransferRequest| project.transfer_annotations(&request),
@@ -3597,8 +3601,7 @@ pub fn tools() -> Vec<Tool> {
             "assemble",
             "Assemble text at `at` into proposed bytes for this target; nothing is patched. One instruction per \
              line, at most 64 instructions and 4096 output bytes. Supported: x86/x64 \
-             register MOV/CMP, NOP/RET and numeric branches; little-endian AArch64 MOV/MOVZ/CMP, NOP/RET and numeric \
-             branches. Labels, directives, memory operands, symbolic targets and other architectures are refused per \
+             register MOV/CMP and little-endian AArch64 MOV/MOVZ/CMP, NOP/RET and numeric branches. Labels, directives, memory operands, symbolic targets and other architectures are refused per \
              line. Returns bytes_hex and canonical_disassembly.",
             |project, request: crate::AssemblyRequest| project.assemble(&request),
         ),
@@ -3702,7 +3705,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "objc_sends",
-            "Objective-C message sends (objc_msgSend variants and stubs, objc_alloc/objc_opt_new) resolved on arm64 \
+            "Objective-C message sends (objc_msgSend family, objc_alloc) resolved on arm64 \
              and x86-64 Mach-O: selector, receiver class where statically evident and the implementations reached, \
              with confidence resolved, ambiguous, framework, candidates (unknown receiver: up to 8 implementations of \
              the selector), unknown_receiver or unknown_selector. Paged with offset/limit; summary counts every \
@@ -4066,8 +4069,7 @@ pub fn tools() -> Vec<Tool> {
             "binary_info",
             "Format, architecture, entry point, segments, sections and other image metadata. view summary gives row \
              lists as counts; full (default) refuses when oversized. On a Raw project `raw` reports the mapping \
-             evidence (regions, vector table, pointer tables, scatter-load copies, base_check), long lists cut to \
-             their first rows with counts.",
+             evidence (regions, vector table, pointer tables, scatter-load copies, base_check), long lists cut, counted.",
             |project, args: ViewArgs| {
                 let value =
                     serde_json::to_value(project.summary()).map_err(|error| ApiError::Invalid(error.to_string()))?;
@@ -4127,9 +4129,24 @@ pub fn tools() -> Vec<Tool> {
                             "reach_depth replaces the graph: pass it without view or block_offset".into(),
                         ));
                     }
-                    let value = serde_json::to_value(project.function_reach(at, depth)?)
+                    let r#virtual = match arguments.r#virtual.as_deref() {
+                        None | Some("all") => crate::ReachVirtual::All,
+                        Some("own_class") => crate::ReachVirtual::OwnClass,
+                        Some("none") => crate::ReachVirtual::None,
+                        Some(table) => crate::ReachVirtual::Vtable(project.resolve(table)?),
+                    };
+                    let options = crate::ReachOptions {
+                        max_depth: depth,
+                        offset: arguments.offset.unwrap_or(0),
+                        limit: arguments.limit.unwrap_or(crate::graph::DEFAULT_REACH_LISTED_FUNCTIONS),
+                        r#virtual,
+                    };
+                    let value = serde_json::to_value(project.function_reach_with(at, options)?)
                         .map_err(|error| ApiError::Invalid(error.to_string()))?;
                     return Ok(with_note(value, thumb_note));
+                }
+                if arguments.offset.is_some() || arguments.limit.is_some() || arguments.r#virtual.is_some() {
+                    return Err(ApiError::Invalid("offset, limit and virtual page a reach: pass reach_depth".into()));
                 }
                 let value = serde_json::to_value(project.function_graph(at)?)
                     .map_err(|error| ApiError::Invalid(error.to_string()))?;
@@ -4202,8 +4219,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "list_strings",
-            "Printable strings with their addresses. Filter with `contains` (match_address is where it matches) or \
-             `kind`; paginated. A Go run (not NUL-terminated) referenced at several addresses carries a note and a \
+            "Printable strings with their addresses. Filter with `contains` (a list matches any; match_address is \
+             where) or `kind`; paginated. A Go run (not NUL-terminated) referenced at several addresses carries a note and a \
              match its go_literal bounds: use those, never count offsets by hand.",
             |project, mut query: StringsQuery| {
                 query.limit = page_limit(query.limit);
@@ -4566,8 +4583,7 @@ pub fn tools() -> Vec<Tool> {
             Group::Core,
             "annotate_batch",
             "Set many names and comments in one call, as one undo step. All entries are checked first; if any is \
-             invalid nothing is applied and each problem is listed by entry index. Each `at` resolves against the \
-             names as they were before the batch, not as earlier entries leave them.",
+             invalid nothing is applied and each problem is listed by entry index.",
             |project, arguments: AnnotateBatchArgs| project.annotate_batch(&arguments.entries),
         )
         .annotates(),
@@ -4584,7 +4600,7 @@ pub fn tools() -> Vec<Tool> {
             Group::Core,
             "record_finding",
             "Record what you established, still don't know, or want answered (kind finding, unknown or question), with \
-             the tool calls that support it, in a ledger saved beside the binary for later sessions and other agents \
+             the tool calls that support it, in a ledger saved beside the binary \
              (list_findings reads it). Without `id` it creates an entry and returns its id; with `id` it updates only \
              the fields given. There is no delete: set status rejected. One undo step per call; at most 1024 entries.",
             |project, arguments: crate::LedgerRequest| project.record_finding(&arguments),

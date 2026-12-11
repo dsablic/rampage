@@ -123,7 +123,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         shared(
             "patch_bytes",
-            "Patch bytes: an undoable equal-length patch kept in the annotation history; the file itself is written \
+            "An undoable equal-length byte patch in the annotation history; the file itself is written \
              only by export_patched or export_image. Call list_patches first for the source_sha256 and \
              expected_revision this needs; original_hex is the original file's bytes there. allow_data true also \
              permits data, not only code. Static little-endian ELF64 x86-64/AArch64, ELF32 ARM and Raw project regions \

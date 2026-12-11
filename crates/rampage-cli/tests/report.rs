@@ -52,7 +52,9 @@ fn find_crypto_renders_constants_and_referencing_functions() {
 fn find_main_renders_candidates_and_the_decompilation_preview() {
     report(&["find-main", &path("hello-x64.elf")])
         .success()
-        .stdout(predicates::str::contains("[high] the binary names this function `main` @0x1001910"))
+        .stdout(predicates::str::contains(
+            "[high] the binary names this function `main` (21 bytes in 1 blocks) @0x1001910",
+        ))
         .stdout(predicates::str::contains("== Decompilation preview"))
         .stdout(predicates::str::contains("puts("));
     let value = json(&["find-main", &path("hello-x64.elf"), "--no-decompile"]);

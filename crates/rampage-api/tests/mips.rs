@@ -148,6 +148,9 @@ fn find_main_follows_the_mips_startup_code() {
         let candidate = &report["sections"][0]["findings"][0];
         assert_eq!(candidate["address"], format!("{:#x}", truth(name, "main")), "{name}: {report:#}");
         assert!(candidate.to_string().contains("first argument"), "{name}: {candidate:#}");
+        // Twelfth field run: the chosen main's size is shown.
+        assert!(candidate["observation"].as_str().unwrap().contains(" bytes in "), "{name}: {candidate:#}");
+        assert!(report["summary"].to_string().contains(" bytes in "), "{name}: {report:#}");
     }
 }
 

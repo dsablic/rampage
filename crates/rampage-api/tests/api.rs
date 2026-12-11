@@ -54,6 +54,27 @@ fn strings_filter_by_text() {
     assert_eq!(found.items[0].text, "rampage fixture greeting");
 }
 
+/// Twelfth field run: nine `list_strings` calls and ten searches to learn which paths an app touches and where.
+/// Several fragments match any of them, and `refs` names each row's referencing functions.
+#[test]
+fn strings_match_any_fragment_and_name_their_referencing_functions() {
+    let project = Session::default().open(&fixture("hello-x64-dyn.elf"), None).unwrap();
+    let query: StringsQuery =
+        serde_json::from_value(serde_json::json!({"contains": ["GREETING", "ld-linux"], "refs": true})).unwrap();
+    let rows = project.string_rows(&query);
+    let texts: Vec<&str> = rows.items.iter().map(|row| row.string.text.as_str()).collect();
+    assert!(texts.contains(&"rampage fixture greeting") && texts.iter().any(|text| text.contains("ld-linux")));
+    let greeting = rows.items.iter().find(|row| row.string.text == "rampage fixture greeting").unwrap();
+    assert_eq!(greeting.match_address, Some(greeting.string.address + "rampage fixture ".len() as u64));
+    let refs = greeting.refs.as_ref().unwrap();
+    let main = project.resolve("main").unwrap();
+    assert_eq!((refs.functions_total, refs.functions[0].address), (1, main), "{refs:?}");
+    // Without refs nothing is looked up; a lone string still filters, and an empty list is refused.
+    let plain = project.string_rows(&StringsQuery { contains: Some("greeting".into()), ..Default::default() });
+    assert!(plain.items.len() == 1 && plain.items[0].refs.is_none());
+    assert!(serde_json::from_value::<StringsQuery>(serde_json::json!({"contains": []})).is_err());
+}
+
 #[test]
 fn function_containing_maps_instructions_to_their_function() {
     let project = Session::default().open(&fixture("hello-x64.elf"), None).unwrap();

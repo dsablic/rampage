@@ -182,9 +182,8 @@ impl Workflow for PersistenceSurface {
     }
 
     fn description(&self) -> &'static str {
-        "Map persistence indicators as evidence: autostart locations in strings (registry Run/RunOnce and \
-         service keys, scheduled tasks, launchd LaunchAgents/LaunchDaemons, systemd units, cron, XDG autostart, \
-         shell startup files), service-installation and registry-write APIs (file-write and command APIs beside \
+        "Map persistence indicators as evidence: autostart locations in strings (Run and service keys, \
+         scheduled tasks, launchd, systemd, cron, XDG autostart, shell startup files), service-installation and registry-write APIs (file-write and command APIs beside \
          such strings), the functions that reference them (via xrefs), and persistence capability tags. \
          Indicators, not intent."
     }

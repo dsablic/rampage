@@ -505,7 +505,12 @@ fn main() -> ExitCode {
         Command::Strings(StringsArgs { file, min_len, contains, kind }) => {
             // The parser admits only the kind names, which deserialize.
             let kind = kind.and_then(|kind| serde_json::from_value(serde_json::Value::String(kind)).ok());
-            let query = StringsQuery { min_len: Some(min_len), contains, kind, ..StringsQuery::default() };
+            let query = StringsQuery {
+                min_len: Some(min_len),
+                contains: contains.map(Into::into),
+                kind,
+                ..StringsQuery::default()
+            };
             commands::strings(&mut out, &file, &query, &options)
         }
         Command::Funcs(FuncsArgs { file, symbols_only, name }) => {

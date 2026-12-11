@@ -1743,7 +1743,7 @@ impl Project {
 
     pub fn strings(&self, query: &StringsQuery) -> Page<FoundString> {
         let min_len = query.min_len.unwrap_or(DEFAULT_STRING_LENGTH);
-        let matcher = Matcher::new(query.contains.as_deref());
+        let matcher = Matcher::any(query.contains.as_ref());
         let kind = query.kind;
         if min_len < DEFAULT_STRING_LENGTH {
             let found = self
@@ -1767,18 +1767,20 @@ impl Project {
     /// literal bounds around it, since Go string data is not NUL-terminated.
     pub fn string_rows(&self, query: &StringsQuery) -> Page<StringRow> {
         let go = self.binary.go_table.is_some();
-        let needle = query.contains.as_deref().map(str::to_lowercase).filter(|needle| !needle.is_empty());
+        let matcher = Matcher::any(query.contains.as_ref());
         // Go runs are split by the addresses code and static string headers reference, so a Go image needs its
-        // (cached) analysis.
-        let program = if go { self.analysis().ok().map(|analysis| &analysis.program) } else { None };
+        // (cached) analysis; so do the referencing functions `refs` asks for.
+        let analysis = if go || query.refs { self.analysis().ok() } else { None };
+        let program = analysis.filter(|_| go).map(|analysis| &analysis.program);
         let headers = program.and_then(|program| self.go_strings(program));
         self.strings(query).map(|mut string| {
             let unit = if string.encoding == strings::Encoding::Utf16Le { 2 } else { 1 };
-            let match_address = needle.as_deref().and_then(|needle| {
-                let at = string.text.to_lowercase().find(needle)?;
-                Some(string.address + (string.text[..at].chars().count() * unit) as u64)
+            let match_address = matcher.first_match(&string.text).map(|at| {
+                let lower = string.text.to_lowercase();
+                string.address + (lower[..at].chars().count() * unit) as u64
             });
             let end = string.address + (string.text.chars().count() * unit) as u64;
+            let refs = analysis.filter(|_| query.refs).map(|analysis| self.string_refs(analysis, string.address, end));
             // A run joins several literals when code or headers reference more than one address inside it.
             let starts: Vec<u64> = program.map_or_else(Vec::new, |program| {
                 let first = program.xrefs.partition_point(|xref| xref.to < string.address);
@@ -1831,10 +1833,54 @@ impl Project {
                 match_address,
                 go_literal: literal.filter(|_| blob),
                 text_chars: cap_string_text(&mut string.text),
+                refs,
                 string,
             }
         })
     }
+
+    /// The functions whose code references `start..end` (a string), the first [`MAX_STRING_REF_FUNCTIONS`] by
+    /// address, with counts.
+    fn string_refs(&self, analysis: &Analysis, start: u64, end: u64) -> StringRefs {
+        let xrefs = &analysis.program.xrefs;
+        let first = xrefs.partition_point(|xref| xref.to < start);
+        let last = xrefs.partition_point(|xref| xref.to < end.max(start + 1));
+        let sites = &xrefs[first..last];
+        let functions: std::collections::BTreeSet<u64> =
+            sites.iter().filter_map(|xref| analysis.function_containing(xref.from)).collect();
+        StringRefs {
+            references: sites.len(),
+            functions_total: functions.len(),
+            functions: functions
+                .into_iter()
+                .take(MAX_STRING_REF_FUNCTIONS)
+                .map(|address| StringRefFunction {
+                    address,
+                    name: crate::graph::reach_name(self.function_name(address)),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Referencing functions a list_strings row names; `functions_total` counts them all.
+const MAX_STRING_REF_FUNCTIONS: usize = 4;
+
+/// The code referencing one string.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StringRefs {
+    /// References into the string from code (and data the analysis keeps).
+    pub references: usize,
+    pub functions_total: usize,
+    /// The first functions by address.
+    pub functions: Vec<StringRefFunction>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StringRefFunction {
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    pub name: String,
 }
 
 /// The most characters a string row's `text` holds, so one row (at most two JSON bytes per character: strings are
@@ -1881,6 +1927,9 @@ pub struct StringRow {
     /// result and paging advances past it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_chars: Option<usize>,
+    /// With `refs`: the functions referencing the string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refs: Option<StringRefs>,
 }
 
 /// The bounds of the Go string literal holding a match, from the data references into the run.

@@ -1479,7 +1479,7 @@ fn strings_of_file(
         arguments["min_len"] = min_len.into();
     }
     if let Some(contains) = &query.contains {
-        arguments["contains"] = contains.as_str().into();
+        arguments["contains"] = contains.0.clone().into();
     }
     if let Some(kind) = query.kind {
         arguments["kind"] = serde_json::to_value(kind)?;

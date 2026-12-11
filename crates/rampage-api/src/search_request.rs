@@ -176,6 +176,9 @@ pub enum SearchRequestMode {
         #[serde(default)]
         #[schemars(with = "SearchFieldOffset")]
         value: Option<SearchFieldOffset>,
+        /// With value: also list stores of unfixed values.
+        #[serde(default)]
+        unknown_values: bool,
     },
 }
 
@@ -243,10 +246,11 @@ impl SearchRequest {
                 SearchMode::Instruction { mnemonic: mnemonic.clone(), operands: operands.clone() }
             }
             SearchRequestMode::References { target } => SearchMode::References { target: target.resolve(project)? },
-            SearchRequestMode::Field { offset, access, value } => SearchMode::Field {
+            SearchRequestMode::Field { offset, access, value, unknown_values } => SearchMode::Field {
                 offset: offset.offset()?,
                 access: *access,
                 value: value.as_ref().map(SearchFieldOffset::value).transpose()?,
+                unknown_values: *unknown_values,
             },
             SearchRequestMode::FunctionsReferencing { reference } => SearchMode::FunctionsReferencing {
                 reference: match reference {
@@ -275,13 +279,18 @@ impl SearchRequest {
                 })
             })
             .transpose()?;
+        // A field search tests instruction text only: its default instruction budget covers a large image.
+        let mut budget = self.budget;
+        if matches!(mode, SearchMode::Field { .. }) && budget.instructions == crate::search::MAX_SEARCH_INSTRUCTIONS {
+            budget.instructions = crate::search::MAX_FIELD_SEARCH_INSTRUCTIONS;
+        }
         Ok(SearchQuery {
             mode,
             range,
             offset: self.offset,
             limit: self.limit,
             include_context: self.include_context,
-            budget: self.budget,
+            budget,
         })
     }
 }
@@ -321,5 +330,28 @@ mod tests {
         assert_eq!(value.as_ref().unwrap().value().unwrap(), 1);
         assert_eq!(SearchFieldOffset::Text("0xffffffffffffffff".into()).value().unwrap(), u64::MAX);
         assert_eq!(SearchFieldOffset::Number(-1).value().unwrap(), u64::MAX);
+    }
+
+    /// Twelfth field run: a field search stopped at a million instructions on a large app. Its own default budget
+    /// is larger; other modes keep theirs, and the field maximum is enforced.
+    #[test]
+    fn a_field_search_defaults_to_its_own_larger_instruction_budget() {
+        use crate::search::{MAX_FIELD_SEARCH_INSTRUCTIONS, MAX_SEARCH_INSTRUCTIONS, SearchBudget, validate_query};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/hello-x64.elf");
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let resolve = |json: &str| SearchRequest::from_json(json.as_bytes()).unwrap().resolve(&project).unwrap();
+        let field = resolve(r#"{"mode": {"kind": "field", "offset": 0, "value": 1, "unknown_values": true}}"#);
+        assert_eq!(field.budget.instructions, MAX_FIELD_SEARCH_INSTRUCTIONS);
+        assert!(matches!(field.mode, SearchMode::Field { unknown_values: true, .. }));
+        assert!(validate_query(&field).is_ok());
+        let chosen = resolve(r#"{"mode": {"kind": "field", "offset": 0}, "budget": {"instructions": 5}}"#);
+        assert_eq!(chosen.budget.instructions, 5);
+        let other = resolve(r#"{"mode": {"kind": "instruction", "mnemonic": "ret"}}"#);
+        assert_eq!(other.budget.instructions, MAX_SEARCH_INSTRUCTIONS);
+        let over = SearchBudget { instructions: MAX_FIELD_SEARCH_INSTRUCTIONS + 1, ..SearchBudget::default() };
+        assert!(validate_query(&SearchQuery { budget: over, ..field.clone() }).is_err());
+        assert!(
+            validate_query(&SearchQuery { budget: SearchBudget { instructions: 2_000_000, ..over }, ..other }).is_err()
+        );
     }
 }

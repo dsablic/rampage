@@ -26,7 +26,7 @@ const DEFAULT_MIN_LEN: usize = 4;
 /// the note's first sentence.
 pub fn file_strings(path: &Path, arguments: &Value, reason: &str) -> Result<Value, String> {
     if let Some(unknown) = arguments.as_object().and_then(|fields| {
-        fields.keys().find(|key| !["min_len", "contains", "kind", "offset", "limit"].contains(&key.as_str()))
+        fields.keys().find(|key| !["min_len", "contains", "kind", "offset", "limit", "refs"].contains(&key.as_str()))
     }) {
         return Err(format!("invalid arguments for list_strings: unknown field `{unknown}`"));
     }
@@ -40,8 +40,7 @@ pub fn file_strings(path: &Path, arguments: &Value, reason: &str) -> Result<Valu
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let min_len = query.min_len.unwrap_or(DEFAULT_MIN_LEN);
-    let matcher = Matcher::new(query.contains.as_deref());
-    let needle = query.contains.as_deref().map(str::to_lowercase);
+    let matcher = Matcher::any(query.contains.as_ref());
     let found = scan_bytes(&bytes, 0, min_len)
         .into_iter()
         .filter(|string| matcher.matches(&string.text) && query.kind.is_none_or(|kind| kind.matches(&string.text)));
@@ -62,7 +61,7 @@ pub fn file_strings(path: &Path, arguments: &Value, reason: &str) -> Result<Valu
                 row["text_chars"] = json!(chars);
             }
             // Strings are ASCII here, so a character index is a byte (or UTF-16 unit) index.
-            if let Some(at) = needle.as_deref().and_then(|needle| string.text.to_lowercase().find(needle)) {
+            if let Some(at) = matcher.first_match(&string.text) {
                 row["match_offset"] = json!(string.address + (at * unit) as u64);
             }
             row

@@ -115,12 +115,10 @@ impl Workflow for FindMain {
     }
 
     fn description(&self) -> &'static str {
-        "Locate the program's own entry logic past the runtime startup: entry symbols (main, WinMain, \
-         main.main) when present, else stated heuristics (the __libc_start_main first argument, the MinGW CRT \
-         call before exit, the Mach-O LC_MAIN entry, a Cortex-M reset handler's or A/R entry's call that \
-         never returns or precedes an endless loop, ESP-IDF's main_task call to app_main) with \
-         confidence and the instructions they rest on. \
-         Profiles the best candidate: calls, strings, a decompilation preview."
+        "Locate the program's own entry logic past runtime startup: entry symbols (main, WinMain, main.main), \
+         else stated heuristics (__libc_start_main's first argument, MinGW's call before exit, Mach-O LC_MAIN, \
+         a Cortex-M or A/R reset path's final call, ESP-IDF app_main) with confidence and evidence. \
+         Profiles the best candidate: size, calls, strings, a decompilation preview."
     }
 
     fn group(&self) -> Group {
@@ -202,6 +200,11 @@ impl Project {
         }
         let mut candidates = merge(candidates);
         if let Some(best) = candidates.first_mut()
+            && let Some((bytes, blocks)) = self.function_size(best.address)?
+        {
+            best.observation.push_str(&format!(" ({bytes} bytes in {blocks} blocks)"));
+        }
+        if let Some(best) = candidates.first_mut()
             && let Some(at) = self.undecodable_end(best.address)?
         {
             best.evidence.push(format!(
@@ -224,8 +227,12 @@ impl Project {
         match candidates.first() {
             Some(best) => {
                 let name = self.function_name(best.address);
+                // Its size says at a glance whether it is a dispatcher or a thunk.
+                let size = self
+                    .function_size(best.address)?
+                    .map_or_else(String::new, |(bytes, blocks)| format!("{bytes} bytes in {blocks} blocks; "));
                 report.summary.push(format!(
-                    "Most likely entry logic: `{name}` at {:#x} ({} confidence, from {}).",
+                    "Most likely entry logic: `{name}` at {:#x} ({size}{} confidence, from {}).",
                     best.address,
                     best.confidence.as_str(),
                     best.source
@@ -320,6 +327,14 @@ impl Project {
             "A candidate marks where the program's own code likely begins; it does not show what the code does.",
         );
         Ok(report)
+    }
+
+    /// The discovered function at `address`: the bytes its blocks cover, and its block count.
+    fn function_size(&self, address: u64) -> Result<Option<(u64, usize)>, ApiError> {
+        let program = &self.analysis()?.program;
+        Ok(program
+            .function_at(address)
+            .map(|function| (function.blocks.iter().map(|block| block.end - block.start).sum(), function.blocks.len())))
     }
 
     /// The first address where the function at `address` falls through into bytes that do not decode, which ends

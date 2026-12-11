@@ -236,7 +236,7 @@ pub use fuzzy_signatures::{
     FuzzySuggestion, FuzzySuggestionStatus, FuzzySuggestions, FuzzyTarget, MAX_FUZZY_BUILD_FUNCTIONS,
     MAX_FUZZY_QUERY_FUNCTIONS, fuzzy_code_identity, fuzzy_code_projection,
 };
-pub use graph::{Edge, EdgeKind, FunctionGraph, GraphBlock};
+pub use graph::{Edge, EdgeKind, FunctionGraph, GraphBlock, ReachOptions, ReachVirtual};
 pub use headerless_triage::headerless_triage;
 pub use image_export::{ExportFormat, ExportImageRequest, ImageExport};
 pub use import_types::{ImportPrototype, PosixContext, import_prototype};
@@ -321,8 +321,8 @@ pub use raw_project::{
     record_file_selector, resolve_raw_profile, sniff_record_format,
 };
 pub use rows::{
-    Annotation, AnnotationList, EditResult, FittedPage, FunctionRow, FunctionsQuery, ImportRow, ListQuery, Page,
-    StringsQuery, Summary, label,
+    Annotation, AnnotationList, EditResult, FittedPage, Fragments, FunctionRow, FunctionsQuery, ImportRow, ListQuery,
+    Page, StringsQuery, Summary, label,
 };
 pub use runtime_compare::{ByteComparison, ComparedSpan, RuntimeComparison, RuntimeRange};
 pub use search_request::{

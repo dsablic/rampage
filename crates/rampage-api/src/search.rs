@@ -16,6 +16,9 @@ use crate::{ApiError, Project};
 pub const MAX_SEARCH_SCAN_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SEARCH_MATCH_WORK: u64 = 64 * 1024 * 1024;
 pub const MAX_SEARCH_INSTRUCTIONS: u64 = 1_000_000;
+/// A field search's instruction budget (default and most): it tests each instruction's text only, about 4.5 s per
+/// million instructions on a 32-bit ARM image, so a whole large image fits one call.
+pub const MAX_FIELD_SEARCH_INSTRUCTIONS: u64 = 8_000_000;
 pub const MAX_SEARCH_RESULTS: usize = 100_000;
 pub const MAX_SEARCH_PAGE: usize = 1000;
 pub const MAX_SEARCH_PATTERN_BYTES: usize = rampage_detect::MAX_PATTERN_BYTES;
@@ -55,6 +58,9 @@ pub enum SearchMode {
         /// Only stores of this constant (two's complement for a negative one).
         #[serde(default)]
         value: Option<u64>,
+        /// With `value`: also list stores whose stored value is not fixed in their block, as candidates.
+        #[serde(default)]
+        unknown_values: bool,
     },
 }
 
@@ -452,7 +458,31 @@ pub struct SearchReport {
     /// literal-pool constant is loaded, not encoded).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_words: Option<DataWords>,
+    /// A field search with `value` and `unknown_values`: stores to the field whose block does not fix the value
+    /// stored, after the matches, as candidates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_unknown: Option<ValueUnknownStores>,
     pub limitations: Vec<String>,
+}
+
+/// Characters of an unknown-value store's instruction text listed.
+const MAX_VALUE_UNKNOWN_TEXT: usize = 96;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ValueUnknownStores {
+    /// Every such store the scan reached; `stores` lists the first by address.
+    pub total: usize,
+    pub stores: Vec<ValueUnknownStore>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ValueUnknownStore {
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub site: u64,
+    pub function: SearchFunctionContext,
+    pub text: String,
+    /// Always `unknown`: the block does not fix it (an argument, a load, another block, a condition).
+    pub value: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -504,19 +534,24 @@ pub(crate) fn validate_query(query: &SearchQuery) -> Result<(), ApiError> {
         return Err(invalid("search pagination exceeds the page/result bound"));
     }
     let budget = query.budget;
+    let max_instructions = match query.mode {
+        SearchMode::Field { .. } => MAX_FIELD_SEARCH_INSTRUCTIONS,
+        _ => MAX_SEARCH_INSTRUCTIONS,
+    };
     if budget.scan_bytes == 0
         || budget.scan_bytes > MAX_SEARCH_SCAN_BYTES
         || budget.match_work == 0
         || budget.match_work > MAX_SEARCH_MATCH_WORK
         || budget.instructions == 0
-        || budget.instructions > MAX_SEARCH_INSTRUCTIONS
+        || budget.instructions > max_instructions
         || budget.results == 0
         || budget.results > MAX_SEARCH_RESULTS
     {
         return Err(ApiError::Invalid(format!(
             "search budget fields must be at least 1 and at most: scan_bytes {MAX_SEARCH_SCAN_BYTES}, match_work \
-             {MAX_SEARCH_MATCH_WORK}, instructions {MAX_SEARCH_INSTRUCTIONS}, results {MAX_SEARCH_RESULTS} (the \
-             defaults); a scan stopped at a budget gives resume_at to continue from"
+             {MAX_SEARCH_MATCH_WORK}, instructions {MAX_SEARCH_INSTRUCTIONS} ({MAX_FIELD_SEARCH_INSTRUCTIONS} in \
+             field mode), results {MAX_SEARCH_RESULTS} (the defaults); a scan stopped at a budget gives resume_at to \
+             continue from"
         )));
     }
     Ok(())
@@ -654,9 +689,12 @@ fn native_kind(mode: &SearchMode) -> Result<crate::search_code::CodeSearchKind, 
                 },
             )?),
         }),
-        SearchMode::Field { offset, access, value } => {
+        SearchMode::Field { offset, access, value, unknown_values } => {
             if value.is_some() && matches!(access, SearchFieldAccess::Read | SearchFieldAccess::Address) {
                 return Err(invalid("a field value filter keeps stores: pass it with access write or any"));
+            }
+            if *unknown_values && value.is_none() {
+                return Err(invalid("unknown_values lists the stores a value filter cannot decide: pass value too"));
             }
             CodeSearchKind::Field { offset: *offset, access: *access, value: *value }
         }
@@ -708,6 +746,7 @@ fn native_report(project: &Project, query: &SearchQuery) -> Result<(SearchReport
             unscanned_range_count: 0,
             unscanned_bytes: 0,
             data_words: None,
+            value_unknown: None,
             limitations: vec![
                 "Only production-discovered instruction boundaries and retained references are searched.".into(),
                 "Native discovery/cache initialization is not interruptible; cancellation is checked \
@@ -740,9 +779,29 @@ fn search_native(
         .with_range(query.range.map(|range| range.start..range.end))?
         .with_page(query.offset, query.limit)?
         .with_bounds(query.budget.instructions as usize, query.budget.results)?
-        .with_scan_bounds(query.budget.scan_bytes, query.budget.match_work)?;
+        .with_scan_bounds(query.budget.scan_bytes, query.budget.match_work)?
+        .with_unknown_values(matches!(query.mode, SearchMode::Field { unknown_values: true, .. }));
     let (mut report, spans) = native_report(project, query)?;
     let code = project.search_code_controlled(&native_query, control)?;
+    if !code.unknown_value_stores.is_empty() {
+        report.value_unknown = Some(ValueUnknownStores {
+            total: code.unknown_value_stores_total,
+            stores: code
+                .unknown_value_stores
+                .iter()
+                .map(|store| {
+                    let mut text = store.text.clone();
+                    crate::search_code::truncate_text(&mut text, MAX_VALUE_UNKNOWN_TEXT);
+                    ValueUnknownStore {
+                        site: store.site,
+                        function: function_context_for_owner(project, store.function),
+                        text,
+                        value: "unknown",
+                    }
+                })
+                .collect(),
+        });
+    }
     report.total = code.total;
     report.total_is_exact = !code.total_is_lower_bound;
     report.scanned_bytes = code.decoded_bytes + code.source_bytes;
