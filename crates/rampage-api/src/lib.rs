@@ -12,6 +12,7 @@ mod benchmark;
 mod branch_observation;
 mod build_info;
 pub mod build_match;
+mod call_arguments;
 mod capabilities;
 mod carve;
 pub mod claims;
@@ -49,6 +50,7 @@ pub mod endpoints;
 mod member_path;
 mod uboot_env;
 mod unreachable_blocks;
+mod virtual_calls;
 pub use member_path::{
     EmbeddedAt, MEMBER_SEPARATOR, MemberPath, embedded_filesystem, member_directory, member_offset, parse_member,
     stage_member,
@@ -151,6 +153,7 @@ pub use batch::{
 pub use benchmark::{Comparison, ReferenceAnalysis};
 pub use branch_observation::{BranchObservation, BranchSlotStatus};
 pub use build_info::{BuildInfo, BuildInfoQuery, GoBuildInfo, PclntabCheck, RustAudit};
+pub use call_arguments::CallArgument;
 pub use carve::{CarvingPage, MAX_CARVE_PAGE, carve, carve_page};
 pub use class_recovery::{ClassRecoveryReport, RecoveredClass};
 pub use compression_probe::{

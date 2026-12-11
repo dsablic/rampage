@@ -158,6 +158,10 @@ fn reach_name(mut name: String) -> String {
     name
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 /// An import a function reaches: the shortest call path to it, and the function at its end.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReachedImport {
@@ -185,6 +189,10 @@ pub struct ReachedFunction {
     pub address: u64,
     pub name: String,
     pub depth: u32,
+    /// First reached through a call through `this`'s vtable (one of the slot's targets in the classes whose
+    /// vtables hold the calling method).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub r#virtual: bool,
 }
 
 /// What a function reaches through direct calls and tail jumps, breadth first: each function once (so cycles end),
@@ -204,6 +212,9 @@ pub struct FunctionReach {
     pub functions: Vec<ReachedFunction>,
     /// Call targets that start no discovered function and are no import.
     pub unknown_targets: usize,
+    /// Calls through `this`'s vtable in methods of known vtables, followed to the slot's targets.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub virtual_calls: usize,
     /// Functions at `max_depth` whose own calls were not followed.
     pub depth_limited_functions: usize,
     /// Whether the walk stopped early (`depth_limited_functions`, or the visit cap) or a list was cut.
@@ -266,6 +277,16 @@ impl Project {
         if let Some(decoder) = &mut decoder {
             decoder.set_code_modes(&program.code_modes);
         }
+        // Calls through `this`'s vtable, in methods whose vtables are known.
+        let virtual_index = crate::virtual_calls::VirtualIndex::new(&self.binary);
+        let mut virtual_decoder = crate::decoder::project_decoder(self).ok();
+        if let Some(decoder) = &mut virtual_decoder
+            && self.binary.has_code_modes()
+        {
+            decoder.set_code_modes(&program.code_modes);
+        }
+        let (mut virtual_calls, mut virtual_cut) = (0usize, 0usize);
+        let mut virtual_targets: HashSet<u64> = HashSet::new();
         let mut calls_through = |site: u64| {
             let (Some(decoder), Some(bytes)) = (decoder.as_mut(), self.binary.read_to_segment_end(site)) else {
                 return false;
@@ -306,6 +327,22 @@ impl Project {
                                 targets.push((xref.to, called));
                             }
                         }
+                    }
+                }
+            }
+            if let Some(decoder) = virtual_decoder.as_mut()
+                && virtual_index.is_method(function)
+            {
+                for call in self.virtual_calls(&virtual_index, function, decoder.as_mut())? {
+                    virtual_calls += 1;
+                    virtual_cut += call.cut;
+                    for target in call.targets {
+                        if target == function || seen.contains_key(&target) {
+                            continue;
+                        }
+                        seen.insert(target, targets.len());
+                        targets.push((target, true));
+                        virtual_targets.insert(target);
                     }
                 }
             }
@@ -364,14 +401,26 @@ impl Project {
         let mut functions: Vec<ReachedFunction> = order
             .iter()
             .take(MAX_REACH_LISTED_FUNCTIONS)
-            .map(|&(depth, address)| ReachedFunction { address, name: reach_name(self.function_name(address)), depth })
+            .map(|&(depth, address)| ReachedFunction {
+                address,
+                name: reach_name(self.function_name(address)),
+                depth,
+                r#virtual: virtual_targets.contains(&address),
+            })
             .collect();
         fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
         let mut notes = vec![
-            "Direct calls, tail jumps and calls through import slots are followed; indirect calls the analysis did \
-             not resolve (virtual calls, function pointers) are not."
+            "Direct calls, tail jumps, calls through import slots and, in methods of known vtables, calls through \
+             this's vtable (to that slot in each class holding the method; virtual: true) are followed; other \
+             indirect calls (function pointers, virtual calls on other objects) are not."
                 .to_owned(),
         ];
+        if virtual_cut > 0 {
+            notes.push(format!(
+                "{virtual_cut} virtual-call targets past {} per call were not followed.",
+                crate::virtual_calls::MAX_VIRTUAL_TARGETS
+            ));
+        }
         if depth_limited > 0 {
             notes.push(format!(
                 "{depth_limited} functions at depth {max_depth} call further; raise reach_depth to follow them."
@@ -400,6 +449,7 @@ impl Project {
             imports,
             functions,
             unknown_targets: unknown.len(),
+            virtual_calls,
             depth_limited_functions: depth_limited,
             notes,
         })
@@ -429,8 +479,9 @@ mod reach_tests {
                 read_only: false,
             })
             .collect();
-        let mut functions: Vec<ReachedFunction> =
-            (0..100).map(|index| ReachedFunction { address: index, name: name.clone(), depth: 1 }).collect();
+        let mut functions: Vec<ReachedFunction> = (0..100)
+            .map(|index| ReachedFunction { address: index, name: name.clone(), depth: 1, r#virtual: false })
+            .collect();
         fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
         let bytes = serde_json::to_string(&imports).unwrap().len() + serde_json::to_string(&functions).unwrap().len();
         assert!(bytes <= MAX_REACH_RESULT_BYTES && !imports.is_empty(), "{bytes} bytes, {} imports", imports.len());

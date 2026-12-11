@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_analysis::discover::XrefKind;
-use rampage_analysis::rtti::{RttiClass, SlotRoles, index_ranges};
+use rampage_analysis::rtti::{DecompileHint, RttiClass, SlotRoles, index_ranges};
 use rampage_arch::{Disassembler, Flow};
 
 use crate::{ApiError, Project};
@@ -15,6 +15,8 @@ use crate::{ApiError, Project};
 const STORE_WINDOW: usize = 12;
 /// Instructions of a slot's function read to judge its role.
 const ROLE_WINDOW: usize = 12;
+/// Addresses one `decompile` call takes.
+const DECOMPILE_LIST: usize = 16;
 
 /// One vtable: its address point and every slot by number (`None` for a zero word between methods).
 struct Table {
@@ -277,6 +279,46 @@ fn adjusts_this(text: &str) -> bool {
     }
 }
 
+/// What a slot's first instruction, followed by a return, does with a field of `this`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accessor {
+    /// Loads a field into the result register (`ldr r0, [r0, #8]`, `vldr s0, [r0, #8]`,
+    /// `mov eax, dword ptr [rdi + 8]`).
+    Getter,
+    /// Stores the second argument into a field (`str r1, [r0, #8]`, `vstr s0, [r0, #8]`,
+    /// `mov dword ptr [rdi + 8], esi`).
+    Setter,
+}
+
+/// The result registers, and those of the second argument (core, then the float ones a float travels in).
+const RESULTS: &[&str] = &["r0", "x0", "w0", "eax", "rax", "al", "ax", "s0", "d0", "xmm0"];
+const SECONDS: &[&str] =
+    &["r1", "x1", "w1", "esi", "rsi", "si", "sil", "edx", "rdx", "dx", "dl", "s0", "d0", "xmm0", "xmm1"];
+
+/// [`Accessor`] of `text`, `this` the first argument register; the vptr at offset 0 is no field.
+fn accessor(text: &str, this: Option<&str>) -> Option<Accessor> {
+    let this = this?;
+    let (mnemonic, operands) = text.trim().split_once(char::is_whitespace)?;
+    let mnemonic = mnemonic.trim_end_matches(".w").to_ascii_lowercase();
+    let parts = crate::virtual_calls::split_operands(operands);
+    let [first, second] = parts.as_slice() else { return None };
+    let (first, second) = (first.trim(), second.trim());
+    let field = |memory: &str| {
+        crate::virtual_calls::memory_operand(memory).is_some_and(|(base, offset)| base == this && offset != 0)
+    };
+    let x86_move = mnemonic.starts_with("mov");
+    let load = mnemonic.starts_with("ldr") || mnemonic.starts_with("vldr") || x86_move;
+    if load && RESULTS.contains(&first) && field(second) {
+        return Some(Accessor::Getter);
+    }
+    // ARM and AArch64 stores name the value first; x86 names the memory first.
+    let store = mnemonic.starts_with("str") || mnemonic.starts_with("vstr");
+    if store && SECONDS.contains(&first) && field(second) || x86_move && field(first) && SECONDS.contains(&second) {
+        return Some(Accessor::Setter);
+    }
+    None
+}
+
 /// Whether a deleting destructor's code, `lines`, calls the complete destructor `complete` and then frees the
 /// object: the next call is `operator delete` (`is_delete`), a tail call, or the last call before the return.
 fn deletes_after(lines: &[Line], complete: u64, is_delete: impl Fn(u64) -> bool) -> bool {
@@ -325,6 +367,13 @@ impl Project {
             decoder.set_code_modes(&program.code_modes);
         }
         let mut reader = Reader { project: self, decoder };
+        let this = match self.binary.arch {
+            rampage_arch::Arch::Arm => Some("r0"),
+            rampage_arch::Arch::Aarch64 => Some("x0"),
+            rampage_arch::Arch::X86_64 if self.binary.format == rampage_loaders::Format::Pe => Some("rcx"),
+            rampage_arch::Arch::X86_64 => Some("rdi"),
+            _ => None,
+        };
         let width = u64::from(self.binary.arch.default_pointer_size().unwrap_or(8));
         // Each function that stores a vptr at offset 0, by the typeinfo of the class whose vptr it stores.
         let mut cache: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -393,6 +442,7 @@ impl Project {
                 }
             }
             let (mut thunks, mut pure, mut empty) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut getters, mut setters, mut calls_slots) = (Vec::new(), Vec::new(), Vec::new());
             for (number, slot) in numbered.iter().enumerate() {
                 let Some(target) = *slot else {
                     pure.push(number);
@@ -402,18 +452,48 @@ impl Project {
                     pure.push(number);
                     continue;
                 }
-                let lines = reader.lines(target, 2);
+                let lines = reader.lines(target, ROLE_WINDOW);
                 match lines.as_slice() {
                     [first, ..] if first.flow == Flow::Return && !first.conditional => empty.push(number),
-                    [first, second] if adjusts_this(&first.text) && matches!(second.flow, Flow::Jump(_)) => {
+                    [first, second, ..] if adjusts_this(&first.text) && matches!(second.flow, Flow::Jump(_)) => {
                         thunks.push(number)
                     }
+                    [first, second, ..] if second.flow == Flow::Return && !second.conditional => {
+                        match accessor(&first.text, this) {
+                            Some(Accessor::Getter) => getters.push(number),
+                            Some(Accessor::Setter) => setters.push(number),
+                            None => {}
+                        }
+                    }
                     _ => {}
+                }
+                if let Some(this) = this {
+                    // Up to the first unconditional return or jump: the window can run into the next function.
+                    let end = lines
+                        .iter()
+                        .position(|line| {
+                            !line.conditional && matches!(line.flow, Flow::Return | Flow::Jump(_) | Flow::IndirectJump)
+                        })
+                        .map_or(lines.len(), |at| at + 1);
+                    let numbered_lines: Vec<(u64, Flow, String)> =
+                        lines[..end].iter().map(|line| (0, line.flow, line.text.clone())).collect();
+                    let mut called: Vec<u64> = crate::virtual_calls::virtual_call_offsets(&numbered_lines, this)
+                        .into_iter()
+                        .filter(|(_, offset)| offset % width == 0)
+                        .map(|(_, offset)| offset / width)
+                        .collect();
+                    called.dedup();
+                    calls_slots.extend(called.into_iter().map(|called| format!("{number}:{called}")));
                 }
             }
             roles.thunks = index_ranges(&thunks);
             roles.pure = index_ranges(&pure);
             roles.empty = index_ranges(&empty);
+            roles.getters = index_ranges(&getters);
+            roles.setters = index_ranges(&setters);
+            roles.calls_slots = calls_slots.join(",");
+            // Without a known base every slot is the class's own.
+            let mut own: Vec<usize> = (0..numbered.len()).collect();
             if let Some((base, base_table)) = index.primary_base(class).filter(|(_, table)| !table.slots.is_empty()) {
                 let (mut inherited, mut overrides, mut added) = (Vec::new(), Vec::new(), Vec::new());
                 for (number, target) in numbered.iter().enumerate() {
@@ -429,6 +509,30 @@ impl Project {
                 roles.inherited = index_ranges(&inherited);
                 roles.overrides = index_ranges(&overrides);
                 roles.added = index_ranges(&added);
+                own = overrides.into_iter().chain(added).collect();
+            }
+            // The class's own methods worth reading, as one `decompile` call.
+            let trivial: BTreeSet<usize> = [&thunks, &pure, &empty, &getters, &setters]
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(roles.complete_destructor)
+                .chain(roles.deleting_destructor)
+                .collect();
+            own.sort_unstable();
+            let mut methods: Vec<u64> = Vec::new();
+            for number in own.into_iter().filter(|number| !trivial.contains(number)) {
+                if let Some(Some(target)) = numbered.get(number)
+                    && !destructors.contains(target)
+                    && !methods.contains(target)
+                {
+                    methods.push(*target);
+                }
+            }
+            if !methods.is_empty() {
+                let more = methods.len().saturating_sub(DECOMPILE_LIST);
+                methods.truncate(DECOMPILE_LIST);
+                class.detail.decompile_overrides = Some(DecompileHint { at: methods, more });
             }
             class.detail.constructors = constructors;
             class.detail.destructors = destructors.into_iter().collect();
@@ -502,6 +606,27 @@ mod tests {
         assert!(deletes_after(&more, 0x100, |target| target == 0x800));
         // No call to the complete destructor at all.
         assert!(!deletes_after(&[call(0x900), line(Flow::Return, "pop")], 0x100, unnamed));
+    }
+
+    #[test]
+    fn getters_and_setters_are_told_from_other_accesses() {
+        let arm = Some("r0");
+        assert_eq!(accessor("ldr r0, [r0, #8]", arm), Some(Accessor::Getter));
+        assert_eq!(accessor("vldr s0, [r0, #0x10]", arm), Some(Accessor::Getter));
+        assert_eq!(accessor("ldrb r0, [r0, #4]", arm), Some(Accessor::Getter));
+        assert_eq!(accessor("str r1, [r0, #8]", arm), Some(Accessor::Setter));
+        assert_eq!(accessor("vstr s0, [r0, #12]", arm), Some(Accessor::Setter));
+        // The vptr, another object's field, another register's value.
+        assert_eq!(accessor("ldr r0, [r0]", arm), None);
+        assert_eq!(accessor("ldr r0, [r1, #8]", arm), None);
+        assert_eq!(accessor("str r2, [r0, #8]", arm), None);
+        assert_eq!(accessor("ldr w0, [x0, #8]", Some("x0")), Some(Accessor::Getter));
+        assert_eq!(accessor("str w1, [x0, #0x18]", Some("x0")), Some(Accessor::Setter));
+        let x64 = Some("rdi");
+        assert_eq!(accessor("mov eax, dword ptr [rdi + 8]", x64), Some(Accessor::Getter));
+        assert_eq!(accessor("mov dword ptr [rdi + 8], esi", x64), Some(Accessor::Setter));
+        assert_eq!(accessor("mov dword ptr [rdi + 8], 0", x64), None);
+        assert_eq!(accessor("ldr r0, [r0, #8]", None), None);
     }
 
     #[test]

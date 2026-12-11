@@ -22,7 +22,9 @@ vector-width copy as pointing at its first unknown byte, not at a register-wide 
 `prettyprint.hh` and `printlanguage.hh` allow an address-aware token emitter. Default loader hooks preserve
 upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment for Darwin.
 `fspec.hh`, `fspec.cc` and `marshal.cc` add an opt-in bounded integer input-extension window; `fspec.hh` also
-lets a prototype take and drop per-function effect overrides without a decode round trip.
+lets a prototype take and drop per-function effect overrides without a decode round trip, and `fspec.hh`/`fspec.cc`
+add an opt-in reorder of recovered inputs (core registers, then float registers, then stack) that the shim sets for
+every 32-bit ARM model, since Ghidra's sections list s0-s15 before r0-r3.
 Other vendored sources are unchanged.
 
 Ghidra is Copyright the National Security Agency, licensed under the Apache License 2.0; `vendor/ghidra/LICENSE`

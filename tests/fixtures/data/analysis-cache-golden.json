@@ -77,6 +77,7 @@
     "bin/switch-scheduled-arm64.so": "bee72d004bf1056ff8c0cc9cdd232112b41b9ead137e43dc545b59d2e688740a",
     "bin/thumb-classes-arm.so": "0fc9f0892612e66dbce7f28602b72847cbe99de25c02d567add946cb322b8702",
     "bin/tls-x64.exe": "efd5fb070ca6849c36525c4a87541d304cc69db750c217e070d7f0771ce7d42c",
+    "bin/vcall-classes-arm.elf": "7819c829b70797ecdf1bb2593346996afcd8c6743ea61495d3b441b89c2c6049",
     "bin/virtual-classes-arm64.macho": "0cc33f21cea06527aabc62f4967088ab549f4af3407a1d12fa1a14839f4a7a93",
     "firmware/cortex-m3.elf": "178082a4a6706f3971662fcd83338c0fcfff00b2bd8792faa00e973764bff27a",
     "firmware/elf-cortex-m-crc16.elf": "c4e7232697f35cebef6e3012b1ddc6ac6ff123a8115e2d941d53606f3a8f8b89",

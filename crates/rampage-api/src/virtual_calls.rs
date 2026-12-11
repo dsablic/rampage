@@ -1,0 +1,441 @@
+//! Calls through `this`'s vtable in a virtual method: `ldr r3, [r0]; ldr r3, [r3, #0x84]; blx r3` (and the AArch64
+//! and x86-64 forms) read slot 0x84 / 4 of the receiver's vtable. When the function is itself a slot of known
+//! vtables, the receiver is an object of one of those classes, so the call reaches that slot of each of their
+//! tables. Read from decoded instruction text in address order, following `this` through register copies and
+//! dropping what a call clobbers; paths through branches are not told apart.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rampage_arch::Flow;
+
+use crate::{ApiError, Project};
+
+/// Targets one virtual call site resolves to at most; more classes sharing the method are counted, not listed.
+pub(crate) const MAX_VIRTUAL_TARGETS: usize = 256;
+/// Instructions of one function read for virtual calls.
+const MAX_FUNCTION_INSTRUCTIONS: usize = 4096;
+
+/// Every known vtable's slots, and the tables each function is a slot of.
+pub(crate) struct VirtualIndex {
+    tables: Vec<Vec<Option<u64>>>,
+    member_of: BTreeMap<u64, Vec<usize>>,
+    width: u64,
+}
+
+/// One call through `this`'s vtable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VirtualCall {
+    pub site: u64,
+    /// The slot number (byte offset over the pointer width).
+    pub slot: usize,
+    /// That slot's distinct targets in the receiver's possible classes, at most [`MAX_VIRTUAL_TARGETS`].
+    pub targets: Vec<u64>,
+    /// Targets past the cap.
+    pub cut: usize,
+}
+
+impl VirtualIndex {
+    pub(crate) fn new(binary: &rampage_loaders::Binary) -> Self {
+        let recovery = rampage_analysis::classes::recover(binary);
+        let mut tables: Vec<Vec<Option<u64>>> = Vec::new();
+        for class in &recovery.rtti_classes {
+            if class.vtable.is_none() {
+                continue;
+            }
+            tables.push(if class.detail.numbered_slots.is_empty() {
+                class.slots.iter().copied().map(Some).collect()
+            } else {
+                class.detail.numbered_slots.clone()
+            });
+        }
+        for class in &recovery.classes {
+            tables.push(class.slots.iter().map(|slot| slot.target).collect());
+        }
+        for table in &recovery.vftables {
+            tables.push(table.slots.iter().copied().map(Some).collect());
+        }
+        tables.retain(|table| !table.is_empty());
+        tables.sort();
+        tables.dedup();
+        let mut member_of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (index, table) in tables.iter().enumerate() {
+            for &target in table.iter().flatten() {
+                let entry = member_of.entry(target).or_default();
+                if entry.last() != Some(&index) {
+                    entry.push(index);
+                }
+            }
+        }
+        let width = u64::from(binary.arch.default_pointer_size().unwrap_or(8));
+        Self { tables, member_of, width }
+    }
+
+    /// Whether `function` is a slot of some vtable, so its `this` has a known set of classes.
+    pub(crate) fn is_method(&self, function: u64) -> bool {
+        self.member_of.contains_key(&function)
+    }
+
+    /// Slot `slot`'s targets in the tables holding `function`.
+    pub(crate) fn resolve(&self, function: u64, slot: usize) -> (Vec<u64>, usize) {
+        let mut targets = BTreeSet::new();
+        for &index in self.member_of.get(&function).into_iter().flatten() {
+            if let Some(Some(target)) = self.tables[index].get(slot) {
+                targets.insert(*target);
+            }
+        }
+        let cut = targets.len().saturating_sub(MAX_VIRTUAL_TARGETS);
+        (targets.into_iter().take(MAX_VIRTUAL_TARGETS).collect(), cut)
+    }
+
+    pub(crate) fn width(&self) -> u64 {
+        self.width
+    }
+}
+
+/// The first argument register, which holds `this`.
+fn this_register(binary: &rampage_loaders::Binary) -> Option<&'static str> {
+    use rampage_arch::Arch;
+    match binary.arch {
+        Arch::Arm => Some("r0"),
+        Arch::Aarch64 => Some("x0"),
+        Arch::X86_64 if binary.format == rampage_loaders::Format::Pe => Some("rcx"),
+        Arch::X86_64 => Some("rdi"),
+        _ => None,
+    }
+}
+
+/// Registers a call may change: ARM r0-r3, r12 and lr; AArch64 x0-x18; x86-64's caller-saved registers.
+fn call_clobbered(register: &str) -> bool {
+    const CLOBBERED: &[&str] =
+        &["r0", "r1", "r2", "r3", "r12", "ip", "lr", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"];
+    CLOBBERED.contains(&register)
+        || register.strip_prefix('x').and_then(|number| number.parse::<u32>().ok()).is_some_and(|number| number <= 18)
+}
+
+/// A memory operand `[base]`, `[base, #off]`, `[base + 0x18]` (and `qword ptr [...]`): its base register and
+/// byte offset. Writeback forms and index registers are refused.
+pub(crate) fn memory_operand(operand: &str) -> Option<(String, u64)> {
+    let operand = operand.trim();
+    let operand = operand.split_once("ptr ").map_or(operand, |(_, rest)| rest).trim();
+    let inner = operand.strip_prefix('[')?.strip_suffix(']')?;
+    let number = |text: &str| -> Option<u64> {
+        let text = text.trim().trim_start_matches('#');
+        match text.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => text.parse().ok(),
+        }
+    };
+    if let Some((base, offset)) = inner.split_once(',') {
+        return Some((base.trim().to_owned(), number(offset)?));
+    }
+    if let Some((base, offset)) = inner.split_once('+') {
+        return Some((base.trim().to_owned(), number(offset)?));
+    }
+    (!inner.contains(' ') && !inner.contains('-')).then(|| (inner.trim().to_owned(), 0))
+}
+
+/// What one instruction does to the tracked registers, from its text.
+#[derive(Debug, Default)]
+struct Tracking {
+    this: BTreeSet<String>,
+    vptr: BTreeSet<String>,
+    /// Registers holding a slot's target, by slot byte offset.
+    slot: BTreeMap<String, u64>,
+}
+
+impl Tracking {
+    fn forget(&mut self, register: &str) {
+        self.this.remove(register);
+        self.vptr.remove(register);
+        self.slot.remove(register);
+    }
+
+    fn forget_clobbered(&mut self) {
+        self.this.retain(|register| !call_clobbered(register));
+        self.vptr.retain(|register| !call_clobbered(register));
+        self.slot.retain(|register, _| !call_clobbered(register));
+    }
+}
+
+/// The calls through `this`'s vtable in `lines` (each instruction's address, flow and text, in address order),
+/// `this` arriving in `this_register`: each call's site and slot byte offset.
+pub(crate) fn virtual_call_offsets(lines: &[(u64, Flow, String)], this_register: &str) -> Vec<(u64, u64)> {
+    let mut tracking = Tracking::default();
+    tracking.this.insert(this_register.to_owned());
+    let mut found = Vec::new();
+    for (address, flow, text) in lines {
+        let text = text.trim();
+        let (mnemonic, operands) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let mnemonic = mnemonic.trim_end_matches(".w").to_ascii_lowercase();
+        let parts: Vec<&str> = split_operands(operands);
+        match flow {
+            Flow::IndirectCall | Flow::IndirectJump => {
+                let operand = parts.first().copied().unwrap_or("").trim();
+                if let Some(&offset) = tracking.slot.get(operand) {
+                    found.push((*address, offset));
+                } else if let Some((base, offset)) = memory_operand(operand)
+                    && tracking.vptr.contains(&base)
+                {
+                    // `call qword ptr [rax + 0x18]`
+                    found.push((*address, offset));
+                } else if mnemonic.starts_with("ldr")
+                    && parts.first().is_some_and(|first| first.trim() == "pc")
+                    && let Some((base, offset)) = parts.get(1).and_then(|memory| memory_operand(memory))
+                    && tracking.vptr.contains(&base)
+                {
+                    // `ldr pc, [r3, #0x84]`
+                    found.push((*address, offset));
+                }
+                if *flow == Flow::IndirectCall {
+                    tracking.forget_clobbered();
+                }
+                continue;
+            }
+            Flow::Call(_) => {
+                tracking.forget_clobbered();
+                continue;
+            }
+            _ => {}
+        }
+        let Some(destination) = parts.first().map(|part| part.trim().to_owned()) else { continue };
+        let reads_only = ["st", "push", "cmp", "cmn", "tst", "teq", "test", "b", "cb", "j", "ret", "nop"];
+        if reads_only.iter().any(|prefix| mnemonic.starts_with(prefix)) || destination.starts_with('{') {
+            continue;
+        }
+        let source = parts.get(1).map(|part| part.trim());
+        let loaded = (mnemonic.starts_with("ldr") && !mnemonic.starts_with("ldrb") && !mnemonic.starts_with("ldrh")
+            || mnemonic == "mov" && source.is_some_and(|source| source.contains('[')))
+        .then(|| source.and_then(memory_operand))
+        .flatten()
+        .filter(|_| parts.len() == 2);
+        let copied = (mnemonic == "mov" || mnemonic == "mov.w")
+            .then_some(source)
+            .flatten()
+            .filter(|source| tracking.this.contains(*source) && parts.len() == 2);
+        let is_this_copy = copied.is_some();
+        let new_vptr = loaded.as_ref().is_some_and(|(base, offset)| *offset == 0 && tracking.this.contains(base));
+        let new_slot = loaded.as_ref().filter(|(base, _)| tracking.vptr.contains(base)).map(|(_, offset)| *offset);
+        tracking.forget(&destination);
+        if is_this_copy {
+            tracking.this.insert(destination);
+        } else if new_vptr {
+            tracking.vptr.insert(destination);
+        } else if let Some(offset) = new_slot {
+            tracking.slot.insert(destination, offset);
+        }
+    }
+    found
+}
+
+/// Operands split at top-level commas (not those inside `[...]`).
+pub(crate) fn split_operands(operands: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (index, character) in operands.char_indices() {
+        match character {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&operands[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if !operands.trim().is_empty() {
+        parts.push(&operands[start..]);
+    }
+    parts
+}
+
+impl Project {
+    /// The calls through `this`'s vtable in the discovered function at `function`, resolved through `index`
+    /// when the function is a slot of known vtables (otherwise none).
+    pub(crate) fn virtual_calls(
+        &self,
+        index: &VirtualIndex,
+        function: u64,
+        decoder: &mut dyn rampage_arch::Disassembler,
+    ) -> Result<Vec<VirtualCall>, ApiError> {
+        if !index.is_method(function) {
+            return Ok(Vec::new());
+        }
+        let Some(this) = this_register(&self.binary) else { return Ok(Vec::new()) };
+        let analysis = self.analysis()?;
+        let Some(discovered) = analysis.program.function_at(function) else { return Ok(Vec::new()) };
+        let mut blocks: Vec<(u64, u64)> = discovered.blocks.iter().map(|block| (block.start, block.end)).collect();
+        blocks.sort_unstable();
+        let mut lines = Vec::new();
+        'blocks: for (start, end) in blocks {
+            let Some(code) = self.binary.code_from(start) else { continue };
+            decoder.begin_run();
+            let mut offset = 0usize;
+            while start + (offset as u64) < end && offset < code.len() {
+                if lines.len() >= MAX_FUNCTION_INSTRUCTIONS {
+                    break 'blocks;
+                }
+                let address = start + offset as u64;
+                let instruction = decoder.decode(&code[offset..], address);
+                let length = usize::from(instruction.len.max(1));
+                if instruction.flow == Flow::Invalid {
+                    break;
+                }
+                let bytes = &code[offset..(offset + length).min(code.len())];
+                lines.push((address, instruction.flow, decoder.format(bytes, address)));
+                offset += length;
+            }
+        }
+        Ok(virtual_call_offsets(&lines, this)
+            .into_iter()
+            .filter(|(_, offset)| offset % index.width() == 0)
+            .map(|(site, offset)| {
+                let slot = (offset / index.width()) as usize;
+                let (targets, cut) = index.resolve(function, slot);
+                VirtualCall { site, slot, targets, cut }
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(texts: &[(Flow, &str)]) -> Vec<(u64, Flow, String)> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(index, (flow, text))| (0x1000 + 4 * index as u64, *flow, text.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn calls_through_this_vtable_are_found_on_each_architecture() {
+        let next = Flow::Next;
+        let arm = lines(&[
+            (next, "push {r4, lr}"),
+            (next, "ldr r3, [r0]"),
+            (next, "ldr r3, [r3, #0x84]"),
+            (Flow::IndirectCall, "blx r3"),
+        ]);
+        assert_eq!(virtual_call_offsets(&arm, "r0"), [(0x100c, 0x84)]);
+        // Decimal offsets, a copy of `this` kept across a call, a tail call through the slot.
+        let kept = lines(&[
+            (next, "mov r4, r0"),
+            (Flow::Call(0x2000), "bl 0x2000"),
+            (next, "ldr r3, [r4]"),
+            (next, "ldr.w r3, [r3, #12]"),
+            (next, "mov r0, r4"),
+            (Flow::IndirectJump, "bx r3"),
+        ]);
+        assert_eq!(virtual_call_offsets(&kept, "r0"), [(0x1014, 12)]);
+        let arm64 = lines(&[(next, "ldr x8, [x0]"), (next, "ldr x8, [x8, #0x20]"), (Flow::IndirectCall, "blr x8")]);
+        assert_eq!(virtual_call_offsets(&arm64, "x0"), [(0x1008, 0x20)]);
+        let x64 = lines(&[(next, "mov rax, qword ptr [rdi]"), (Flow::IndirectCall, "call qword ptr [rax + 0x18]")]);
+        assert_eq!(virtual_call_offsets(&x64, "rdi"), [(0x1004, 0x18)]);
+    }
+
+    #[test]
+    fn other_indirect_calls_are_not_virtual() {
+        let next = Flow::Next;
+        // `this` clobbered by a call before the vptr load.
+        let clobbered = lines(&[
+            (Flow::Call(0x2000), "bl 0x2000"),
+            (next, "ldr r3, [r0]"),
+            (next, "ldr r3, [r3, #8]"),
+            (Flow::IndirectCall, "blx r3"),
+        ]);
+        assert!(virtual_call_offsets(&clobbered, "r0").is_empty());
+        // A field holding a function pointer, not the vptr.
+        let field = lines(&[(next, "ldr r3, [r0, #4]"), (next, "ldr r3, [r3, #8]"), (Flow::IndirectCall, "blx r3")]);
+        assert!(virtual_call_offsets(&field, "r0").is_empty());
+        // The slot register overwritten before the call.
+        let overwritten = lines(&[
+            (next, "ldr r3, [r0]"),
+            (next, "ldr r3, [r3, #8]"),
+            (next, "mov r3, r1"),
+            (Flow::IndirectCall, "blx r3"),
+        ]);
+        assert!(virtual_call_offsets(&overwritten, "r0").is_empty());
+    }
+
+    #[test]
+    fn memory_operands_parse_in_both_radixes() {
+        assert_eq!(memory_operand("[r3, #0x84]"), Some(("r3".to_owned(), 0x84)));
+        assert_eq!(memory_operand("[r3, #132]"), Some(("r3".to_owned(), 132)));
+        assert_eq!(memory_operand("qword ptr [rax + 0x18]"), Some(("rax".to_owned(), 0x18)));
+        assert_eq!(memory_operand("[x0]"), Some(("x0".to_owned(), 0)));
+        assert_eq!(memory_operand("[rax - 8]"), None);
+        assert_eq!(memory_operand("r3"), None);
+    }
+}
+
+/// The hard-float A32 fixture (tests/fixtures/src/vcall-classes.cpp): a base method's call through `this`'s vtable,
+/// a constructor taking floats, getters and setters.
+#[cfg(test)]
+mod fixture_tests {
+    use crate::Project;
+
+    const STAGE_CONSTRUCTOR: u64 = 0x203b8;
+    const STAGE_SHAPE: u64 = 0x203f4;
+    const STAGE_RUN: u64 = 0x20400;
+    const SMOOTH_SHAPE: u64 = 0x20438;
+    /// `_start`'s call of the Stage constructor.
+    const CONSTRUCTOR_CALL: u64 = 0x2031c;
+
+    fn project() -> Project {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/vcall-classes-arm.elf");
+        Project::new(rampage_loaders::Binary::open(path).unwrap())
+    }
+
+    #[test]
+    fn reach_follows_a_call_through_this_vtable_to_every_override() {
+        let reach = project().function_reach(STAGE_RUN, 3).unwrap();
+        assert_eq!(reach.virtual_calls, 1);
+        let reached = |address: u64| reach.functions.iter().find(|function| function.address == address);
+        for shape in [STAGE_SHAPE, SMOOTH_SHAPE] {
+            assert!(reached(shape).is_some_and(|function| function.r#virtual && function.depth == 1), "{shape:#x}");
+        }
+    }
+
+    #[test]
+    fn a_hard_float_constructor_keeps_this_first() {
+        let project = project();
+        let code = project.decompile(STAGE_CONSTRUCTOR).unwrap().code;
+        let signature = code.lines().find(|line| line.contains("sub_203b8(")).unwrap();
+        let first = signature.split_once('(').unwrap().1.split(',').next().unwrap();
+        assert!(first.contains('*'), "this is the first parameter: {code}");
+        let caller = project.decompile(CONSTRUCTOR_CALL).unwrap().code;
+        let call = caller.lines().find(|line| line.contains("sub_203b8(") && line.contains("plain")).unwrap();
+        assert!(call.contains("\"plain\",0x20,"), "core arguments first, floats after: {call}");
+    }
+
+    #[test]
+    fn call_arguments_name_core_and_vfp_registers() {
+        let project = project();
+        let arguments = project.call_arguments(&[CONSTRUCTOR_CALL]).unwrap().remove(&CONSTRUCTOR_CALL).unwrap();
+        let by_register = |name: &str| arguments.iter().find(|argument| argument.register == name).unwrap();
+        assert!(by_register("r0").value.is_none() && by_register("r0").set_by.ends_with("r4"));
+        assert_eq!(by_register("r1").string.as_deref(), Some("plain"));
+        assert_eq!(by_register("r2").value, Some(32));
+        assert_eq!(by_register("s0").float.as_deref(), Some("22050.0"));
+        assert_eq!(by_register("s1").float.as_deref(), Some("0.25"));
+    }
+
+    #[test]
+    fn slot_hints_and_the_decompile_list() {
+        use crate::cpp_exceptions::ClassPage;
+        let recovery =
+            project().class_evidence(ClassPage::VFTABLES, ClassPage::RTTI_CLASSES, None, None, false).unwrap();
+        let class = |name: &str| recovery.rtti_classes.iter().find(|class| class.name == name).unwrap();
+        let stage = class("Stage");
+        let roles = stage.detail.slot_roles.clone().unwrap();
+        // Slots: D1, D0 (both empty here), shape, run, blockSize, setBlock, reset.
+        assert_eq!((roles.getters.as_str(), roles.setters.as_str(), roles.empty.as_str()), ("4", "5", "0-1,6"));
+        assert_eq!(roles.calls_slots, "3:2");
+        assert_eq!(stage.detail.decompile_overrides.clone().unwrap().at, [STAGE_SHAPE, STAGE_RUN]);
+        let smooth = class("Smooth");
+        assert_eq!(smooth.detail.decompile_overrides.clone().unwrap().at, [SMOOTH_SHAPE]);
+    }
+}

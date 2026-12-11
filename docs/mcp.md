@@ -530,14 +530,17 @@ immediate search whose instruction scan finished with no hit lists the aligned `
 literal-pool constant, such as a float, is loaded rather than encoded) with the function loading each.
 
 `function_graph` with `reach_depth` (1 to 64) returns, instead of the graph, what the function reaches through
-direct calls, tail jumps and calls through import slots, breadth first with each function visited once (so cycles
-end): `imports` (name, library when the format records it, depth of the shortest call path, and the function
+direct calls, tail jumps, calls through import slots and, in a method of known vtables (RTTI, vtable symbols or
+MSVC vftables), calls through `this`'s vtable (`ldr r3, [r0]; ldr r3, [r3, #0x84]; blx r3`, the AArch64 and x86-64
+forms alike), followed to that slot in every table holding the calling method (at most 256 targets a call) and
+marked `virtual` in `functions`, with `virtual_calls` counting them; breadth first with each function visited once
+(so cycles end): `imports` (name, library when the format records it, depth of the shortest call path, and the function
 calling it on that path), `functions_reached` with the nearest 100 `functions`, `unknown_targets`,
 `depth_limited_functions` (functions at the depth limit that call further functions) and `truncated`. An import
 only read through its slot (`stdout`, `environ`, or a function loaded into a register to call there) is
 marked `read_only`; long names are cut and the lists shortened, the
-deepest entries first, to fit the result. `view` and `block_offset` are refused with `reach_depth`. Indirect calls
-the analysis did not resolve are not followed; it lists what a harness running the function must stub.
+deepest entries first, to fit the result. `view` and `block_offset` are refused with `reach_depth`. Other indirect
+calls the analysis did not resolve are not followed; it lists what a harness running the function must stub.
 
 `read_data` over zero-fill bytes (`.bss`, an unbacked RAM region) adds `runtime_writers`: each store the analysis
 records into the window (a direct reference or a base register plus an offset), with its function, width and the
@@ -838,6 +841,13 @@ out. The feature guide linked for each tool is the full reference.
   set on some paths only, and the stack pointer give none. In a Raw Cortex-M project a field in unmapped RAM or
   peripheral space (0x10000000 to 0xe0100000) is listed when its base is mapped or lies in that space too.
   `search` `references` hits carry the same `base`. See [Raw code](raw-code.md#who-reads-a-structure-field).
+- `xrefs` call rows carry `args`: the argument registers the call's block writes before the call (32-bit ARM r0-r3
+  and, for an ELF flagged hard-float, s0-s15 or the `d` register written; AArch64 x0-x7 and q0-q7; x86-64 SysV
+  rdi, rsi, rdx, rcx, r8, r9 and xmm0-7, or rcx, rdx, r8, r9 and xmm0-3 in a PE; MIPS a0-a3; RISC-V a0-a7;
+  PowerPC r3-r10), each with `value` when the block fixes it (constants, literal-pool and read-only loads),
+  `string` when that points at one, `float` for a float register, and `set_by` (the instruction that wrote it, which
+  names the source register or memory otherwise). An argument set in an earlier block, or on the stack, is not
+  listed; a call earlier in the block starts the list afresh. At most 64 call rows a page get `args`.
 - `xrefs` `to` and `from` take a name as well as an address: an import (`system` resolves to its stub
   `system@plt`), an export or a symbol. `list_imports` rows carry the import's `slot` and, for an ELF PLT, its
   `stub`; `to` an import's slot lists the stub's callers as well as the stub's read of the slot.

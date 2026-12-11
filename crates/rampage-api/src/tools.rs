@@ -3662,9 +3662,9 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "decompile",
-            "Decompile the function containing `at` to C with the embedded Ghidra decompiler, with its recovery \
+            "Decompile the function containing `at` to C with the embedded Ghidra decompiler, with \
              diagnostics. exact_entry=true decompiles from exactly `at` with local context only (little-endian \
-             x86/x64/AArch64). `at` may be a list (C only). Oversized views keep fewer evidence rows (counted); long C is paged with `page`. Nothing is truncated.",
+             x86/x64/AArch64). `at` may be a list (C only). Oversized views keep fewer evidence rows (counted); long C is paged with `page`.",
             decompile_tool,
         ),
         tool(
@@ -4140,8 +4140,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "xrefs",
-            "Cross-references: pass `to` for who calls or reads an address, or `from` for what a function \
-             references. Paginated.",
+            "Cross-references: `to` for who calls or reads an address, `from` for what a function references. \
+             Paginated; call rows carry register args set in their block.",
             |project, arguments: XrefsArgs| {
                 let mut notes = Vec::new();
                 let query = match (arguments.to, arguments.from) {
@@ -4159,7 +4159,31 @@ pub fn tools() -> Vec<Tool> {
                 {
                     notes.extend(project.xrefs_to_empty_notes(address)?);
                 }
+                let calls: Vec<u64> = page
+                    .items
+                    .iter()
+                    .filter(|row| row.kind == rampage_analysis::discover::XrefKind::Call)
+                    .map(|row| row.from)
+                    .collect();
+                // Without an emulation profile for the target, call rows carry no arguments.
+                let arguments_by_site = project.call_arguments(&calls).unwrap_or_default();
                 let mut value = serde_json::to_value(page).map_err(|error| ApiError::Invalid(error.to_string()))?;
+                if let Some(items) = value["items"].as_array_mut() {
+                    for item in items {
+                        let site = item["from"].as_str().and_then(|from| u64::from_str_radix(from.trim_start_matches("0x"), 16).ok());
+                        if item["kind"] == "call"
+                            && let Some(arguments) = site.and_then(|site| arguments_by_site.get(&site))
+                        {
+                            item["args"] = serde_json::to_value(arguments).map_err(|error| ApiError::Invalid(error.to_string()))?;
+                        }
+                    }
+                }
+                if calls.len() > crate::call_arguments::MAX_ARGUMENT_SITES {
+                    notes.push(format!(
+                        "args are read for the first {} call rows only",
+                        crate::call_arguments::MAX_ARGUMENT_SITES
+                    ));
+                }
                 if !notes.is_empty() {
                     value["notes"] = Value::from(notes);
                 }

@@ -2076,7 +2076,7 @@ fn read_float_result(
 }
 
 /// Whether an ARM ELF's header flags select the hard-float (VFP) procedure call standard.
-fn elf_arm_hard_float(binary: &Binary) -> bool {
+pub(crate) fn elf_arm_hard_float(binary: &Binary) -> bool {
     const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
     let bytes = binary.image_bytes();
     if binary.format != rampage_loaders::Format::Elf || bytes.get(..4) != Some(b"\x7fELF") || bytes.get(4) != Some(&1) {

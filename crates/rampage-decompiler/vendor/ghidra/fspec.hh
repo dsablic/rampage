@@ -319,6 +319,7 @@ public:
   void sortTrials(void) { sort(trial.begin(),trial.end()); }	///< Sort the trials in formal parameter order
   void sortFixedPosition(void) {sort(trial.begin(),trial.end(),ParamTrial::fixedPositionCompare);}  ///< sort the trials by fixed position then <
   void deleteUnusedTrials(void);				///< Remove trials that were found not to be parameters
+  void sortCoreBeforeFloat(void);				///< rampage: core registers, then float registers, then stack
   void splitTrial(int4 i,int4 sz);				///< Split the given trial in two
   void joinTrial(int4 slot,const Address &addr,int4 sz);	///< Join adjacent parameter trials
   int4 getNumUsed(void) const;					///< Get number of trials marked as formal parameters
@@ -578,6 +579,9 @@ public:
   virtual void decode(Decoder &decoder,vector<EffectRecord> &effectlist,bool normalstack)=0;
 
   virtual ParamList *clone(void) const=0;	///< Clone this parameter list model
+
+  /// rampage: list recovered core-register inputs before floating-point register inputs (see ParamListStandard)
+  virtual void setCoreBeforeFloat(bool val) {}
 };
 
 /// \brief A standard model for parameters as an ordered list of storage resources
@@ -595,6 +599,7 @@ protected:
   int4 maxdelay;			///< Maximum heritage delay across all parameters
   bool thisbeforeret;			///< Does a \b this parameter come before a hidden return parameter
   bool autoKilledByCall;		///< Are storage locations in \b this list automatically \e killed \e by \e call
+  bool coreBeforeFloat = false;		///< rampage: order recovered core-register inputs before float ones
   vector<int4> resourceStart;		///< The starting group for each resource section
   list<ParamEntry> entry;		///< The ordered list of parameter entries
   vector<ParamEntryResolver *> resolverMap;	///< Map from space id to resolver
@@ -643,6 +648,7 @@ public:
   virtual bool isThisBeforeRetPointer(void) const { return thisbeforeret; }
   virtual void getRangeList(AddrSpace *spc,RangeList &res) const;
   virtual int4 getMaxDelay(void) const { return maxdelay; }
+  virtual void setCoreBeforeFloat(bool val) { coreBeforeFloat = val; }
   virtual bool isAutoKilledByCall(void) const { return autoKilledByCall; }
   virtual void decode(Decoder &decoder,vector<EffectRecord> &effectlist,bool normalstack);
   virtual ParamList *clone(void) const;
@@ -793,6 +799,9 @@ public:
   /// \param active is the collection of Varnode input trials
   void deriveInputMap(ParamActive *active) const {
     input->fillinMap(active); }
+
+  /// rampage: list recovered core-register inputs before floating-point register inputs
+  void setCoreBeforeFloat(bool val) { input->setCoreBeforeFloat(val); }
 
   /// \brief Given a list of output \e trials, derive the most likely output prototype
   ///

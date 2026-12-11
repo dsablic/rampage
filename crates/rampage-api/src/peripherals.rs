@@ -755,7 +755,7 @@ impl AccessIndex {
 
 /// The p-code decoder and evaluator the constant-address scans run on: ARM keeps context commits, and its callees
 /// preserve r4-r11 (every other register is forgotten at a call).
-fn emulation_setup<'a>(
+pub(crate) fn emulation_setup<'a>(
     binary: &'a rampage_loaders::Binary,
     purpose: &str,
 ) -> Result<(SleighDecoder, Evaluator<'a>), ApiError> {
@@ -794,7 +794,7 @@ pub(crate) struct StoreValue {
 }
 
 /// Known varnode values at a point of a function: `(space, offset, size)` to value.
-type Values = HashMap<(u32, u64, u32), u64>;
+pub(crate) type Values = HashMap<(u32, u64, u32), u64>;
 
 fn mask(value: u64, size: u32) -> u64 {
     if size >= 8 { value } else { value & ((1u64 << (8 * size)) - 1) }
@@ -808,7 +808,7 @@ struct DecodedBlock {
 }
 
 /// What the scan needs to evaluate p-code: the decoder's spaces, the image and the call-preserved registers.
-struct Evaluator<'a> {
+pub(crate) struct Evaluator<'a> {
     binary: &'a rampage_loaders::Binary,
     constant: u32,
     register: Option<u32>,
@@ -817,6 +817,11 @@ struct Evaluator<'a> {
 }
 
 impl Evaluator<'_> {
+    /// The decoder's register space.
+    pub(crate) fn register_space(&self) -> Option<u32> {
+        self.register
+    }
+
     fn value(&self, node: &Varnode, values: &Values) -> Option<u64> {
         let offset = node.offset?;
         if node.space == self.constant {
@@ -845,7 +850,7 @@ impl Evaluator<'_> {
 
     /// [`Self::step`], also reporting each store whose address is not known, and the constant a store writes when
     /// it is known: `record(address, write, width, stored value)`.
-    fn step_stores(
+    pub(crate) fn step_stores(
         &self,
         ops: &[rampage_decompiler::sleigh_decode::PcodeOp],
         values: &mut Values,

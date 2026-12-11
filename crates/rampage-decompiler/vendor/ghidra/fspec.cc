@@ -649,6 +649,7 @@ ParamListStandard::ParamListStandard(const ParamListStandard &op2)
   maxdelay = op2.maxdelay;
   thisbeforeret = op2.thisbeforeret;
   autoKilledByCall = op2.autoKilledByCall;
+  coreBeforeFloat = op2.coreBeforeFloat;
   resourceStart = op2.resourceStart;
   for(list<ModelRule>::const_iterator iter=op2.modelRules.begin();iter!=op2.modelRules.end();++iter) {
     modelRules.emplace_back(*iter,&op2);
@@ -1356,6 +1357,11 @@ void ParamListStandard::fillinMap(ParamActive *active) const
     if (paramtrial.isActive())
       paramtrial.markUsed();
   }
+  // rampage: a recovered (unlocked) prototype lists core-register inputs, then float-register inputs, then
+  // stack inputs. The storage-class sections above put float registers first, which on hard-float ARM makes
+  // `this` of a method taking floats a later parameter than the floats.
+  if (coreBeforeFloat)
+    active->sortCoreBeforeFloat();
 }
 
 bool ParamListStandard::checkJoin(const Address &hiaddr,int4 hisize,const Address &loaddr,int4 losize) const
@@ -2062,6 +2068,22 @@ void ParamActive::freePlaceholderSlot(void)
 /// Delete any trial for which isUsed() returns \b false.
 /// This is used in conjunction with setting the active Varnodes on a call, so the slot number is
 /// reordered too.
+/// rampage: stable reorder of trials, after the formal order is decided: core registers, float registers, then
+/// stack and unmatched trials, each keeping its relative order
+void ParamActive::sortCoreBeforeFloat(void)
+
+{
+  stable_sort(trial.begin(),trial.end(),[](const ParamTrial &a,const ParamTrial &b) {
+    auto rank = [](const ParamTrial &t) {
+      const ParamEntry *e = t.getEntry();
+      if (e == (const ParamEntry *)0) return 3;
+      if (e->getSpace()->getType() == IPTR_SPACEBASE) return 2;
+      return (e->getType() == TYPECLASS_FLOAT) ? 1 : 0;
+    };
+    return rank(a) < rank(b);
+  });
+}
+
 void ParamActive::deleteUnusedTrials(void)
 
 {

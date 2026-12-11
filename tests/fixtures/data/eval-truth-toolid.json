@@ -528,6 +528,7 @@
     "../../../crates/rampage-api/tests/fixtures/evaluate-models-x64.elf": "an evaluate_function fixture built with zig cc and stripped of the runtime's debug info, from which zig is identified; that toolchain is scored through decode-alloc-*",
     "../../../crates/rampage-api/tests/fixtures/endpoint-blocklists": "a directory of golden blocklist files for endpoint_blocklist, not a binary",
     "../bin/ctor-classes-arm.elf": "a stripped A32 C++ executable for constructor discovery, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
+    "../bin/vcall-classes-arm.elf": "a stripped hard-float A32 C++ executable for virtual-call reach and call arguments, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/startup-init-thumb.elf": "a Thumb executable with .init_array constructors for find_main's startup view, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/startup-init-x64-pie.elf": "the x86-64 PIE build of startup-init-thumb.elf, whose .init_array slots are filled by relative relocations, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/objc-dispatch-arm64.macho": "an Objective-C message-dispatch fixture built with Apple clang; that toolchain is scored through hello-*.macho",

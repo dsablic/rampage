@@ -8,6 +8,21 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- Decompiled 32-bit ARM prototypes that Ghidra recovers list core-register parameters (r0-r3) before VFP ones
+  (s0-s15), and call arguments follow the same order: a hard-float constructor taking `(this, name, block, float,
+  float)` decompiled with `this` third and the floats first. Soft-float code passes nothing in VFP registers and is
+  unchanged.
+- `xrefs` call rows carry `args`: the argument registers the call's block sets before the call (core ones, and on
+  hard-float ARM, AArch64 and x86-64 the float ones), each with its `value`, the `string` or `float` it is, and
+  `set_by`, the instruction that wrote it.
+- `function_graph` `reach_depth` follows calls through `this`'s vtable in a method of known vtables (RTTI, vtable
+  symbols, MSVC vftables) to that slot in every table holding the method, at most 256 a call, marks functions first
+  reached that way `virtual` and counts the calls in `virtual_calls`. On a stripped hard-float ARM application a
+  base method's reach went from 2 functions to one that includes the override's callees.
+- `class_evidence` `slot_roles` adds `getters`, `setters` and `calls_slots` (`"4:33"`: slot 4 calls through slot
+  33 of `this`'s vtable), and each Itanium row with a vtable gives `decompile_overrides`, a ready `decompile` `at`
+  list of its overriding and added methods (destructors, thunks, pure, empty, getter and setter slots left out),
+  at most 16 with `more` counting the rest.
 - Discovery follows switch jump tables on MIPS and MIPS16e (absolute word tables, `.gpword` tables added to `$gp`,
   and MIPS16e inline halfword tables relative to themselves, whose entries carry the ISA bit), bounded by an
   unsigned range check even when it sits in an earlier block, and on 32-bit ARM (GCC's inline `cmp; ldrls pc,

@@ -124,7 +124,12 @@ tables reveal, so they also become function starts.
   non-virtual base at offset 0, found by typeinfo address and named in `base`), `added` past the base's last slot, the `complete_destructor` (D1) and
   `deleting_destructor` (D0) pair (the deleting one calls the complete one and then tail-calls, calls `operator
   delete`, or makes its last call before returning; or both store the vptr), `thunks` (an add or subtract on the first argument, then a branch), `pure` (a zero word the
-  dynamic linker fills, or the runtime's pure-virtual handler by name) and `empty` (an immediate return). Slot
+  dynamic linker fills, or the runtime's pure-virtual handler by name), `empty` (an immediate return), `getters` (a
+  load of a `this` field into the result register, then a return), `setters` (a store of the second argument into a
+  `this` field, then a return) and `calls_slots` (`"4:33"`: slot 4's first instructions call through `this`'s
+  vtable at slot 33). `decompile_overrides` holds a ready `decompile` `at` list: the class's overriding and added
+  slots (every slot when no base is known) without destructors, thunks, pure, empty, getter and setter slots, at
+  most 16, with `more` counting the rest. Slot
   numbers count a table's zero words too, so they can run past the listed `slots`. A constructor's vtable may be
   loaded as the table's start and then offset to the address point (Clang's `ldr` then `add #8`). Roles are read
   for the listed rows only, from a few decoded instructions each; named `classes` rows and secondary vtables get

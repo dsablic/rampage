@@ -98,8 +98,20 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   instructions are chosen by mnemonic. `decompile` with a list of addresses decompiles them one after another
   (at most 16 a call); after 60 seconds it starts no further function and names the rest in `next`, but a
   function already being decompiled runs to its own limit, and cancelling the MCP request does not stop it.
-- `function_graph` `reach_depth` follows direct calls, tail jumps and calls through import slots only: virtual
-  calls and function pointers the analysis did not resolve are not followed, so the reach is a lower bound.
+- `function_graph` `reach_depth` follows direct calls, tail jumps, calls through import slots and calls through
+  `this`'s vtable in methods of known vtables only: a virtual call on another object (one a constructor just built,
+  a member, a parameter), a call through a secondary vtable and function pointers are not followed, so the reach
+  is a lower bound. `this` is followed through register copies in address order, so a copy made on one branch only
+  can still be taken for it. Each virtual call reaches the slot in every table that holds the calling method,
+  which can include classes whose objects never reach it.
+- `xrefs` call `args` are read from the call's block only, so an argument set before a branch into it is not
+  listed, and stack arguments are never listed. 32-bit ARM lists VFP argument registers only for an ELF whose header
+  flags the hard-float ABI (not from `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or
+  store followed by a return; `calls_slots` reads the first 12 instructions of each slot.
+- Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before
+  VFP ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the
+  code, so a function taking a float before an integer shows the float later. Soft-float ELFs keep the default
+  model; their float values travel in core registers and are recovered as integers.
 - `read_data`'s `runtime_writers` (on zero-fill bytes, and on initialised writable data with its
   `initial_value_note`) come from recorded references into the window; a store through a pointer
   computed at run time (an index, a pointer passed in) is not listed, and a stored value is given only when the

@@ -2410,6 +2410,12 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         initializing = true;
         arch->init(store);
         initializing = false;
+        // 32-bit ARM: a recovered prototype lists r0-r3 before s0-s15 (Ghidra's sections put the VFP registers
+        // first), so a hard-float method's `this` stays its first parameter. Soft-float code passes nothing in VFP
+        // registers, so its prototypes are unchanged.
+        if (std::strncmp(langid, "ARM:", 4) == 0) {
+            for (auto &model : arch->protoModels) model.second->setCoreBeforeFloat(true);
+        }
         std::unique_ptr<rampage::TokenEmitter> emitter(new rampage::TokenEmitter(handle->tokens));
         arch->print->setEmitter(emitter.get());
         handle->emitter = emitter.release();

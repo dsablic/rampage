@@ -106,6 +106,10 @@ pub struct ClassDetail {
     pub destructors: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot_roles: Option<SlotRoles>,
+    /// `decompile` `at` for the slots this class overrides or adds (every slot of a class without a known base),
+    /// leaving out destructors, thunks, pure, empty, getter and setter slots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decompile_overrides: Option<DecompileHint>,
     /// Every slot of the vtable by number, `None` for a zero word (a pure virtual or imported method the dynamic
     /// linker fills); not listed.
     #[serde(skip)]
@@ -151,6 +155,25 @@ pub struct SlotRoles {
     /// Functions that return at once.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub empty: String,
+    /// Functions that load a field of `this` into the result register and return.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub getters: String,
+    /// Functions that store their second argument into a field of `this` and return.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub setters: String,
+    /// Slots whose first instructions call through `this`'s vtable, as `slot:called slot` (`"4:33,7:12"`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub calls_slots: String,
+}
+
+/// A ready `decompile` call for a class's own virtual methods.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DecompileHint {
+    #[serde(serialize_with = "rampage_arch::hex::addresses")]
+    pub at: Vec<u64>,
+    /// Methods past the 16 one call takes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: usize,
 }
 
 /// `indices` (ascending) as ranges: `[0, 1, 2, 5]` is `"0-2,5"`.

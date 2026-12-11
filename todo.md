@@ -355,15 +355,29 @@ is reading many functions one at a time, missing control flow, and arguments the
   class's override slots) in one call within the result budget.
   Done: `at` takes a list of up to 16; `functions` holds each code view (variables counted, structure rows left out)
   or its error, `next` holds the continuing call for those past the result or 60-second budget, `decompile_alone`
-  those whose C needs pages. Left: the class form (decompile a class's `overrides` slots by class name from
-  `class_evidence`) is not done; the list is decompiled serially, and MCP request cancellation is not threaded into
-  project tools, so a function already decompiling runs to its own limit.
-- [ ] **Hard-float ARM prototypes come out wrong**: a constructor taking `(this, name, blockSize, float, float)`
+  those whose C needs pages. The class form is `class_evidence`'s `decompile_overrides` `at` list. Left: the list
+  is decompiled serially, and MCP request cancellation is not threaded into project tools, so a function already
+  decompiling runs to its own limit.
+- [x] **Hard-float ARM prototypes come out wrong**: a constructor taking `(this, name, blockSize, float, float)`
   decompiled with `this` as the third parameter and the floats first. Show the argument registers (core and VFP)
   set at a call site, and check the prototype derivation for VFP arguments.
-- [ ] **`function_graph` reach stops at virtual calls**: reach from a base method that calls through `this`'s vtable
+  Done: Ghidra's ARM default model is already AAPCS-VFP; its parameter sections put s0-s15 before r0-r3, so every
+  recovered prototype (and unlocked call) listed floats first. A vendored opt-in (`ParamActive::sortCoreBeforeFloat`,
+  set for every 32-bit ARM model) orders recovered inputs core, then VFP, then stack. `xrefs` call rows carry
+  `args` (core and float argument registers the call's block sets, with value, string, float and the setting
+  instruction). Left: the true interleaving of int and float parameters is not in the code (a float-first function
+  now shows its floats last); soft-float ELFs (`EF_ARM_ABI_FLOAT_SOFT`) still use the hard-float default model
+  rather than `__stdcall_softfp`, so a library signature with float parameters is placed in s0 there; hard float is
+  read from the ELF flags only, not `.ARM.attributes` `Tag_ABI_VFP_args`; AArch64 and x86-64 recovered prototypes
+  keep Ghidra's float-first order; call `args` set in an earlier block or on the stack are not listed.
+- [x] **`function_graph` reach stops at virtual calls**: reach from a base method that calls through `this`'s vtable
   found nothing; resolve `[vtable + slot]` calls through the class's RTTI vtable when the object's class is known
   (or list the candidate overrides).
+  Done: in a method that is a slot of known vtables, `ldr vptr, [this]; ldr fn, [vptr, #off]; blx fn` (AArch64 and
+  x86-64 forms too) is followed to slot off/width in every table holding the method (at most 256), marked `virtual`;
+  `class_evidence` adds `getters`, `setters`, `calls_slots` and a `decompile_overrides` `at` list. Left: `this` from
+  a constructor just called (a non-method), members and parameters are not typed, so their virtual calls are not
+  followed; `this` is tracked in address order, not per path; secondary vtables (non-primary bases) are not used.
 - [x] **Field search cannot filter by stored value**: a ready flag set to 1 at offset 0 is lost among every `[reg]`
   store. Accept a stored constant (`value`) in `field` mode.
   Done: `value` keeps stores whose block fixes the stored constant (p-code `store_values`, compared at the store's
