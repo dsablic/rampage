@@ -25,7 +25,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   worker's time, memory and output limits. The MCP server warns on stderr at startup when it has no worker, and
   every `decompile` result names where it ran in its `decompiler` field (`supervised` or `in-process`). Start the
   server with `--require-worker` (or use the CLI's `decompile --isolated`) to refuse to decompile without the
-  worker instead.
+  worker instead. A worker built from other decompiler sources than `rampage` refuses every request (rebuild or
+  reinstall the two together); it never falls back to in-process.
 - **Worker supervision is not an OS sandbox.** It bounds time, memory and output. Analyse hostile files in a VM or
   container if you need isolation.
 - **Decompiled C is not proof** that the recovered program is correct. Results report their recovery issues.
@@ -97,9 +98,14 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - `function_summary`'s brief (its default) lists direct calls only (indirect ones are counted), strings at the
   addresses the function references (a string built from immediates is not one), and as `constants` only
   immediates of at least 0x100 that are no address in the image, so small flags and masks are left out; `notable`
-  instructions are chosen by mnemonic. `decompile` with a list of addresses decompiles them one after another
-  (at most 16 a call); after 60 seconds it starts no further function and names the rest in `next`, but a
-  function already being decompiled runs to its own limit, and cancelling the MCP request does not stop it.
+  instructions are chosen by mnemonic. `decompile` with a list of addresses (at most 16 a call) decompiles up to
+  four at once when each runs in its own supervised worker process (each worker under its own memory limit, so
+  four take up to four times one's memory), one after another in-process (one engine);
+  functions decompiled past the result budget are not returned (the next call finds them in the store). After 60
+  seconds it starts no further function and names the rest in `next`, but a function already being decompiled runs
+  to its own limit, and cancelling the MCP request does not stop it. `declarations: false` drops only the block of
+  declarations Ghidra prints at the top of the body; a body whose first lines it cannot tell for declarations keeps
+  them.
 - `function_graph` `reach_depth` follows direct calls, tail jumps, calls through import slots and calls through
   `this`'s vtable in methods of known vtables only: a virtual call on another object (one a constructor just built,
   a member, a parameter), a call through a secondary vtable and function pointers are not followed, so the reach
@@ -114,8 +120,13 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   slot first and `this` second (x86-64 rsi, or rdx in a PE; 32-bit ARM r1), and its virtual calls are not found.
   MSVC x64 control-flow guard calls through `__guard_dispatch_icall_fptr` with the slot loaded into rax are
   followed; the `__guard_check_icall_fptr` form (check, then `call rax`) is not.
-- `xrefs` call `args` are read from the call's block only, so an argument set before a branch into it is not
-  listed, and stack arguments are never listed. 32-bit ARM lists VFP argument registers only for an ELF whose header
+- `xrefs` call `args` are read from the call's block; an argument the block sets by a register copy is followed
+  back through copies, earlier in the block and into dominating blocks no other path between writes, to a constant
+  or to `from` (a parameter or call result). A value computed by anything but a copy or constant, a conditional
+  write, a caller-saved register across a call, and functions over 4096 blocks or with jumps in from elsewhere
+  stop it, and stack arguments are never listed. Callee-saved registers are the ABI's (32-bit ARM r4-r11 and
+  s16-s31; AArch64 x19-x28 and d8-d15; x86-64 rbx, rbp, r12-r15, plus rsi, rdi and xmm6-15 in a PE; MIPS s0-s7;
+  RISC-V s1-s11; PowerPC r14-r31). 32-bit ARM lists VFP argument registers only for an ELF whose header
   flags the hard-float ABI (not from `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or
   store followed by a return; `calls_slots` reads the first 12 instructions of each slot.
 - Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before

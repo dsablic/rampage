@@ -348,6 +348,7 @@ impl Project {
             let mut request = WorkerRequest {
                 batch: None,
                 version: PROTOCOL_VERSION,
+                build: rampage_decompiler::worker::NATIVE_BUILD.to_owned(),
                 arch: self.binary.arch.to_string(),
                 big_endian: self.binary.big_endian,
                 options: WorkerOptions {

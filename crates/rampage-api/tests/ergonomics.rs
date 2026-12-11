@@ -279,4 +279,11 @@ fn decompile_takes_several_functions_with_errors_per_function() {
     assert!(failed && text.contains("single address"), "{text}");
     let (text, failed) = tools::call(&tools::tools(), &project, "decompile", json!({"at": []}));
     assert!(failed && text.contains("1..=16"), "{text}");
+    // Without declarations: the same functions, each no longer, the dropped lines counted where there were any.
+    let bare = call(&project, "decompile", json!({"at": ["main", "add"], "declarations": false}));
+    for (full, bare) in functions.iter().zip(bare["functions"].as_array().unwrap()) {
+        let (full, bare_code) = (full["code"].as_str().unwrap(), bare["code"].as_str().unwrap());
+        let dropped = bare.get("declarations_omitted").and_then(Value::as_u64).unwrap_or(0) as usize;
+        assert_eq!(full.lines().count(), bare_code.lines().count() + dropped + usize::from(dropped > 0), "{bare}");
+    }
 }

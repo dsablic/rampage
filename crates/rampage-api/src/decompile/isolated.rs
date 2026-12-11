@@ -255,6 +255,7 @@ fn run(
     let getting_type = matches!(type_query, Some(rampage_decompiler::worker::TypeQuery::Get { .. }));
     let request = WorkerRequest {
         version: PROTOCOL_VERSION,
+        build: rampage_decompiler::worker::NATIVE_BUILD.to_owned(),
         arch: binary.arch.to_string(),
         big_endian: binary.big_endian,
         options: WorkerOptions {

@@ -636,6 +636,30 @@ mod fixture_tests {
         assert!(call.contains("\"plain\",0x20,"), "core arguments first, floats after: {call}");
     }
 
+    /// tests/fixtures/src/float-args.cpp: a stripped constructor `(this, name, block, float, float)` called with
+    /// arguments kept in callee-saved registers decompiles with its core parameters first, as its callers pass them.
+    #[test]
+    fn a_called_hard_float_constructor_lists_core_parameters_first() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/float-args-arm.elf");
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let decompilation = project.decompile(0x20258).unwrap();
+        let code = &decompilation.code;
+        let signature = code.lines().find(|line| line.contains("sub_20258(")).unwrap();
+        assert!(signature.split_once('(').unwrap().1.split(',').next().unwrap().contains('*'), "this first: {code}");
+        // Parameters in order by storage: r0, r1, r2, then s0 and s1 (only stored, so typed as 4 unknown bytes).
+        let value = serde_json::to_value(&decompilation).unwrap();
+        let registers: Vec<String> = value["structure"]["signature"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter["storage"]["address"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(registers, ["0x20", "0x24", "0x28", "0x300", "0x304"], "{code}");
+        let caller = project.decompile(0x201b0).unwrap().code;
+        let call = caller.lines().find(|line| line.contains("sub_20258(") && line.contains("right")).unwrap();
+        assert!(call.contains("\"right\",0x40,"), "core arguments first, floats after: {call}");
+    }
+
     #[test]
     fn call_arguments_name_core_and_vfp_registers() {
         let project = project();

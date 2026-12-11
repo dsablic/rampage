@@ -29,6 +29,7 @@
     "bin/eval-types-sym-aarch64.elf": "012bde2e68f773f8f8b0176ffb6a03c2f76bb341599438db16492f43545b854d",
     "bin/eval-types-sym-x86_64.elf": "28bbfe38f30ab3b6616be5e66b401923c542908a963b5fd0d78f569818c0fdc4",
     "bin/eval-types-x86_64.elf": "28bbfe38f30ab3b6616be5e66b401923c542908a963b5fd0d78f569818c0fdc4",
+    "bin/float-args-arm.elf": "00f493e0de533c7ae92b510b904cb76567a06eeee8236d0b44d359c953a9744c",
     "bin/gotypes-go1.16-x86.elf": "86becd584f3a894a6882a749ad2c340dbe1ceb317b1111d250a1e2909212348f",
     "bin/gotypes-go1.20-x64.elf": "ba7a596726e61e335ccebdb724c74b53044ffa9bdf219cb054e6d8f0e70d4e93",
     "bin/gotypes-go1.26-x86.elf": "7b9b7bbe68b4760b8c9aa5abbccc4f829469ee8096dadafb1fc08f1d89f76ed8",

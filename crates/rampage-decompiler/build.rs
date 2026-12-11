@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    bundle_specs();
+    let specs = bundle_specs();
+    native_build(specs);
     let vendor = PathBuf::from("vendor/ghidra");
     let mut build = cc::Build::new();
     build.cpp(true).std("c++14").include(&vendor).warnings(false);
@@ -32,7 +33,29 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/ghidra");
 }
 
-fn bundle_specs() {
+/// Exports `RAMPAGE_NATIVE_BUILD`: a hash of the native decompiler's sources (vendored Ghidra, the shim and its
+/// headers) and the bundled specifications, which a supervisor and its worker must share.
+fn native_build(specs: u64) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for directory in ["vendor/ghidra", "src"] {
+        for entry in fs::read_dir(directory).expect("native source directory") {
+            let path = entry.expect("native source entry").path();
+            if path.extension().is_some_and(|ext| ext == "cc" || ext == "hh") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    let mut hash = specs;
+    for path in paths {
+        for byte in path.to_string_lossy().bytes().chain(fs::read(&path).expect("native source bytes")) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    println!("cargo:rustc-env=RAMPAGE_NATIVE_BUILD=native-{hash:016x}");
+}
+
+fn bundle_specs() -> u64 {
     fn collect(directory: &std::path::Path, paths: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(directory).expect("specification directory") {
             let path = entry.expect("specification entry").path();
@@ -65,4 +88,5 @@ fn bundle_specs() {
     )
     .expect("embed specifications");
     println!("cargo:rerun-if-changed=specs");
+    hash
 }

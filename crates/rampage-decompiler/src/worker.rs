@@ -36,7 +36,11 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
+/// The native decompiler this build links (a hash of the vendored Ghidra sources, the shim and the bundled
+/// specifications). A request names the supervisor's; a worker built from other sources refuses it, so a stale
+/// `rampage-worker` beside a rebuilt `rampage` never decompiles with the old engine unnoticed.
+pub const NATIVE_BUILD: &str = env!("RAMPAGE_NATIVE_BUILD");
 
 /// Packs `(address, length)` pairs sorted by address for [`WorkerOperation::Strings`]: addresses as distances from
 /// the previous one, so a few hundred thousand strings stay small on the wire.
@@ -97,6 +101,9 @@ impl Drop for CleanupNotification<'_, '_> {
 #[serde(deny_unknown_fields)]
 pub struct WorkerRequest {
     pub version: u32,
+    /// The supervisor's [`NATIVE_BUILD`]; empty skips the check.
+    #[serde(default)]
+    pub build: String,
     pub arch: String,
     #[serde(default)]
     pub big_endian: bool,
@@ -355,6 +362,7 @@ mod packed_code_mode_tests {
         let request = WorkerRequest {
             batch: None,
             version: PROTOCOL_VERSION,
+            build: NATIVE_BUILD.to_owned(),
             arch: "arm".into(),
             big_endian: false,
             options: WorkerOptions::default(),
@@ -978,7 +986,10 @@ fn finish_process(
         WorkerResponse::Error { version, message } if version == PROTOCOL_VERSION => {
             Err(WorkerError::Decompile(message))
         }
-        _ => Err(WorkerError::Protocol("unsupported response version".to_owned())),
+        _ => Err(WorkerError::Protocol(
+            "unsupported response version: rampage-worker is from another build; rebuild or reinstall it with rampage"
+                .to_owned(),
+        )),
     }
 }
 
@@ -1235,6 +1246,13 @@ fn validate_layout_operations(
 ) -> Result<(), WorkerError> {
     if request.version != PROTOCOL_VERSION {
         return Err(WorkerError::Protocol(format!("unsupported worker protocol version {}", request.version)));
+    }
+    if !request.build.is_empty() && request.build != NATIVE_BUILD {
+        return Err(WorkerError::Protocol(format!(
+            "rampage-worker was built from other decompiler sources ({NATIVE_BUILD}) than rampage ({}): rebuild or \
+             reinstall both together",
+            request.build
+        )));
     }
     if let Some(TypeQuery::Get { name }) = &request.type_query {
         crate::type_library::validate_type_name(name).map_err(|error| WorkerError::Protocol(error.to_string()))?;
@@ -3963,6 +3981,7 @@ mod tests {
         WorkerRequest {
             batch: None,
             version: PROTOCOL_VERSION,
+            build: NATIVE_BUILD.to_owned(),
             arch: "x86_64".to_owned(),
             big_endian: false,
             options: WorkerOptions::default(),
@@ -5080,6 +5099,14 @@ mod tests {
             let error = execute_request(request).unwrap_err();
             assert!(error.contains("unsupported worker protocol version"), "{error}");
         }
+        // A supervisor built from other decompiler sources is refused; one that names none is not checked.
+        let mut request = layout_request(true);
+        request.build = "native-0000000000000000".to_owned();
+        let error = execute_request(request).unwrap_err();
+        assert!(error.contains("built from other decompiler sources"), "{error}");
+        let mut request = layout_request(true);
+        request.build = String::new();
+        execute_request(request).unwrap();
     }
 
     #[test]

@@ -1405,6 +1405,10 @@
           "type": "array|string",
           "required": true
         },
+        "declarations": {
+          "type": "boolean|null",
+          "required": false
+        },
         "exact_entry": {
           "type": "boolean",
           "required": false

@@ -577,11 +577,13 @@ says instead that the file holds link-time values or placeholders, not what the 
 (the code view by default, its `variables` counted in `variables_count` and `structure_metadata` left out, both
 named in `omitted`) with its `at`, or its `error`, in the order given (entries naming one function once). When
 the next function would not fit the 60,000-byte result, or the call has run 60 seconds, it and the rest are named
-in `next`, the arguments (with the same `view`, `exact_entry`, `explore_encrypted`) of the call that continues,
-with `next_note` saying why; a function whose C needs pages is named in `decompile_alone` (decompile it alone to
-page it). `page` refuses with a
-list. `decompile` returns C with its diagnostics and structured recovery evidence; `view: "full"` adds the
-address-linked semantic tokens (the default code view counts them in `tokens_count`). Token byte
+in `next`, the arguments (with the same `view`, `exact_entry`, `explore_encrypted`, `declarations`) of the call
+that continues, with `next_note` saying why; a function whose C needs pages is named in `decompile_alone`
+(decompile it alone to page it). `page` refuses with a list. With a supervised worker up to four functions of a
+list decompile at once, each in its own worker process. `declarations: false` (one function or a list) drops the
+local variable declarations Ghidra prints at the top of the body, counted in `declarations_omitted`; the tokens of
+`view: "full"` are not changed. `decompile` returns C with its diagnostics and structured recovery evidence;
+`view: "full"` adds the address-linked semantic tokens (the default code view counts them in `tokens_count`). Token byte
 spans index the rendered C; flow-only records can be spanless. Storage offsets are qualified by address space,
 not automatically program virtual addresses. C production and `no_reported_issues` do not establish correct
 recovery. See the [decompiler reference](../crates/rampage-decompiler/README.md) for token/output bounds,
@@ -869,8 +871,12 @@ out. The feature guide linked for each tool is the full reference.
   loads), `string` when that points at one, `float` for a float register, and `set_by` (the instruction that wrote
   it, which names the source register or memory otherwise). `register` names the part written, as the emulation
   profile spells it: AArch64 `x2` (also for a `mov w2`), `s0` or `d1` for a float; x86-64 `RSI`, `XMM0_Da` for a
-  `movss`. A float is read at the width written. On MIPS the call's delay slot counts. An argument set in an earlier
-  block, or on the stack, is not listed; a call earlier in the block starts the list afresh, with its result in the
+  `movss`. A float is read at the width written. On MIPS the call's delay slot counts. An argument the block sets
+  by a register copy (`mov r2, r7`, `vmov.f32 s0, s16`) is followed back through copies within the function (into
+  earlier blocks that dominate the call when no block between writes the register; callee-saved registers survive
+  calls) to its `value`, or to `from`: `r1@0x…` when it is the function's own parameter (the address is the
+  function's), `s0@0x…` when it is a call's result (the address is the call's). An argument set in an earlier block
+  only, or on the stack, is not listed; a call earlier in the block starts the list afresh, with its result in the
   first register where the convention returns it there (`set_by` `result of 0x…: bl …`), as does a block that is
   only the fall-through of a call. At most 64 call rows a page get `args`; when they cannot be read, a note says
   why.

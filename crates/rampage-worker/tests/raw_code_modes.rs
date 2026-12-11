@@ -42,6 +42,7 @@ fn the_worker_decompiles_with_400_000_code_mode_points_as_the_engine_does_in_pro
     engine.set_code_modes(&points).unwrap();
     let native = engine.decompile(reset, "reset", true).unwrap();
     let request = WorkerRequest {
+        build: rampage_decompiler::worker::NATIVE_BUILD.to_owned(),
         batch: None,
         version: PROTOCOL_VERSION,
         arch: rampage_arch::Arch::Arm.to_string(),

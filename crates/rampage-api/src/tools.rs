@@ -1628,7 +1628,7 @@ enum DecompileAt {
 struct DecompileToolArgs {
     /// Address or name (of its containing function), or a list of up to 16.
     at: DecompileAt,
-    /// Assert this exact entry; bounded local context, no whole-program discovery.
+    /// Assert this exact entry (local context only).
     #[serde(default)]
     exact_entry: bool,
     /// Decompile inside code judged encrypted or packed (refused by default), with a warning.
@@ -1639,6 +1639,8 @@ struct DecompileToolArgs {
     view: Option<DecompileView>,
     /// With view=code: the 0-based page of C too long for one result.
     page: Option<usize>,
+    /// false: no local declarations in the C.
+    declarations: Option<bool>,
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
@@ -2412,32 +2414,34 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
         return Err(ApiError::Invalid("page applies to one function: pass at as a single address".into()));
     }
     let started = std::time::Instant::now();
+    // Entries naming one function (a name and its address, Thumb bit or not) are decompiled once.
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<(&String, Result<u64, String>)> = list
+        .iter()
+        .map(|at| {
+            let resolved = project.resolve(at).map(|address| project.thumb_code_address(address).0);
+            (at, resolved.map_err(|error| error.to_string()))
+        })
+        .filter(|(_, resolved)| {
+            resolved.as_ref().is_err() || resolved.as_ref().is_ok_and(|address| seen.insert(*address))
+        })
+        .collect();
+    let rows = decompile_rows(project, &targets, args, started);
     let mut functions: Vec<Value> = Vec::new();
     let mut remaining: Vec<String> = Vec::new();
     let mut alone = Vec::new();
     let mut timed_out = false;
-    let mut seen = std::collections::HashSet::new();
     let mut decompiled = std::collections::HashSet::new();
-    for at in list {
-        // Entries naming one function (a name and its address, Thumb bit or not) are decompiled once.
-        let resolved = project.resolve(at).map(|address| project.thumb_code_address(address).0);
-        if let Ok(address) = resolved
-            && !seen.insert(address)
-        {
-            continue;
-        }
+    for ((at, _), row) in targets.iter().zip(rows) {
         if !remaining.is_empty() {
-            remaining.push(at.clone());
+            remaining.push((*at).clone());
             continue;
         }
-        if started.elapsed() >= DECOMPILE_LIST_TIME {
-            timed_out = true;
-            remaining.push(at.clone());
+        let Some(mut row) = row else {
+            // Not started: past the time budget, or once the rows before it filled a result.
+            timed_out = started.elapsed() >= DECOMPILE_LIST_TIME;
+            remaining.push((*at).clone());
             continue;
-        }
-        let mut row = match resolved.and_then(|_| decompile_one(project, at, args)) {
-            Ok(value) => value,
-            Err(error) => serde_json::json!({ "error": error.to_string() }),
         };
         // An address inside a function (or with a stray Thumb bit) decompiles the function another entry named.
         if let Some(entry) = row.get("address").and_then(Value::as_str)
@@ -2447,16 +2451,10 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
         }
         let paged = row.get("code_page").is_some_and(|page| page["pages"] != 1);
         if let Some(object) = row.as_object_mut() {
-            // The variables and structure rows take twice the C's bytes; a list is read for its C, so they are
-            // counted here and given by a call for the one function.
-            if let Some(Value::Array(variables)) = object.remove("variables") {
-                object.insert("variables_count".to_owned(), Value::from(variables.len()));
-            }
-            object.remove("structure_metadata");
             object.insert("at".to_owned(), Value::from(at.as_str()));
         }
         if paged || row.to_string().len() > DECOMPILE_LIST_BYTES {
-            alone.push(at.clone());
+            alone.push((*at).clone());
             continue;
         }
         functions.push(row);
@@ -2465,7 +2463,7 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
             > DECOMPILE_LIST_BYTES
         {
             functions.pop();
-            remaining.push(at.clone());
+            remaining.push((*at).clone());
         }
     }
     // Names in `remaining` and `decompile_alone` can be long: drop functions until the whole result fits.
@@ -2479,6 +2477,112 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
         result = decompile_list_result(&functions, &remaining, &alone, args, timed_out);
     }
     Ok(result)
+}
+
+/// Functions a decompile list decompiles at once when each runs in its own supervised worker process. In-process
+/// decompilation shares one engine (behind the project's decompiler lock), so it runs one at a time.
+const DECOMPILE_LIST_THREADS: usize = 4;
+
+/// Each target's list row (its code view without variables and structure rows, or its error), in order; `None` for
+/// one not started: past the time budget, or once the rows done already fill a result.
+fn decompile_rows(
+    project: &Project,
+    targets: &[(&String, Result<u64, String>)],
+    args: &DecompileToolArgs,
+    started: std::time::Instant,
+) -> Vec<Option<Value>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let row = |at: &str, resolved: &Result<u64, String>| {
+        let mut row = match resolved {
+            Ok(_) => decompile_one(project, at, args)
+                .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() })),
+            Err(error) => serde_json::json!({ "error": error }),
+        };
+        if let Some(object) = row.as_object_mut() {
+            // The variables and structure rows take twice the C's bytes; a list is read for its C, so they are
+            // counted here and given by a call for the one function.
+            if let Some(Value::Array(variables)) = object.remove("variables") {
+                object.insert("variables_count".to_owned(), Value::from(variables.len()));
+            }
+            object.remove("structure_metadata");
+        }
+        row
+    };
+    let threads = if project.decompiles_in_worker() {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        DECOMPILE_LIST_THREADS.min(cores).min(targets.len()).max(1)
+    } else {
+        1
+    };
+    let next = AtomicUsize::new(0);
+    let bytes = AtomicUsize::new(0);
+    let rows: Vec<std::sync::Mutex<Option<Value>>> = targets.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let work = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= targets.len()
+                || started.elapsed() >= DECOMPILE_LIST_TIME
+                || bytes.load(Ordering::Relaxed) > DECOMPILE_LIST_BYTES
+            {
+                break;
+            }
+            let (at, resolved) = &targets[index];
+            let value = row(at, resolved);
+            // A function left for a call of its own takes no room in this result.
+            let size = value.to_string().len();
+            let paged = value.get("code_page").is_some_and(|page| page["pages"] != 1);
+            if !paged && size <= DECOMPILE_LIST_BYTES {
+                bytes.fetch_add(size, Ordering::Relaxed);
+            }
+            *rows[index].lock().unwrap_or_else(|poison| poison.into_inner()) = Some(value);
+        }
+    };
+    if threads == 1 {
+        work();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(work);
+            }
+        });
+    }
+    rows.into_iter().map(|row| row.into_inner().unwrap_or_else(|poison| poison.into_inner())).collect()
+}
+
+/// Removes the local variable declarations Ghidra prints at the top of a function body (the lines after `{` up to
+/// the first blank line, each a declaration) from a decompilation's `code`, counted in `declarations_omitted`.
+fn drop_declarations(value: &mut Value) {
+    let Some(code) = value.get("code").and_then(Value::as_str) else { return };
+    let Some((code, dropped)) = without_declarations(code) else { return };
+    value["code"] = Value::from(code);
+    value["declarations_omitted"] = Value::from(dropped);
+}
+
+/// `code` without the declaration block of its body, and how many lines that dropped; `None` when it has none.
+pub(crate) fn without_declarations(code: &str) -> Option<(String, usize)> {
+    let lines: Vec<&str> = code.split_inclusive('\n').collect();
+    let open = lines.iter().position(|line| line.trim_end() == "{")?;
+    let first = open + 1;
+    let blank = first + lines[first..].iter().position(|line| line.trim().is_empty())?;
+    let declaration = |line: &&str| {
+        let text = line.trim_end();
+        let body = text.strip_prefix("  ").unwrap_or("");
+        !body.is_empty()
+            && !body.starts_with(' ')
+            && body.ends_with(';')
+            && body.split_whitespace().count() >= 2
+            && !body.contains(['=', '"', '\''])
+            && !body.starts_with("return")
+            && !body.starts_with("goto ")
+            && !body.starts_with("/*")
+            && (!body.contains('(') || body.contains("(*"))
+    };
+    if blank == first || !lines[first..blank].iter().all(declaration) {
+        return None;
+    }
+    let mut kept: String = lines[..first].concat();
+    kept.push_str(&lines[blank + 1..].concat());
+    Some((kept, blank - first))
 }
 
 /// A multi-function decompile result: the functions, and (when some are left) a `next` call that continues with the
@@ -2505,6 +2609,9 @@ fn decompile_list_result(
         }
         if args.explore_encrypted {
             next["explore_encrypted"] = Value::Bool(true);
+        }
+        if args.declarations == Some(false) {
+            next["declarations"] = Value::Bool(false);
         }
         result["next"] = next;
         result["next_note"] = Value::from(if timed_out {
@@ -2537,6 +2644,9 @@ fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Resul
     // In the tool's view only: the cached decompilation keeps Ghidra's C as it came.
     crate::unreachable_blocks::collapse(&mut value);
     crate::inline_strings::annotate(&mut value, project.binary.target().data_big_endian);
+    if args.declarations == Some(false) {
+        drop_declarations(&mut value);
+    }
     value["decompiler"] = Value::from(decompiler_mode(project));
     if let Some(region) = project.encrypted_region_at(address).filter(|_| args.explore_encrypted) {
         value["warning"] = Value::from(format!(
@@ -3665,19 +3775,19 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "decompile",
-            "Decompile the function containing `at` to C with the embedded Ghidra decompiler, with \
-             diagnostics. exact_entry=true decompiles from exactly `at` with local context only (little-endian \
-             x86/x64/AArch64). `at` may be a list (C only). Oversized views keep fewer evidence rows (counted); long C is paged with `page`.",
+            "Decompile the function containing `at` to C (embedded Ghidra) with diagnostics. exact_entry=true \
+             starts at exactly `at`, local context only (little-endian x86/x64/AArch64). `at` may be a list (C \
+             only). Oversized views keep fewer evidence rows (counted); long C pages with `page`.",
             decompile_tool,
         ),
         tool(
             Group::Core,
             "evaluate_function",
             "Experimental. Run a function on arguments and return its result: use it for any \"what does f return \
-             for X\" question instead of tracing decompiled code by hand. A p-code \
-             interpreter over the bundled Sleigh specifications (x86/x86-64 with SSE/AVX2, AArch64, ARM/Thumb, MIPS, \
+             for X\" question instead of tracing C by hand. A p-code \
+             interpreter over bundled Sleigh specs (x86/x86-64 with SSE/AVX2, AArch64, ARM/Thumb, MIPS, \
              PowerPC, RISC-V, Xtensa); nothing runs natively. Calls inside the image are followed; common C library \
-             imports are modelled. `result` (first) holds the value when it returned; `stop` says why the run \
+             imports modelled. `result` (first) holds the value when it returned; `stop` says why it \
              ended. return_bits 32 reads a C int on 64-bit targets, 64 \
              a register pair on 32-bit ones.",
             |project, request: crate::evaluate::EvaluateRequest| {
@@ -5059,6 +5169,18 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The declaration block after `{` goes, up to and with its blank line; a body without one is left alone.
+    #[test]
+    fn declarations_are_dropped_from_the_body_only() {
+        let code = "\nint4 sub_1000(int4 param_1)\n\n{\n  int4 iVar1;\n  code *pcVar2;\n  xunknown4 (*paStack_10) [4];\n  \n  iVar1 = sub_2000(param_1);\n  return iVar1;\n}\n";
+        let (kept, dropped) = without_declarations(code).unwrap();
+        assert_eq!(dropped, 3);
+        assert_eq!(kept, "\nint4 sub_1000(int4 param_1)\n\n{\n  iVar1 = sub_2000(param_1);\n  return iVar1;\n}\n");
+        // No declarations: the first lines are statements.
+        assert!(without_declarations("\nvoid f(void)\n\n{\n  sub_2000();\n  \n  return;\n}\n").is_none());
+        assert!(without_declarations("\nvoid f(void)\n\n{\n  return;\n}\n").is_none());
+    }
 
     /// A page over the budget (a field run's `list_strings` of long, escape-heavy strings) keeps the items that fit
     /// and stays valid JSON, instead of being cut mid-string; a page whose first item is too large is left to the cut.
