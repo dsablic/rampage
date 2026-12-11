@@ -4757,6 +4757,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rampage-build-stamp"
+version = "1.22.1"
+
+[[package]]
 name = "rampage-capabilities"
 version = "1.22.1"
 dependencies = [
@@ -4827,6 +4831,7 @@ dependencies = [
  "cc",
  "libc",
  "rampage-arch",
+ "rampage-build-stamp",
  "serde",
  "serde_json",
 ]

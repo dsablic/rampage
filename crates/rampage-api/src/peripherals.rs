@@ -830,6 +830,11 @@ impl Evaluator<'_> {
         self.register
     }
 
+    /// The decoder's constant space.
+    pub(crate) fn constant_space(&self) -> u32 {
+        self.constant
+    }
+
     fn value(&self, node: &Varnode, values: &Values) -> Option<u64> {
         let offset = node.offset?;
         if node.space == self.constant {
@@ -838,17 +843,22 @@ impl Evaluator<'_> {
         if node.space == self.ram {
             return self.binary.read_constant(offset, u8::try_from(node.size).ok()?);
         }
-        if let Some(&value) = values.get(&(node.space, offset, node.size)) {
+        self.register_value((node.space, offset, node.size), values)
+    }
+
+    /// The known value of a register (or temporary) varnode `(space, offset, size)`: its own, or on a little-endian
+    /// profile the low part of a known wider one starting where it does (`w8` of a known `x8`).
+    pub(crate) fn register_value(&self, node: (u32, u64, u32), values: &Values) -> Option<u64> {
+        if let Some(&value) = values.get(&node) {
             return Some(value);
         }
-        // On a little-endian profile a register's low part (`w8` of a known `x8`) starts where it does.
-        if self.binary.target().big_endian || node.size >= 8 {
+        if self.binary.target().big_endian || node.2 >= 8 {
             return None;
         }
         values
             .iter()
-            .find(|&(&(space, start, size), _)| space == node.space && start == offset && size > node.size)
-            .map(|(_, &value)| mask(value, node.size))
+            .find(|&(&(space, start, size), _)| space == node.0 && start == node.1 && size > node.2)
+            .map(|(_, &value)| mask(value, node.2))
     }
 
     /// Runs one instruction's p-code over `values`, appending the accesses it makes at constant addresses outside

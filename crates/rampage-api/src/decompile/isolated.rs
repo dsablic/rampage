@@ -18,6 +18,22 @@ struct TypeInspection<'a> {
     batch: Option<rampage_decompiler::worker::WorkerBatch>,
 }
 
+/// Whether `error` says the worker cannot run any request (missing, from another build or protocol, or no
+/// supervision here), rather than that this request failed in it: retrying smaller requests is no use.
+pub(crate) fn worker_refused(error: &ApiError) -> bool {
+    use rampage_decompiler::worker::WorkerError;
+    let ApiError::Unavailable(message) = error else { return false };
+    let io = |action| WorkerError::Io { action, source: std::io::Error::other("") }.to_string();
+    [
+        WorkerError::Protocol(String::new()).to_string(),
+        io("spawn"),
+        io("locate executable"),
+        WorkerError::UnsupportedPlatform.to_string(),
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix.as_str()))
+}
+
 /// Decompiles `functions` (entry, name) in one worker process, each limited to `limit`, for their structured
 /// results only: no tokens, cache or lazily derived context.
 pub(crate) fn decompile_batch(
@@ -255,7 +271,7 @@ fn run(
     let getting_type = matches!(type_query, Some(rampage_decompiler::worker::TypeQuery::Get { .. }));
     let request = WorkerRequest {
         version: PROTOCOL_VERSION,
-        build: rampage_decompiler::worker::NATIVE_BUILD.to_owned(),
+        build: rampage_decompiler::worker::WORKER_BUILD.to_owned(),
         arch: binary.arch.to_string(),
         big_endian: binary.big_endian,
         options: WorkerOptions {
@@ -294,6 +310,7 @@ fn run(
             ApiError::NotFound(message)
         }
         rampage_decompiler::worker::WorkerError::Decompile(message) if querying_types => ApiError::Invalid(message),
+        // A worker from another build refuses before decompiling (WorkerError::Protocol): it is unavailable.
         error => ApiError::Unavailable(error.to_string()),
     })?;
     crate::type_library::validate_profile_replay(
@@ -339,4 +356,25 @@ pub(super) fn finish_output(
         structure,
         variables,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rampage_decompiler::worker::WorkerError;
+
+    use super::worker_refused;
+    use crate::ApiError;
+
+    #[test]
+    fn a_refusing_worker_is_told_apart_from_a_failed_request() {
+        let unavailable = |error: WorkerError| ApiError::Unavailable(error.to_string());
+        assert!(worker_refused(&unavailable(WorkerError::Protocol("unsupported response version".to_owned()))));
+        assert!(worker_refused(&unavailable(WorkerError::Io {
+            action: "spawn",
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        })));
+        assert!(!worker_refused(&unavailable(WorkerError::Timeout)));
+        assert!(!worker_refused(&unavailable(WorkerError::MemoryLimit { limit: 1 })));
+        assert!(!worker_refused(&ApiError::Invalid("invalid worker protocol: x".to_owned())));
+    }
 }

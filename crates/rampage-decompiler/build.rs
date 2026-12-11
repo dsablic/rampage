@@ -4,8 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    let specs = bundle_specs();
-    native_build(specs);
+    bundle_specs();
     let vendor = PathBuf::from("vendor/ghidra");
     let mut build = cc::Build::new();
     build.cpp(true).std("c++14").include(&vendor).warnings(false);
@@ -24,38 +23,17 @@ fn main() {
     // libz is needed for Ghidra's compressed .sla spec loading.
     println!("cargo:rustc-link-lib=z");
 
-    println!("cargo:rerun-if-changed=src/shim.cc");
-    println!("cargo:rerun-if-changed=src/tokens.hh");
-    println!("cargo:rerun-if-changed=src/results.hh");
-    println!("cargo:rerun-if-changed=src/local_variables.hh");
-    println!("cargo:rerun-if-changed=src/type_hints.hh");
-    println!("cargo:rerun-if-changed=src/type_library.hh");
+    // The shim and every header beside it, listed one by one: a Rust edit in src must not rebuild the C++.
+    for entry in fs::read_dir("src").expect("src missing") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().is_some_and(|ext| ext == "cc" || ext == "hh" || ext == "h") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
     println!("cargo:rerun-if-changed=vendor/ghidra");
 }
 
-/// Exports `RAMPAGE_NATIVE_BUILD`: a hash of the native decompiler's sources (vendored Ghidra, the shim and its
-/// headers) and the bundled specifications, which a supervisor and its worker must share.
-fn native_build(specs: u64) {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for directory in ["vendor/ghidra", "src"] {
-        for entry in fs::read_dir(directory).expect("native source directory") {
-            let path = entry.expect("native source entry").path();
-            if path.extension().is_some_and(|ext| ext == "cc" || ext == "hh") {
-                paths.push(path);
-            }
-        }
-    }
-    paths.sort();
-    let mut hash = specs;
-    for path in paths {
-        for byte in path.to_string_lossy().bytes().chain(fs::read(&path).expect("native source bytes")) {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-    }
-    println!("cargo:rustc-env=RAMPAGE_NATIVE_BUILD=native-{hash:016x}");
-}
-
-fn bundle_specs() -> u64 {
+fn bundle_specs() {
     fn collect(directory: &std::path::Path, paths: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(directory).expect("specification directory") {
             let path = entry.expect("specification entry").path();
@@ -88,5 +66,4 @@ fn bundle_specs() -> u64 {
     )
     .expect("embed specifications");
     println!("cargo:rerun-if-changed=specs");
-    hash
 }

@@ -24,7 +24,7 @@ fn config() -> WorkerConfig {
 
 fn request() -> WorkerRequest {
     WorkerRequest {
-        build: rampage_decompiler::worker::NATIVE_BUILD.to_owned(),
+        build: rampage_decompiler::worker::WORKER_BUILD.to_owned(),
         batch: None,
         version: PROTOCOL_VERSION,
         arch: "x86_64".to_owned(),

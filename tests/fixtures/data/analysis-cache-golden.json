@@ -8,6 +8,8 @@
     "bin/buildinfo-go-arm64.macho": "69a1e4b5c292dc6be3ffb56c75cbd4ab6e42043d501dba1df9d5f3298b1093f1",
     "bin/buildinfo-go-x64.elf": "ad6522aa804dee78b7762a8a72d94154b53778c5a3d2c0838e32009488604df4",
     "bin/buildinfo-go-x64.exe": "0bc7e12ac7b0b631664734ddbd88778bf9dab72505d74d90fc20394a44dc1dc2",
+    "bin/call-copies-arm.elf": "7eebf25ca8bd9efd0abc595898c934fca204ebaf0796d13103b9ae2dcb1fa41a",
+    "bin/call-copies-mips.elf": "14e4f33026f18f6b0cffb71833439d8de19ccaf88bdcc3c0be02e1cae336d590",
     "bin/classes-arm64.macho": "737abf17c968c8ac228f1f47227ababf3c97d16a589e17faad97e9ad9ce4e5f4",
     "bin/classes-chained-arm64.macho": "ce153d0d627cd460fcf994edb5a673dca17b930395a732cd5fa18fe15088d089",
     "bin/ctor-classes-arm.elf": "b0050079e072d42e45cf1b2aa0318e00305119f6e6f5315e866e05556c4a081f",

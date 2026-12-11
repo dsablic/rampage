@@ -211,23 +211,21 @@ separate. Header warnings have no instruction address; body warnings carry their
 
 Text output is bounded to four MiB and tokens to 262,144; the engine also retains its instruction-flow bound.
 `rampage function decompile IMAGE --at FUNCTION --isolated` uses a supervised sibling `rampage-worker`;
-`RAMPAGE_WORKER` explicitly selects the executable for sessions (including UI/MCP).
-`Project::set_decompiler_worker` enables it programmatically.
-Sessions select a sibling worker automatically when installed beside the application; `tools/install.sh`
-installs the worker and CLI together, optionally with the UI. Direct `Project` construction remains explicitly
-opt-in; `Session::open` also selects a sibling worker when present.
-Worker protocol version 15 carries ordered symbol/type/prototype/global/mode, `no_return`, data-name/region, volatile-range,
-read-only folding, callee-inference, local-variable, soft-type-hint and layout-assertion operations, entry register
-values (MIPS `$t9` and `$gp`) and the Xtensa call0 model; code-mode points are packed into one string, so a large
-Raw image stays within the JSON depth and node limits. Mismatched request or response versions are rejected, and
-since version 22 a request names the supervisor's native build (a hash of the vendored Ghidra sources, the shim
-and the bundled specifications): a worker built from other sources refuses it instead of decompiling with its own
-engine. Install (or rebuild: `cargo build -p rampage-cli -p rampage-worker`) CLI and worker together.
-The protocol bounds input/output, drains pipes concurrently, cancels/times out and reaps failed children without
-native fallback. Hard wire limits are 128 MiB requests, 16 MiB stdout and 64 KiB stderr. Defaults are 30 seconds
-and one GiB memory. Linux uses hard AS/DATA limits; macOS samples RSS and can overshoot between samples.
-Supervision is supported on 64-bit Linux/macOS and is not an OS sandbox.
-All native C ABI operations contain C++ exceptions; unexpected partial native failures poison the handle and
-retain unsafe state until process exit rather than risking cleanup through corrupt ownership. In-process mode
-must still be limited to trusted inputs: exception containment does not prevent native memory-safety bugs.
-Broader supervisor platform support remains separate work.
+`RAMPAGE_WORKER` explicitly selects the executable for sessions (including UI/MCP). `Project::set_decompiler_worker`
+enables it programmatically. Sessions select a sibling worker automatically when installed beside the application;
+`tools/install.sh` installs the worker and CLI together, optionally with the UI. Direct `Project` construction
+remains explicitly opt-in; `Session::open` also selects a sibling worker when present. Worker protocol version 15
+carries ordered symbol/type/prototype/global/mode, `no_return`, data-name/region, volatile-range, read-only folding,
+callee-inference, local-variable, soft-type-hint and layout-assertion operations, entry register values (MIPS `$t9`
+and `$gp`) and the Xtensa call0 model; code-mode points are packed into one string, so a large Raw image stays within
+the JSON depth and node limits. Mismatched request or response versions are rejected, and since version 22 a request
+names the supervisor's build (`rampage-build-stamp`: the version and a hash of the vendored Ghidra sources, the shim,
+the bundled specifications and the worker's Rust): a worker built from other sources refuses it instead of
+decompiling with its own engine. Install (or rebuild: `cargo build -p rampage-cli -p rampage-worker`) CLI and worker
+together. The protocol bounds input/output, drains pipes concurrently, cancels/times out and reaps failed children
+without native fallback. Hard wire limits are 128 MiB requests, 16 MiB stdout and 64 KiB stderr. Defaults are 30
+seconds and one GiB memory. Linux uses hard AS/DATA limits; macOS samples RSS and can overshoot between samples.
+Supervision is supported on 64-bit Linux/macOS and is not an OS sandbox. All native C ABI operations contain C++
+exceptions; unexpected partial native failures poison the handle and retain unsafe state until process exit rather
+than risking cleanup through corrupt ownership. In-process mode must still be limited to trusted inputs: exception
+containment does not prevent native memory-safety bugs. Broader supervisor platform support remains separate work.

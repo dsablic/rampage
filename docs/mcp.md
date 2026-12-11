@@ -581,8 +581,9 @@ in `next`, the arguments (with the same `view`, `exact_entry`, `explore_encrypte
 that continues, with `next_note` saying why; a function whose C needs pages is named in `decompile_alone`
 (decompile it alone to page it). `page` refuses with a list. With a supervised worker up to four functions of a
 list decompile at once, each in its own worker process. `declarations: false` (one function or a list) drops the
-local variable declarations Ghidra prints at the top of the body, counted in `declarations_omitted`; the tokens of
-`view: "full"` are not changed. `decompile` returns C with its diagnostics and structured recovery evidence;
+local variable declarations Ghidra prints at the top of the body, counted in `declarations_omitted`; their tokens
+go and later spans move with the text. Pages are of the C without them, so a `code_page` says `declarations: false`
+to pass again with `next_page`. `decompile` returns C with its diagnostics and structured recovery evidence;
 `view: "full"` adds the address-linked semantic tokens (the default code view counts them in `tokens_count`). Token byte
 spans index the rendered C; flow-only records can be spanless. Storage offsets are qualified by address space,
 not automatically program virtual addresses. C production and `no_reported_issues` do not establish correct

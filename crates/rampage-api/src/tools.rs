@@ -2426,7 +2426,7 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
             resolved.as_ref().is_err() || resolved.as_ref().is_ok_and(|address| seen.insert(*address))
         })
         .collect();
-    let rows = decompile_rows(project, &targets, args, started);
+    let (rows, out_of_time) = decompile_rows(project, &targets, args, started);
     let mut functions: Vec<Value> = Vec::new();
     let mut remaining: Vec<String> = Vec::new();
     let mut alone = Vec::new();
@@ -2439,7 +2439,7 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
         }
         let Some(mut row) = row else {
             // Not started: past the time budget, or once the rows before it filled a result.
-            timed_out = started.elapsed() >= DECOMPILE_LIST_TIME;
+            timed_out = out_of_time;
             remaining.push((*at).clone());
             continue;
         };
@@ -2484,14 +2484,15 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
 const DECOMPILE_LIST_THREADS: usize = 4;
 
 /// Each target's list row (its code view without variables and structure rows, or its error), in order; `None` for
-/// one not started: past the time budget, or once the rows done already fill a result.
+/// one not started: past the time budget, or once the rows done already fill a result. True when the time budget
+/// is what stopped them.
 fn decompile_rows(
     project: &Project,
     targets: &[(&String, Result<u64, String>)],
     args: &DecompileToolArgs,
     started: std::time::Instant,
-) -> Vec<Option<Value>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+) -> (Vec<Option<Value>>, bool) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let row = |at: &str, resolved: &Result<u64, String>| {
         let mut row = match resolved {
             Ok(_) => decompile_one(project, at, args)
@@ -2516,14 +2517,18 @@ fn decompile_rows(
     };
     let next = AtomicUsize::new(0);
     let bytes = AtomicUsize::new(0);
+    let out_of_time = AtomicBool::new(false);
+    // Entries inside one function give one row in the result: its bytes count once.
+    let counted = std::sync::Mutex::new(std::collections::HashSet::new());
     let rows: Vec<std::sync::Mutex<Option<Value>>> = targets.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let work = || {
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= targets.len()
-                || started.elapsed() >= DECOMPILE_LIST_TIME
-                || bytes.load(Ordering::Relaxed) > DECOMPILE_LIST_BYTES
-            {
+            if index >= targets.len() || bytes.load(Ordering::Relaxed) > DECOMPILE_LIST_BYTES {
+                break;
+            }
+            if started.elapsed() >= DECOMPILE_LIST_TIME {
+                out_of_time.store(true, Ordering::Relaxed);
                 break;
             }
             let (at, resolved) = &targets[index];
@@ -2531,7 +2536,9 @@ fn decompile_rows(
             // A function left for a call of its own takes no room in this result.
             let size = value.to_string().len();
             let paged = value.get("code_page").is_some_and(|page| page["pages"] != 1);
-            if !paged && size <= DECOMPILE_LIST_BYTES {
+            let entry = value.get("address").and_then(Value::as_str).map_or_else(|| format!("#{index}"), str::to_owned);
+            let first = counted.lock().unwrap_or_else(|poison| poison.into_inner()).insert(entry);
+            if first && !paged && size <= DECOMPILE_LIST_BYTES {
                 bytes.fetch_add(size, Ordering::Relaxed);
             }
             *rows[index].lock().unwrap_or_else(|poison| poison.into_inner()) = Some(value);
@@ -2546,20 +2553,35 @@ fn decompile_rows(
             }
         });
     }
-    rows.into_iter().map(|row| row.into_inner().unwrap_or_else(|poison| poison.into_inner())).collect()
+    let rows = rows.into_iter().map(|row| row.into_inner().unwrap_or_else(|poison| poison.into_inner())).collect();
+    (rows, out_of_time.into_inner())
 }
 
 /// Removes the local variable declarations Ghidra prints at the top of a function body (the lines after `{` up to
-/// the first blank line, each a declaration) from a decompilation's `code`, counted in `declarations_omitted`.
+/// the first blank line, each a declaration) from a decompilation's `code`, counted in `declarations_omitted`. The
+/// tokens of the removed lines go, and the spans of those after them move with the text.
 fn drop_declarations(value: &mut Value) {
     let Some(code) = value.get("code").and_then(Value::as_str) else { return };
-    let Some((code, dropped)) = without_declarations(code) else { return };
+    let Some((code, dropped, removed)) = without_declarations(code) else { return };
     value["code"] = Value::from(code);
     value["declarations_omitted"] = Value::from(dropped);
+    if let Some(tokens) = value.get_mut("tokens").and_then(Value::as_array_mut) {
+        let span = |token: &Value| {
+            let span = token.get("span")?.as_array()?;
+            Some((usize::try_from(span.first()?.as_u64()?).ok()?, usize::try_from(span.get(1)?.as_u64()?).ok()?))
+        };
+        tokens.retain(|token| span(token).is_none_or(|(start, end)| end <= removed.start || removed.end <= start));
+        for token in tokens.iter_mut() {
+            if let Some((start, end)) = span(token).filter(|&(start, _)| start >= removed.end) {
+                token["span"] = serde_json::json!([start - removed.len(), end - removed.len()]);
+            }
+        }
+    }
 }
 
-/// `code` without the declaration block of its body, and how many lines that dropped; `None` when it has none.
-pub(crate) fn without_declarations(code: &str) -> Option<(String, usize)> {
+/// `code` without the declaration block of its body, how many lines that dropped, and the byte range it removed;
+/// `None` when it has none.
+pub(crate) fn without_declarations(code: &str) -> Option<(String, usize, std::ops::Range<usize>)> {
     let lines: Vec<&str> = code.split_inclusive('\n').collect();
     let open = lines.iter().position(|line| line.trim_end() == "{")?;
     let first = open + 1;
@@ -2580,9 +2602,9 @@ pub(crate) fn without_declarations(code: &str) -> Option<(String, usize)> {
     if blank == first || !lines[first..blank].iter().all(declaration) {
         return None;
     }
-    let mut kept: String = lines[..first].concat();
-    kept.push_str(&lines[blank + 1..].concat());
-    Some((kept, blank - first))
+    let start: usize = lines[..first].iter().map(|line| line.len()).sum();
+    let end = start + lines[first..=blank].iter().map(|line| line.len()).sum::<usize>();
+    Some((format!("{}{}", &code[..start], &code[end..]), blank - first, start..end))
 }
 
 /// A multi-function decompile result: the functions, and (when some are left) a `next` call that continues with the
@@ -2658,6 +2680,12 @@ fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Resul
         Some(view) => crate::tool_views::project_decompilation(value, view, args.page)?,
         None => crate::tool_views::default_decompilation_view(value, args.page)?,
     };
+    // Pages split the C without its declarations: the next page needs the same option.
+    if args.declarations == Some(false)
+        && let Some(page) = value.get_mut("code_page")
+    {
+        page["declarations"] = Value::Bool(false);
+    }
     if let Some(next) = decompilation_hint(&value, address) {
         value["next"] = Value::String(next);
     }
@@ -5174,12 +5202,25 @@ mod tests {
     #[test]
     fn declarations_are_dropped_from_the_body_only() {
         let code = "\nint4 sub_1000(int4 param_1)\n\n{\n  int4 iVar1;\n  code *pcVar2;\n  xunknown4 (*paStack_10) [4];\n  \n  iVar1 = sub_2000(param_1);\n  return iVar1;\n}\n";
-        let (kept, dropped) = without_declarations(code).unwrap();
+        let (kept, dropped, removed) = without_declarations(code).unwrap();
         assert_eq!(dropped, 3);
+        assert_eq!(&code[removed], "  int4 iVar1;\n  code *pcVar2;\n  xunknown4 (*paStack_10) [4];\n  \n");
         assert_eq!(kept, "\nint4 sub_1000(int4 param_1)\n\n{\n  iVar1 = sub_2000(param_1);\n  return iVar1;\n}\n");
         // No declarations: the first lines are statements.
         assert!(without_declarations("\nvoid f(void)\n\n{\n  sub_2000();\n  \n  return;\n}\n").is_none());
         assert!(without_declarations("\nvoid f(void)\n\n{\n  return;\n}\n").is_none());
+    }
+
+    /// The `next` call of a list that left functions over keeps `declarations: false`.
+    #[test]
+    fn a_list_continuation_keeps_declarations_off() {
+        let args: DecompileToolArgs =
+            serde_json::from_value(serde_json::json!({"at": ["a", "b"], "declarations": false})).unwrap();
+        let result = decompile_list_result(&[], &["b".to_owned()], &[], &args, false);
+        assert_eq!(result["next"]["declarations"], Value::Bool(false), "{result}");
+        assert_eq!(result["next"]["at"], serde_json::json!(["b"]), "{result}");
+        let args: DecompileToolArgs = serde_json::from_value(serde_json::json!({"at": ["a", "b"]})).unwrap();
+        assert!(decompile_list_result(&[], &["b".to_owned()], &[], &args, false)["next"].get("declarations").is_none());
     }
 
     /// A page over the budget (a field run's `list_strings` of long, escape-heavy strings) keeps the items that fit

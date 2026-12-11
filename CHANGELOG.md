@@ -8,18 +8,22 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
-- The decompiler worker protocol is version 22: a request names the supervisor's native decompiler build (a hash of
-  the vendored Ghidra sources, the shim and the bundled specifications), and a `rampage-worker` built from other
-  sources refuses it. A stale worker beside a rebuilt `rampage` had kept decompiling hard-float ARM prototypes with
-  the floats first after that was fixed.
+- The decompiler worker protocol is version 22: a request names the supervisor's build (the version and a hash of the
+  vendored Ghidra sources, the shim, the bundled specifications and the worker's Rust), and a `rampage-worker` built
+  from other sources refuses it, reported as unavailable; whole-binary evidence stops at the first refusal rather
+  than retrying smaller batches. A stale worker beside a rebuilt `rampage` had kept decompiling hard-float ARM
+  prototypes with the floats first after that was fixed.
 - `xrefs` call `args` follow an argument register set by a copy (`mov r2, r7`, `vmov.f32 s0, s16`) back through
   register copies, earlier in the block and into dominating blocks that no other path between writes (callee-saved
-  registers survive calls), to its `value` (`string`, `float`), or to `from`: `r1@<function>` for the function's
-  own parameter, `s0@<call>` for a call's result. On a stripped hard-float application a constructor call's `r2`,
-  `s0` and `s1`, all copies of callee-saved registers, went from `set_by` only to their origins.
+  registers survive calls; a MIPS delay-slot copy reads the register before its own call; a copy into a register
+  holding the traced one, `vmov.f64 d8, d1` for s17, follows the same part, s3), to its `value` (`string`, `float`),
+  or to `from`: `r1@<function>` for the function's own parameter, `s0@<call>` for a call's result. On a stripped
+  hard-float application a constructor call's `r2`, `s0` and `s1`, all copies of callee-saved registers, went from
+  `set_by` only to their origins.
 - `decompile` `declarations: false` (one function or a list) drops the local variable declarations at the top of
-  the body, counted in `declarations_omitted`. A list decompiles up to four functions at once when each runs in
-  its own supervised worker process.
+  the body, counted in `declarations_omitted` (with `view: "full"` their tokens go and later spans move; a
+  `code_page` and a list's `next` carry the option). A list decompiles up to four functions at once when each runs
+  in its own supervised worker process.
 - Decompiled 32-bit ARM prototypes that Ghidra recovers list core-register parameters (r0-r3) before VFP ones
   (s0-s15), and call arguments follow the same order: a hard-float constructor taking `(this, name, block, float,
   float)` decompiled with `this` third and the floats first. Soft-float code passes nothing in VFP registers and is

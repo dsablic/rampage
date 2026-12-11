@@ -339,15 +339,19 @@ about 38, half of them one string at a time.
   protocol version), which `cargo build -p rampage-cli` does not rebuild; in-process and with a fresh worker the
   constructor is `(xunknown4 *param_1, astruct_..._r1 *param_2, xunknown4 param_3, float4 param_4, xunknown4
   param_5)`, the caller's call in the same order (param_5 is s1, only copied, so 4 unknown bytes; not a pair).
-  Worker protocol 22: a request names the supervisor's native build (hash of the vendored Ghidra sources, shim and
-  specs) and a worker from other sources refuses it; an older protocol's response says to rebuild or reinstall.
+  Worker protocol 22: a request names the supervisor's build (version and a hash of the vendored Ghidra sources,
+  shim, specs and the worker's Rust, in `rampage-build-stamp` so a Rust edit does not rebuild the C++) and a worker
+  from other sources refuses it (unavailable; whole-binary batches stop at once); an older protocol's response says
+  to rebuild or reinstall.
   New fixture `float-args-arm.elf` (constructor called with callee-saved copies) with a prototype-order test.
 - [x] **Call-site `args` stop at callee-saved copies**: a value moved into `r4`/`s16` earlier in the function and
   copied into an argument register before the call has `set_by` but no value. Follow register copies back within
   the function (bounded) to the constant, string or float.
   Done: an argument set by a register copy is followed back through copies, in the block and then into its
   immediate dominator when no block between (loops back into the block included) writes the register, with
-  callee-saved registers kept across calls and MIPS delay slots ordered before their call; it ends at a value
+  callee-saved registers kept across calls and MIPS delay slots ordered before their call (a delay-slot copy reads
+  its source before that call); a copy into a register holding the traced one follows the same part of the source,
+  and a write to part of it ends the walk; it ends at a value
   (`string`/`float`), or `from`: `r1@<function>` (a parameter: an argument register at an entry no jump re-enters)
   or `s0@<call>` (a call's result). Bounded: 8 copies, 64 blocks, functions up to 4096 blocks. On the real file the
   constructor call's r2, s0 and s1 went from `set_by` only to `r1@`, `s0@` (both parameters of the caller) and
@@ -395,15 +399,14 @@ about 38, half of them one string at a time.
   explicit 1,000,000 budget is kept. Left: candidates are listed by address, not ranked.
 - [x] **Decompile output is mostly declarations**: four functions at 3-4 KB each, mostly local variable lines; offer
   a view without declarations (or with used-only declarations); multi-address decompile took 18-23 s for 8-10
-  functions serially.
-  Done: `decompile` `declarations: false` (one function or a list, carried into `next`) drops the declaration block
-  at the top of the body, counted in `declarations_omitted`. A list decompiles up to min(4, cores) functions at once
-  when each runs in its own supervised worker (in-process shares one engine, so it stays serial); the four
-  functions of the run took 10.5 s cold (17.5 s with the previous build), eight took 12.1 s with four workers at
-  about 1.25 GB together. Left: with the current decompiler those four functions are 0.3-2.8 KB and dropping
-  declarations saved 19 lines (11.5 to 11.2 KB): the run's 3-4 KB a function was not reproduced; a
-  used-only declaration view is not offered; functions decompiled past the result budget are discarded (the store
-  keeps them for the `next` call).
+  functions serially. Done: `decompile` `declarations: false` (one function or a list, carried into `next`) drops the
+  declaration block at the top of the body, counted in `declarations_omitted` (view=full tokens move with the text;
+  `code_page` carries it). A list decompiles up to min(4, cores) functions at once when each runs in its own
+  supervised worker (in-process shares one engine, so it stays serial); the four functions of the run took 10.5 s
+  cold (17.5 s with the previous build), eight took 12.1 s with four workers at about 1.25 GB together. Left: with
+  the current decompiler those four functions are 0.3-2.8 KB and dropping declarations saved 19 lines (11.5 to 11.2
+  KB): the run's 3-4 KB a function was not reproduced; a used-only declaration view is not offered; functions
+  decompiled past the result budget are discarded (the store keeps them for the `next` call).
 - [ ] **Property slot objects**: getter/setter/init triples bound in a constructor (three function pointers stored
   together into a slot object) are read by hand; `class_evidence` slot roles name none of them getter or setter.
 

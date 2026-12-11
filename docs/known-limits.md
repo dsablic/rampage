@@ -25,8 +25,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   worker's time, memory and output limits. The MCP server warns on stderr at startup when it has no worker, and
   every `decompile` result names where it ran in its `decompiler` field (`supervised` or `in-process`). Start the
   server with `--require-worker` (or use the CLI's `decompile --isolated`) to refuse to decompile without the
-  worker instead. A worker built from other decompiler sources than `rampage` refuses every request (rebuild or
-  reinstall the two together); it never falls back to in-process.
+  worker instead. A worker built from other sources than `rampage` (decompiler, specifications or worker code, or
+  another version) refuses every request (rebuild or reinstall the two together); it never falls back to
+  in-process.
 - **Worker supervision is not an OS sandbox.** It bounds time, memory and output. Analyse hostile files in a VM or
   container if you need isolation.
 - **Decompiled C is not proof** that the recovered program is correct. Results report their recovery issues.
@@ -120,15 +121,16 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   slot first and `this` second (x86-64 rsi, or rdx in a PE; 32-bit ARM r1), and its virtual calls are not found.
   MSVC x64 control-flow guard calls through `__guard_dispatch_icall_fptr` with the slot loaded into rax are
   followed; the `__guard_check_icall_fptr` form (check, then `call rax`) is not.
-- `xrefs` call `args` are read from the call's block; an argument the block sets by a register copy is followed
-  back through copies, earlier in the block and into dominating blocks no other path between writes, to a constant
-  or to `from` (a parameter or call result). A value computed by anything but a copy or constant, a conditional
-  write, a caller-saved register across a call, and functions over 4096 blocks or with jumps in from elsewhere
-  stop it, and stack arguments are never listed. Callee-saved registers are the ABI's (32-bit ARM r4-r11 and
-  s16-s31; AArch64 x19-x28 and d8-d15; x86-64 rbx, rbp, r12-r15, plus rsi, rdi and xmm6-15 in a PE; MIPS s0-s7;
-  RISC-V s1-s11; PowerPC r14-r31). 32-bit ARM lists VFP argument registers only for an ELF whose header
-  flags the hard-float ABI (not from `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or
-  store followed by a return; `calls_slots` reads the first 12 instructions of each slot.
+- `xrefs` call `args` are read from the call's block; an argument the block sets by a register copy is followed back
+  through copies, earlier in the block and into dominating blocks no other path between writes, to a constant or to
+  `from` (a parameter or call result). A value computed by anything but a copy or constant, a conditional write, a
+  write to part of the register (`s17` of `d8`, `bh` of `rbx`), a caller-saved register across a call, a block over
+  1024 instructions, and functions over 4096 blocks or with jumps in from elsewhere stop it, and stack arguments are
+  never listed. Callee-saved registers are the ABI's (32-bit ARM r4-r11, s16-s31 and d8-d15; AArch64 x19-x28 and
+  d8-d15; x86-64 rbx, rbp, r12-r15, plus rsi, rdi and xmm6-15 in a PE; MIPS s0-s7; RISC-V s1-s11; PowerPC r14-r31).
+  32-bit ARM lists VFP argument registers only for an ELF whose header flags the hard-float ABI (not from
+  `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or store followed by a return;
+  `calls_slots` reads the first 12 instructions of each slot.
 - Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before
   VFP ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the
   code, so a function taking a float before an integer shows the float later. Soft-float ELFs keep the default

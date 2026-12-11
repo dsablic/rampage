@@ -520,7 +520,8 @@ impl Project {
         let mut out = Vec::with_capacity(named.len());
         if let Some(config) = worker {
             // A batch the worker failed as a whole (out of memory, a crash) is split in halves and retried, down to
-            // single functions, so one bad function costs only itself.
+            // single functions, so one bad function costs only itself; a worker that refuses every request (missing,
+            // from another build) ends the run at once.
             let mut pending: Vec<&[(u64, String)]> = named.chunks(STRUCTURE_BATCH).rev().collect();
             while let Some(chunk) = pending.pop() {
                 match isolated::decompile_batch(self, &annotations, &options, &config, chunk, limit) {
@@ -528,6 +529,7 @@ impl Project {
                         let outcome = result.structure.ok_or_else(|| result.error.unwrap_or_default());
                         (result.address, outcome)
                     })),
+                    Err(error) if isolated::worker_refused(&error) => return Err(error),
                     Err(_) if chunk.len() > 1 => {
                         let (first, second) = chunk.split_at(chunk.len() / 2);
                         pending.push(second);

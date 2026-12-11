@@ -2,8 +2,9 @@
 //! with the constant (and string or float) each holds when the block fixes it, and the instruction that wrote it.
 //! Decoded with the bundled p-code emulation profile, one block at a time from its start. An argument register the
 //! block copies from another register (`mov r2, r4`, `vmov.f32 s0, s16`) is followed back through the copies, within
-//! the block and then into the single block before it (bounded, straight-line predecessors only), to the constant it
-//! holds, or to the incoming parameter or call result it is (`from`).
+//! the block and then from dominator to dominator while no block between writes it (bounded), to the constant it
+//! holds, or to the incoming parameter or call result it is (`from`). Callee-saved registers keep their value across
+//! calls; a write to part of the traced register, or a call that may change it, ends the walk.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -80,6 +81,7 @@ impl BlockState {
     /// leave the low write as the slot's).
     fn step(&mut self, evaluator: &Evaluator, slots: &[Slot], ops: &[PcodeOp], here: u64, text: &str) {
         let register_space = evaluator.register_space();
+        let constant = evaluator.constant_space();
         for op in ops {
             let Some(output) = &op.output else { continue };
             let Some(offset) = output.offset else { continue };
@@ -91,8 +93,12 @@ impl BlockState {
                     && offset <= slot.offset
                     && slot.offset < offset + u64::from(output.size);
                 if covers_start {
-                    *write =
-                        Some((here, text.to_owned(), (output.space, offset, output.size), register_copy(op, output)));
+                    *write = Some((
+                        here,
+                        text.to_owned(),
+                        (output.space, offset, output.size),
+                        register_copy(op, output, constant),
+                    ));
                 }
             }
         }
@@ -109,19 +115,27 @@ fn float_text(value: u64, size: u32) -> Option<String> {
     }
 }
 
-/// The register `op` copies whole into `output`, when it is a plain register-to-register copy.
-fn register_copy(op: &PcodeOp, output: &rampage_decompiler::sleigh_decode::Varnode) -> Option<Node> {
-    let input = op.inputs.first()?;
-    (op.name == "COPY" && input.space == output.space && input.size == output.size).then_some((
-        input.space,
-        input.offset?,
-        input.size,
-    ))
+/// The register `op` copies whole into `output`, when it is a plain register-to-register copy: a COPY, or an OR,
+/// add or XOR with the constant 0 (MIPS `move` is `or rd, rs, zero`).
+fn register_copy(op: &PcodeOp, output: &rampage_decompiler::sleigh_decode::Varnode, constant: u32) -> Option<Node> {
+    let zero = |node: &rampage_decompiler::sleigh_decode::Varnode| node.space == constant && node.offset == Some(0);
+    let input = match (op.name.as_str(), op.inputs.as_slice()) {
+        ("COPY", [input]) => input,
+        ("INT_OR" | "INT_ADD" | "INT_XOR", [input, other]) if zero(other) => input,
+        ("INT_OR" | "INT_ADD" | "INT_XOR", [other, input]) if zero(other) => input,
+        _ => return None,
+    };
+    (input.space == output.space && input.size == output.size).then_some((input.space, input.offset?, input.size))
 }
 
-/// Whether a write to `written` covers the first byte of `node`.
-fn covers(written: Node, node: Node) -> bool {
-    written.0 == node.0 && written.1 <= node.1 && node.1 < written.1 + u64::from(written.2)
+/// Whether `written` and `node` share a byte.
+fn overlaps(written: Node, node: Node) -> bool {
+    written.0 == node.0 && written.1 < node.1 + u64::from(node.2) && node.1 < written.1 + u64::from(written.2)
+}
+
+/// Whether `outer` holds all of `node`.
+fn contains(outer: Node, node: Node) -> bool {
+    outer.0 == node.0 && outer.1 <= node.1 && node.1 + u64::from(node.2) <= outer.1 + u64::from(outer.2)
 }
 
 /// Whether `node` lies inside one of `registers`.
@@ -138,7 +152,7 @@ fn preserved_registers(arch: Arch, pe: bool) -> Vec<String> {
         numbers.map(move |number| format!("{prefix}{number}")).collect::<Vec<_>>()
     };
     match arch {
-        Arch::Arm => [range("r", 4..=11), range("s", 16..=31)].concat(),
+        Arch::Arm => [range("r", 4..=11), range("s", 16..=31), range("d", 8..=15)].concat(),
         Arch::Aarch64 => [range("x", 19..=28), range("d", 8..=15)].concat(),
         Arch::X86_64 => {
             let mut names: Vec<String> =
@@ -314,7 +328,7 @@ impl Project {
                         arguments: &argument_nodes,
                         graphs: &mut graphs,
                     };
-                    tracer.follow_copies(self, &slots, &at_call, &mut arguments);
+                    tracer.follow_copies(self, here, &slots, &at_call, &mut arguments);
                     found.insert(here, arguments);
                     // Tracing decodes other blocks, which may be in the other instruction set.
                     if arm {
@@ -389,7 +403,14 @@ struct Tracer<'a> {
 impl Tracer<'_> {
     /// Gives each argument whose value is not fixed in its block, and which the block set by a register copy, the
     /// value or origin that copy's source has.
-    fn follow_copies(mut self, project: &Project, slots: &[Slot], state: &BlockState, arguments: &mut [CallArgument]) {
+    fn follow_copies(
+        mut self,
+        project: &Project,
+        site: u64,
+        slots: &[Slot],
+        state: &BlockState,
+        arguments: &mut [CallArgument],
+    ) {
         let Some(function) = self.function else { return };
         for (slot, write) in slots.iter().zip(&state.writes) {
             let Some((at, _, node, Some(source))) = write else { continue };
@@ -401,10 +422,12 @@ impl Tracer<'_> {
             if argument.value.is_some() {
                 continue;
             }
-            let Some(block) = function.blocks.iter().find(|block| block.start <= *at && *at < block.end) else {
+            let Some(block) = function.blocks.iter().find(|block| block.start <= site && site < block.end) else {
                 continue;
             };
-            match self.trace(project, function, *source, block.start, *at) {
+            // A copy in the call's delay slot ran before the call: what its source holds there is what it held
+            // just before the call instruction.
+            match self.trace(project, function, *source, block.start, (*at).min(site)) {
                 Some(Traced::Value(value)) => {
                     argument.value = Some(value);
                     argument.string = if slot.float { None } else { crate::listing::string_at(&project.binary, value) };
@@ -535,6 +558,10 @@ impl Tracer<'_> {
                 last = Some((address, instruction.pcode));
                 address += u64::from(instruction.length);
             }
+            // A block longer than that is not read to its end: its edges are not known.
+            if address < block.end {
+                return None;
+            }
             // A call that never returns (a throw, abort) ends its block without falling into the next.
             let falls = last.is_some_and(|(at, pcode)| {
                 (!pcode.iter().any(|op| matches!(op.name.as_str(), "BRANCH" | "BRANCHIND" | "RETURN"))
@@ -610,6 +637,7 @@ impl Tracer<'_> {
                 continue;
             }
             let mut written = None;
+            let mut partial = false;
             let mut call = false;
             // A write after a branch inside the instruction (ARM conditional execution) may not happen.
             let mut conditional = false;
@@ -617,18 +645,27 @@ impl Tracer<'_> {
                 call |= matches!(op.name.as_str(), "CALL" | "CALLIND");
                 if let Some(output) = &op.output
                     && let Some(offset) = output.offset
-                    && covers((output.space, offset, output.size), node)
+                    && overlaps((output.space, offset, output.size), node)
                 {
-                    written = Some(register_copy(op, output).filter(|source| *source != node && !conditional));
+                    let output_node = (output.space, offset, output.size);
+                    // A write to part of the register (`s17` of `d8`, `bh` of `rbx`) leaves it neither copied nor
+                    // known; a copy into a register holding it (`d8` holding `s17`) copies the same part of the
+                    // source.
+                    partial = !contains(output_node, node);
+                    written = Some(
+                        register_copy(op, output, self.evaluator.constant_space())
+                            .map(|source| (source.0, source.1 + node.1.saturating_sub(offset), node.2))
+                            .filter(|source| *source != node && !conditional && !partial),
+                    );
                     conditional_write = conditional;
                 }
                 conditional |= op.name == "CBRANCH";
             }
             self.evaluator.step_stores(&instruction.pcode, &mut values, |_, _, _, _| {});
             if let Some(copy) = written {
-                last = match (copy, values.get(&node)) {
-                    _ if conditional_write => LastWrite::Unknown,
-                    (_, Some(&value)) => LastWrite::Value(value),
+                last = match (copy, self.evaluator.register_value(node, &values)) {
+                    _ if conditional_write || partial => LastWrite::Unknown,
+                    (_, Some(value)) => LastWrite::Value(value),
                     (Some(source), None) => LastWrite::Copy(source, here),
                     (None, None) => LastWrite::Unknown,
                 };
@@ -652,11 +689,10 @@ impl Tracer<'_> {
                 last = if inside(self.results, node) { LastWrite::Result(call) } else { LastWrite::Unknown };
             }
         }
-        // A call whose delay slot lies past `before` still ran before it.
-        if let Some(call) = pending_call
-            && !inside(self.preserved, node)
-        {
-            last = if inside(self.results, node) { LastWrite::Result(call) } else { LastWrite::Unknown };
+        // Read only part of the way: a write after that is not seen. (A call whose delay slot lies at or past
+        // `before` has not run yet: the delay slot is where the copy being traced is.)
+        if address < before {
+            return Some(LastWrite::Unknown);
         }
         Some(last)
     }
@@ -865,6 +901,70 @@ mod fixture_tests {
         assert_eq!(by_register(&second, "r1").string.as_deref(), Some("right"));
         assert_eq!(by_register(&second, "r2").value, Some(64));
         assert!(second.iter().all(|argument| argument.from.is_none()), "{second:#?}");
+    }
+
+    fn register(arguments: &[super::CallArgument], name: &str) -> super::CallArgument {
+        arguments
+            .iter()
+            .find(|argument| argument.register == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} in {arguments:#?}"))
+    }
+
+    /// tests/fixtures/src/call-copies.c on MIPS: `jal alloc; move s0, a0; move s1, v0; jal keep; move a0, v0`. The
+    /// delay-slot copy into keep's a0 ran before keep, so it is alloc's result, not keep's; fill's a0 is alloc's
+    /// result kept in s1 across keep, and its a2 the parameter copied into s0 in alloc's delay slot.
+    #[test]
+    fn a_mips_delay_slot_copy_takes_the_previous_calls_result() {
+        const FRESH: u64 = 0x20180;
+        const ALLOC_CALL: u64 = 0x20190;
+        let keep = arguments("call-copies-mips.elf", 0x2019c);
+        let first = register(&keep, "a0");
+        assert!(first.set_by.starts_with("0x201a0: "), "{keep:#?}");
+        assert_eq!(first.from, Some(format!("v0@{ALLOC_CALL:#x}")), "{keep:#?}");
+        let fill = arguments("call-copies-mips.elf", 0x201ac);
+        assert_eq!(register(&fill, "a0").from, Some(format!("v0@{ALLOC_CALL:#x}")), "{fill:#?}");
+        assert_eq!(register(&fill, "a1").value, Some(0));
+        assert_eq!(register(&fill, "a2").from, Some(format!("a0@{FRESH:#x}")), "{fill:#?}");
+    }
+
+    /// `branches(which, size)`: size goes into a callee-saved register in the entry block, then through an if/else
+    /// whose arms both call but leave it alone (first fill: the parameter), then through an arm that reloads it
+    /// (second fill: nothing known). On MIPS the heap address in s2 crosses that arm too.
+    #[test]
+    fn a_copy_crosses_branches_that_leave_the_register_alone() {
+        for (fixture, entry, first, second, size) in [
+            ("call-copies-mips.elf", 0x201cc_u64, 0x20220_u64, 0x20250_u64, "a2"),
+            ("call-copies-arm.elf", 0x201d4, 0x20210, 0x20240, "r2"),
+        ] {
+            let parameter = if size == "a2" { "a1" } else { "r1" };
+            let kept = arguments(fixture, first);
+            assert_eq!(register(&kept, size).from, Some(format!("{parameter}@{entry:#x}")), "{fixture}: {kept:#?}");
+            let changed = arguments(fixture, second);
+            let reloaded = register(&changed, size);
+            assert_eq!((reloaded.value, reloaded.from.as_deref()), (None, None), "{fixture}: {changed:#?}");
+        }
+        let changed = arguments("call-copies-mips.elf", 0x20250);
+        assert_eq!(register(&changed, "a0").value, Some(0x302b0), "{changed:#?}");
+    }
+
+    /// A32 `fresh`: fill's r0 is alloc's result kept in r5 across keep, its r2 the parameter kept in r4.
+    #[test]
+    fn an_arm_result_and_parameter_survive_a_call_in_callee_saved_registers() {
+        let fill = arguments("call-copies-arm.elf", 0x201c8);
+        assert_eq!(register(&fill, "r0").from, Some("r0@0x201b0".to_owned()), "{fill:#?}");
+        assert_eq!(register(&fill, "r2").from, Some("r0@0x201a8".to_owned()), "{fill:#?}");
+    }
+
+    /// VFP aliases: `vmov.f64 d8, d1; vmov.f32 s0, s17` passes s3 (s17 is d8's upper half, d1's is s3), and
+    /// `vmov.f64 d8, d2; vmov.f32 s17, s6; vmov.f64 d0, d8` passes a d8 no longer a copy of d2.
+    #[test]
+    fn a_vfp_copy_follows_the_same_half_and_a_partial_write_ends_it() {
+        let halves = arguments("call-copies-arm.elf", 0x20290);
+        assert_eq!(register(&halves, "s0").from, Some("s3@0x20280".to_owned()), "{halves:#?}");
+        let part = arguments("call-copies-arm.elf", 0x202b0);
+        let wide = register(&part, "d0");
+        assert_eq!((wide.value, wide.from.as_deref()), (None, None), "{part:#?}");
     }
 
     /// `jalr $25` with `addiu $4, ...` in its delay slot: the delay slot sets the call's first argument.
