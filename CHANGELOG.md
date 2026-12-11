@@ -486,7 +486,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   and `recover_classes` linked 1,254 vtables instead of 152. Analysis version 20.
 - `class_evidence`: each Itanium RTTI class lists its primary `vtable` and slots; `contains` filters by class or
   base name, `method` to the classes whose vtable holds a function. Named vtables in `.data.rel.ro` (RELRO) are
-  read instead of skipped.
+  read instead of skipped. The debug-layout review's virtual evidence still names only tables the file maps
+  read-only: a RELRO table sits in a writable segment until the loader protects it, so it stays a "not mapped
+  read-only data" warning there.
 - `decompile` on 32-bit ARM ELF folds literal-pool loads, so float and address constants read as values
   (`* 0.97 + 1.25`) rather than `fRam002437f8`. With no `view` given, a function too large for the full view
   returns the code view (paged if need be) with a `view_note` instead of an error. Decompile cache version 9.

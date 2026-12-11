@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rampage_analysis::classes::{HeaderClassification, ScanStop, recover, recover_named_bounded};
-use rampage_loaders::{Binary, Format, SectionKind, Symbol, SymbolKind};
+use rampage_loaders::{Binary, Details, ElfDetails, Format, SectionKind, Symbol, SymbolKind};
 
 struct FixtureFile(PathBuf);
 
@@ -132,4 +132,28 @@ fn full_recovery_raw_named_table_facts_are_unchanged_by_the_bounded_path() {
     assert!(!full.classes.is_empty());
     assert_eq!(format!("{:?}", full.classes), format!("{:?}", bounded.classes));
     assert!(bounded.rtti_classes.is_empty());
+}
+
+#[test]
+fn bounded_named_recovery_skips_relro_tables_that_full_recovery_reads() {
+    let mut binary = fixture();
+    binary.segments.iter_mut().find(|segment| segment.address == 0x3000).unwrap().perms.write = true;
+    let section = binary.sections.iter_mut().find(|section| section.address == 0x3000).unwrap();
+    section.name = ".data.rel.ro".to_owned();
+    section.kind = SectionKind::Data;
+    binary.details = Details::Elf(ElfDetails {
+        kind: "executable",
+        interpreter: None,
+        needed: Vec::new(),
+        soname: None,
+        pie: false,
+        nx: true,
+        relro: "partial",
+        build_id: None,
+        stripped: false,
+    });
+    assert_eq!(recover(&binary).classes.len(), 1);
+    let bounded = recover_named_bounded(&binary, 32, 64);
+    assert!(bounded.classes.is_empty());
+    assert!(bounded.warnings.iter().any(|warning| warning.contains("not mapped read-only data")), "{bounded:?}");
 }

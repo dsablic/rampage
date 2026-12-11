@@ -232,12 +232,23 @@ fn stored_pointer(binary: &Binary, address: u64, size: u8) -> Option<u64> {
     Some(if binary.big_endian { u64::from_be_bytes(word) } else { u64::from_le_bytes(word) })
 }
 
-/// The end of the read-only data holding `address`: a read-only section in a read-only segment, or an ELF's
-/// `.data.rel.ro`, which sits in the writable segment only until the loader has relocated it and `PT_GNU_RELRO` makes
-/// it read-only (a position-independent image's vtables are there).
-fn readonly_end(binary: &Binary, address: u64) -> Option<u64> {
+/// Which tables count as read-only data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadOnly {
+    /// Read-only sections in read-only segments, and an ELF's `.data.rel.ro` under `PT_GNU_RELRO`.
+    AfterRelocation,
+    /// Only what the file maps read-only: the bounded named recovery behind reviewed debug layouts, whose evidence
+    /// is read-only as mapped, never a writable segment the loader protects later.
+    AsMapped,
+}
+
+/// The end of the read-only data holding `address`: a read-only section in a read-only segment, or (with
+/// [`ReadOnly::AfterRelocation`]) an ELF's `.data.rel.ro`, which sits in the writable segment only until the loader
+/// has relocated it and `PT_GNU_RELRO` makes it read-only (a position-independent image's vtables are there).
+fn readonly_end(binary: &Binary, address: u64, read_only: ReadOnly) -> Option<u64> {
     let segment = binary.segment_containing(address)?;
-    let relro = matches!(&binary.details, rampage_loaders::Details::Elf(elf) if elf.relro != "none");
+    let relro = read_only == ReadOnly::AfterRelocation
+        && matches!(&binary.details, rampage_loaders::Details::Elf(elf) if elf.relro != "none");
     let contains =
         |section: &&rampage_loaders::Section| address >= section.address && address - section.address < section.size;
     let section = if segment.perms.read && !segment.perms.write {
@@ -253,9 +264,15 @@ fn readonly_end(binary: &Binary, address: u64) -> Option<u64> {
     (address < end).then_some(end)
 }
 
-fn rtti(binary: &Binary, address: u64, symbols: &BTreeMap<u64, &Symbol>, size: u8) -> RttiEvidence {
+fn rtti(
+    binary: &Binary,
+    address: u64,
+    symbols: &BTreeMap<u64, &Symbol>,
+    size: u8,
+    read_only: ReadOnly,
+) -> RttiEvidence {
     let symbol = symbols.get(&address).filter(|_| {
-        readonly_end(binary, address).is_some_and(|end| end - address >= u64::from(size))
+        readonly_end(binary, address, read_only).is_some_and(|end| end - address >= u64::from(size))
             && binary.read(address, u64::from(size)).is_some()
     });
     RttiEvidence {
@@ -318,6 +335,7 @@ fn evidence(
     rtti_symbols: &BTreeMap<u64, &Symbol>,
     max_slots: u64,
     text_budget: Option<usize>,
+    read_only: ReadOnly,
 ) -> Result<ClassEvidence, &'static str> {
     if symbol.name.len() > MAX_NAME_BYTES {
         return Err("vtable symbol name exceeds the 4096-byte limit");
@@ -331,7 +349,7 @@ fn evidence(
     if !symbol.address.is_multiple_of(width) {
         return Err("unaligned vtable header");
     }
-    let readonly_end = readonly_end(binary, symbol.address).ok_or("vtable is not mapped read-only data")?;
+    let readonly_end = readonly_end(binary, symbol.address, read_only).ok_or("vtable is not mapped read-only data")?;
     let (end, bound) = if symbol.size == 0 {
         (readonly_end, "section_end")
     } else {
@@ -386,7 +404,7 @@ fn evidence(
             break;
         }
     }
-    let rtti_candidate = rtti(binary, rtti_address, rtti_symbols, size);
+    let rtti_candidate = rtti(binary, rtti_address, rtti_symbols, size, read_only);
     let verified = rtti_candidate.classification == RttiClassification::KnownSymbol
         && rtti_candidate
             .symbol
@@ -420,6 +438,8 @@ pub(crate) fn is_mips64_n32(binary: &Binary) -> bool {
 }
 
 /// Bounded named-symbol evidence only; never invokes symbol-independent RTTI recovery.
+/// Tables must be mapped read-only in the file: unlike [`recover`], an ELF's `.data.rel.ro` in a writable segment is
+/// skipped as not mapped read-only data, even under `PT_GNU_RELRO`.
 /// Limits are clamped to the full recovery caps, with an additional 64 KiB raw-name budget.
 pub fn recover_named_bounded(binary: &Binary, max_tables: usize, max_slots: u64) -> ClassRecovery {
     let max_tables = max_tables.min(MAX_CLASSES);
@@ -448,7 +468,7 @@ pub fn recover_named_bounded(binary: &Binary, max_tables: usize, max_slots: u64)
         ],
     };
     if max_tables != 0 && max_slots != 0 {
-        recover_named_into(binary, &mut result, max_tables, max_slots, Some(MAX_NAMED_TEXT_BYTES));
+        recover_named_into(binary, &mut result, max_tables, max_slots, Some(MAX_NAMED_TEXT_BYTES), ReadOnly::AsMapped);
     }
     result
 }
@@ -572,7 +592,7 @@ pub fn recover(binary: &Binary) -> ClassRecovery {
                 .to_owned(),
         );
     } else {
-        recover_named_into(binary, &mut result, MAX_CLASSES, MAX_SLOTS, None);
+        recover_named_into(binary, &mut result, MAX_CLASSES, MAX_SLOTS, None, ReadOnly::AfterRelocation);
     }
     let named: std::collections::BTreeSet<&str> = result.classes.iter().map(|class| class.name.as_str()).collect();
     result.rtti_classes.retain(|class| !named.contains(class.name.as_str()));
@@ -586,6 +606,7 @@ fn recover_named_into(
     max_tables: usize,
     max_slots: u64,
     mut text_budget: Option<usize>,
+    read_only: ReadOnly,
 ) {
     if !matches!(binary.format, Format::Elf | Format::MachO) {
         result.warnings.push(
@@ -666,7 +687,7 @@ fn recover_named_into(
             break;
         };
         lookup_work = remaining;
-        match evidence(binary, &target, symbol, &rtti_symbols, max_slots, text_budget) {
+        match evidence(binary, &target, symbol, &rtti_symbols, max_slots, text_budget, read_only) {
             Ok(evidence) => {
                 if let Some(budget) = &mut text_budget {
                     *budget -= evidence.name.len()
