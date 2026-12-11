@@ -53,6 +53,23 @@ pub struct Switch {
     /// The comparison that bounds the index; out-of-range indices follow its other edge instead of the table.
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub guard: u64,
+    /// The table as the recogniser resolved it: where it is, its entry size and count, and how entries encode
+    /// targets. Its `guard` is [`Switch::guard`].
+    #[serde(skip)]
+    pub layout: JumpTable,
+}
+
+impl Switch {
+    /// The bytes the table occupies: data, never code or a function start.
+    pub fn table_bytes(&self) -> std::ops::Range<u64> {
+        table_range(&self.layout)
+    }
+}
+
+/// The bytes `table`'s entries occupy.
+fn table_range(table: &JumpTable) -> std::ops::Range<u64> {
+    let length = table.entries.saturating_mul(u64::from(table.entry_size));
+    table.table..table.table.saturating_add(length)
 }
 
 impl DiscoveredFunction {
@@ -427,6 +444,8 @@ struct Round {
     empty: BTreeSet<u64>,
     /// Switch tables proven across joins, by function and jump.
     assumed: Assumed,
+    /// The seeds discovery started from, which are function starts whatever points into them.
+    seeds: BTreeSet<u64>,
 }
 
 /// The program `results` describe, with their merged references.
@@ -610,6 +629,7 @@ where
     // still proves them; one that is not is never assumed again, so this settles.
     let mut assumed = Assumed::new();
     let mut rejected = BTreeSet::new();
+    let mut false_starts = BTreeSet::new();
     let (mut results, modes) = loop {
         let starts: Vec<u64> = known.iter().copied().collect();
         let mut results = BTreeMap::new();
@@ -654,13 +674,20 @@ where
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
-        // A start that a switch reads as its table (an earlier phase took its address for a code pointer) is data.
-        let tables: BTreeSet<u64> = results.values().flat_map(|result| result.switch_tables.iter().copied()).collect();
-        known.retain(|start| !undecodable.contains(start) && !tables.contains(start));
-        added.retain(|start| !tables.contains(start));
         let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
         rejected.extend(assumed.iter().filter(|&(jump, table)| proven.get(jump) != Some(table)).map(|(&jump, _)| jump));
         proven.retain(|jump, _| !rejected.contains(jump));
+        // A start inside a table a switch reads (an earlier phase took an address there for a code pointer) is data;
+        // a table assumed and then rejected is not one.
+        let tables = table_ranges(results.values(), &rejected);
+        // So is a start only an odd literal names inside an instruction decoded in the other mode.
+        false_starts.extend(mode_conflicting_starts(results.values(), &initial_seeds));
+        for start in &false_starts {
+            code_modes.remove(start);
+        }
+        let data = |start: &u64| in_ranges(&tables, *start) || false_starts.contains(start);
+        known.retain(|start| !undecodable.contains(start) && !data(start));
+        added.retain(|start| !data(start));
         if added.is_empty() && targets == branch_targets && known.len() == explored && proven == assumed {
             break (results, modes);
         }
@@ -687,7 +714,9 @@ where
     }
 
     // The phase 2 loop leaves `branch_targets` sorted and distinct.
-    let round = Round { results, known, undecodable, branch_targets, code_modes, hint_modes, assumed, tails, empty };
+    let seeds = initial_seeds;
+    let round =
+        Round { results, known, undecodable, branch_targets, code_modes, hint_modes, assumed, tails, empty, seeds };
     Ok((round, noreturn))
 }
 
@@ -851,8 +880,98 @@ struct Explored {
     exits: Exits,
     /// Register-indirect jumps left without successors.
     unresolved_jumps: Vec<u64>,
-    /// The addresses of the jump tables its switches dispatch through: data, never function starts.
-    switch_tables: Vec<u64>,
+    /// The jump tables its switches dispatch through: data, never function starts.
+    switch_tables: Vec<SwitchTable>,
+}
+
+/// The bytes of a jump table a switch dispatches through, and the jump that reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitchTable {
+    jump: u64,
+    bytes: std::ops::Range<u64>,
+    /// Resolved only by assuming a table proven across joins, which a later round may reject.
+    assumed: bool,
+}
+
+/// The table ranges of `results`' switches, less those resolved by assuming a table of `rejected` (by function and
+/// jump), sorted by start.
+fn table_ranges<'a>(
+    results: impl IntoIterator<Item = &'a Explored>,
+    rejected: &BTreeSet<(u64, u64)>,
+) -> Vec<std::ops::Range<u64>> {
+    let mut ranges: Vec<std::ops::Range<u64>> = results
+        .into_iter()
+        .flat_map(|result| {
+            let start = result.function.address;
+            result
+                .switch_tables
+                .iter()
+                .filter(move |table| !(table.assumed && rejected.contains(&(start, table.jump))))
+                .map(|table| table.bytes.clone())
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    merge_ranges(ranges)
+}
+
+/// Sorted `ranges` with overlapping ones merged (two switches may read one table), so each address lies in at most
+/// one.
+fn merge_ranges(ranges: Vec<std::ops::Range<u64>>) -> Vec<std::ops::Range<u64>> {
+    let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// The sorted, disjoint ranges of `tables`.
+fn table_ranges_of(tables: &[SwitchTable]) -> Vec<std::ops::Range<u64>> {
+    let mut ranges: Vec<std::ops::Range<u64>> = tables.iter().map(|table| table.bytes.clone()).collect();
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    merge_ranges(ranges)
+}
+
+/// Whether `address` lies in one of `ranges`, which are sorted and disjoint.
+fn in_ranges(ranges: &[std::ops::Range<u64>], address: u64) -> bool {
+    let below = ranges.partition_point(|range| range.start <= address);
+    below > 0 && ranges[below - 1].contains(&address)
+}
+
+/// Starts that only an odd code pointer (Thumb, MIPS16e) names, halfway into a 4-byte instruction an explored
+/// function decoded in the other mode (A32, MIPS32): a constant such as `0x3fff` loaded from a literal pool, not a
+/// pointer. A start a direct call reaches (`blx`), or one of `seeds`, stays.
+fn mode_conflicting_starts<'a>(
+    results: impl Iterator<Item = &'a Explored> + Clone,
+    seeds: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    let mut candidates: BTreeSet<u64> = results
+        .clone()
+        .flat_map(|result| &result.pointer_mode_hints)
+        .filter(|&&(_, at, mode)| mode && at % 4 == 2 && !seeds.contains(&at))
+        .map(|&(_, at, _)| at)
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+    for result in results.clone() {
+        for xref in &result.xrefs {
+            if xref.kind == XrefKind::Call {
+                candidates.remove(&xref.to);
+            }
+        }
+    }
+    let mut conflicting = BTreeSet::new();
+    for result in results {
+        for &(at, mode) in &result.instruction_modes {
+            if !mode && candidates.contains(&at.wrapping_add(2)) {
+                conflicting.insert(at.wrapping_add(2));
+            }
+        }
+    }
+    conflicting
 }
 
 /// Explores the function at `start`. `all_branch_targets`, when given, lists every branch target in the program:
@@ -1058,19 +1177,24 @@ fn explore(
             let switch = if dispatches {
                 let straight = jump_table
                     .filter(|table| all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins)));
+                let by_assumption = straight.is_none();
                 straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
                     let entries = switch_targets(memory, decoder, &table)?;
-                    Some((table, entries))
+                    Some((table, entries, by_assumption))
                 })
             } else {
                 None
             };
             let switched = switch.is_some();
-            if let Some((dispatch, table)) = switch {
+            if let Some((dispatch, table, by_assumption)) = switch {
                 let guard = dispatch.guard;
                 // The table is data, not a code address the function forms.
                 code_refs.accessed.push(memory.code_address(dispatch.table));
-                switch_tables.push(memory.code_address(dispatch.table));
+                switch_tables.push(SwitchTable {
+                    jump: address,
+                    bytes: table_range(&dispatch),
+                    assumed: by_assumption,
+                });
                 mode_hints.extend(switch_modes(memory, &dispatch).map(|(at, mode)| (address, at, mode)));
                 let mut cases = table.clone();
                 cases.sort_unstable();
@@ -1084,7 +1208,7 @@ fn explore(
                         worklist.push(target);
                     }
                 }
-                switches.push(Switch { jump: address, cases, table, guard });
+                switches.push(Switch { jump: address, cases, table, guard, layout: dispatch });
             }
             match insn.flow {
                 Flow::Next if switched => {
@@ -1191,7 +1315,13 @@ fn explore(
     let end = function.end();
     let is_local_jump_base = |target: u64| start < target && target <= end && jump_bases.contains(&target);
     let CodeRefs { pointers, accessed, modes: pointer_mode_hints } = code_refs;
-    new_seeds.extend(pointers.into_iter().filter(|&target| !is_local_jump_base(target) && !accessed.contains(&target)));
+    // A pointer into one of its own switch tables (the table's address, or an entry's) is data.
+    let tables = table_ranges_of(&switch_tables);
+    new_seeds.extend(
+        pointers.into_iter().filter(|&target| {
+            !is_local_jump_base(target) && !accessed.contains(&target) && !in_ranges(&tables, target)
+        }),
+    );
     Explored {
         decode_gates,
         function,
@@ -1262,25 +1392,36 @@ fn joins_after_guard(table: &JumpTable, jump: u64, joins: &[u64]) -> bool {
 }
 
 /// The entry targets, in table order, of a switch that dispatches through `table`, or `None` to leave its jump
-/// unresolved. Every entry must be read from read-only image data and select an instruction in code.
+/// unresolved. Every entry must be read from read-only image data and select an instruction in code. The modes the
+/// entries' ISA bits select are learned only once every entry is valid, so a rejected table teaches none.
 fn switch_targets(memory: &impl Memory, decoder: &mut dyn Disassembler, table: &JumpTable) -> Option<Vec<u64>> {
     if table.entries > MAX_JUMP_TABLE_ENTRIES {
         return None;
     }
-    (0..table.entries)
+    let entries = (0..table.entries)
         .map(|index| {
             let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
-            let target = table.target(raw)?;
-            // An entry's ISA bit says how its target decodes (MIPS16e beside MIPS32).
-            if let Some(mode) = table.target_mode(raw) {
-                decoder.learn_code_mode(target, mode);
-            }
-            let bytes = memory.code_from(target)?;
-            let instruction = decoder.decode(bytes, target);
-            let gate = decoder.decode_gate();
-            (gate.is_some() || instruction.flow != Flow::Invalid).then_some(target)
+            Some((table.target(raw)?, table.target_mode(raw)))
         })
-        .collect::<Option<Vec<_>>>()
+        .collect::<Option<Vec<_>>>()?;
+    for &(target, mode) in &entries {
+        let bytes = memory.code_from(target)?;
+        // An entry's ISA bit says how its target decodes (MIPS16e beside MIPS32).
+        let instruction = match mode {
+            Some(mode) => decoder.decode_with_mode(bytes, target, mode),
+            None => decoder.decode(bytes, target),
+        };
+        let gate = decoder.decode_gate();
+        if gate.is_none() && instruction.flow == Flow::Invalid {
+            return None;
+        }
+    }
+    for &(target, mode) in &entries {
+        if let Some(mode) = mode {
+            decoder.learn_code_mode(target, mode);
+        }
+    }
+    Some(entries.into_iter().map(|(target, _)| target).collect())
 }
 
 /// The instruction-set modes the entries of a table whose targets carry an ISA bit select, by target.

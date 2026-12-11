@@ -795,6 +795,15 @@ impl Disassembler for Aarch32Disassembler {
         }
     }
 
+    fn decode_with_mode(&mut self, bytes: &[u8], address: u64, thumb: bool) -> crate::Insn {
+        let fresh = !self.target.m_profile && self.modes.learn_new(address, thumb);
+        let insn = Disassembler::decode(self, bytes, address);
+        if fresh {
+            self.modes.forget(address);
+        }
+        insn
+    }
+
     fn code_modes(&self) -> Vec<(u64, bool)> {
         if self.target.m_profile {
             return Vec::new();

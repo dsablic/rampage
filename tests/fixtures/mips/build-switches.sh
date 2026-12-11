@@ -5,6 +5,8 @@
 # keeps its symbol table as the truth; the stripped twins come from llvm-strip, which leaves the loaded bytes alone.
 # The outputs link GCC's crtbegin/crtend (GPL-3.0 with the GCC Runtime Library Exception) and glibc 2.36's
 # crt1/crti/crtn (LGPL-2.1 with its linking exception); see CONTRIBUTING.md.
+# The two big-endian builds are PIE only because Debian's cross GCC defaults to it (--enable-default-pie); the
+# fixtures rely on that, so pass -fpie -pie when rebuilding with a toolchain that does not.
 #   switch16-gnu-mips.elf   big-endian PIE, -O2 -mips16: inline halfword tables relative to themselves
 #   switch-gnu-mips.elf     big-endian PIE, -O2: `.gpword` tables, entries relative to the global pointer
 #   switch-gnu-mipsel.elf   little-endian, non-PIC (-fno-pic -no-pie), -O2: absolute word tables

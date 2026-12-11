@@ -170,7 +170,7 @@ overflowing and invalid tables; it does not guess dispatch bounds or add CFG edg
 
 `--at` may instead name a switch's dispatch jump that discovery resolved, on any architecture (x86, AArch64,
 32-bit ARM, MIPS and MIPS16e, Xtensa): the table, its bound and its encoding come from discovery's own
-recogniser, and `--count` is not needed. On 32-bit ARM, `--at` may also name an inline dispatch discovery did not
+recogniser, and `--count` is not needed (one given there is ignored, and the result's limitations say so). On 32-bit ARM, `--at` may also name an inline dispatch discovery did not
 bound (Thumb `tbb`/`tbh [pc, Rm]`, A32 `ldr pc, [pc, Rm, lsl #2]` and `add pc, pc, Rm, lsl #2`); its table
 follows the instruction and `--count` gives the entries. The result names the dispatch and the encoding
 (`relative8_shl1`, `absolute32_isa_bit`, `signed_relative16_isa_bit`, `branch_instructions`, ...).

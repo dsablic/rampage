@@ -384,6 +384,9 @@ mod tests {
         assert_eq!((table.table, table.entries, table.entry_size, table.base), (0x2000, 3, 2, Some(0x2000)));
         assert_eq!((table.target(0x41), table.target_mode(0x41)), (Some(0x2040), Some(true)));
         assert_eq!(table.target(0xfff1), Some(0x1ff0));
+        // An even entry selects MIPS32, which must be word aligned.
+        assert_eq!((table.target(0x40), table.target_mode(0x40)), (Some(0x2040), Some(false)));
+        assert_eq!(table.target(0x42), None);
     }
 
     #[test]

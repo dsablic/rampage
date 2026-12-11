@@ -107,3 +107,19 @@ fn the_pc_relative_global_pointer_sequence_resolves_got_loads() {
     assert_eq!(decoder.format(&code[16..], 0x990), "lw $a2, -0x7fe4($s0)");
     assert_eq!(last.unwrap().data_ref, Some(GP - 0x7fe4));
 }
+
+/// A switch table's entry is decoded in the mode its ISA bit names while the table is validated, without the mode
+/// staying learned: a table rejected at a later entry teaches nothing.
+#[test]
+fn decoding_in_a_mode_does_not_keep_it() {
+    let mut decoder = MipsDisassembler::new(&target()).unwrap();
+    // MIPS16e `jrc $ra`: two bytes as MIPS16e.
+    let code = halves(&[0xe8a0, 0x6500]);
+    let insn = decoder.decode_with_mode(&code, 0x1010, true);
+    assert_eq!((insn.flow, insn.len), (Flow::Return, 2));
+    assert_eq!(decoder.code_mode_at(0x1010), Some(false));
+    // A mode already known wins.
+    decoder.learn_code_mode(0x1010, true);
+    assert_eq!(decoder.decode_with_mode(&code, 0x1010, false).len, 2);
+    assert_eq!(decoder.code_mode_at(0x1010), Some(true));
+}

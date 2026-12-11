@@ -24,6 +24,21 @@ impl CodeModes {
         }
     }
 
+    /// Records `mode` at `address` when no mode is known there; returns whether it did, so that
+    /// [`CodeModes::forget`] can take it back.
+    pub fn learn_new(&mut self, address: u64, mode: bool) -> bool {
+        let fresh = self.get(address).is_none();
+        if fresh {
+            self.learned.insert(address, mode);
+        }
+        fresh
+    }
+
+    /// Forgets a mode learned at `address`; the round's modes stay.
+    pub fn forget(&mut self, address: u64) {
+        self.learned.remove(&address);
+    }
+
     /// Replaces every mode with `modes`.
     pub fn set(&mut self, modes: &[(u64, bool)]) {
         self.base = Arc::new(modes.iter().copied().collect());

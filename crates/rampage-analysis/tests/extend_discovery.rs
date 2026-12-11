@@ -12,8 +12,9 @@ use rampage_analysis::memory::Memory;
 use rampage_analysis::{functions, noreturn};
 use rampage_loaders::Binary;
 
-/// Every committed 32-bit ARM ELF with code to discover, and one x86-64 and one AArch64 program.
-const FIXTURES: [&str; 15] = [
+/// Every committed 32-bit ARM ELF with code to discover, one x86-64 and one AArch64 program, and two MIPS programs
+/// whose switches discovery follows (MIPS16e halfword tables, MIPS32 absolute word tables).
+const FIXTURES: [&str; 17] = [
     "bin/ctor-classes-arm.elf",
     "bin/thumb-classes-arm.so",
     "bin/hello-thumb.elf",
@@ -29,6 +30,8 @@ const FIXTURES: [&str; 15] = [
     "firmware/elf-cortex-m-crc32.elf",
     "bin/hello-x64.elf",
     "bin/musl-static-aarch64.elf",
+    "mips/switch16-gnu-mips.elf",
+    "mips/switch-gnu-mipsel.elf",
 ];
 
 fn fixture(path: &str) -> Binary {

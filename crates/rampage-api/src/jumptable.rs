@@ -23,9 +23,6 @@ pub struct JumpTableEntry {
     pub target: u64,
 }
 
-/// Blocks before a switch's bounding comparison that replaying its dispatch tries as the start of the run.
-const MAX_REPLAYED_RUNS: usize = 16;
-
 use rampage_arch::aarch32::switch::Dispatch as ArmDispatch;
 
 impl Project {
@@ -39,24 +36,35 @@ impl Project {
         count: Option<usize>,
         relative_base: Option<u64>,
     ) -> Result<JumpTable, ApiError> {
+        if let Some(count) = count
+            && !(1..=MAX_JUMP_TABLE_ENTRIES).contains(&(count as u64))
+        {
+            return Err(ApiError::Invalid(format!("count must be 1–{MAX_JUMP_TABLE_ENTRIES} entries, not {count}")));
+        }
         if let Some(table) = self.discovered_table(address)? {
             let entries = self.validated_entries(&table)?;
+            let mut limitations = vec![
+                format!(
+                    "The switch discovery resolved at this jump: its comparison at {:#x} bounds the index to {} \
+                     entries, and its cases are the jump's CFG edges.",
+                    table.guard, table.entries
+                ),
+                "Authenticated, writable and unbacked targets are rejected rather than guessed.".to_owned(),
+            ];
+            if let Some(count) = count.filter(|&count| count as u64 != table.entries) {
+                limitations.push(format!(
+                    "count {count} was ignored: the bound discovery proved gives {} entries.",
+                    table.entries
+                ));
+            }
             return Ok(JumpTable {
                 address: table.table,
                 dispatch: Some(address),
                 encoding: encoding(&table),
                 entries,
-                limitations: vec![
-                    format!(
-                        "The switch discovery resolved at this jump: its comparison at {:#x} bounds the index to {} \
-                         entries, and its cases are the jump's CFG edges.",
-                        table.guard, table.entries
-                    ),
-                    "Authenticated, writable and unbacked targets are rejected rather than guessed.".to_owned(),
-                ],
+                limitations,
             });
         }
-        let count = count.filter(|count| (1..=MAX_JUMP_TABLE_ENTRIES).contains(&(*count as u64)));
         if self.binary.arch == Arch::Arm
             && let Some(dispatch) = self.arm_dispatch(address)?
         {
@@ -159,59 +167,15 @@ impl Project {
         Ok(decoder)
     }
 
-    /// The table of the switch discovery resolved at the register-indirect jump `jump`, as its recogniser describes
-    /// it: the straight-line run from a block at or before the bounding comparison is decoded again up to the jump.
+    /// The table of the switch discovery resolved at the register-indirect jump `jump`, as its recogniser resolved
+    /// it (straight-line or across the function's blocks).
     fn discovered_table(&self, jump: u64) -> Result<Option<rampage_arch::JumpTable>, ApiError> {
         let program = &self.analysis()?.program;
-        for function in &program.functions {
-            let Some(switch) = function.switches.iter().find(|switch| switch.jump == jump) else { continue };
-            let mut starts: Vec<u64> =
-                function.blocks.iter().map(|block| block.start).filter(|&start| start <= switch.guard).collect();
-            starts.sort_unstable_by(|a, b| b.cmp(a));
-            for run in starts.into_iter().take(MAX_REPLAYED_RUNS) {
-                let mut decoder = self.mode_aware_decoder()?;
-                if run == function.address {
-                    decoder.begin_function(run);
-                } else {
-                    decoder.begin_run();
-                }
-                let mut at = run;
-                // A forward branch toward the jump (MIPS16e `btnez` over the default) is followed once its delay
-                // slots have run: the branch target and the delay slots left.
-                let mut taken: Option<(u64, u8)> = None;
-                while at <= jump {
-                    let Some(bytes) = self.binary.code_from(at) else { break };
-                    let insn = decoder.decode_with_memory(bytes, at, &|at, size| self.binary.read_pointer(at, size));
-                    if at == jump {
-                        match decoder.jump_table() {
-                            Some(table) if table.guard == switch.guard => return Ok(Some(table)),
-                            _ => break,
-                        }
-                    }
-                    if insn.flow == Flow::Invalid || insn.len == 0 {
-                        break;
-                    }
-                    at += u64::from(insn.len);
-                    if let Flow::ConditionalJump(target) = insn.flow
-                        && at <= target
-                        && target <= jump
-                        && taken.is_none()
-                    {
-                        taken = Some((target, decoder.instruction_delay_slots().unwrap_or(decoder.delay_slots())));
-                    } else if let Some((target, slots)) = taken {
-                        taken = Some((target, slots.saturating_sub(1)));
-                    }
-                    if let Some((target, 0)) = taken {
-                        if let Some(facts) = decoder.taken_facts() {
-                            decoder.assume(&facts);
-                        }
-                        at = target;
-                        taken = None;
-                    }
-                }
-            }
-        }
-        Ok(None)
+        let switch = program.functions.iter().find_map(|function| {
+            let index = function.switches.binary_search_by_key(&jump, |switch| switch.jump).ok()?;
+            Some(&function.switches[index])
+        });
+        Ok(switch.map(|switch| rampage_arch::JumpTable { guard: switch.guard, ..switch.layout }))
     }
 
     /// The inline table a 32-bit ARM dispatch instruction at `at` reads, if it is one (the recogniser discovery
@@ -266,11 +230,13 @@ impl Project {
                 let Some(bytes) = code else {
                     return Err(ApiError::Invalid(format!("table target {target:#x} is not file-backed code")));
                 };
-                if let Some(mode) = table.target_mode(raw) {
-                    decoder.learn_code_mode(target, mode);
-                }
                 decoder.begin_run();
-                if decoder.decode(bytes, target).flow == Flow::Invalid {
+                // An entry's ISA bit says how its target decodes; the mode is not kept for the next entry.
+                let instruction = match table.target_mode(raw) {
+                    Some(mode) => decoder.decode_with_mode(bytes, target, mode),
+                    None => decoder.decode(bytes, target),
+                };
+                if instruction.flow == Flow::Invalid {
                     return Err(ApiError::Invalid(format!("table target {target:#x} does not decode")));
                 }
                 Ok(JumpTableEntry { slot, target })

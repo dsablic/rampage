@@ -18,8 +18,8 @@ use std::sync::Arc;
 use rampage_arch::Disassembler;
 
 use super::{
-    Assumed, Discovery, Exits, Explored, Program, ReturnFacts, Round, assemble, explore_batch, field_flow,
-    joined_switches, never_returning, settle_starts,
+    Assumed, Discovery, Exits, Explored, Program, ReturnFacts, Round, assemble, explore_batch, field_flow, in_ranges,
+    joined_switches, mode_conflicting_starts, never_returning, settle_starts, table_ranges,
 };
 use crate::memory::Memory;
 
@@ -268,6 +268,8 @@ where
     };
     let mut assumed = base_assumed(&active);
     let mut rejected = BTreeSet::new();
+    let mut false_starts = BTreeSet::new();
+    let seeds: BTreeSet<u64> = finished.seeds.iter().chain(starts).copied().collect();
     let (mut results, modes) = loop {
         let starts: Vec<u64> = active.iter().copied().collect();
         let mut results = BTreeMap::new();
@@ -314,14 +316,22 @@ where
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
-        // A start that a switch reads as its table (an earlier phase took its address for a code pointer) is data.
-        let tables: BTreeSet<u64> = results.values().flat_map(|result| result.switch_tables.iter().copied()).collect();
-        known.retain(|start| !undecodable.contains(start) && !tables.contains(start));
-        active.retain(|start| !undecodable.contains(start) && !tables.contains(start));
-        added.retain(|start| !tables.contains(start));
         let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
         rejected.extend(assumed.iter().filter(|&(jump, table)| proven.get(jump) != Some(table)).map(|(&jump, _)| jump));
         proven.retain(|jump, _| !rejected.contains(jump));
+        // As in a full round: starts inside a switch table, and odd literals inside an instruction of the other mode
+        // (which frozen functions' instructions and pointers name too), are data.
+        let tables = table_ranges(results.values(), &rejected);
+        let frozen_results = finished.results.iter().filter(|(start, _)| !results.contains_key(start));
+        let everything = results.values().chain(frozen_results.map(|(_, result)| result));
+        false_starts.extend(mode_conflicting_starts(everything, &seeds));
+        for start in &false_starts {
+            code_modes.remove(start);
+        }
+        let data = |start: &u64| in_ranges(&tables, *start) || false_starts.contains(start);
+        known.retain(|start| !undecodable.contains(start) && !data(start));
+        active.retain(|start| !undecodable.contains(start) && !data(start));
+        added.retain(|start| !data(start));
         let mut next_known = known.clone();
         next_known.extend(&added);
         let touched: BTreeSet<u64> =
@@ -409,6 +419,7 @@ where
         assumed: all_assumed,
         tails,
         empty,
+        seeds,
     };
     Ok(Some((round, noreturn)))
 }

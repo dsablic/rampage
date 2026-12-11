@@ -255,6 +255,18 @@ fn structured_switch_phi_values_match_cfg_execution_for_every_index() {
         cases: vec![0x20, 0x30, 0x50],
         table: vec![0x20, 0x30, 0x50, 0x20],
         guard: 0,
+        layout: rampage_arch::JumpTable {
+            guard: 0,
+            table: 0x1000,
+            entry_size: 4,
+            entries: 4,
+            signed: false,
+            base: None,
+            shift: 0,
+            alignment: 4,
+            target_width: rampage_arch::TargetWidth::Bits64,
+            isa_bit: false,
+        },
     };
     let structure = structure::analyze_with_switches(&ssa, &edges, &[switch]).unwrap();
     let Region::Sequence { regions } = &structure.body else { panic!("not sequence") };

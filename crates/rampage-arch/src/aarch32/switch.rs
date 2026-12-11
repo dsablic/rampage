@@ -180,11 +180,16 @@ mod tests {
     use super::*;
 
     fn run(code: &[&[u8]], thumb: bool) -> Option<JumpTable> {
+        run_in_it(code, thumb, &[])
+    }
+
+    /// As `run`, with the instructions at the indices `in_it` decoded inside an IT block.
+    fn run_in_it(code: &[&[u8]], thumb: bool, in_it: &[usize]) -> Option<JumpTable> {
         let mut guard = Guard::default();
         let mut at = 0x1000;
         let mut table = None;
-        for bytes in code {
-            table = guard.step(bytes, at, thumb, false, false);
+        for (index, bytes) in code.iter().enumerate() {
+            table = guard.step(bytes, at, thumb, false, in_it.contains(&index));
             at += bytes.len() as u64;
         }
         table
@@ -211,5 +216,39 @@ mod tests {
         // `bls` falls through for an index above the bound.
         let code: [&[u8]; 3] = [&[0x05, 0x2b], &[0x02, 0xd9], &[0xdf, 0xe8, 0x03, 0xf0]];
         assert_eq!(run(&code, true), None);
+    }
+
+    #[test]
+    fn a32_ldrlo_is_bounded_by_the_immediate_itself() {
+        // cmp r0, #38; ldrlo pc, [pc, r0, lsl #2]: the index is below 38.
+        let table = run(&[&0xe350_0026u32.to_le_bytes(), &0x379f_f100u32.to_le_bytes()], false).unwrap();
+        assert_eq!((table.table, table.entries, table.guard), (0x100c, 38, 0x1000));
+        // Another condition (`ldrhi`) bounds nothing.
+        assert_eq!(run(&[&0xe350_0026u32.to_le_bytes(), &0x879f_f100u32.to_le_bytes()], false), None);
+    }
+
+    #[test]
+    fn thumb_bhs_tbh_and_a_wide_compare() {
+        // cmp r3, #5; bhs .+8; tbb [pc, r3]: `bhs` falls through for an index below the immediate.
+        let code: [&[u8]; 3] = [&[0x05, 0x2b], &[0x02, 0xd2], &[0xdf, 0xe8, 0x03, 0xf0]];
+        let table = run(&code, true).unwrap();
+        assert_eq!((table.entries, table.entry_size), (5, 1));
+        // cmp.w r3, #256 (an imm12 of 0xf80 expands to 0x80 rotated right by 31); bhi; tbh [pc, r3]: halfword
+        // offsets, scaled by two from the table after the dispatch.
+        let code: [&[u8]; 3] = [&[0xb3, 0xf5, 0x80, 0x7f], &[0x02, 0xd8], &[0xdf, 0xe8, 0x13, 0xf0]];
+        let table = run(&code, true).unwrap();
+        assert_eq!((table.table, table.entries, table.entry_size), (0x100a, 257, 2));
+        assert_eq!((table.base, table.shift, table.guard), (Some(0x100a), 1, 0x1000));
+    }
+
+    #[test]
+    fn an_it_block_resets_the_bound() {
+        // cmp r3, #5; bhi .+8; tbb [pc, r3], with the branch or the dispatch inside an IT block.
+        let code: [&[u8]; 3] = [&[0x05, 0x2b], &[0x02, 0xd8], &[0xdf, 0xe8, 0x03, 0xf0]];
+        assert!(run_in_it(&code, true, &[]).is_some());
+        assert_eq!(run_in_it(&code, true, &[1]), None);
+        assert_eq!(run_in_it(&code, true, &[2]), None);
+        // A compare inside the block bounds nothing either.
+        assert_eq!(run_in_it(&code, true, &[0]), None);
     }
 }

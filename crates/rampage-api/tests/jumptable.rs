@@ -27,15 +27,24 @@ fn explicit_tables_validate_every_target_without_modifying_discovery() {
 }
 
 fn raw(profile: rampage_loaders::RawProfile, words: &[(usize, &[u8])]) -> Project {
+    raw_seeded(profile, words, &[0x100])
+}
+
+fn raw_seeded(profile: rampage_loaders::RawProfile, words: &[(usize, &[u8])], seeds: &[u64]) -> Project {
+    raw_at(profile, words, seeds, 0)
+}
+
+/// A raw image loaded at `base`; `words` are at offsets into it, `seeds` are addresses.
+fn raw_at(profile: rampage_loaders::RawProfile, words: &[(usize, &[u8])], seeds: &[u64], base: u64) -> Project {
     let mut image = vec![0u8; 0x600];
     for (offset, bytes) in words {
         image[*offset..*offset + bytes.len()].copy_from_slice(bytes);
     }
     let options = rampage_loaders::RawCodeOptions {
         profile,
-        base: 0,
+        base,
         entry: None,
-        seeds: vec![0x100],
+        seeds: seeds.to_vec(),
         vector_table: None,
         pointer_tables: false,
         vector_table_search: false,
@@ -115,4 +124,103 @@ fn arm_inline_switches_are_followed_from_their_compare() {
         let read = project.inspect_jump_table(0x104, None, None).unwrap();
         assert_eq!(read.entries.iter().map(|entry| entry.target).collect::<Vec<_>>(), targets);
     }
+}
+
+/// A start inside a switch table, not only at its first entry, is data: the A32 switch of
+/// `arm_inline_switches_are_followed_from_their_compare` with a seed at its second entry.
+#[test]
+fn no_function_starts_inside_a_switch_table() {
+    let a32 = raw_seeded(
+        rampage_loaders::RawProfile::ArmA32,
+        &[
+            (0x100, &0xe350_0001u32.to_le_bytes()), // cmp r0, #1
+            (0x104, &0x979f_f100u32.to_le_bytes()), // ldrls pc, [pc, r0, lsl #2]
+            (0x108, &0xea00_003cu32.to_le_bytes()), // b 0x200
+            (0x10c, &[0x20, 0x01, 0, 0, 0x28, 0x01, 0, 0]),
+            (0x120, &[0x01, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1]), // mov r0, #1; bx lr
+            (0x128, &[0x02, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1]), // mov r0, #2; bx lr
+            (0x200, &0xe12f_ff1eu32.to_le_bytes()),
+        ],
+        &[0x100, 0x110],
+    );
+    let program = rampage_analysis::functions::analyze(&a32.binary).unwrap();
+    assert_eq!(program.function_at(0x100).unwrap().switches.len(), 1);
+    assert!(program.function_at(0x110).is_none(), "a start inside the table");
+}
+
+fn mips(words: &[(usize, u32)]) -> Project {
+    let words: Vec<(usize, [u8; 4])> = words.iter().map(|&(at, word)| (at, word.to_be_bytes())).collect();
+    let words: Vec<(usize, &[u8])> = words.iter().map(|(at, bytes)| (*at, &bytes[..])).collect();
+    raw(rampage_loaders::RawProfile::Mips32Be, &words)
+}
+
+/// A switch whose range check is in another block than its dispatch, which a branch joins: discovery proves it
+/// across the blocks, and `inspect_jump_table` reads the table it resolved without a count. A count given there is
+/// reported as ignored; one out of range is refused.
+#[test]
+fn a_switch_proven_across_blocks_is_inspected_from_its_dispatch() {
+    let project = mips(&[
+        (0x100, 0x1000_000f), // b 0x140
+        (0x118, 0x0004_1080), // sll $v0, $a0, 2
+        (0x11c, 0x2403_0200), // li $v1, 0x200
+        (0x120, 0x0062_1021), // addu $v0, $v1, $v0
+        (0x124, 0x8c42_0000), // lw $v0, 0($v0)
+        (0x128, 0x0040_0008), // jr $v0
+        (0x140, 0x2c88_0002), // sltiu $t0, $a0, 2
+        (0x144, 0x1100_000e), // beqz $t0, 0x180
+        (0x14c, 0x1000_fff2), // b 0x118
+        (0x180, 0x03e0_0008), // jr $ra
+        (0x190, 0x03e0_0008),
+        (0x1a0, 0x03e0_0008),
+        (0x200, 0x190),
+        (0x204, 0x1a0),
+    ]);
+    let program = rampage_analysis::functions::analyze(&project.binary).unwrap();
+    let function = program.function_at(0x100).unwrap();
+    let [switch] = &function.switches[..] else { panic!("switches {:?}", function.switches) };
+    assert_eq!((switch.jump, switch.guard, &switch.cases[..]), (0x128, 0x140, &[0x190, 0x1a0][..]));
+    assert_eq!(switch.table_bytes(), 0x200..0x208);
+    let read = project.inspect_jump_table(0x128, None, None).unwrap();
+    assert_eq!((read.address, read.encoding.as_str()), (0x200, "absolute32"));
+    assert_eq!(read.entries.iter().map(|entry| entry.target).collect::<Vec<_>>(), [0x190, 0x1a0]);
+    assert!(read.limitations.iter().all(|line| !line.contains("ignored")));
+    let read = project.inspect_jump_table(0x128, Some(5), None).unwrap();
+    assert_eq!(read.entries.len(), 2);
+    assert!(read.limitations.iter().any(|line| line.contains("count 5 was ignored")), "{:?}", read.limitations);
+    for count in [0, 4097] {
+        assert!(project.inspect_jump_table(0x128, Some(count), None).is_err());
+    }
+}
+
+/// An odd literal that names Thumb code halfway into an A32 instruction an explored function decoded is a
+/// constant, not a pointer: no function starts there, and the A32 function stays whole. A direct `blx` to the
+/// same address still makes it a start. The image is based where literals may be addresses.
+#[test]
+fn odd_literals_inside_a32_instructions_start_no_thumb_function() {
+    let words = |call: u32| {
+        vec![
+            (0x100, call),        // bl 0x180, or blx 0x18a
+            (0x104, 0xe59f_0004), // ldr r0, [pc, #4] (the literal at 0x110)
+            (0x108, 0xe12f_ff1e), // bx lr
+            (0x110, 0x0001_018b), // Thumb at 0x1018a, inside the instruction at 0x10188
+            (0x180, 0xe3a0_0001), // mov r0, #1
+            (0x184, 0xe3a0_1002), // mov r1, #2
+            (0x188, 0xe080_0001), // add r0, r0, r1
+            (0x18c, 0xe12f_ff1e), // bx lr
+        ]
+    };
+    let arm = |words: Vec<(usize, u32)>| {
+        let words: Vec<(usize, [u8; 4])> = words.iter().map(|&(at, word)| (at, word.to_le_bytes())).collect();
+        let words: Vec<(usize, &[u8])> = words.iter().map(|(at, bytes)| (*at, &bytes[..])).collect();
+        raw_at(rampage_loaders::RawProfile::ArmA32, &words, &[0x1_0100], 0x1_0000)
+    };
+    let project = arm(words(0xeb00_001e));
+    let program = rampage_analysis::functions::analyze(&project.binary).unwrap();
+    assert!(program.function_at(0x1_018a).is_none(), "{:x?}", program.functions);
+    let callee = program.function_at(0x1_0180).unwrap();
+    assert!(callee.contains(0x1_0188) && callee.contains(0x1_018c), "{callee:x?}");
+    // blx 0x1018a: H (bit 24) adds the halfword.
+    let project = arm(words(0xfb00_0020));
+    let program = rampage_analysis::functions::analyze(&project.binary).unwrap();
+    assert!(program.function_at(0x1_018a).is_some(), "{:x?}", program.functions);
 }

@@ -11,10 +11,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Discovery follows switch jump tables on MIPS and MIPS16e (absolute word tables, `.gpword` tables added to `$gp`,
   and MIPS16e inline halfword tables relative to themselves, whose entries carry the ISA bit), bounded by an
   unsigned range check even when it sits in an earlier block, and on 32-bit ARM (GCC's inline `cmp; ldrls pc,
-  [pc, Rm, lsl #2]` and Thumb `cmp; bhi; tbb`/`tbh`). Case code is explored, the table is data rather than a
-  function or instructions, and functions reached only from cases get their references.
+  [pc, Rm, lsl #2]`/`ldrlo` and Thumb `cmp; bhi`/`bhs; tbb`/`tbh`). Case code is explored, the whole table is data
+  rather than a function or instructions, and functions reached only from cases get their references. A table is
+  validated before any instruction-set mode its entries name is learned, and an entry's mode sets its alignment
+  (halfword for MIPS16e and Thumb, word for MIPS32 and A32). An odd literal that names Thumb code halfway into an
+  A32 instruction no longer starts a function there unless a `blx` calls it.
 - `inspect_jump_table` (CLI `function inspect-table`) takes the dispatch jump of any switch discovery resolved and
-  reads its table with no `count`; on 32-bit ARM it also reads `tbb`/`tbh`, `ldr pc, [pc, Rm, lsl #2]` and
+  reads the table discovery resolved with no `count` (a count given there is ignored, and the result says so; one
+  outside 1–4096 is refused); on 32-bit ARM it also reads `tbb`/`tbh`, `ldr pc, [pc, Rm, lsl #2]` and
   `add pc, pc, Rm, lsl #2` tables with a count. Results name the `dispatch`.
 - `find_main` says when the chosen candidate's body runs into bytes that do not decode, so code after them (an
   unrecognised table or instruction) is missing from it.

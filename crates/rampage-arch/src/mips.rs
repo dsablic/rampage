@@ -189,6 +189,8 @@ impl MipsDisassembler {
         let op = match (decoded.effect, decoded.control) {
             (_, Control::Call { .. } | Control::Register { link: true, .. }) => Op::Call,
             (_, Control::Register { register, link: false }) => Op::Jump { register: id(register) },
+            // MIPS16e `sltiu`/`sltu` set only `$t8`, so a range check branches with `bteqz`/`btnez`; `beqz`/`bnez rx`
+            // on a flag copied out of `$t8` is not followed and leaves the index unbounded.
             (_, Control::Branch { conditional: true, .. }) if decoded.mnemonic.starts_with("bt") => {
                 Op::Branch { flag: id(mips16::T), taken_if_zero: decoded.mnemonic == "bteqz" }
             }
@@ -335,6 +337,15 @@ impl Disassembler for MipsDisassembler {
 
     fn learn_code_mode(&mut self, address: u64, mips16: bool) {
         self.modes.learn(address, mips16);
+    }
+
+    fn decode_with_mode(&mut self, bytes: &[u8], address: u64, mips16: bool) -> crate::Insn {
+        let fresh = self.modes.learn_new(address, mips16);
+        let insn = Disassembler::decode(self, bytes, address);
+        if fresh {
+            self.modes.forget(address);
+        }
+        insn
     }
 
     fn reset(&mut self) {

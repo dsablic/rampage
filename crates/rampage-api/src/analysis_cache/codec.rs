@@ -8,7 +8,7 @@
 use rampage_analysis::discover::{
     Block, DiscoveredFunction, FieldRef, InstructionGate, Program, ResolvedFlow, Switch, Xref, XrefKind,
 };
-use rampage_arch::{DecodeGate, DecodeGateReason, Flow};
+use rampage_arch::{DecodeGate, DecodeGateReason, Flow, JumpTable, TargetWidth};
 
 const MAGIC: &[u8; 8] = b"RPGANLZ\0";
 /// The longest decode-gate text accepted; real ones are one formatted instruction.
@@ -41,6 +41,21 @@ pub(crate) fn encode(key: &str, program: &Program) -> Vec<u8> {
             out.delta(base, switch.guard);
             out.addresses(base, &switch.cases);
             out.addresses(base, &switch.table);
+            let layout = &switch.layout;
+            out.delta(base, layout.table);
+            out.uint(layout.entries);
+            out.uint(layout.alignment);
+            out.0.push(layout.entry_size);
+            out.0.push(layout.shift);
+            let wide = matches!(layout.target_width, TargetWidth::Bits64);
+            let flags = u8::from(layout.signed)
+                | u8::from(layout.isa_bit) << 1
+                | u8::from(wide) << 2
+                | u8::from(layout.base.is_some()) << 3;
+            out.0.push(flags);
+            if let Some(table_base) = layout.base {
+                out.delta(layout.table, table_base);
+            }
         }
     }
     out.uint(program.xrefs.len() as u64);
@@ -143,10 +158,30 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
             let guard = input.delta(address)?;
             let cases = input.addresses(address)?;
             let table = input.addresses(address)?;
+            let table_address = input.delta(address)?;
+            let entries = input.uint()?;
+            let alignment = input.uint()?;
+            let (entry_size, shift, flags) = (input.byte()?, input.byte()?, input.byte()?);
+            if flags > 15 {
+                return Err(Malformed("switch table flags"));
+            }
+            let base = if flags & 8 != 0 { Some(input.delta(table_address)?) } else { None };
+            let layout = JumpTable {
+                guard,
+                table: table_address,
+                entry_size,
+                entries,
+                signed: flags & 1 != 0,
+                base,
+                shift,
+                alignment,
+                target_width: if flags & 4 != 0 { TargetWidth::Bits64 } else { TargetWidth::Bits32 },
+                isa_bit: flags & 2 != 0,
+            };
             if function.switches.last().is_some_and(|last: &Switch| last.jump >= jump) {
                 return Err(Malformed("switches out of order"));
             }
-            function.switches.push(Switch { jump, cases, table, guard });
+            function.switches.push(Switch { jump, cases, table, guard, layout });
         }
         program.functions.push(function);
     }
@@ -455,6 +490,18 @@ mod tests {
                         cases: vec![0x1010, 0x2000],
                         table: vec![0x2000, 0x1010, 0x2000],
                         guard: 0x1004,
+                        layout: JumpTable {
+                            guard: 0x1004,
+                            table: 0x3000,
+                            entry_size: 2,
+                            entries: 3,
+                            signed: true,
+                            base: Some(0x0f00),
+                            shift: 1,
+                            alignment: 2,
+                            target_width: TargetWidth::Bits32,
+                            isa_bit: true,
+                        },
                     }],
                 },
                 DiscoveredFunction { address: u64::MAX, blocks: vec![], instruction_count: 0, switches: vec![] },

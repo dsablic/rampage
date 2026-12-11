@@ -74,7 +74,19 @@ fn switch(table: &[u64]) -> Switch {
     let mut cases = table.to_vec();
     cases.sort_unstable();
     cases.dedup();
-    Switch { jump: DISPATCH, cases, table: table.to_vec(), guard: 0 }
+    let layout = rampage_arch::JumpTable {
+        guard: 0,
+        table: 0x1000,
+        entry_size: 4,
+        entries: table.len() as u64,
+        signed: false,
+        base: None,
+        shift: 0,
+        alignment: 4,
+        target_width: rampage_arch::TargetWidth::Bits64,
+        isa_bit: false,
+    };
+    Switch { jump: DISPATCH, cases, table: table.to_vec(), guard: 0, layout }
 }
 
 fn cases(region: &Region) -> Option<Vec<Vec<u64>>> {

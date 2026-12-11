@@ -341,7 +341,10 @@ is reading many functions one at a time, missing control flow, and arguments the
   `find_main` flags a candidate that runs into undecodable bytes. Left: microMIPS is not decoded at all; ARM branch
   tables (`addls pc`) and Clang's `adr` + `ldr pc, [rX, Rm, lsl #2]`; MIPS16e case code calling through a copy of
   `$gp` made before the dispatch has no callee references; helpers reached only by a case's tail jump are absorbed
-  into the switch's function; an odd literal in newly reached A32 code can seed a false Thumb function.
+  into the switch's function. Review fixes: `inspect_jump_table` reads the table discovery stored (switches proven
+  across blocks included) and reports an ignored `count`; every byte of a table is data; a rejected table teaches no
+  modes; an odd literal halfway into an explored A32 instruction seeds no Thumb function unless a `blx` calls it
+  (one on an instruction's first byte, or in unexplored code, still can).
 - [x] **No way to read a text file inside an image**: reading 16 init scripts took 16 `list_strings` calls that split
   and trim lines. Add a bounded text read of a member (`fs_read` or an `fs_extract`-free option).
   Done: `fs_list` `read` (1..16 paths; numbered lines or `line_numbers: false`, offset/limit per file, ~50 KB a call,

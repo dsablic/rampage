@@ -402,12 +402,14 @@ pub struct JumpTable {
     /// Targets are `base + (entry << shift)`, or the entry itself when there is no base.
     pub base: Option<u64>,
     pub shift: u8,
-    /// Instruction alignment every target must have.
+    /// Instruction alignment every target must have; with [`JumpTable::isa_bit`], the mode bit 0 selects decides
+    /// instead (2 bytes when it is set, 4 when it is clear).
     pub alignment: u64,
     /// The width of the target address calculation, independent of the table entry size.
     pub target_width: TargetWidth,
     /// Bit 0 of a computed target selects the instruction set (MIPS16e beside MIPS32) and is not part of the
-    /// address: it is cleared before the alignment check, and [`JumpTable::target_mode`] reports it.
+    /// address: it is cleared before the alignment check, which then asks 2-byte alignment of the alternate set's
+    /// targets and 4-byte alignment of the others, and [`JumpTable::target_mode`] reports it.
     pub isa_bit: bool,
 }
 
@@ -420,8 +422,13 @@ impl JumpTable {
     /// The target an entry whose raw, zero-extended value is `raw` selects, if it is aligned.
     pub fn target(&self, raw: u64) -> Option<u64> {
         let target = self.computed(raw)?;
-        let target = if self.isa_bit { target & !1 } else { target };
-        target.is_multiple_of(self.alignment.max(1)).then_some(target)
+        // MIPS16e and Thumb code is halfword aligned, MIPS32 and A32 code word aligned.
+        let (target, alignment) = match self.isa_bit {
+            true if target & 1 == 1 => (target & !1, 2),
+            true => (target, 4),
+            false => (target, self.alignment.max(1)),
+        };
+        target.is_multiple_of(alignment).then_some(target)
     }
 
     /// For a table whose targets carry an ISA bit, the mode the entry `raw` selects (`true` for the alternate set,
@@ -618,8 +625,14 @@ pub trait Disassembler {
         self.set_code_modes(&modes);
     }
     /// Records the instruction-set mode at `address` that a resolved switch table's entry selects with its ISA bit
-    /// ([`JumpTable::target_mode`]), before the target is decoded. Modes learned from branches stay.
+    /// ([`JumpTable::target_mode`]), once every entry of the table is valid. Modes learned from branches stay.
     fn learn_code_mode(&mut self, _address: u64, _mode: bool) {}
+    /// Decodes the instruction at `address` in `mode` (as [`Disassembler::learn_code_mode`] names it) without
+    /// keeping that mode, to validate a switch table's entry before the table is accepted. A mode already known at
+    /// `address` wins, as it would for `learn_code_mode`.
+    fn decode_with_mode(&mut self, bytes: &[u8], address: u64, _mode: bool) -> Insn {
+        self.decode(bytes, address)
+    }
     /// ARM instruction-set modes learned at code addresses (`true` means Thumb).
     fn code_modes(&self) -> Vec<(u64, bool)> {
         Vec::new()

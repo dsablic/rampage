@@ -167,6 +167,8 @@ fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zer
         ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
         ("sltiu", &[R(to), R(index), I(bound)]) => Op::SetBelow { to, index, bound: Bound::Immediate(bound as u64) },
         ("sltu", &[R(to), R(index), R(bound)]) => Op::SetBelow { to, index, bound: Bound::Register(bound) },
+        // Branch-likely `beqzl`/`bnezl`/`beql`/`bnel` stay `Op::Other`, so they bound nothing: their delay slot runs
+        // only where the branch is taken, and the facts here apply a delay slot to both paths.
         ("beqz" | "bnez", &[R(flag), ..]) if matches!(flow, Flow::ConditionalJump(_)) => {
             Op::Branch { flag, taken_if_zero: mnemonic == "beqz" }
         }
