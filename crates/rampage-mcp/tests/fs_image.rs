@@ -575,6 +575,8 @@ async fn a_member_missing_from_the_image_is_found_two_layers_down() {
     let rootfs = stored_zip(&[("deploy/", b""), ("deploy/rootfs.ext4", &ext4)]);
     let update = output.dir("update.img");
     std::fs::write(&update, stored_zip(&[("notes.txt", b"release notes"), ("rootfs.ext4.zip", &rootfs)])).unwrap();
+    // The suggestion names the canonical path (macOS temp directories sit behind the /var -> /private/var link).
+    let update = std::fs::canonicalize(&update).unwrap();
     let missing = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", update.display()) })).await;
     let expected = format!("`{}::rootfs.ext4.zip::deploy/rootfs.ext4::bin/hello`", update.display());
     assert!(
