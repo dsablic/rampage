@@ -345,10 +345,14 @@ about 38, half of them one string at a time.
   first page); rows go by depth, direct before virtual, then address. `virtual`: `all`, `own_class` (tables holding
   the root whose RTTI bases do not hold it too), a vtable address, or `none`; `virtual_tables` names the tables
   used, and with `own_class` a note lists the other vtables holding the method. On the app, depth 2 from the root:
-  341 functions in four pages; `own_class` picked the abstract base (its slot pure virtual, 4 functions) and named
-  the derived tables, and the derived class's vtable gave 6 functions including the override (whose callee reaches
-  the expected import at depth 3). Left: own-class judgement needs RTTI bases (tables without them all count as own); a direct
-  callee that is another class's method has its virtual calls left out under a restriction.
+  341 functions in four pages; the derived class's vtable gave 6 functions including the override (whose callee
+  reaches the expected import at depth 3). Review: `own_class` picked the abstract base, whose slot is the
+  pure-virtual stub, and followed nothing; pure-virtual targets (by name, or in a stripped image a target at
+  different slot indices) now fall back to the overrides with a note, and on the app the override is reached at
+  depth 1 (502 functions at depth 3). Tables found by symbol and by RTTI merge by slot-0 address and take RTTI
+  bases, so an unstripped image keeps to one class; misspelt `virtual` values are refused. Left: own-class judgement
+  needs RTTI bases (tables without them all count as own); a direct callee that is another class's method has its
+  virtual calls left out under a restriction; a stripped abstract base with one pure slot is not recognised.
 - [x] **No way from a function to its switch dispatches**: finding a `getopt` dispatch meant paging the graph; a
   search for `jr` hit only returns. List switch dispatches (address, case count, layout) in `function_summary`, and
   show function size in `find_main`'s main row.
@@ -362,15 +366,18 @@ about 38, half of them one string at a time.
   Done: `contains` takes a string or a list (any matches, 1..32); `refs: true` adds `refs` (references into the
   string, `functions_total`, the first four functions). Four prefixes on the app: 41 rows with their functions in
   one 0.1 s call (10 KB). Left: references come from the analysis' xrefs only (a string reached through a pointer
-  table in data shows the table's references, not the code's); the raw-file fallback ignores `refs`.
+  table in data shows the table's references, not the code's); the raw-file fallback ignores `refs`. Review: Go run
+  rows take refs from the matched literal; empty fragments are refused.
 - [x] **Field search budget and unfixed values**: field mode over a 13 MB app stops at 1,000,000 instructions;
   `value` drops 13,000 stores whose value is not fixed in the block. Raise the field-mode budget (a field search is
   cheap per instruction) and offer unfixed-value stores as candidate rows.
   Done: field mode's default and maximum budget is 8,000,000 instructions; offset 0, value 1, write over the whole
   app finished in one 7.2 s call (1.66 M instructions, 39 functions, the target function among them) where it
   stopped at 1 M with `resume_at` before. `unknown_values: true` adds `value_unknown` (total 20,666, the first 100
-  stores by address, each `value: "unknown"`). Left: no wall-clock deadline (the budget bounds time, about 4.5 s a
-  million on ARM); candidates are listed by address, not ranked.
+  stores by address, each `value: "unknown"`). Review: candidates are capped at about 14 KB with names cut and sent
+  on the first page only (86 rows on the app; 100 long-named rows had failed the page); field byte/work budgets
+  reach 8 M instructions on every architecture; a 40 s deadline stops with `time_budget` and `resume_at`; an
+  explicit 1,000,000 budget is kept. Left: candidates are listed by address, not ranked.
 - [ ] **Decompile output is mostly declarations**: four functions at 3-4 KB each, mostly local variable lines; offer
   a view without declarations (or with used-only declarations); multi-address decompile took 18-23 s for 8-10
   functions serially.

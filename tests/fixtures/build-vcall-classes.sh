@@ -20,5 +20,9 @@ build() {
   python3 -I scrub-paths.py --check "$output"
 }
 build bin/vcall-classes-arm.elf --target=armv7a-linux-gnueabihf -marm -mno-movt
+# The same A32 build with its symbol table (vtable and method symbols), for vtable sources found both by RTTI and by
+# symbol.
+cp "$unstripped" bin/vcall-classes-arm-symbols.elf
+python3 -I scrub-paths.py --check bin/vcall-classes-arm-symbols.elf
 build bin/vcall-classes-x64.elf --target=x86_64-linux-gnu -fno-stack-protector
 build bin/vcall-classes-arm64.elf --target=aarch64-linux-gnu

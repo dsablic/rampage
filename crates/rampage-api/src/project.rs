@@ -1780,7 +1780,6 @@ impl Project {
                 string.address + (lower[..at].chars().count() * unit) as u64
             });
             let end = string.address + (string.text.chars().count() * unit) as u64;
-            let refs = analysis.filter(|_| query.refs).map(|analysis| self.string_refs(analysis, string.address, end));
             // A run joins several literals when code or headers reference more than one address inside it.
             let starts: Vec<u64> = program.map_or_else(Vec::new, |program| {
                 let first = program.xrefs.partition_point(|xref| xref.to < string.address);
@@ -1824,6 +1823,12 @@ impl Project {
                 }
             });
             let blob = referenced_starts > 1;
+            // A Go run joins several literals: its references are those of the literal holding the match.
+            let (refs_start, refs_end) = match literal.filter(|_| blob) {
+                Some(literal) => (literal.start.or(match_address).unwrap_or(string.address), literal.end),
+                None => (string.address, end),
+            };
+            let refs = analysis.filter(|_| query.refs).map(|analysis| self.string_refs(analysis, refs_start, refs_end));
             StringRow {
                 note: blob.then_some(if headers.is_some_and(|headers| headers.truncated) {
                     GO_BLOB_TRUNCATED_NOTE

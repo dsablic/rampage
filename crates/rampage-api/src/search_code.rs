@@ -314,11 +314,13 @@ impl CodeSearchQuery {
     }
 
     pub fn with_scan_bounds(mut self, bytes: u64, work: u64) -> Result<Self, ApiError> {
-        if bytes == 0
-            || bytes > crate::search::MAX_SEARCH_SCAN_BYTES
-            || work == 0
-            || work > crate::search::MAX_SEARCH_MATCH_WORK
-        {
+        let (most_bytes, most_work) = match self.kind {
+            CodeSearchKind::Field { .. } => {
+                (crate::search::MAX_FIELD_SEARCH_SCAN_BYTES, crate::search::MAX_FIELD_SEARCH_MATCH_WORK)
+            }
+            _ => (crate::search::MAX_SEARCH_SCAN_BYTES, crate::search::MAX_SEARCH_MATCH_WORK),
+        };
+        if bytes == 0 || bytes > most_bytes || work == 0 || work > most_work {
             return Err(invalid("code search byte/work bounds exceed public search limits"));
         }
         self.max_bytes = bytes;
@@ -1107,6 +1109,7 @@ fn search_program(
         SearchStopReason::InstructionBudget
             | SearchStopReason::MatchWorkBudget
             | SearchStopReason::ScanByteBudget
+            | SearchStopReason::TimeBudget
             | SearchStopReason::Cancelled
     );
     let resume_at = position.filter(|_| incomplete && resumable).and_then(|(index, site)| {
@@ -1758,6 +1761,9 @@ fn charge_work(
 ) -> Result<(), SearchStopReason> {
     if control.cancelled() {
         return Err(SearchStopReason::Cancelled);
+    }
+    if control.expired() {
+        return Err(SearchStopReason::TimeBudget);
     }
     if amount > query.max_work - *work {
         return Err(SearchStopReason::MatchWorkBudget);
@@ -2683,7 +2689,7 @@ mod tests {
         let project = metadata_project();
         let analysis = project.analysis().unwrap();
         let cancel = AtomicBool::new(true);
-        let control = SearchControl { cancel: Some(&cancel) };
+        let control = SearchControl { cancel: Some(&cancel), ..Default::default() };
         let query = CodeSearchQuery::new(CodeSearchKind::FunctionsReferencing(CodeReference::Import {
             name: "unused_import_4095".into(),
             library: None,
@@ -3050,6 +3056,55 @@ mod tests {
         // A pointer bump and a flag-setting add are not field addresses.
         assert_eq!(arm_field_access("add", "r4, r4, #8", 8), None);
         assert_eq!(arm_field_access("adds", "r0, r4, #8", 8), None);
+    }
+
+    /// Review of the twelfth-run fix: a hundred unknown-value candidates in functions with long names passed the
+    /// search page's 60,000 bytes, so the whole search failed. The candidates are fitted to their own byte budget,
+    /// names cut short, and given on the first page only.
+    #[test]
+    fn unknown_value_candidates_fit_the_first_search_page() {
+        // 150 functions of `str r4, [r5]; bx lr`, each with a 500-character name.
+        let code = "004085e51eff2fe1".repeat(150);
+        let seeds: Vec<u64> = (0..150).map(|index| 0x1000 + 8 * index).collect();
+        let project = Project::new(snapshot("arm", &[(0x1000, "r-x", &code)], &seeds));
+        for (index, &seed) in seeds.iter().enumerate() {
+            project.rename(seed, Some(&format!("f{index}_{}", "n".repeat(500)))).unwrap();
+        }
+        let page = |offset: usize| {
+            let request = format!(
+                r#"{{"mode": {{"kind": "field", "offset": 0, "value": 1, "unknown_values": true}}, "offset": {offset}}}"#
+            );
+            project.search_page(&crate::SearchRequest::from_json(request.as_bytes()).unwrap()).unwrap()
+        };
+        let first = page(0);
+        let candidates = &first["value_unknown"];
+        assert_eq!(candidates["total"], 150, "{candidates}");
+        let stores = candidates["stores"].as_array().unwrap();
+        assert!(!stores.is_empty() && stores.len() < 100, "{} stores", stores.len());
+        assert!(candidates.to_string().len() <= crate::search::MAX_VALUE_UNKNOWN_BYTES + 100);
+        assert!(stores.iter().all(|store| store["function"]["name"].as_str().unwrap().len() <= 163));
+        assert!(stores[0]["function"]["name_truncated"].as_bool().unwrap());
+        assert!(page(1).get("value_unknown").is_none(), "later pages leave the candidates out");
+    }
+
+    /// Review of the twelfth-run fix: a field search's budgets let a whole large image be scanned, so a wall-clock
+    /// deadline bounds one call; a passed deadline stops the scan as a resumable time budget.
+    #[test]
+    fn a_passed_deadline_stops_a_field_search() {
+        let project = Project::new(snapshot("arm", &[(0x1000, "r-x", "004085e51eff2fe1")], &[0x1000]));
+        let control = SearchControl { deadline: Some(std::time::Instant::now()), ..Default::default() };
+        let report = project.search_code_controlled(&field(0, SearchFieldAccess::Any), &control).unwrap();
+        assert_eq!(report.stop_reason, SearchStopReason::TimeBudget, "{report:?}");
+        let open = project.search_code(&field(0, SearchFieldAccess::Any)).unwrap();
+        assert_eq!(open.stop_reason, SearchStopReason::Complete);
+        // Every architecture's decoder window fits the field budgets eight million times over.
+        let most = crate::search::SearchBudget::most(&crate::search::SearchMode::Field {
+            offset: 0,
+            access: SearchFieldAccess::Any,
+            value: None,
+            unknown_values: false,
+        });
+        assert!(most.match_work >= most.instructions * 34 && most.scan_bytes >= most.instructions * 36);
     }
 
     /// Eleventh field run: a ready flag set to 1 at offset 0 was lost among every `[reg]` store of the range. A

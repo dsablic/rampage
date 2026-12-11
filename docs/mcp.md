@@ -493,7 +493,8 @@ never at a row cap.
 that contain any of them, case-insensitively. `refs: true` adds to each row `refs`: `references` (code and data
 references into the string the analysis recorded), `functions_total` and the first four referencing
 `functions` by address (address and name), so one call answers which paths an app touches and where; it runs the
-cached analysis. With `contains`, `list_strings` rows carry `match_address`, where the first fragment found matches
+cached analysis (in a Go run, the references into the literal holding the match). A list must hold no empty
+fragment. A file no loader opens is scanned raw, without analysis, and ignores `refs`. With `contains`, `list_strings` rows carry `match_address`, where the first fragment found matches
 inside the string. Go string
 data is not NUL-terminated, so in a Go image a run that code references at more than one address carries a
 `note`, and a match its `go_literal` bounds: the last address code or a static `{ptr, len}` string header in data
@@ -551,8 +552,13 @@ address, and paged: `limit` rows (default 100, at most 1000, fewer when the resu
 `functions_next_offset` is the next page's `offset`, and imports are listed on the first page only. `virtual` picks
 which classes a call through `this`'s vtable resolves in: `all` (default, every table holding the calling method),
 `own_class` (the root method's own class: the tables holding it whose classes do not inherit it from a class that
-also holds it, so a base method's reach is not every override in the program; a note names the other vtables holding the method, since an abstract base's slot is often pure virtual), a vtable address (that table
-only), or `none`; with a class restriction only methods of those tables have their virtual calls followed, and
+also holds it, so a base method's reach is not every override in the program; a note names the other vtables
+holding the method), a vtable address (that table only: slot 0, the `vtable` a `class_evidence` `rtti_classes` row
+gives), or `none`; anything else is refused. Under `own_class` a slot that holds only the pure-virtual stub in the
+own class (an abstract base: `__cxa_pure_virtual` or `_purecall` by name, or in a stripped image a target found at
+different slot indices across tables) resolves to the real overrides in the other tables holding the method, and a
+note counts such calls. A root that is no slot of a known vtable, or a named vtable that does not hold it, follows
+no virtual call, and a note says so. With a class restriction only methods of those tables have their virtual calls followed, and
 `virtual_tables` names the tables used. `view` and `block_offset` are refused with `reach_depth`, and `offset`,
 `limit` and `virtual` without it. Other indirect calls the analysis did not resolve are not followed; it lists what
 a harness running the function must stub.

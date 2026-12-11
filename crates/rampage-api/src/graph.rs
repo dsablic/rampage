@@ -134,19 +134,23 @@ const MAX_REACH_NAME_BYTES: usize = 160;
 const MAX_REACH_RESULT_BYTES: usize = 56_000;
 
 /// Cuts `imports` and `functions` (each nearest first) until their JSON fits `budget` bytes: the deepest
-/// functions go first, then the deepest imports.
-fn fit_reach_lists(imports: &mut Vec<ReachedImport>, functions: &mut Vec<ReachedFunction>, budget: usize) {
+/// functions go first, down to one row, then the deepest imports, so a page always advances. Returns whether the
+/// lists still pass the budget (one function row and no imports).
+fn fit_reach_lists(imports: &mut Vec<ReachedImport>, functions: &mut Vec<ReachedFunction>, budget: usize) -> bool {
     let size = |imports: &[ReachedImport], functions: &[ReachedFunction]| {
         serde_json::to_string(imports).map_or(usize::MAX, |text| text.len())
             + serde_json::to_string(functions).map_or(usize::MAX, |text| text.len())
     };
-    while size(imports, functions) > budget && !(imports.is_empty() && functions.is_empty()) {
-        if functions.is_empty() {
+    while size(imports, functions) > budget {
+        if functions.len() > 1 {
+            functions.truncate(functions.len() / 2);
+        } else if !imports.is_empty() {
             imports.truncate(imports.len() * 3 / 4);
         } else {
-            functions.truncate(functions.len() / 2);
+            return true;
         }
     }
+    false
 }
 
 /// `name` cut to [`MAX_REACH_NAME_BYTES`] on a character boundary.
@@ -297,6 +301,27 @@ impl Project {
         Some((slot.name.clone(), slot.library.clone()))
     }
 
+    /// The pure-virtual stubs among the vtable slots: targets named `__cxa_pure_virtual` or `_purecall` (or an
+    /// import stub of them), else, when none is named, targets found at different slot indices across tables.
+    fn pure_virtual_stubs(
+        &self,
+        analysis: &crate::project::Analysis,
+        index: &crate::virtual_calls::VirtualIndex,
+    ) -> std::collections::BTreeSet<u64> {
+        let is_pure = |name: &str| {
+            let name = name.trim_start_matches('_').trim_end_matches("@plt");
+            name == "cxa_pure_virtual" || name == "purecall"
+        };
+        let named: std::collections::BTreeSet<u64> = index
+            .targets()
+            .filter(|&target| {
+                self.reached_import(analysis, target).is_some_and(|(name, _)| is_pure(&name))
+                    || self.symbolic_name_at(target).is_some_and(|name| is_pure(&name))
+            })
+            .collect();
+        if named.is_empty() { index.shared_targets() } else { named }
+    }
+
     /// The functions and imports the function containing `address` reaches through direct calls and tail jumps,
     /// at most `max_depth` calls deep (1..=[`MAX_REACH_DEPTH`]).
     pub fn function_reach(&self, address: u64, max_depth: u32) -> Result<FunctionReach, ApiError> {
@@ -332,15 +357,32 @@ impl Project {
             decoder.set_code_modes(&program.code_modes);
         }
         // Calls through `this`'s vtable, in methods whose vtables are known.
-        let virtual_index = crate::virtual_calls::VirtualIndex::new(&self.binary);
+        let mut virtual_index = crate::virtual_calls::VirtualIndex::new(&self.binary);
         let scope = match options.r#virtual {
             ReachVirtual::All => VirtualScope::All,
             ReachVirtual::None => VirtualScope::None,
-            ReachVirtual::OwnClass => VirtualScope::Tables(virtual_index.own_tables(root)),
+            ReachVirtual::OwnClass => {
+                virtual_index.add_named_bases(&self.binary);
+                virtual_index.set_pure(self.pure_virtual_stubs(analysis, &virtual_index));
+                VirtualScope::Own(virtual_index.own_tables(root))
+            }
             ReachVirtual::Vtable(table) => VirtualScope::Tables(std::collections::BTreeSet::from([virtual_index
                 .table_at(table)
-                .ok_or_else(|| ApiError::Invalid(format!("no known vtable has slot 0 at {table:#x}")))?])),
+                .ok_or_else(|| {
+                    ApiError::Invalid(format!(
+                        "no known vtable has slot 0 at {table:#x}: pass the `vtable` of a class_evidence \
+                         rtti_classes row"
+                    ))
+                })?])),
         };
+        // A restriction that cannot apply to the root follows nothing through the vtable: say so.
+        let scope_holds_root = match &scope {
+            VirtualScope::Tables(tables) | VirtualScope::Own(tables) => {
+                virtual_index.holder_tables(root).iter().any(|index| tables.contains(index))
+            }
+            _ => true,
+        };
+        let mut fallbacks = 0usize;
         let mut virtual_decoder = crate::decoder::project_decoder(self).ok();
         if let Some(decoder) = &mut virtual_decoder
             && self.binary.has_code_modes()
@@ -399,6 +441,7 @@ impl Project {
                 for call in self.virtual_calls(&virtual_index, function, decoder.as_mut(), &scope)? {
                     virtual_calls += 1;
                     virtual_cut += call.cut;
+                    fallbacks += usize::from(call.fell_back);
                     for target in call.targets {
                         if target == function || seen.contains_key(&target) {
                             continue;
@@ -479,11 +522,12 @@ impl Project {
                 r#virtual: virtual_targets.contains(&address),
             })
             .collect();
-        fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
+        let over_budget = fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
         let next_offset = offset + functions.len();
-        let functions_next_offset = (next_offset < order.len()).then_some(next_offset);
+        // A page always lists a row when one is left, so the next offset is past this one.
+        let functions_next_offset = (next_offset < order.len() && next_offset > offset).then_some(next_offset);
         let virtual_tables = match &scope {
-            VirtualScope::Tables(tables) => virtual_index.table_addresses(tables),
+            VirtualScope::Tables(tables) | VirtualScope::Own(tables) => virtual_index.table_addresses(tables),
             _ => Vec::new(),
         };
         let mut notes = vec![
@@ -509,6 +553,9 @@ impl Project {
         if let Some(next) = functions_next_offset {
             notes.push(format!("More functions: pass offset {next}."));
         }
+        if over_budget {
+            notes.push("One function row alone passes the result budget; the result may be refused.".into());
+        }
         match options.r#virtual {
             ReachVirtual::All => {}
             ReachVirtual::None => notes.push("Calls through this's vtable were not followed (virtual none).".into()),
@@ -519,7 +566,22 @@ impl Project {
             ),
         }
         // The root's own class may be an abstract base (its slot pure virtual): name the derived ones to pick.
-        if options.r#virtual == ReachVirtual::OwnClass {
+        if !scope_holds_root {
+            notes.push(match options.r#virtual {
+                ReachVirtual::OwnClass => {
+                    "The root is no slot of a known vtable, so own_class followed no call through this's vtable."
+                        .to_owned()
+                }
+                _ => "That vtable does not hold the root, so no call through this's vtable was followed.".to_owned(),
+            });
+        }
+        if fallbacks > 0 {
+            notes.push(format!(
+                "{fallbacks} virtual calls found only a pure-virtual stub in the own class (an abstract base): they \
+                 were followed to the overrides in the other vtables holding the method."
+            ));
+        }
+        if options.r#virtual == ReachVirtual::OwnClass && scope_holds_root {
             let holders = virtual_index.table_addresses(&virtual_index.holder_tables(root));
             let others: Vec<String> = holders
                 .iter()
@@ -634,6 +696,52 @@ mod reach_tests {
         assert!(project.function_reach_with(STAGE_RUN, options(ReachVirtual::Vtable(0x10), 0, 100)).is_err());
     }
 
+    /// Review of the twelfth-run fix: with its symbol table, each vtable is found both by RTTI (with bases) and by
+    /// its symbol (without); they are one table, so `run`'s own class is still Stage alone, not every holder.
+    /// A root that is no vtable slot follows nothing and says so.
+    #[test]
+    fn own_class_keeps_to_one_class_when_vtables_also_have_symbols() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/bin/vcall-classes-arm-symbols.elf");
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let options = ReachOptions { max_depth: 3, offset: 0, limit: 100, r#virtual: ReachVirtual::OwnClass };
+        let own = project.function_reach_with(STAGE_RUN, options).unwrap();
+        let addresses: Vec<u64> = own.functions.iter().map(|row| row.address).collect();
+        assert!(addresses.contains(&STAGE_SHAPE) && !addresses.contains(&SMOOTH_SHAPE), "{own:#?}");
+        assert_eq!(own.virtual_tables.len(), 1, "{own:#?}");
+        let entry = project.binary.entry.unwrap();
+        let outside = project.function_reach_with(entry, options).unwrap();
+        assert!(outside.notes.iter().any(|note| note.contains("own_class followed no call")), "{outside:#?}");
+    }
+
+    /// Review of the twelfth-run fix: an abstract base's slot holds only the pure-virtual stub, so an own-class reach
+    /// from a base method followed nothing; it falls back to the overrides. A derived class overriding nothing (equal
+    /// slots) is its own table, so it is not taken for the base.
+    #[test]
+    fn own_class_falls_back_past_a_pure_virtual_slot() {
+        use crate::virtual_calls::{VirtualIndex, VirtualScope};
+        const PURE: u64 = 0x50;
+        let (twice, area_a, area_b) = (0x60, 0x70, 0x80);
+        let mut index = VirtualIndex::of(&[
+            (0x100, &[0x10, PURE, twice], "Base", &[]),
+            (0x200, &[0x20, area_a, twice], "A", &["Base"]),
+            (0x300, &[0x30, area_b, twice], "B", &["Base"]),
+            (0x400, &[0x10, PURE, twice], "Empty", &["Base"]),
+            (0x500, &[0x40, 0x41, PURE], "Other", &[]),
+        ]);
+        let own = index.own_tables(twice);
+        assert_eq!(index.table_addresses(&own), [0x100], "the base alone: the empty derived class has a base");
+        assert_eq!(
+            index.shared_targets(),
+            std::collections::BTreeSet::from([PURE]),
+            "the stub sits at two slot indices"
+        );
+        assert_eq!(index.resolve(twice, 1, &VirtualScope::Tables(own.clone())), (vec![PURE], 0, false));
+        index.set_pure(index.shared_targets());
+        assert_eq!(index.resolve(twice, 1, &VirtualScope::Own(own.clone())), (vec![area_a, area_b], 0, true));
+        assert_eq!(index.resolve(twice, 0, &VirtualScope::Own(own)), (vec![0x10], 0, false));
+    }
+
     /// Review of the ninth-run fix: a reach view of many long C++ names could pass the result limit.
     #[test]
     fn reach_names_are_cut_and_lists_fit_their_budget() {
@@ -656,9 +764,12 @@ mod reach_tests {
         let mut functions: Vec<ReachedFunction> = (0..100)
             .map(|index| ReachedFunction { address: index, name: name.clone(), depth: 1, r#virtual: false })
             .collect();
-        fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
+        assert!(!fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES));
         let bytes = serde_json::to_string(&imports).unwrap().len() + serde_json::to_string(&functions).unwrap().len();
         assert!(bytes <= MAX_REACH_RESULT_BYTES && !imports.is_empty(), "{bytes} bytes, {} imports", imports.len());
-        assert!(functions.is_empty(), "functions are cut before imports");
+        // Review of the twelfth-run fix: a page of mostly imports kept no function, so its next offset was its
+        // own and a client following it never advanced. One function row always stays.
+        assert_eq!(functions.len(), 1, "functions are cut to one row before imports");
+        assert!(imports.len() < 300, "then the deepest imports go");
     }
 }

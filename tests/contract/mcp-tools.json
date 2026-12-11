@@ -5533,19 +5533,19 @@
           "required": false,
           "fields": {
             "instructions": {
-              "type": "integer",
+              "type": "integer|null",
               "required": false
             },
             "match_work": {
-              "type": "integer",
+              "type": "integer|null",
               "required": false
             },
             "results": {
-              "type": "integer",
+              "type": "integer|null",
               "required": false
             },
             "scan_bytes": {
-              "type": "integer",
+              "type": "integer|null",
               "required": false
             }
           }

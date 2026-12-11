@@ -22,9 +22,13 @@ pub(crate) struct VirtualIndex {
     owners: Vec<TableOwners>,
     member_of: BTreeMap<u64, Vec<usize>>,
     width: u64,
+    /// Pure-virtual stubs: targets an own-class reach drops, falling back to the overrides in derived tables.
+    pure: BTreeSet<u64>,
+    /// Some tables were found by their symbols, whose classes class recovery reports without RTTI bases.
+    named: bool,
 }
 
-/// Who a vtable (identical tables merged) belongs to.
+/// Who a vtable (one slot-0 address, from every source that found it) belongs to.
 #[derive(Debug, Default, Clone)]
 struct TableOwners {
     addresses: BTreeSet<u64>,
@@ -37,8 +41,11 @@ struct TableOwners {
 pub(crate) enum VirtualScope {
     /// Every table holding the calling method.
     All,
-    /// Only these tables (indices into the index), e.g. the root method's own class.
+    /// Only these tables (indices into the index), e.g. a named vtable.
     Tables(BTreeSet<usize>),
+    /// The root method's own class: these tables, but a slot that holds only a pure-virtual stub there resolves
+    /// to the real overrides in the other tables holding the calling method.
+    Own(BTreeSet<usize>),
     /// Calls through the vtable are not followed.
     None,
 }
@@ -53,6 +60,9 @@ pub(crate) struct VirtualCall {
     pub targets: Vec<u64>,
     /// Targets past the cap.
     pub cut: usize,
+    /// Under [`VirtualScope::Own`], the own tables' slot was a pure-virtual stub, so the targets are the overrides
+    /// in the other tables holding the method.
+    pub fell_back: bool,
 }
 
 impl VirtualIndex {
@@ -74,25 +84,60 @@ impl VirtualIndex {
             found.push((slots, owners(vtable, &class.name, &class.bases)));
         }
         for class in &recovery.classes {
-            found.push((class.slots.iter().map(|slot| slot.target).collect(), owners(class.address, &class.name, &[])));
+            // The symbol starts two words before slot 0 (offset-to-top, typeinfo).
+            let slot0 = class.slots.first().map_or(class.address, |slot| slot.address);
+            found.push((class.slots.iter().map(|slot| slot.target).collect(), owners(slot0, &class.name, &[])));
         }
         for table in &recovery.vftables {
             found.push((table.slots.iter().copied().map(Some).collect(), owners(table.address, &table.class, &[])));
         }
+        let width = u64::from(binary.arch.default_pointer_size().unwrap_or(8));
+        let mut index = Self::build(found, width);
+        index.named = !recovery.classes.is_empty();
+        index
+    }
+
+    /// Adds the RTTI bases of classes whose tables were found by symbol: class recovery leaves a named class out of
+    /// `rtti_classes`, so without them every holder of a method would count as its own class.
+    pub(crate) fn add_named_bases(&mut self, binary: &rampage_loaders::Binary) {
+        if !self.named {
+            return;
+        }
+        let Ok(classes) = rampage_analysis::rtti::recover(binary) else { return };
+        let bases: BTreeMap<&str, &Vec<String>> =
+            classes.iter().map(|class| (class.name.as_str(), &class.bases)).collect();
+        for owner in &mut self.owners {
+            let found: Vec<String> = owner
+                .classes
+                .iter()
+                .filter_map(|class| bases.get(class.as_str()))
+                .flat_map(|bases| bases.iter().cloned())
+                .collect();
+            owner.bases.extend(found);
+        }
+    }
+
+    fn build(mut found: Vec<(Vec<Option<u64>>, TableOwners)>, width: u64) -> Self {
         found.retain(|(table, _)| !table.is_empty());
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        // Identical tables are one table; their owners merge.
+        // A table found by several sources (RTTI and a vtable symbol) is one table, keyed by its slot-0 address:
+        // the first source's slots (RTTI's) are kept and the owners merge. Tables at different addresses stay apart
+        // even when their slots are equal, so a derived class overriding nothing keeps its own bases.
         let mut tables: Vec<Vec<Option<u64>>> = Vec::new();
         let mut table_owners: Vec<TableOwners> = Vec::new();
+        let mut by_address: BTreeMap<u64, usize> = BTreeMap::new();
         for (table, owner) in found {
-            if tables.last() == Some(&table) {
-                let last = table_owners.last_mut().expect("an owner per table");
-                last.addresses.extend(owner.addresses);
-                last.classes.extend(owner.classes);
-                last.bases.extend(owner.bases);
-            } else {
-                tables.push(table);
-                table_owners.push(owner);
+            let address = owner.addresses.first().copied().expect("an address per table");
+            match by_address.get(&address) {
+                Some(&index) => {
+                    let merged = &mut table_owners[index];
+                    merged.classes.extend(owner.classes);
+                    merged.bases.extend(owner.bases);
+                }
+                None => {
+                    by_address.insert(address, tables.len());
+                    tables.push(table);
+                    table_owners.push(owner);
+                }
             }
         }
         let mut member_of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -104,8 +149,58 @@ impl VirtualIndex {
                 }
             }
         }
-        let width = u64::from(binary.arch.default_pointer_size().unwrap_or(8));
-        Self { tables, owners: table_owners, member_of, width }
+        Self { tables, owners: table_owners, member_of, width, pure: BTreeSet::new(), named: false }
+    }
+
+    /// An index of `(slot 0, slots, class, bases)` tables, for tests.
+    #[cfg(test)]
+    pub(crate) fn of(tables: &[(u64, &[u64], &str, &[&str])]) -> Self {
+        let found = tables
+            .iter()
+            .map(|&(address, slots, class, bases)| {
+                (
+                    slots.iter().map(|&slot| (slot != 0).then_some(slot)).collect(),
+                    TableOwners {
+                        addresses: BTreeSet::from([address]),
+                        classes: BTreeSet::from([class.to_owned()]),
+                        bases: bases.iter().map(|&base| base.to_owned()).collect(),
+                    },
+                )
+            })
+            .collect();
+        Self::build(found, 4)
+    }
+
+    /// Every distinct slot target.
+    pub(crate) fn targets(&self) -> impl Iterator<Item = u64> + '_ {
+        self.member_of.keys().copied()
+    }
+
+    /// Targets found at more than one slot index across the tables: a shared stub (a stripped image's pure-virtual
+    /// handler) rather than a method.
+    pub(crate) fn shared_targets(&self) -> BTreeSet<u64> {
+        let mut slots: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut shared = BTreeSet::new();
+        for table in &self.tables {
+            for (slot, target) in table.iter().enumerate() {
+                let Some(target) = target else { continue };
+                match slots.get(target) {
+                    Some(&first) if first != slot => {
+                        shared.insert(*target);
+                    }
+                    Some(_) => {}
+                    None => {
+                        slots.insert(*target, slot);
+                    }
+                }
+            }
+        }
+        shared
+    }
+
+    /// Sets the pure-virtual stubs an own-class reach drops.
+    pub(crate) fn set_pure(&mut self, pure: BTreeSet<u64>) {
+        self.pure = pure;
     }
 
     /// Whether `function` is a slot of a table `scope` admits, so its calls through `this`'s vtable resolve.
@@ -113,7 +208,9 @@ impl VirtualIndex {
         let holders = self.member_of.get(&function).map(Vec::as_slice).unwrap_or_default();
         match scope {
             VirtualScope::All => !holders.is_empty(),
-            VirtualScope::Tables(tables) => holders.iter().any(|index| tables.contains(index)),
+            VirtualScope::Tables(tables) | VirtualScope::Own(tables) => {
+                holders.iter().any(|index| tables.contains(index))
+            }
             VirtualScope::None => false,
         }
     }
@@ -123,10 +220,14 @@ impl VirtualIndex {
     pub(crate) fn own_tables(&self, function: u64) -> BTreeSet<usize> {
         let holders = self.member_of.get(&function).map(Vec::as_slice).unwrap_or_default();
         let holder_classes: BTreeSet<&String> = holders.iter().flat_map(|&index| &self.owners[index].classes).collect();
+        // A base naming a class of the same table (owners merged from several sources) is no other class.
         let own: BTreeSet<usize> = holders
             .iter()
             .copied()
-            .filter(|&index| self.owners[index].bases.iter().all(|base| !holder_classes.contains(base)))
+            .filter(|&index| {
+                let owner = &self.owners[index];
+                owner.bases.iter().all(|base| owner.classes.contains(base) || !holder_classes.contains(base))
+            })
             .collect();
         if own.is_empty() { holders.iter().copied().collect() } else { own }
     }
@@ -146,24 +247,31 @@ impl VirtualIndex {
         indices.iter().flat_map(|&index| self.owners[index].addresses.iter().copied()).collect()
     }
 
-    /// Slot `slot`'s targets in the tables holding `function` (those `scope` admits).
-    pub(crate) fn resolve(&self, function: u64, slot: usize, scope: &VirtualScope) -> (Vec<u64>, usize) {
-        let mut targets = BTreeSet::new();
-        for &index in self.member_of.get(&function).into_iter().flatten() {
-            let admitted = match scope {
-                VirtualScope::All => true,
-                VirtualScope::Tables(tables) => tables.contains(&index),
-                VirtualScope::None => false,
-            };
-            if !admitted {
-                continue;
+    /// Slot `slot`'s targets in the tables holding `function` (those `scope` admits), and whether an own-class
+    /// scope fell back to the other tables because its own held only a pure-virtual stub there.
+    pub(crate) fn resolve(&self, function: u64, slot: usize, scope: &VirtualScope) -> (Vec<u64>, usize, bool) {
+        let holders = self.member_of.get(&function).map(Vec::as_slice).unwrap_or_default();
+        let collect = |admitted: &dyn Fn(usize) -> bool, drop_pure: bool| -> BTreeSet<u64> {
+            holders
+                .iter()
+                .filter(|&&index| admitted(index))
+                .filter_map(|&index| *self.tables[index].get(slot)?)
+                .filter(|target| !drop_pure || !self.pure.contains(target))
+                .collect()
+        };
+        let (targets, fell_back) = match scope {
+            VirtualScope::All => (collect(&|_| true, false), false),
+            VirtualScope::None => (BTreeSet::new(), false),
+            VirtualScope::Tables(tables) => (collect(&|index| tables.contains(&index), false), false),
+            VirtualScope::Own(tables) => {
+                let own = collect(&|index| tables.contains(&index), true);
+                let stubbed =
+                    own.is_empty() && collect(&|index| tables.contains(&index), false).iter().next().is_some();
+                if stubbed { (collect(&|index| !tables.contains(&index), true), true) } else { (own, false) }
             }
-            if let Some(Some(target)) = self.tables[index].get(slot) {
-                targets.insert(*target);
-            }
-        }
+        };
         let cut = targets.len().saturating_sub(MAX_VIRTUAL_TARGETS);
-        (targets.into_iter().take(MAX_VIRTUAL_TARGETS).collect(), cut)
+        (targets.into_iter().take(MAX_VIRTUAL_TARGETS).collect(), cut, fell_back)
     }
 
     pub(crate) fn width(&self) -> u64 {
@@ -407,8 +515,8 @@ impl Project {
             .filter(|(_, offset)| offset % index.width() == 0)
             .map(|(site, offset)| {
                 let slot = (offset / index.width()) as usize;
-                let (targets, cut) = index.resolve(function, slot, scope);
-                VirtualCall { site, slot, targets, cut }
+                let (targets, cut, fell_back) = index.resolve(function, slot, scope);
+                VirtualCall { site, slot, targets, cut, fell_back }
             })
             .collect())
     }

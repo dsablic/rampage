@@ -249,11 +249,17 @@ impl<'de> Deserialize<'de> for Fragments {
             .map_err(|_| serde::de::Error::custom("contains is a string or a list of strings"))?
         {
             OneOrMany::One(text) => vec![text],
-            OneOrMany::Many(texts) => texts,
+            OneOrMany::Many(texts) => {
+                if texts.is_empty() || texts.len() > MAX_FRAGMENTS {
+                    return Err(serde::de::Error::custom(format!("contains lists 1..={MAX_FRAGMENTS} fragments")));
+                }
+                // An empty fragment would match every string, hiding the others.
+                if texts.iter().any(String::is_empty) {
+                    return Err(serde::de::Error::custom("a contains fragment is empty"));
+                }
+                texts
+            }
         };
-        if fragments.is_empty() || fragments.len() > MAX_FRAGMENTS {
-            return Err(serde::de::Error::custom(format!("contains lists 1..={MAX_FRAGMENTS} fragments")));
-        }
         Ok(Self(fragments))
     }
 }
@@ -271,7 +277,7 @@ impl schemars::JsonSchema for Fragments {
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({"type": ["string", "array"], "items": {"type": "string"}})
+        schemars::json_schema!({"type": ["string", "array"], "items": {"type": "string"}, "minItems": 1, "maxItems": 32})
     }
 }
 

@@ -19,6 +19,10 @@ pub const MAX_SEARCH_INSTRUCTIONS: u64 = 1_000_000;
 /// A field search's instruction budget (default and most): it tests each instruction's text only, about 4.5 s per
 /// million instructions on a 32-bit ARM image, so a whole large image fits one call.
 pub const MAX_FIELD_SEARCH_INSTRUCTIONS: u64 = 8_000_000;
+/// A field search's byte and match-work budgets (default and most): each instruction is charged its decoder window
+/// (up to 32 bytes plus one unit), so these let [`MAX_FIELD_SEARCH_INSTRUCTIONS`] be reached on every architecture.
+pub const MAX_FIELD_SEARCH_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_FIELD_SEARCH_MATCH_WORK: u64 = 512 * 1024 * 1024;
 pub const MAX_SEARCH_RESULTS: usize = 100_000;
 pub const MAX_SEARCH_PAGE: usize = 1000;
 pub const MAX_SEARCH_PATTERN_BYTES: usize = rampage_detect::MAX_PATTERN_BYTES;
@@ -249,6 +253,21 @@ impl Default for SearchBudget {
     }
 }
 
+impl SearchBudget {
+    /// The defaults, and the most a search in `mode` may use.
+    pub fn most(mode: &SearchMode) -> Self {
+        match mode {
+            SearchMode::Field { .. } => Self {
+                scan_bytes: MAX_FIELD_SEARCH_SCAN_BYTES,
+                match_work: MAX_FIELD_SEARCH_MATCH_WORK,
+                instructions: MAX_FIELD_SEARCH_INSTRUCTIONS,
+                results: MAX_SEARCH_RESULTS,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchQuery {
@@ -282,16 +301,27 @@ impl SearchQuery {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct SearchControl<'a> {
     pub cancel: Option<&'a AtomicBool>,
+    /// When an instruction scan stops with `time_budget` (and `resume_at`); a field search sets one
+    /// ([`FIELD_SEARCH_DEADLINE`]) when none is given.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl SearchControl<'_> {
     pub fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
     }
+
+    pub fn expired(&self) -> bool {
+        self.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
 }
+
+/// The wall-clock time a field search scans before it stops with `resume_at`, inside the tool-call time a client
+/// waits.
+pub const FIELD_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(40);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -300,6 +330,8 @@ pub enum SearchStopReason {
     ScanByteBudget,
     MatchWorkBudget,
     InstructionBudget,
+    /// The scan's wall-clock deadline passed.
+    TimeBudget,
     ResultCap,
     Cancelled,
     IncompleteEvidence,
@@ -467,10 +499,33 @@ pub struct SearchReport {
 
 /// Characters of an unknown-value store's instruction text listed.
 const MAX_VALUE_UNKNOWN_TEXT: usize = 96;
+/// JSON bytes the unknown-value candidates take at most, well inside the search page's 60,000.
+pub(crate) const MAX_VALUE_UNKNOWN_BYTES: usize = 14_000;
+
+/// The first unknown-value stores of `code`, as many as fit [`MAX_VALUE_UNKNOWN_BYTES`], with names cut short.
+fn value_unknown_stores(project: &Project, code: &crate::search_code::CodeSearchReport) -> ValueUnknownStores {
+    let mut stores = Vec::new();
+    let mut bytes = 0;
+    for store in &code.unknown_value_stores {
+        let mut text = store.text.clone();
+        crate::search_code::truncate_text(&mut text, MAX_VALUE_UNKNOWN_TEXT);
+        let mut function = function_context_for_owner(project, store.function);
+        let name = crate::graph::reach_name(function.name.clone());
+        function.name_truncated |= name != function.name;
+        function.name = name;
+        let row = ValueUnknownStore { site: store.site, function, text, value: "unknown" };
+        bytes += serde_json::to_string(&row).map_or(usize::MAX, |json| json.len() + 1);
+        if bytes > MAX_VALUE_UNKNOWN_BYTES {
+            break;
+        }
+        stores.push(row);
+    }
+    ValueUnknownStores { total: code.unknown_value_stores_total, stores }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ValueUnknownStores {
-    /// Every such store the scan reached; `stores` lists the first by address.
+    /// Every such store the scan reached; `stores` lists the first by address (at most 100, and about 14 KB).
     pub total: usize,
     pub stores: Vec<ValueUnknownStore>,
 }
@@ -534,24 +589,20 @@ pub(crate) fn validate_query(query: &SearchQuery) -> Result<(), ApiError> {
         return Err(invalid("search pagination exceeds the page/result bound"));
     }
     let budget = query.budget;
-    let max_instructions = match query.mode {
-        SearchMode::Field { .. } => MAX_FIELD_SEARCH_INSTRUCTIONS,
-        _ => MAX_SEARCH_INSTRUCTIONS,
-    };
+    let most = SearchBudget::most(&query.mode);
     if budget.scan_bytes == 0
-        || budget.scan_bytes > MAX_SEARCH_SCAN_BYTES
+        || budget.scan_bytes > most.scan_bytes
         || budget.match_work == 0
-        || budget.match_work > MAX_SEARCH_MATCH_WORK
+        || budget.match_work > most.match_work
         || budget.instructions == 0
-        || budget.instructions > max_instructions
+        || budget.instructions > most.instructions
         || budget.results == 0
         || budget.results > MAX_SEARCH_RESULTS
     {
         return Err(ApiError::Invalid(format!(
-            "search budget fields must be at least 1 and at most: scan_bytes {MAX_SEARCH_SCAN_BYTES}, match_work \
-             {MAX_SEARCH_MATCH_WORK}, instructions {MAX_SEARCH_INSTRUCTIONS} ({MAX_FIELD_SEARCH_INSTRUCTIONS} in \
-             field mode), results {MAX_SEARCH_RESULTS} (the defaults); a scan stopped at a budget gives resume_at to \
-             continue from"
+            "search budget fields must be at least 1 and at most: scan_bytes {}, match_work {}, instructions {}, \
+             results {} (the defaults in this mode); a scan stopped at a budget gives resume_at to continue from",
+            most.scan_bytes, most.match_work, most.instructions, most.results
         )));
     }
     Ok(())
@@ -775,6 +826,13 @@ fn search_native(
         return search_references(project, query, control, target);
     }
     let kind = native_kind(&query.mode)?;
+    // A field search can scan a whole large image: a deadline keeps one call inside the time a client waits.
+    let control = &SearchControl {
+        deadline: control.deadline.or_else(|| {
+            matches!(query.mode, SearchMode::Field { .. }).then(|| std::time::Instant::now() + FIELD_SEARCH_DEADLINE)
+        }),
+        ..*control
+    };
     let native_query = crate::search_code::CodeSearchQuery::new(kind)?
         .with_range(query.range.map(|range| range.start..range.end))?
         .with_page(query.offset, query.limit)?
@@ -783,24 +841,9 @@ fn search_native(
         .with_unknown_values(matches!(query.mode, SearchMode::Field { unknown_values: true, .. }));
     let (mut report, spans) = native_report(project, query)?;
     let code = project.search_code_controlled(&native_query, control)?;
-    if !code.unknown_value_stores.is_empty() {
-        report.value_unknown = Some(ValueUnknownStores {
-            total: code.unknown_value_stores_total,
-            stores: code
-                .unknown_value_stores
-                .iter()
-                .map(|store| {
-                    let mut text = store.text.clone();
-                    crate::search_code::truncate_text(&mut text, MAX_VALUE_UNKNOWN_TEXT);
-                    ValueUnknownStore {
-                        site: store.site,
-                        function: function_context_for_owner(project, store.function),
-                        text,
-                        value: "unknown",
-                    }
-                })
-                .collect(),
-        });
+    // The candidates ride in the page envelope: on the first page only, and fitted to their own byte budget.
+    if query.offset == 0 && !code.unknown_value_stores.is_empty() {
+        report.value_unknown = Some(value_unknown_stores(project, &code));
     }
     report.total = code.total;
     report.total_is_exact = !code.total_is_lower_bound;

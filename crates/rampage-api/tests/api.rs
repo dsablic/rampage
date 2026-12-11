@@ -73,6 +73,8 @@ fn strings_match_any_fragment_and_name_their_referencing_functions() {
     let plain = project.string_rows(&StringsQuery { contains: Some("greeting".into()), ..Default::default() });
     assert!(plain.items.len() == 1 && plain.items[0].refs.is_none());
     assert!(serde_json::from_value::<StringsQuery>(serde_json::json!({"contains": []})).is_err());
+    assert!(serde_json::from_value::<StringsQuery>(serde_json::json!({"contains": ["a", ""]})).is_err());
+    assert!(serde_json::from_value::<StringsQuery>(serde_json::json!({"contains": vec!["a"; 33]})).is_err());
 }
 
 #[test]

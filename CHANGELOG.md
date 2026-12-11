@@ -41,17 +41,22 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the candidate row.
 - `function_graph` reach pages its `functions` (`offset`, `limit`, `functions_next_offset`; imports on the first
   page), orders them by depth with direct calls before virtual ones, and takes `virtual`: `all` (default),
-  `own_class` (only the root method's own class, from RTTI bases, with a note naming the other vtables holding it),
-  a vtable address, or `none`. On a stripped hard-float ARM application a virtual root reaching 341 functions
-  returned the first 100 with no way on; it now pages, and naming one class's vtable reached 6.
+  `own_class` (only the root method's own class, from RTTI bases, with a note naming the other vtables holding it;
+  a slot that is pure virtual there follows the overrides instead, with a note), a vtable address (slot 0, as
+  `class_evidence` gives it), or `none`; other values are refused. On a stripped hard-float ARM application a
+  virtual root reaching 341 functions returned the first 100 with no way on; it now pages, and naming one class's
+  vtable reached 6. A page whose imports alone pass the result budget keeps at least one function and always moves
+  its next offset on.
 - `function_summary`'s brief lists the function's resolved `switches` (`dispatch`, `cases`, `entries`, `table`,
   `encoding`), so `inspect_jump_table` can be called on a dispatch directly.
 - `list_strings` `contains` takes a list of fragments (any matches, up to 32), and `refs: true` gives each row its
-  referencing functions (the first four, with counts). Four path prefixes on a 13 MB application came back with
+  referencing functions (the first four, with counts; in a Go run, those of the matched literal). Four path prefixes on a 13 MB application came back with
   their functions in one call instead of one call per prefix and a search per string.
 - `search` field mode defaults to (and allows) 8,000,000 instructions instead of 1,000,000: a whole 13 MB ARM
-  application (1.66 million instructions) is scanned in one call in about 7 s. `unknown_values: true` with `value`
-  lists the stores whose value their block does not fix as `value_unknown` candidates (the first 100, with a total)
+  application (1.66 million instructions) is scanned in one call in about 7 s. Its byte and match-work budgets are
+  raised to match on every architecture, a 40 s deadline stops it with `time_budget` and `resume_at`, and a budget
+  given explicitly (even 1,000,000) is kept. `unknown_values: true` with `value` lists the stores whose value their
+  block does not fix as `value_unknown` candidates (at most 100 and about 14 KB, with a total, on the first page)
   after the matches.
 - `find_main` shows startup: a "Static initializers" section lists the functions the loader runs before main
   (ELF `DT_PREINIT_ARRAY`, `DT_INIT`, `.ctors`, `DT_INIT_ARRAY` in run order, relative relocations filling a

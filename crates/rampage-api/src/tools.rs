@@ -674,11 +674,11 @@ pub fn file_tools() -> Vec<FileTool> {
             effect: Effect::None,
             group: Group::Core,
             name: "inspect_sleigh",
-            description: "Disassemble an explicit file window with a bundled Sleigh processor profile, for code no \
+            description: "Disassemble a file window with a bundled Sleigh processor, for code no \
                 loader opens, and optionally discover functions in it (discover with 1..32 seeds, window at most 4 \
-                KiB; listing at most 64 KiB). To use every tool on it, open it as a Raw project (`raw`). offset, \
+                KiB; listing at most 64 KiB). Open it as a Raw project (`raw`) for every tool. offset, \
                 length and base_address map the window: addresses, bases and seeds are internal \
-                BYTE coordinates even for word-addressed processors. Unknown or gated flow is \
+                BYTE coordinates even for word-addressed processors, so never multiply them. Unknown or gated flow is \
                 reported, not followed. include_pcode adds p-code (use smaller listing pages). No C decompilation.",
             input_schema: sleigh_file_schema(),
             handler: |_, mut input| {
@@ -4133,7 +4133,21 @@ pub fn tools() -> Vec<Tool> {
                         None | Some("all") => crate::ReachVirtual::All,
                         Some("own_class") => crate::ReachVirtual::OwnClass,
                         Some("none") => crate::ReachVirtual::None,
-                        Some(table) => crate::ReachVirtual::Vtable(project.resolve(table)?),
+                        Some(table) => crate::ReachVirtual::Vtable(
+                            crate::search::bare_search_value(&Value::String(table.to_owned()))
+                                .ok()
+                                .flatten()
+                                .and_then(|value| match value {
+                                    crate::search::SearchValue::Unsigned(address) => Some(address),
+                                    crate::search::SearchValue::Signed(_) => None,
+                                })
+                                .ok_or_else(|| {
+                                    ApiError::Invalid(format!(
+                                        "virtual {table:?} is none of all, own_class, none or a vtable address \
+                                         (slot 0, as class_evidence rtti_classes `vtable` gives it)"
+                                    ))
+                                })?,
+                        ),
                     };
                     let options = crate::ReachOptions {
                         max_depth: depth,
@@ -4582,8 +4596,9 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "annotate_batch",
-            "Set many names and comments in one call, as one undo step. All entries are checked first; if any is \
-             invalid nothing is applied and each problem is listed by entry index.",
+            "Set many names and comments in one call, as one undo step. Entries are checked first; if any is \
+             invalid, nothing applies and each problem is listed by index. Each `at` resolves against the names \
+             before the batch.",
             |project, arguments: AnnotateBatchArgs| project.annotate_batch(&arguments.entries),
         )
         .annotates(),

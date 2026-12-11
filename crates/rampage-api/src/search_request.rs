@@ -200,7 +200,30 @@ pub struct SearchRequest {
     #[serde(default = "default_context")]
     pub include_context: bool,
     #[serde(default)]
-    pub budget: SearchBudget,
+    pub budget: SearchRequestBudget,
+}
+
+/// A search's budgets; each left out takes its mode's default (a field search's are larger).
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequestBudget {
+    pub scan_bytes: Option<u64>,
+    pub match_work: Option<u64>,
+    pub instructions: Option<u64>,
+    pub results: Option<usize>,
+}
+
+impl SearchRequestBudget {
+    /// The budget for `mode`: the fields given, the mode's defaults for the rest.
+    pub fn resolve(&self, mode: &SearchMode) -> SearchBudget {
+        let most = SearchBudget::most(mode);
+        SearchBudget {
+            scan_bytes: self.scan_bytes.unwrap_or(most.scan_bytes),
+            match_work: self.match_work.unwrap_or(most.match_work),
+            instructions: self.instructions.unwrap_or(most.instructions),
+            results: self.results.unwrap_or(most.results),
+        }
+    }
 }
 
 fn default_limit() -> usize {
@@ -279,11 +302,8 @@ impl SearchRequest {
                 })
             })
             .transpose()?;
-        // A field search tests instruction text only: its default instruction budget covers a large image.
-        let mut budget = self.budget;
-        if matches!(mode, SearchMode::Field { .. }) && budget.instructions == crate::search::MAX_SEARCH_INSTRUCTIONS {
-            budget.instructions = crate::search::MAX_FIELD_SEARCH_INSTRUCTIONS;
-        }
+        // A field search tests instruction text only: its default budgets cover a large image.
+        let budget = self.budget.resolve(&mode);
         Ok(SearchQuery {
             mode,
             range,
@@ -346,6 +366,10 @@ mod tests {
         assert!(validate_query(&field).is_ok());
         let chosen = resolve(r#"{"mode": {"kind": "field", "offset": 0}, "budget": {"instructions": 5}}"#);
         assert_eq!(chosen.budget.instructions, 5);
+        // An explicit million is kept, not taken for the default.
+        let million = resolve(r#"{"mode": {"kind": "field", "offset": 0}, "budget": {"instructions": 1000000}}"#);
+        assert_eq!(million.budget.instructions, 1_000_000);
+        assert_eq!(field.budget.match_work, crate::search::MAX_FIELD_SEARCH_MATCH_WORK);
         let other = resolve(r#"{"mode": {"kind": "instruction", "mnemonic": "ret"}}"#);
         assert_eq!(other.budget.instructions, MAX_SEARCH_INSTRUCTIONS);
         let over = SearchBudget { instructions: MAX_FIELD_SEARCH_INSTRUCTIONS + 1, ..SearchBudget::default() };

@@ -134,7 +134,8 @@ store of 0xff); `0x101` matches no byte store. A pair or store-multiple (`stp`, 
 argument, a load or another block is left out and counted in a limitation, so a function setting the flag from a
 register set before a branch is missed: search without `value` to see every store, or add
 `"unknown_values": true` to list them after the matches as candidates: `value_unknown` holds their `total` and the
-first 100 `stores` by address (`site`, `function`, instruction `text`, and `value: "unknown"`). The values come from the
+first `stores` by address (`site`, `function`, instruction `text`, and `value: "unknown"`), at most 100 and about
+14 KB (long names cut), on the first page (`offset` 0) only. The values come from the
 target's p-code (the same evaluation as `read_data`'s `runtime_writers`); a target without it refuses the filter.
 
 Function-reference selectors include:
@@ -182,8 +183,10 @@ Limits are 1–1,000 rows per page. An interrupted scan reports a lower-bound to
 not a complete negative result.
 
 Default/public maxima are 256 MiB of scanned bytes, 64 Mi conservative matching-work units, 1,000,000
-instructions (8,000,000 in `field` mode, which only tests each instruction's text: about 4.5 s a million on a
-32-bit ARM image) and 100,000 results. Byte patterns contain at most 4,096 bytes; regex compiled size and DFA
+instructions and 100,000 results. `field` mode, which only tests each instruction's text (about 4.5 s a million on
+a 32-bit ARM image), allows 512 MiB, 512 Mi and 8,000,000 instructions, so each instruction's decoder window fits
+on every architecture, and stops after 40 s of wall-clock time with `stop_reason` `time_budget` and `resume_at`. A
+budget field left out takes the mode's default; one given (even 1,000,000) is kept. Byte patterns contain at most 4,096 bytes; regex compiled size and DFA
 cache are each capped at 1 MiB. Mappings are also bounded. Reports distinguish instruction, source-byte,
 reference and matching-work counters rather than presenting them as physical I/O measurements.
 

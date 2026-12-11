@@ -75,8 +75,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   search, and a stopped search says so. On 32-bit ARM and Thumb an immediate search matches only constants
   loaded from a literal pool or built by a MOVW/MOVT pair in one block (`loaded_constant`), so its total is always
   a lower bound; see [search](search.md). An instruction search stops at 1,000,000 instructions (about 4 MB of
-  ARM code; a `field` search at 8,000,000) and gives `resume_at` to continue in another call; one call does not
-  scan a larger image whole. A `field` search's `value_unknown` candidates are the first 100 by address. The
+  ARM code; a `field` search at 8,000,000 or 40 s) and gives `resume_at` to continue in another call; one call does
+  not scan a larger image whole. A `field` search's `value_unknown` candidates are the first 100 by address (fewer
+  when long names pass about 14 KB), on the first page only, and not ranked. The
   `data_words` an immediate search with no instruction hit lists are aligned words only, values of at least 0x100
   and not all ones, and only after a finished instruction scan.
 - `search` `field` mode does not track the base register: every function using the offset from any register
@@ -106,7 +107,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   can still be taken for it. Each virtual call reaches the slot in every table that holds the calling method,
   which can include classes whose objects never reach it; `virtual: "own_class"` keeps to the root's own class,
   judged from RTTI base names (a table without RTTI bases counts as own, and with `own_class` or a named vtable a
-  function reached by a direct call that is a method of another class has its virtual calls left out). A method returning a class by value takes the return
+  function reached by a direct call that is a method of another class has its virtual calls left out). In a
+  stripped image a pure-virtual stub is recognised only as a target at different slot indices across tables, so an
+  abstract base with a single pure-virtual slot is followed to the stub, and a method folded with another at a
+  different slot is taken for a stub (its overrides are followed instead). A method returning a class by value takes the return
   slot first and `this` second (x86-64 rsi, or rdx in a PE; 32-bit ARM r1), and its virtual calls are not found.
   MSVC x64 control-flow guard calls through `__guard_dispatch_icall_fptr` with the slot loaded into rax are
   followed; the `__guard_check_icall_fptr` form (check, then `call rax`) is not.

@@ -489,7 +489,9 @@ fn result_cap_observes_one_additional_unique_hit_and_reports_a_lower_bound() {
 fn cancellation_does_not_initialize_analysis_or_invent_a_complete_empty_result() {
     let project = Project::new(snapshot(&[(0x1000, b"aaa")]));
     let cancelled = AtomicBool::new(true);
-    let report = project.search_controlled(&bytes("61"), &SearchControl { cancel: Some(&cancelled) }).unwrap();
+    let report = project
+        .search_controlled(&bytes("61"), &SearchControl { cancel: Some(&cancelled), ..Default::default() })
+        .unwrap();
     assert_eq!(report.stop_reason, SearchStopReason::Cancelled);
     assert_eq!(report.total, 0);
     assert_eq!(report.scanned_bytes, 0);
@@ -705,7 +707,8 @@ fn unified_native_cancellation_and_byte_budgets_are_real() {
     let project = native_project();
     let mut query = SearchQuery::new(SearchMode::Instruction { mnemonic: Some("mov".into()), operands: None });
     let cancel = AtomicBool::new(true);
-    let report = project.search_controlled(&query, &SearchControl { cancel: Some(&cancel) }).unwrap();
+    let report =
+        project.search_controlled(&query, &SearchControl { cancel: Some(&cancel), ..Default::default() }).unwrap();
     assert!(report.cancelled && !report.total_is_exact);
     assert!(!project.analysis_cache_status().program);
     query.budget.scan_bytes = 5;
@@ -937,7 +940,8 @@ fn an_immediate_no_instruction_encodes_names_the_aligned_data_words_holding_it()
     let query =
         SearchQuery::new(SearchMode::Immediate { immediate: serde_json::from_value(json!("0x447a0000")).unwrap() });
     let cancel = AtomicBool::new(true);
-    let stopped = project.search_controlled(&query, &SearchControl { cancel: Some(&cancel) }).unwrap();
+    let stopped =
+        project.search_controlled(&query, &SearchControl { cancel: Some(&cancel), ..Default::default() }).unwrap();
     assert!(stopped.stop_reason == SearchStopReason::Cancelled && stopped.data_words.is_none(), "{stopped:?}");
 }
 

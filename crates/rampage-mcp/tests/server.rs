@@ -860,6 +860,12 @@ async fn go_string_runs_give_the_exact_match_address_and_referenced_literal_boun
     assert!(literal["start_references"].as_u64().unwrap() >= 1, "{row}");
     let end = u64::from_str_radix(literal["end"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
     assert_eq!(end, start + offset + needle.len() as u64, "{row}");
+    // Review of the twelfth-run fix: refs count the references into that literal, not into the whole run.
+    let page =
+        json_of(&call(&client, "list_strings", json!({ "path": path, "contains": [needle], "refs": true })).await);
+    let refs = &page["items"][0]["refs"];
+    let references = refs["references"].as_u64().unwrap();
+    assert!(references >= 1 && references <= literal["start_references"].as_u64().unwrap(), "{refs} {literal}");
     client.cancel().await.unwrap();
 }
 
@@ -935,6 +941,11 @@ async fn unknown_or_missing_arguments_are_refused_naming_the_tool_arguments() {
     assert!(text(&refused).contains("reach_depth replaces the graph"), "{}", text(&refused));
     let reach = call(&client, "function_graph", json!({ "path": path, "at": "main", "reach_depth": 2 })).await;
     assert!(text(&reach).contains("\"functions_reached\""), "{}", text(&reach));
+    // A misspelt `virtual` is refused with the valid values, not looked up as a symbol.
+    let typo = json!({ "path": path, "at": "main", "reach_depth": 2, "virtual": "own-class" });
+    let refused = call(&client, "function_graph", typo).await;
+    let refused = text(&refused);
+    assert!(refused.contains("none of all, own_class, none or a vtable address"), "{refused}");
     // However many unknown names a call carries, the error stays one bounded line.
     let mut flood = json!({ "path": path, "at": "main" });
     for index in 0..5000 {
