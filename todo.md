@@ -324,6 +324,34 @@ decoded code.
   `file_layout`, `carve`, ...) without annotations, which the MCP spec treats as possibly destructive; give them
   `read_only(true)`.
 
+### Gaps from the thirteenth run: after the reach, strings, call-argument and worker-check waves (2026-12-12)
+
+Every twelfth-run fix held on the real files. Q1 (run a DSP class outside its app) took about 8 calls, Q2 (what the
+app needs to start) about 8, Q3 (router boot services) about 4. A new Cortex-M question (which peripherals are set up
+at boot, in what order, and which interrupt handlers are not the default) took about 22, most of them joining
+per-callee reach with peripheral accesses by hand.
+
+- [ ] **No vector table report**: `binary_info` keeps 16 of 79 vector rows with no paging; `read_data` refuses a
+  DfuSe file and takes no `raw`; the table was decoded from `inspect_data` hex. Add a vector table view (all rows,
+  paged; the shared default handler detected; handlers grouped by target; exception names for the core vectors) for
+  raw, DfuSe, HEX and ELF Cortex-M targets, and let `read_data` take the same inputs as the other raw-capable tools.
+- [ ] **No boot-order peripheral view**: which device blocks each init callee touches, in call order, took a
+  `function_graph` reach per callee joined with `peripheral_map` by hand. Give `peripheral_map` a `from` function:
+  per direct callee in call order, the blocks its subtree touches (bounded), with block names from a built-in
+  family memory map when no SVD is loaded (only where the family is identified by evidence).
+- [ ] **Reset-handler decompile runs past a non-returning call** into unrelated code that follows it.
+- [ ] **`function_summary` misses PIC MIPS calls**: a MIPS PIC `main` shows `calls_total: 2` and no imports while
+  `find_main` reports 39 distinct calls; resolve `$t9`/GOT calls the way `find_main` does.
+- [ ] **A float parameter that is only copied stays `xunknown4`**: a hard-float constructor's second VFP argument
+  (passed on in `s1`/`s17`) is untyped, and a callee taking floats shows an extra parameter. Type parameters held in
+  VFP argument registers as float where the register is only moved.
+- [ ] **String refs count aliased tails**: a string that is the tail of others reports 120 references from 64
+  functions. Count references to the string's own start, and report tail references apart.
+- [ ] **`fs_list` `read` has no line filter**: 16 init scripts came back as 34 KB for a few lines each. Add a
+  `contains` (or pattern) filter on read lines.
+- [ ] **Writers of a field of one class**: field search over a whole app found 39 stores of 1 at offset 0; scoping
+  to a class's methods (its vtable slots and constructor) would have named the one that mattered.
+
 ### Gaps from the twelfth run: the same questions after the switch, prototype and virtual-reach waves (2026-12-11)
 
 Every switch-table, file-read and multi-decompile fix held. Q1 (run a DSP class outside its app) took about 12 calls
