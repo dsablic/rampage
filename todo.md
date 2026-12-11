@@ -324,6 +324,39 @@ decoded code.
   `file_layout`, `carve`, ...) without annotations, which the MCP spec treats as possibly destructive; give them
   `read_only(true)`.
 
+### Gaps from the twelfth run: the same questions after the switch, prototype and virtual-reach waves (2026-12-11)
+
+Every switch-table, file-read and multi-decompile fix held. Q1 (run a DSP class outside its app) took about 12 calls
+(52 before) and Q3 (boot services of a router image) about 14 (46 before); Q2 (what the app needs to start) stayed at
+about 38, half of them one string at a time.
+
+- [ ] **Hard-float prototypes still list floats first**: the eleventh-run fix orders Ghidra's recovered inputs, but a
+  stripped A32 constructor still decompiles as `(float4 param_1, xunknown4 param_2, xunknown4 *param_3, ...)` with
+  `this` third. Find which path builds the prototype (rampage's derived prototypes, a locked or unlocked model, the
+  decompile cache) and make core registers come first there too; add a hard-float fixture whose method takes
+  `(this, ptr, int, float, float)` and is called, not only defined.
+- [ ] **Call-site `args` stop at callee-saved copies**: a value moved into `r4`/`s16` earlier in the function and
+  copied into an argument register before the call has `set_by` but no value. Follow register copies back within
+  the function (bounded) to the constant, string or float.
+- [ ] **`function_graph` reach cannot be paged**: a virtual root reached 586 functions (166 at depth 1) and returned
+  the first 100 with `truncated: true` and no `offset`. Add `offset`/`limit` to the reach list, order direct callees
+  before virtual ones, and let reach follow only one class's slot (the root's own class) when asked.
+- [ ] **No way from a function to its switch dispatches**: finding a `getopt` dispatch meant paging the graph; a
+  search for `jr` hit only returns. List switch dispatches (address, case count, layout) in `function_summary`, and
+  show function size in `find_main`'s main row.
+- [ ] **Many strings, one call each**: "what must exist for this app to start" took nine `list_strings` and ten
+  `search` calls (device, file, sysfs and config paths, each then looked up for its referencing function). Accept
+  several `contains` fragments in one call and give each string row its referencing functions (capped), so one call
+  answers "which paths does this app touch, and where".
+- [ ] **Field search budget and unfixed values**: field mode over a 13 MB app stops at 1,000,000 instructions;
+  `value` drops 13,000 stores whose value is not fixed in the block. Raise the field-mode budget (a field search is
+  cheap per instruction) and offer unfixed-value stores as candidate rows.
+- [ ] **Decompile output is mostly declarations**: four functions at 3-4 KB each, mostly local variable lines; offer
+  a view without declarations (or with used-only declarations); multi-address decompile took 18-23 s for 8-10
+  functions serially.
+- [ ] **Property slot objects**: getter/setter/init triples bound in a constructor (three function pointers stored
+  together into a slot object) are read by hand; `class_evidence` slot roles name none of them getter or setter.
+
 ### Gaps from the eleventh run: appliance app, MIPS router userland and Cortex-M after the search and startup waves (2026-12-10)
 
 Every tenth-run fix held. The questions themselves did not get cheaper (about 52, 36 and 46 calls): what costs now
