@@ -785,6 +785,14 @@ pub(crate) fn emulation_setup<'a>(
     Ok((decoder, evaluator))
 }
 
+/// Whether ARM code at `address` (a discovered block's start) is Thumb: the mode discovery learned there, else an
+/// M-profile image or a Thumb range of the loader.
+pub(crate) fn thumb_at(binary: &rampage_loaders::Binary, modes: &[(u64, bool)], address: u64) -> bool {
+    modes
+        .binary_search_by_key(&address, |&(start, _)| start)
+        .map_or_else(|_| binary.m_profile() || binary.target().is_thumb(address), |index| modes[index].1)
+}
+
 /// A store instruction's address and the constant it writes, each when known.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StoreValue {
@@ -830,7 +838,17 @@ impl Evaluator<'_> {
         if node.space == self.ram {
             return self.binary.read_constant(offset, u8::try_from(node.size).ok()?);
         }
-        values.get(&(node.space, offset, node.size)).copied()
+        if let Some(&value) = values.get(&(node.space, offset, node.size)) {
+            return Some(value);
+        }
+        // On a little-endian profile a register's low part (`w8` of a known `x8`) starts where it does.
+        if self.binary.target().big_endian || node.size >= 8 {
+            return None;
+        }
+        values
+            .iter()
+            .find(|&(&(space, start, size), _)| space == node.space && start == offset && size > node.size)
+            .map(|(_, &value)| mask(value, node.size))
     }
 
     /// Runs one instruction's p-code over `values`, appending the accesses it makes at constant addresses outside
@@ -981,7 +999,6 @@ impl Project {
         cancel: Option<&AtomicBool>,
     ) -> Result<AccessIndex, ApiError> {
         let binary = &self.binary;
-        let target = binary.target();
         let arm = binary.arch == rampage_arch::Arch::Arm;
         let (mut decoder, evaluator) = emulation_setup(binary, "access scan")?;
         let analysis = self.analysis()?;
@@ -996,10 +1013,7 @@ impl Project {
             }
             let mut blocks: Vec<DecodedBlock> = Vec::with_capacity(function.blocks.len());
             for block in &function.blocks {
-                let thumb = arm
-                    && modes
-                        .binary_search_by_key(&block.start, |&(address, _)| address)
-                        .map_or_else(|_| binary.m_profile() || target.is_thumb(block.start), |index| modes[index].1);
+                let thumb = arm && thumb_at(binary, modes, block.start);
                 if arm && current_mode != Some(thumb) {
                     decoder.set_context_variable("TMode", u32::from(thumb));
                     current_mode = Some(thumb);
@@ -1107,7 +1121,6 @@ impl Project {
     pub(crate) fn store_values(&self, sites: &[u64]) -> Result<HashMap<u64, Vec<StoreValue>>, ApiError> {
         const MAX_BLOCK_INSTRUCTIONS: usize = 4096;
         let binary = &self.binary;
-        let target = binary.target();
         let arm = binary.arch == rampage_arch::Arch::Arm;
         let (mut decoder, evaluator) = emulation_setup(binary, "store")?;
         let analysis = self.analysis()?;
@@ -1125,9 +1138,7 @@ impl Project {
         for ((start, _), block_sites) in by_block {
             let last = block_sites.iter().copied().max().unwrap_or(start);
             if arm {
-                let thumb = modes
-                    .binary_search_by_key(&start, |&(address, _)| address)
-                    .map_or_else(|_| binary.m_profile() || target.is_thumb(start), |index| modes[index].1);
+                let thumb = thumb_at(binary, modes, start);
                 decoder.set_context_variable("TMode", u32::from(thumb));
             }
             let mut values = Values::new();

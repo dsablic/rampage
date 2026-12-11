@@ -5,11 +5,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use rampage_analysis::discover::XrefKind;
 use rampage_arch::Arch;
-use rampage_decompiler::sleigh_decode::DecodeStatus;
+use rampage_decompiler::sleigh_decode::{DecodeStatus, PcodeOp};
 use serde::Serialize;
 
-use crate::peripherals::{Values, emulation_setup};
+use crate::peripherals::{Evaluator, Values, emulation_setup};
 use crate::{ApiError, Project};
 
 /// Call sites one request reads arguments for.
@@ -20,7 +21,7 @@ const MAX_BLOCK_INSTRUCTIONS: usize = 1024;
 /// One argument register a call's block writes before the call.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CallArgument {
-    /// The register written (`r1`, `s0`, `d0`, `x2`, `RSI`, `XMM0_Qa`).
+    /// The register written (`r1`, `s0`, `d0`, `x2`, `RSI`, `XMM0_Da`).
     pub register: String,
     /// Its value at the call, when the block fixes it.
     #[serde(serialize_with = "rampage_arch::hex::optional_address", skip_serializing_if = "Option::is_none")]
@@ -31,39 +32,55 @@ pub struct CallArgument {
     /// A floating-point register's value as a float.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub float: Option<String>,
-    /// The instruction that last wrote it: `0x1234: mov r0, r5`.
+    /// The instruction that last wrote it: `0x1234: mov r0, r5`, or `result of 0x1230: bl 0x2000` for the previous
+    /// call's result.
     pub set_by: String,
 }
 
-/// The argument registers of the calling convention: core (integer) ones, then floating-point ones, which are
-/// listed only where the convention passes floats in them.
-fn argument_registers(binary: &rampage_loaders::Binary) -> (Vec<&'static str>, Vec<&'static str>) {
-    const ARM_VFP: [&str; 16] =
-        ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15"];
-    match binary.arch {
-        Arch::Arm => {
-            let vfp = if crate::evaluate::elf_arm_hard_float(binary) { ARM_VFP.to_vec() } else { Vec::new() };
-            (vec!["r0", "r1", "r2", "r3"], vfp)
-        }
-        Arch::Aarch64 => {
-            (vec!["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"], vec!["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"])
-        }
-        Arch::X86_64 if binary.format == rampage_loaders::Format::Pe => {
-            (vec!["RCX", "RDX", "R8", "R9"], vec!["XMM0", "XMM1", "XMM2", "XMM3"])
-        }
-        Arch::X86_64 => (
-            vec!["RDI", "RSI", "RDX", "RCX", "R8", "R9"],
-            vec!["XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"],
-        ),
-        Arch::Mips | Arch::Mips64 => (vec!["a0", "a1", "a2", "a3"], Vec::new()),
-        Arch::Riscv32 | Arch::Riscv64 => (vec!["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"], Vec::new()),
-        Arch::PowerPc | Arch::PowerPc64 => (vec!["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"], Vec::new()),
-        _ => (Vec::new(), Vec::new()),
-    }
+/// One argument register: its profile name, storage and whether it carries floats.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    name: &'static str,
+    space: u32,
+    offset: u64,
+    size: u32,
+    float: bool,
 }
 
 /// The last write to an argument slot: the instruction, its text and the varnode `(space, offset, size)` written.
 type SlotWrite = (u64, String, (u32, u64, u32));
+
+/// What is known in a block up to an instruction: varnode values and each slot's last write.
+#[derive(Clone)]
+struct BlockState {
+    values: Values,
+    writes: Vec<Option<SlotWrite>>,
+}
+
+impl BlockState {
+    /// Runs `ops` of the instruction at `here`: a write that starts at or below a slot's first byte and covers it
+    /// sets the slot (`movss xmm0` then zeroing xmm0's upper bytes, or `fmov s0` then clearing the rest of q0,
+    /// leave the low write as the slot's).
+    fn step(&mut self, evaluator: &Evaluator, slots: &[Slot], ops: &[PcodeOp], here: u64, text: &str) {
+        let register_space = evaluator.register_space();
+        for op in ops {
+            let Some(output) = &op.output else { continue };
+            let Some(offset) = output.offset else { continue };
+            if Some(output.space) != register_space {
+                continue;
+            }
+            for (slot, write) in slots.iter().zip(self.writes.iter_mut()) {
+                let covers_start = slot.space == output.space
+                    && offset <= slot.offset
+                    && slot.offset < offset + u64::from(output.size);
+                if covers_start {
+                    *write = Some((here, text.to_owned(), (output.space, offset, output.size)));
+                }
+            }
+        }
+        evaluator.step_stores(ops, &mut self.values, |_, _, _, _| {});
+    }
+}
 
 /// The float a register's `size`-byte value is, for 4- and 8-byte writes.
 fn float_text(value: u64, size: u32) -> Option<String> {
@@ -74,149 +91,166 @@ fn float_text(value: u64, size: u32) -> Option<String> {
     }
 }
 
+fn instruction_text(instruction: &rampage_decompiler::sleigh_decode::DecodedInstruction) -> String {
+    format!("{} {}", instruction.mnemonic, instruction.operand_text).trim().to_owned()
+}
+
 impl Project {
     /// The argument registers each of `sites` (call instructions) has set in its block before the call, in
     /// register order. Sites in no discovered block, on an architecture without a register convention here, or
     /// past [`MAX_ARGUMENT_SITES`] are left out.
     pub(crate) fn call_arguments(&self, sites: &[u64]) -> Result<HashMap<u64, Vec<CallArgument>>, ApiError> {
         let binary = &self.binary;
-        let (core, float) = argument_registers(binary);
-        if core.is_empty() || sites.is_empty() {
+        let Some(abi) = crate::call_abi::call_abi(binary) else { return Ok(HashMap::new()) };
+        if sites.is_empty() {
             return Ok(HashMap::new());
         }
-        let target = binary.target();
         let arm = binary.arch == Arch::Arm;
         let (mut decoder, evaluator) = emulation_setup(binary, "call argument")?;
-        let register_space = evaluator.register_space();
-        // (space, offset, size, float) of each argument register the profile knows, in order.
-        let slots: Vec<(u32, u64, u32, bool)> = core
+        let slots: Vec<Slot> = abi
+            .core
             .iter()
             .map(|name| (name, false))
-            .chain(float.iter().map(|name| (name, true)))
-            .filter_map(|(name, is_float)| {
-                decoder.register(name).map(|storage| (storage.space, storage.offset, storage.size, is_float))
+            .chain(abi.float.iter().map(|name| (name, true)))
+            .filter_map(|(name, float)| {
+                decoder.register(name).map(|storage| Slot {
+                    name,
+                    space: storage.space,
+                    offset: storage.offset,
+                    size: storage.size,
+                    float,
+                })
             })
             .collect();
-        // ARM, AArch64, RISC-V and PowerPC return a call's result in the first argument register.
-        let returns_in_first = matches!(
-            binary.arch,
-            Arch::Arm | Arch::Aarch64 | Arch::Riscv32 | Arch::Riscv64 | Arch::PowerPc | Arch::PowerPc64
-        ) && slots.first().is_some_and(|slot| !slot.3);
+        if slots.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let returns_in_first = abi.returns_in_first && !slots[0].float;
         let analysis = self.analysis()?;
-        let modes = &analysis.program.code_modes;
+        let program = &analysis.program;
         let mut by_block: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for &site in sites.iter().take(MAX_ARGUMENT_SITES) {
             let Some(function) = analysis.function_containing(site) else { continue };
-            let Some(discovered) = analysis.program.function_at(function) else { continue };
+            let Some(discovered) = program.function_at(function) else { continue };
             if let Some(block) = discovered.blocks.iter().find(|block| block.start <= site && site < block.end) {
                 by_block.entry(block.start).or_default().push(site);
             }
         }
+        let decode = |decoder: &mut rampage_decompiler::sleigh_decode::SleighDecoder, address: u64| {
+            let bytes = binary.read_to_segment_end(address)?;
+            let instruction = decoder.decode_instruction(&bytes[..bytes.len().min(16)], address);
+            (instruction.status == DecodeStatus::Valid && instruction.length > 0).then_some(instruction)
+        };
+        let result_of = |slot: Slot, call: u64, text: &str| {
+            Some((call, format!("result of {call:#x}: {text}"), (slot.space, slot.offset, slot.size)))
+        };
         let mut found = HashMap::new();
         for (start, block_sites) in by_block {
             let last = block_sites.iter().copied().max().unwrap_or(start);
             if arm {
-                let thumb = modes
-                    .binary_search_by_key(&start, |&(address, _)| address)
-                    .map_or_else(|_| binary.m_profile() || target.is_thumb(start), |index| modes[index].1);
+                let thumb = crate::peripherals::thumb_at(binary, &program.code_modes, start);
                 decoder.set_context_variable("TMode", u32::from(thumb));
             }
-            let mut values = Values::new();
-            // The last write to each argument slot: the instruction, its text and the varnode written.
-            let mut writes: Vec<Option<SlotWrite>> = vec![None; slots.len()];
-            // A block that starts right after a call (its fall-through) begins with the call's result in the first
-            // argument register, where the convention returns it there.
-            if returns_in_first
-                && let Some(call) = {
-                    let (xrefs, by_source) = (&analysis.program.xrefs, &analysis.xrefs_by_source);
-                    let first = by_source.partition_point(|&index| xrefs[index].from < start.saturating_sub(16));
-                    let last = by_source.partition_point(|&index| xrefs[index].from < start);
-                    by_source[first..last]
-                        .iter()
-                        .map(|&index| xrefs[index])
-                        .filter(|xref| xref.kind == rampage_analysis::discover::XrefKind::Call)
-                        .map(|xref| xref.from)
-                        .max()
-                }
-                && let Some(bytes) = binary.read_to_segment_end(call)
-            {
-                let instruction = decoder.decode_instruction(&bytes[..bytes.len().min(16)], call);
-                if instruction.status == DecodeStatus::Valid && call + u64::from(instruction.length) == start {
-                    let text = format!("{} {}", instruction.mnemonic, instruction.operand_text).trim().to_owned();
-                    let slot = slots[0];
-                    writes[0] = Some((call, format!("result of {text}"), (slot.0, slot.1, slot.2)));
+            let mut state = BlockState { values: Values::new(), writes: vec![None; slots.len()] };
+            // A block that begins right after a call it is the fall-through of (no jump enters it, and the call
+            // returns) begins with that call's result in the first argument register, where the convention
+            // returns it there.
+            let entered_by_jump = program.xrefs_to(start).iter().any(|xref| xref.kind == XrefKind::Jump);
+            if returns_in_first && !entered_by_jump {
+                let (xrefs, by_source) = (&program.xrefs, &analysis.xrefs_by_source);
+                let first = by_source.partition_point(|&index| xrefs[index].from < start.saturating_sub(16));
+                let end = by_source.partition_point(|&index| xrefs[index].from < start);
+                let call = by_source[first..end]
+                    .iter()
+                    .map(|&index| xrefs[index])
+                    .filter(|xref| xref.kind == XrefKind::Call && !program.is_noreturn_call(xref.from))
+                    .map(|xref| xref.from)
+                    .max();
+                if let Some(call) = call
+                    && let Some(instruction) = decode(&mut decoder, call)
+                    && call + u64::from(instruction.length) == start
+                {
+                    state.writes[0] = result_of(slots[0], call, &instruction_text(&instruction));
                 }
             }
             let mut address = start;
+            // On MIPS the instruction after a call is its delay slot: it ran before that call, not the next one.
+            let mut delay_slot_of_call = false;
             for _ in 0..MAX_BLOCK_INSTRUCTIONS {
                 if address > last {
                     break;
                 }
-                let Some(bytes) = binary.read_to_segment_end(address) else { break };
-                let instruction = decoder.decode_instruction(&bytes[..bytes.len().min(16)], address);
-                if instruction.status != DecodeStatus::Valid || instruction.length == 0 {
-                    break;
-                }
-                if block_sites.contains(&address) {
-                    let mut arguments: Vec<CallArgument> = Vec::new();
-                    let mut listed: Vec<(u64, (u32, u64, u32))> = Vec::new();
-                    for (slot, write) in slots.iter().zip(&writes) {
-                        let Some((at, text, node)) = write else { continue };
-                        // A wide write (`d0`, `XMM0_Qa`) covering several slots is listed once.
-                        if listed.contains(&(*at, *node)) {
-                            continue;
-                        }
-                        listed.push((*at, *node));
-                        let register = decoder
-                            .register_name(node.0, node.1, node.2)
-                            .filter(|(_, base)| *base == node.1)
-                            .map_or_else(|| format!("{:#x}:{}", node.1, node.2), |(name, _)| name);
-                        let value = values.get(node).copied();
-                        let string =
-                            value.filter(|_| !slot.3).and_then(|value| crate::listing::string_at(binary, value));
-                        let float = value.filter(|_| slot.3).and_then(|value| float_text(value, node.2));
-                        arguments.push(CallArgument {
-                            register,
-                            value,
-                            string,
-                            float,
-                            set_by: format!("{at:#x}: {text}"),
-                        });
-                    }
-                    found.insert(address, arguments);
-                }
+                let Some(instruction) = decode(&mut decoder, address) else { break };
                 let here = address;
-                let text = format!("{} {}", instruction.mnemonic, instruction.operand_text).trim().to_owned();
-                let mut called = false;
-                for op in &instruction.pcode {
-                    called |= matches!(op.name.as_str(), "CALL" | "CALLIND");
-                    let Some(output) = &op.output else { continue };
-                    let Some(offset) = output.offset else { continue };
-                    if Some(output.space) != register_space {
-                        continue;
-                    }
-                    for (slot, write) in slots.iter().zip(writes.iter_mut()) {
-                        let overlaps = slot.0 == output.space
-                            && offset < slot.1.saturating_add(u64::from(slot.2))
-                            && slot.1 < offset.saturating_add(u64::from(output.size));
-                        if overlaps {
-                            *write = Some((here, text.clone(), (output.space, offset, output.size)));
+                let text = instruction_text(&instruction);
+                let call_at = instruction.pcode.iter().position(|op| matches!(op.name.as_str(), "CALL" | "CALLIND"));
+                if block_sites.contains(&here) {
+                    // What the call instruction itself sets before transferring (a delay slot Sleigh folds into
+                    // it), and on MIPS the delay slot after it when Sleigh does not.
+                    let mut at_call = state.clone();
+                    let before_call = &instruction.pcode[..call_at.unwrap_or(0)];
+                    let length = u64::from(instruction.length);
+                    let delay = abi.delay_slot.then(|| decode(&mut decoder, here + length)).flatten();
+                    match delay {
+                        // Sleigh ran the delay slot inside the call's p-code: its writes are the delay slot's.
+                        Some(delay) if instruction.translated_extent > instruction.length => {
+                            at_call.step(&evaluator, &slots, before_call, here + length, &instruction_text(&delay));
                         }
+                        Some(delay) => {
+                            at_call.step(&evaluator, &slots, before_call, here, &text);
+                            at_call.step(&evaluator, &slots, &delay.pcode, here + length, &instruction_text(&delay));
+                        }
+                        None => at_call.step(&evaluator, &slots, before_call, here, &text),
                     }
+                    found.insert(here, self.listed_arguments(&decoder, &slots, &at_call));
                 }
-                evaluator.step_stores(&instruction.pcode, &mut values, |_, _, _, _| {});
+                if delay_slot_of_call {
+                    // Its writes are the previous call's arguments; only the values flow on.
+                    evaluator.step_stores(&instruction.pcode, &mut state.values, |_, _, _, _| {});
+                    delay_slot_of_call = false;
+                } else {
+                    state.step(&evaluator, &slots, &instruction.pcode, here, &text);
+                }
                 // A call in the block sets the arguments of the next one afresh, its result aside.
-                if called {
-                    writes.iter_mut().for_each(|write| *write = None);
+                if call_at.is_some() {
+                    state.writes.iter_mut().for_each(|write| *write = None);
                     if returns_in_first {
-                        let slot = slots[0];
-                        writes[0] = Some((here, format!("result of {text}"), (slot.0, slot.1, slot.2)));
+                        state.writes[0] = result_of(slots[0], here, &text);
                     }
+                    delay_slot_of_call = abi.delay_slot;
                 }
                 address += u64::from(instruction.length);
             }
         }
         Ok(found)
+    }
+
+    /// The written slots of `state`, in slot order; a wide write covering several slots (`d0`) is listed once.
+    fn listed_arguments(
+        &self,
+        decoder: &rampage_decompiler::sleigh_decode::SleighDecoder,
+        slots: &[Slot],
+        state: &BlockState,
+    ) -> Vec<CallArgument> {
+        let mut arguments = Vec::new();
+        let mut listed: Vec<(u64, (u32, u64, u32))> = Vec::new();
+        for (slot, write) in slots.iter().zip(&state.writes) {
+            let Some((at, text, node)) = write else { continue };
+            if listed.contains(&(*at, *node)) {
+                continue;
+            }
+            listed.push((*at, *node));
+            let register = decoder
+                .register_name(node.0, node.1, node.2)
+                .filter(|(_, base)| *base == node.1)
+                .map_or_else(|| slot.name.to_owned(), |(name, _)| name);
+            let value = state.values.get(node).copied();
+            let string = value.filter(|_| !slot.float).and_then(|value| crate::listing::string_at(&self.binary, value));
+            let float = value.filter(|_| slot.float).and_then(|value| float_text(value, node.2));
+            let set_by = if text.starts_with("result of ") { text.clone() } else { format!("{at:#x}: {text}") };
+            arguments.push(CallArgument { register, value, string, float, set_by });
+        }
+        arguments
     }
 }
 
@@ -229,5 +263,48 @@ mod tests {
         assert_eq!(float_text(0x3f80_0000, 4).as_deref(), Some("1.0"));
         assert_eq!(float_text(0x4000_0000_0000_0000, 8).as_deref(), Some("2.0"));
         assert_eq!(float_text(1, 2), None);
+    }
+}
+
+/// The same constructor call (`this`, "plain", 32, 22050.0, 0.25) in the x86-64 and AArch64 builds of
+/// tests/fixtures/src/vcall-classes.cpp: floats are set by a 32-bit write to the low part of a vector register.
+#[cfg(test)]
+mod fixture_tests {
+    use crate::Project;
+
+    fn arguments(fixture: &str, site: u64) -> Vec<super::CallArgument> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin").join(fixture);
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        project.call_arguments(&[site]).unwrap().remove(&site).unwrap()
+    }
+
+    #[test]
+    fn x86_64_and_aarch64_floats_read_their_low_lanes() {
+        let x64 = arguments("vcall-classes-x64.elf", 0x20147d);
+        let arm64 = arguments("vcall-classes-arm64.elf", 0x21046c);
+        let by_register = |arguments: &[super::CallArgument], name: &str| {
+            arguments.iter().find(|argument| argument.register == name).cloned().unwrap_or_else(|| {
+                panic!("{name} in {arguments:#?}");
+            })
+        };
+        // movss writes the low 32 bits, then clears the rest: the low write is the argument.
+        assert_eq!(by_register(&x64, "XMM0_Da").float.as_deref(), Some("22050.0"));
+        assert_eq!(by_register(&x64, "XMM1_Da").float.as_deref(), Some("0.25"));
+        assert_eq!(by_register(&x64, "RSI").string.as_deref(), Some("plain"));
+        assert_eq!(by_register(&x64, "RDX").value, Some(32));
+        // fmov s1, #imm and fmov s0, w8 (w8 built by mov and movk) are named and read at 32 bits.
+        assert_eq!(by_register(&arm64, "s1").float.as_deref(), Some("0.25"));
+        assert_eq!(by_register(&arm64, "s0").float.as_deref(), Some("22050.0"));
+        assert_eq!(by_register(&arm64, "x1").string.as_deref(), Some("plain"));
+        assert_eq!(by_register(&arm64, "x2").value, Some(32));
+        assert!(arm64.iter().chain(&x64).all(|argument| !argument.register.contains(':')), "{arm64:#?}");
+    }
+
+    /// `jalr $25` with `addiu $4, ...` in its delay slot: the delay slot sets the call's first argument.
+    #[test]
+    fn a_mips_delay_slot_sets_the_call_arguments() {
+        let arguments = arguments("hello-mips.elf", 0x2049c);
+        let first = arguments.iter().find(|argument| argument.register == "a0").expect("a0");
+        assert!(first.set_by.starts_with("0x204a0: "), "{arguments:#?}");
     }
 }

@@ -2065,9 +2065,6 @@ void ParamActive::freePlaceholderSlot(void)
   maxpass = 0;
 }
 
-/// Delete any trial for which isUsed() returns \b false.
-/// This is used in conjunction with setting the active Varnodes on a call, so the slot number is
-/// reordered too.
 /// rampage: stable reorder of trials, after the formal order is decided: core registers, float registers, then
 /// stack and unmatched trials, each keeping its relative order
 void ParamActive::sortCoreBeforeFloat(void)
@@ -2084,6 +2081,9 @@ void ParamActive::sortCoreBeforeFloat(void)
   });
 }
 
+/// Delete any trial for which isUsed() returns \b false.
+/// This is used in conjunction with setting the active Varnodes on a call, so the slot number is
+/// reordered too.
 void ParamActive::deleteUnusedTrials(void)
 
 {

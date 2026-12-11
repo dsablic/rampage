@@ -17,6 +17,8 @@ const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/
 const GOLDEN_UPDATE: &str = "RAMPAGE_UPDATE_DECOMPILE_GOLDEN";
 /// Functions decompiled per fixture, so the debug-build engine keeps the suite quick.
 const PER_FIXTURE: usize = 6;
+/// Functions the golden always records besides the spread: the hard-float constructor and `_start`, its caller.
+const GOLDEN_EXTRA: &[(&str, u64)] = &[("bin/vcall-classes-arm.elf", 0x20438), ("bin/vcall-classes-arm.elf", 0x20358)];
 
 struct Scratch(PathBuf);
 
@@ -92,6 +94,8 @@ fn inputs(scratch: &Scratch) -> Vec<(&'static str, Input)> {
         "bin/hello-thumb.elf",
         "bin/hello-mips.elf",
         "bin/eval-types-x86_64.elf",
+        // Hard-float A32: a constructor taking floats, and its caller, keep core arguments first.
+        "bin/vcall-classes-arm.elf",
         "firmware/cortex-m3.elf",
     ]
     .into_iter()
@@ -675,7 +679,11 @@ fn decompile_cache_golden() {
     let mut digests = std::collections::BTreeMap::new();
     for (label, input) in inputs(&scratch) {
         let project = input.open(None);
-        for address in functions(&project) {
+        let mut addresses = functions(&project);
+        addresses.extend(GOLDEN_EXTRA.iter().filter(|(name, _)| *name == label).map(|&(_, address)| address));
+        addresses.sort_unstable();
+        addresses.dedup();
+        for address in addresses {
             let value = match project.decompile(address) {
                 Ok(decompilation) => rampage_arch::hex::bytes(&sha2::Sha256::digest(decompilation.code.as_bytes())),
                 Err(error) => format!("error: {error}"),

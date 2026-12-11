@@ -377,7 +377,8 @@ is reading many functions one at a time, missing control flow, and arguments the
   x86-64 forms too) is followed to slot off/width in every table holding the method (at most 256), marked `virtual`;
   `class_evidence` adds `getters`, `setters`, `calls_slots` and a `decompile_overrides` `at` list. Left: `this` from
   a constructor just called (a non-method), members and parameters are not typed, so their virtual calls are not
-  followed; `this` is tracked in address order, not per path; secondary vtables (non-primary bases) are not used.
+  followed; `this` is tracked in address order, not per path; secondary vtables (non-primary bases) are not used;
+  a method returning a class by value (`this` second) and the MSVC `__guard_check_icall_fptr` form are missed.
 - [x] **Field search cannot filter by stored value**: a ready flag set to 1 at offset 0 is lost among every `[reg]`
   store. Accept a stored constant (`value`) in `field` mode.
   Done: `value` keeps stores whose block fixes the stored constant (p-code `store_values`, compared at the store's

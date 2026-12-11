@@ -93,15 +93,8 @@ impl VirtualIndex {
 }
 
 /// The first argument register, which holds `this`.
-fn this_register(binary: &rampage_loaders::Binary) -> Option<&'static str> {
-    use rampage_arch::Arch;
-    match binary.arch {
-        Arch::Arm => Some("r0"),
-        Arch::Aarch64 => Some("x0"),
-        Arch::X86_64 if binary.format == rampage_loaders::Format::Pe => Some("rcx"),
-        Arch::X86_64 => Some("rdi"),
-        _ => None,
-    }
+pub(crate) fn this_register(binary: &rampage_loaders::Binary) -> Option<&'static str> {
+    crate::call_abi::call_abi(binary).and_then(|abi| abi.this.first().copied())
 }
 
 /// Registers a call may change: ARM r0-r3, r12 and lr; AArch64 x0-x18; x86-64's caller-saved registers.
@@ -144,10 +137,14 @@ struct Tracking {
 }
 
 impl Tracking {
+    /// Forgets what `register` held; a narrower name (`w3`, `eax`) forgets its whole register.
     fn forget(&mut self, register: &str) {
-        self.this.remove(register);
-        self.vptr.remove(register);
-        self.slot.remove(register);
+        let whole = crate::call_abi::canonical_register(register);
+        for name in [register, whole.as_str()] {
+            self.this.remove(name);
+            self.vptr.remove(name);
+            self.slot.remove(name);
+        }
     }
 
     fn forget_clobbered(&mut self) {
@@ -185,6 +182,13 @@ pub(crate) fn virtual_call_offsets(lines: &[(u64, Flow, String)], this_register:
                 {
                     // `ldr pc, [r3, #0x84]`
                     found.push((*address, offset));
+                } else if *flow == Flow::IndirectCall
+                    && let Some(&offset) = tracking.slot.get("rax")
+                    && memory_operand(operand).is_some_and(|(base, _)| base == "rip" || base.starts_with("0x"))
+                {
+                    // MSVC control-flow guard: `call qword ptr [rip + __guard_dispatch_icall_fptr]` calls the
+                    // target loaded into rax.
+                    found.push((*address, offset));
                 }
                 if *flow == Flow::IndirectCall {
                     tracking.forget_clobbered();
@@ -197,10 +201,43 @@ pub(crate) fn virtual_call_offsets(lines: &[(u64, Flow, String)], this_register:
             }
             _ => {}
         }
-        let Some(destination) = parts.first().map(|part| part.trim().to_owned()) else { continue };
-        let reads_only = ["st", "push", "cmp", "cmn", "tst", "teq", "test", "b", "cb", "j", "ret", "nop"];
-        if reads_only.iter().any(|prefix| mnemonic.starts_with(prefix)) || destination.starts_with('{') {
+        let restores = mnemonic.starts_with("pop") || mnemonic.starts_with("ldm");
+        if matches!(flow, Flow::Jump(_) | Flow::ConditionalJump(_) | Flow::Return | Flow::Halt) && !restores {
             continue;
+        }
+        let reads_only = ["st", "push", "cmp", "cmn", "tst", "teq", "test", "cb", "nop"];
+        if reads_only.iter().any(|prefix| mnemonic.starts_with(prefix)) {
+            continue;
+        }
+        let register = |part: &str| part.trim().trim_matches(['{', '}']).trim_end_matches('!').trim().to_owned();
+        // Instructions writing several registers: each is forgotten, none tracked.
+        let several: Option<Vec<String>> = if mnemonic.starts_with("pop") {
+            Some(parts.iter().map(|part| register(part)).collect())
+        } else if mnemonic.starts_with("ldm") {
+            let base = parts.first().filter(|base| base.trim().ends_with('!')).map(|base| register(base));
+            Some(parts.iter().skip(1).map(|part| register(part)).chain(base).collect())
+        } else if ["ldrd", "ldrexd", "ldp", "ldnp", "ldxp", "ldaxp", "smull", "umull", "smlal", "umlal"]
+            .iter()
+            .any(|prefix| mnemonic.starts_with(prefix))
+        {
+            Some(parts.iter().take(2).map(|part| register(part)).collect())
+        } else if ["mul", "imul", "div", "idiv"].contains(&mnemonic.as_str()) && parts.len() == 1 {
+            // x86 one-operand forms write rdx:rax.
+            Some(vec!["rax".to_owned(), "rdx".to_owned()])
+        } else {
+            None
+        };
+        if let Some(registers) = several {
+            registers.iter().for_each(|written| tracking.forget(written));
+            continue;
+        }
+        let Some(destination) = parts.first().map(|part| register(part)) else { continue };
+        // A base register written back (`[r3, #4]!`, `[r3], #4`) changes too.
+        if let Some(memory) = parts.iter().skip(1).find(|part| part.contains('['))
+            && (memory.trim().ends_with('!') || parts.last().is_some_and(|last| !last.contains(']') && last != memory))
+            && let Some(base) = memory.trim().trim_start_matches('[').split([',', ']', ' ']).next()
+        {
+            tracking.forget(base.trim());
         }
         let source = parts.get(1).map(|part| part.trim());
         let loaded = (mnemonic.starts_with("ldr") && !mnemonic.starts_with("ldrb") && !mnemonic.starts_with("ldrh")
@@ -208,7 +245,7 @@ pub(crate) fn virtual_call_offsets(lines: &[(u64, Flow, String)], this_register:
         .then(|| source.and_then(memory_operand))
         .flatten()
         .filter(|_| parts.len() == 2);
-        let copied = (mnemonic == "mov" || mnemonic == "mov.w")
+        let copied = matches!(mnemonic.as_str(), "mov" | "movs" | "cpy")
             .then_some(source)
             .flatten()
             .filter(|source| tracking.this.contains(*source) && parts.len() == 2);
@@ -376,12 +413,12 @@ mod tests {
 mod fixture_tests {
     use crate::Project;
 
-    const STAGE_CONSTRUCTOR: u64 = 0x203b8;
-    const STAGE_SHAPE: u64 = 0x203f4;
-    const STAGE_RUN: u64 = 0x20400;
-    const SMOOTH_SHAPE: u64 = 0x20438;
+    const STAGE_CONSTRUCTOR: u64 = 0x20438;
+    const STAGE_SHAPE: u64 = 0x20474;
+    const STAGE_RUN: u64 = 0x20480;
+    const SMOOTH_SHAPE: u64 = 0x204b8;
     /// `_start`'s call of the Stage constructor.
-    const CONSTRUCTOR_CALL: u64 = 0x2031c;
+    const CONSTRUCTOR_CALL: u64 = 0x20394;
 
     fn project() -> Project {
         let path =
@@ -403,11 +440,11 @@ mod fixture_tests {
     fn a_hard_float_constructor_keeps_this_first() {
         let project = project();
         let code = project.decompile(STAGE_CONSTRUCTOR).unwrap().code;
-        let signature = code.lines().find(|line| line.contains("sub_203b8(")).unwrap();
+        let signature = code.lines().find(|line| line.contains("sub_20438(")).unwrap();
         let first = signature.split_once('(').unwrap().1.split(',').next().unwrap();
         assert!(first.contains('*'), "this is the first parameter: {code}");
         let caller = project.decompile(CONSTRUCTOR_CALL).unwrap().code;
-        let call = caller.lines().find(|line| line.contains("sub_203b8(") && line.contains("plain")).unwrap();
+        let call = caller.lines().find(|line| line.contains("sub_20438(") && line.contains("plain")).unwrap();
         assert!(call.contains("\"plain\",0x20,"), "core arguments first, floats after: {call}");
     }
 
@@ -437,5 +474,23 @@ mod fixture_tests {
         assert_eq!(stage.detail.decompile_overrides.clone().unwrap().at, [STAGE_SHAPE, STAGE_RUN]);
         let smooth = class("Smooth");
         assert_eq!(smooth.detail.decompile_overrides.clone().unwrap().at, [SMOOTH_SHAPE]);
+        // Eighteen methods: the list holds sixteen and counts the rest.
+        let wide = class("Wide").detail.decompile_overrides.clone().unwrap();
+        assert_eq!((wide.at.len(), wide.more), (16, 2));
+    }
+
+    /// Soft-float code passes floats in core registers: the core-first reorder leaves its prototypes and calls
+    /// as the default model decompiles them.
+    #[test]
+    fn soft_float_prototypes_are_unchanged() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evaluate-float-armel.elf");
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let code = project.decompile(0x205dc).unwrap().code;
+        assert!(
+            code.contains("mixed(uint4 param_1,xunknown4 param_2,uint4 param_3,uint4 param_4,uint4 param_5,"),
+            "{code}"
+        );
+        let caller = project.decompile(0x20674).unwrap().code;
+        assert!(caller.contains("mixed(param_1,0x3e800000,0,0x3fe00000,0x3e800000,"), "{caller}");
     }
 }

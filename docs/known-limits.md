@@ -103,7 +103,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   a member, a parameter), a call through a secondary vtable and function pointers are not followed, so the reach
   is a lower bound. `this` is followed through register copies in address order, so a copy made on one branch only
   can still be taken for it. Each virtual call reaches the slot in every table that holds the calling method,
-  which can include classes whose objects never reach it.
+  which can include classes whose objects never reach it. A method returning a class by value takes the return
+  slot first and `this` second (x86-64 rsi, or rdx in a PE; 32-bit ARM r1), and its virtual calls are not found.
+  MSVC x64 control-flow guard calls through `__guard_dispatch_icall_fptr` with the slot loaded into rax are
+  followed; the `__guard_check_icall_fptr` form (check, then `call rax`) is not.
 - `xrefs` call `args` are read from the call's block only, so an argument set before a branch into it is not
   listed, and stack arguments are never listed. 32-bit ARM lists VFP argument registers only for an ELF whose header
   flags the hard-float ABI (not from `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or

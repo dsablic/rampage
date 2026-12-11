@@ -4165,16 +4165,25 @@ pub fn tools() -> Vec<Tool> {
                     .filter(|row| row.kind == rampage_analysis::discover::XrefKind::Call)
                     .map(|row| row.from)
                     .collect();
-                // Without an emulation profile for the target, call rows carry no arguments.
-                let arguments_by_site = project.call_arguments(&calls).unwrap_or_default();
-                let mut value = serde_json::to_value(page).map_err(|error| ApiError::Invalid(error.to_string()))?;
+                // Call rows carry no arguments when they cannot be read; the note says why.
+                let arguments_by_site = match project.call_arguments(&calls) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        notes.push(format!("call args were not read: {error}"));
+                        Default::default()
+                    }
+                };
+                let invalid = |error: serde_json::Error| ApiError::Invalid(error.to_string());
+                let mut value = serde_json::to_value(page).map_err(invalid)?;
                 if let Some(items) = value["items"].as_array_mut() {
                     for item in items {
-                        let site = item["from"].as_str().and_then(|from| u64::from_str_radix(from.trim_start_matches("0x"), 16).ok());
+                        let site = item["from"]
+                            .as_str()
+                            .and_then(|from| u64::from_str_radix(from.trim_start_matches("0x"), 16).ok());
                         if item["kind"] == "call"
                             && let Some(arguments) = site.and_then(|site| arguments_by_site.get(&site))
                         {
-                            item["args"] = serde_json::to_value(arguments).map_err(|error| ApiError::Invalid(error.to_string()))?;
+                            item["args"] = serde_json::to_value(arguments).map_err(invalid)?;
                         }
                     }
                 }

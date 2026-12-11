@@ -1,5 +1,5 @@
 {
-  "version": 11,
+  "version": 12,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
@@ -26,6 +26,13 @@
       "bin/hello-x64-dyn.elf@0x1001520": "534a40be65ce72f94225be045aa3693fafba8ce2da91a7c2a093064216207af6",
       "bin/hello-x64-dyn.elf@0x10015b0": "90cdd5058f1a7d1a8c51ad522f48f01f911df51078dafccf62d76779e873795e",
       "bin/hello-x64-dyn.elf@0x10015d0": "28d5cd57cef61ee2c7d9394aa171f4d3a88d122cd15b22ff6d4e1ea1f8703b61",
+      "bin/vcall-classes-arm.elf@0x20314": "9558282b07864501bc1d94bd55320e28d3c8b53eca8eeac34533a33606abc50f",
+      "bin/vcall-classes-arm.elf@0x20358": "c7d23a8fc9c7059df2a9a53ef979812deacf332ec50efdbe48ce9e215c1985f6",
+      "bin/vcall-classes-arm.elf@0x20438": "8429c970fa600c024c5e8c4801420ebfcc6c144ef0b5f725ddc79fc63c0beddf",
+      "bin/vcall-classes-arm.elf@0x20480": "4e426956fa448191eaa10437e22cf15b47b76771d04b6fc76075083129ddf153",
+      "bin/vcall-classes-arm.elf@0x204dc": "fd419b3a4baca60d655b3367ddb4b9e350de780f72566bcc8149c45aca50ece4",
+      "bin/vcall-classes-arm.elf@0x2054c": "644c52e185153951b44deeaee49536de8adeba2fff4b59ff2b094e8a72c3ddd1",
+      "bin/vcall-classes-arm.elf@0x205c4": "1eef63ce01d3e1aca79edcb199beb63618535585f231a2dc09f5e3a8239593b2",
       "firmware/cortex-m3.elf@0x40": "3afc918e671022234aa5ec98ae3d74aea89983754b03326d43b53cd22fc8320f",
       "firmware/cortex-m3.elf@0x48": "73d7d46e7a73d1dd364aa86badbec39aa2e628415b9213131ac87144dd85317a",
       "firmware/cortex-m3.elf@0x5c": "a764589697b424b0269b0ffad2c4b3199892acb9f957691c70a655293709584a",

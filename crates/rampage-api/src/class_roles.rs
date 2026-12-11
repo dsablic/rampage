@@ -9,6 +9,7 @@ use rampage_analysis::discover::XrefKind;
 use rampage_analysis::rtti::{DecompileHint, RttiClass, SlotRoles, index_ranges};
 use rampage_arch::{Disassembler, Flow};
 
+use crate::call_abi::CallAbi;
 use crate::{ApiError, Project};
 
 /// Instructions after a vtable address is formed in which its store must follow.
@@ -290,14 +291,12 @@ enum Accessor {
     Setter,
 }
 
-/// The result registers, and those of the second argument (core, then the float ones a float travels in).
-const RESULTS: &[&str] = &["r0", "x0", "w0", "eax", "rax", "al", "ax", "s0", "d0", "xmm0"];
-const SECONDS: &[&str] =
-    &["r1", "x1", "w1", "esi", "rsi", "si", "sil", "edx", "rdx", "dx", "dl", "s0", "d0", "xmm0", "xmm1"];
-
-/// [`Accessor`] of `text`, `this` the first argument register; the vptr at offset 0 is no field.
-fn accessor(text: &str, this: Option<&str>) -> Option<Accessor> {
-    let this = this?;
+/// [`Accessor`] of `text` under the calling convention `abi` (its `this`, result and second-argument
+/// registers); the vptr at offset 0 is no field.
+fn accessor(text: &str, abi: Option<&CallAbi>) -> Option<Accessor> {
+    let abi = abi?;
+    let this = *abi.this.first()?;
+    let (results, seconds) = (abi.results, abi.second);
     let (mnemonic, operands) = text.trim().split_once(char::is_whitespace)?;
     let mnemonic = mnemonic.trim_end_matches(".w").to_ascii_lowercase();
     let parts = crate::virtual_calls::split_operands(operands);
@@ -308,12 +307,12 @@ fn accessor(text: &str, this: Option<&str>) -> Option<Accessor> {
     };
     let x86_move = mnemonic.starts_with("mov");
     let load = mnemonic.starts_with("ldr") || mnemonic.starts_with("vldr") || x86_move;
-    if load && RESULTS.contains(&first) && field(second) {
+    if load && results.contains(&first) && field(second) {
         return Some(Accessor::Getter);
     }
     // ARM and AArch64 stores name the value first; x86 names the memory first.
     let store = mnemonic.starts_with("str") || mnemonic.starts_with("vstr");
-    if store && SECONDS.contains(&first) && field(second) || x86_move && field(first) && SECONDS.contains(&second) {
+    if store && seconds.contains(&first) && field(second) || x86_move && field(first) && seconds.contains(&second) {
         return Some(Accessor::Setter);
     }
     None
@@ -367,13 +366,8 @@ impl Project {
             decoder.set_code_modes(&program.code_modes);
         }
         let mut reader = Reader { project: self, decoder };
-        let this = match self.binary.arch {
-            rampage_arch::Arch::Arm => Some("r0"),
-            rampage_arch::Arch::Aarch64 => Some("x0"),
-            rampage_arch::Arch::X86_64 if self.binary.format == rampage_loaders::Format::Pe => Some("rcx"),
-            rampage_arch::Arch::X86_64 => Some("rdi"),
-            _ => None,
-        };
+        let abi = crate::call_abi::call_abi(&self.binary);
+        let this = crate::virtual_calls::this_register(&self.binary);
         let width = u64::from(self.binary.arch.default_pointer_size().unwrap_or(8));
         // Each function that stores a vptr at offset 0, by the typeinfo of the class whose vptr it stores.
         let mut cache: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -459,7 +453,7 @@ impl Project {
                         thunks.push(number)
                     }
                     [first, second, ..] if second.flow == Flow::Return && !second.conditional => {
-                        match accessor(&first.text, this) {
+                        match accessor(&first.text, abi.as_ref()) {
                             Some(Accessor::Getter) => getters.push(number),
                             Some(Accessor::Setter) => setters.push(number),
                             None => {}
@@ -482,6 +476,7 @@ impl Project {
                         .filter(|(_, offset)| offset % width == 0)
                         .map(|(_, offset)| offset / width)
                         .collect();
+                    called.sort_unstable();
                     called.dedup();
                     calls_slots.extend(called.into_iter().map(|called| format!("{number}:{called}")));
                 }
@@ -610,22 +605,36 @@ mod tests {
 
     #[test]
     fn getters_and_setters_are_told_from_other_accesses() {
-        let arm = Some("r0");
+        use crate::call_abi::abi_for;
+        use rampage_arch::Arch;
+        let hard = abi_for(Arch::Arm, false, true);
+        let arm = hard.as_ref();
         assert_eq!(accessor("ldr r0, [r0, #8]", arm), Some(Accessor::Getter));
         assert_eq!(accessor("vldr s0, [r0, #0x10]", arm), Some(Accessor::Getter));
         assert_eq!(accessor("ldrb r0, [r0, #4]", arm), Some(Accessor::Getter));
         assert_eq!(accessor("str r1, [r0, #8]", arm), Some(Accessor::Setter));
         assert_eq!(accessor("vstr s0, [r0, #12]", arm), Some(Accessor::Setter));
+        // Soft-float passes a float in r1: s0 is nobody's argument.
+        let soft = abi_for(Arch::Arm, false, false);
+        assert_eq!(accessor("vstr s0, [r0, #12]", soft.as_ref()), None);
+        assert_eq!(accessor("str r1, [r0, #8]", soft.as_ref()), Some(Accessor::Setter));
         // The vptr, another object's field, another register's value.
         assert_eq!(accessor("ldr r0, [r0]", arm), None);
         assert_eq!(accessor("ldr r0, [r1, #8]", arm), None);
         assert_eq!(accessor("str r2, [r0, #8]", arm), None);
-        assert_eq!(accessor("ldr w0, [x0, #8]", Some("x0")), Some(Accessor::Getter));
-        assert_eq!(accessor("str w1, [x0, #0x18]", Some("x0")), Some(Accessor::Setter));
-        let x64 = Some("rdi");
+        let arm64 = abi_for(Arch::Aarch64, false, false);
+        assert_eq!(accessor("ldr w0, [x0, #8]", arm64.as_ref()), Some(Accessor::Getter));
+        assert_eq!(accessor("str w1, [x0, #0x18]", arm64.as_ref()), Some(Accessor::Setter));
+        let sysv = abi_for(Arch::X86_64, false, false);
+        let x64 = sysv.as_ref();
         assert_eq!(accessor("mov eax, dword ptr [rdi + 8]", x64), Some(Accessor::Getter));
         assert_eq!(accessor("mov dword ptr [rdi + 8], esi", x64), Some(Accessor::Setter));
         assert_eq!(accessor("mov dword ptr [rdi + 8], 0", x64), None);
+        // The System V second argument is rsi, never rdx; Microsoft x64's is rdx.
+        assert_eq!(accessor("mov dword ptr [rdi + 8], edx", x64), None);
+        let microsoft = abi_for(Arch::X86_64, true, false);
+        assert_eq!(accessor("mov dword ptr [rcx + 8], edx", microsoft.as_ref()), Some(Accessor::Setter));
+        assert_eq!(accessor("mov dword ptr [rcx + 8], esi", microsoft.as_ref()), None);
         assert_eq!(accessor("ldr r0, [r0, #8]", None), None);
     }
 

@@ -300,8 +300,9 @@ impl Project {
             let Some(discovered) = program.function_at(function) else { continue };
             // A stub of an import (the root can be one) reads the slot to jump through it.
             let stub = self.reached_import(analysis, function).is_some();
-            // Each target once, in reference order, and whether any reference to it is a call or jump.
-            let mut targets: Vec<(u64, bool)> = Vec::new();
+            // Each target once, in reference order, whether any reference to it is a call or jump, and whether
+            // only a call through the vtable reaches it.
+            let mut targets: Vec<(u64, bool, bool)> = Vec::new();
             let mut seen: HashMap<u64, usize> = HashMap::new();
             for block in &discovered.blocks {
                 let first = by_source.partition_point(|&index| xrefs[index].from < block.start);
@@ -324,7 +325,7 @@ impl Project {
                             Some(&at) => targets[at].1 |= called,
                             None => {
                                 seen.insert(xref.to, targets.len());
-                                targets.push((xref.to, called));
+                                targets.push((xref.to, called, false));
                             }
                         }
                     }
@@ -341,14 +342,13 @@ impl Project {
                             continue;
                         }
                         seen.insert(target, targets.len());
-                        targets.push((target, true));
-                        virtual_targets.insert(target);
+                        targets.push((target, true, true));
                     }
                 }
             }
             if depth == max_depth {
                 // Only an unvisited internal function would be followed one level deeper.
-                depth_limited += usize::from(targets.iter().any(|&(target, _)| {
+                depth_limited += usize::from(targets.iter().any(|&(target, _, _)| {
                     !depth_of.contains_key(&target)
                         && !imports.contains_key(&target)
                         && program.function_at(target).is_some()
@@ -356,7 +356,7 @@ impl Project {
                 }));
                 continue;
             }
-            for (target, called) in targets {
+            for (target, called, through_vtable) in targets {
                 if let Some(import) = imports.get_mut(&target) {
                     import.read_only &= !called;
                     continue;
@@ -388,6 +388,9 @@ impl Project {
                     continue;
                 }
                 depth_of.insert(target, depth + 1);
+                if through_vtable {
+                    virtual_targets.insert(target);
+                }
                 order.push((depth + 1, target));
                 queue.push_back(target);
             }

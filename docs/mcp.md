@@ -843,11 +843,16 @@ out. The feature guide linked for each tool is the full reference.
   `search` `references` hits carry the same `base`. See [Raw code](raw-code.md#who-reads-a-structure-field).
 - `xrefs` call rows carry `args`: the argument registers the call's block writes before the call (32-bit ARM r0-r3
   and, for an ELF flagged hard-float, s0-s15 or the `d` register written; AArch64 x0-x7 and q0-q7; x86-64 SysV
-  rdi, rsi, rdx, rcx, r8, r9 and xmm0-7, or rcx, rdx, r8, r9 and xmm0-3 in a PE; MIPS a0-a3; RISC-V a0-a7;
-  PowerPC r3-r10), each with `value` when the block fixes it (constants, literal-pool and read-only loads),
-  `string` when that points at one, `float` for a float register, and `set_by` (the instruction that wrote it, which
-  names the source register or memory otherwise). An argument set in an earlier block, or on the stack, is not
-  listed; a call earlier in the block starts the list afresh. At most 64 call rows a page get `args`.
+  rdi, rsi, rdx, rcx, r8, r9 and xmm0-7, or rcx, rdx, r8, r9 and xmm0-3 in a PE; MIPS a0-a3, a0-a7 on 64-bit;
+  RISC-V a0-a7; PowerPC r3-r10), each with `value` when the block fixes it (constants, literal-pool and read-only
+  loads), `string` when that points at one, `float` for a float register, and `set_by` (the instruction that wrote
+  it, which names the source register or memory otherwise). `register` names the part written, as the emulation
+  profile spells it: AArch64 `x2` (also for a `mov w2`), `s0` or `d1` for a float; x86-64 `RSI`, `XMM0_Da` for a
+  `movss`. A float is read at the width written. On MIPS the call's delay slot counts. An argument set in an earlier
+  block, or on the stack, is not listed; a call earlier in the block starts the list afresh, with its result in the
+  first register where the convention returns it there (`set_by` `result of 0x…: bl …`), as does a block that is
+  only the fall-through of a call. At most 64 call rows a page get `args`; when they cannot be read, a note says
+  why.
 - `xrefs` `to` and `from` take a name as well as an address: an import (`system` resolves to its stub
   `system@plt`), an export or a symbol. `list_imports` rows carry the import's `slot` and, for an ELF PLT, its
   `stub`; `to` an import's slot lists the stub's callers as well as the stub's read of the slot.

@@ -222,6 +222,10 @@ async fn contract_mcp_core_results() {
     exercise(c, o, "objc_sends", json!({"path": objc, "limit": 3})).await;
     exercise(c, o, "xrefs", json!({"path": objc, "to": "-[Shape describe]"})).await;
     exercise(c, o, "class_evidence", json!({"path": fixture("classes-arm64.macho")})).await;
+    // Hard-float ARM: call args with floats, slot getters, setters and calls, a decompile list with `more`.
+    let vcall = fixture("vcall-classes-arm.elf");
+    exercise(c, o, "xrefs", json!({"path": vcall, "from": "0x20358"})).await;
+    exercise(c, o, "class_evidence", json!({"path": vcall})).await;
     // A PE adds MSVC vftables.
     exercise(c, o, "class_evidence", json!({"path": fixtures.join("msvc-cpp/msvc-cpp-x64.exe")})).await;
     let mode = json!({"kind": "text", "encoding": "ascii", "pattern": "rampage"});
