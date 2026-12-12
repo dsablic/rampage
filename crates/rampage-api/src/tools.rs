@@ -448,8 +448,8 @@ struct FsListArgs {
     limit: Option<usize>,
     /// Files and bytes per directory, largest files, extensions and setuid files instead of entries.
     summary: Option<bool>,
-    /// Member files to return as text instead of entries (1..=16, links followed, binary refused); offset/limit
-    /// then page each file's lines.
+    /// Member files to return as text instead of entries (1..=16, links followed, binary refused with a hex head);
+    /// offset/limit then page each file's lines.
     read: Option<Vec<String>>,
     /// With read: false returns the lines without their numbers.
     line_numbers: Option<bool>,

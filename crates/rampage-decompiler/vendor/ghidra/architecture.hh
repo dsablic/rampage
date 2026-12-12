@@ -13,7 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: integerPointerArgument, which ActionConstantPtr asks about constants passed as integers.
+// Modified for rampage: integerPointerArgument, which ActionConstantPtr asks about constants passed as integers;
+// derivedCalleePrototype, which call-argument float typing asks about undefined parameter types.
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -253,6 +254,9 @@ public:
   /// pointer-sized integer, may still be an address (ActionConstantPtr then takes it only at the exact start of a
   /// string symbol). None by default.
   virtual bool integerPointerArgument(const Address &callee,uintb value) const { return false; }
+  /// \brief rampage: whether the locked prototype of the function at \b callee was derived from its own use (callee
+  /// inference) rather than given by an analyst or a library. None by default.
+  virtual bool derivedCalleePrototype(const Address &callee) const { return false; }
   virtual void encode(Encoder &encoder) const;		///< Encode \b this architecture to a stream
   virtual void restoreXml(DocumentStorage &store);	///< Restore the Architecture state from XML documents
   virtual void nameFunction(const Address &addr,string &name) const;	///< Pick a default name for a function

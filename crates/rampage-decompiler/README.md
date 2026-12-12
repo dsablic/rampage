@@ -25,6 +25,17 @@ upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stac
 lets a prototype take and drop per-function effect overrides without a decode round trip, and `fspec.hh`/`fspec.cc`
 add an opt-in reorder of recovered inputs (core registers, then float registers, then stack) that the shim sets for
 every 32-bit ARM model, since Ghidra's sections list s0-s15 before r0-r3.
+`coreaction.cc` keeps unlocked type-hint inference without analyst locks, and (`ActionConstantPtr`) lets a constant
+passed as a locked pointer-sized integer parameter of a derived prototype still be a known string's address, which
+`architecture.hh` (`integerPointerArgument`) asks the shim about; `typeop.cc` keeps unlocked call-result type hints
+during cast inference.
+Hard-float float typing, opt-in per model (`setFloatRegisterTyping`, which the shim sets only when the ELF header
+declares the hard-float ABI): `fspec.hh`/`fspec.cc` (`isFloatRegisterInput`) say whether storage is exactly a
+float-class argument register; `buildInputFromTrials` types such a recovered input that nothing else types as a
+float and keeps each call's recovered argument storage (`recoveredArgs`, used while the call's inputs are still
+those); `coreaction.cc` (`buildLocaltypes`) types such a function input as a float; `typeop.cc`
+(`TypeOpCall::getInputLocal`) types such a call argument as a float, through an undefined parameter type only when
+the callee's prototype was derived (`architecture.hh`, `derivedCalleePrototype`).
 Other vendored sources are unchanged.
 
 Ghidra is Copyright the National Security Agency, licensed under the Apache License 2.0; `vendor/ghidra/LICENSE`

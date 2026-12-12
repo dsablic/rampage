@@ -367,6 +367,25 @@ type Resolved = Result<(usize, Vec<String>), String>;
 /// followed, or why there is none to read.
 fn resolve_read(entries: &[rampage_unpack::Entry], path: &str) -> Resolved {
     use rampage_unpack::EntryKind;
+    let (index, links) = resolve_entry(entries, path)?;
+    let current = rampage_unpack::normalize(&entries[index].path);
+    match entries[index].kind {
+        EntryKind::File => Ok((index, links)),
+        EntryKind::Dir => Err(format!(
+            "`{current}` is a directory: list it with prefix, read its files by path (with contains, a directory \
+             reads its files)"
+        )),
+        kind => {
+            let kind = serde_json::to_value(kind).ok();
+            let kind = kind.as_ref().and_then(Value::as_str).unwrap_or("special entry");
+            Err(format!("`{current}` is a {kind}, which holds no content"))
+        }
+    }
+}
+
+/// The entry of any kind `path` names, links followed as [`resolve_read`] follows them.
+fn resolve_entry(entries: &[rampage_unpack::Entry], path: &str) -> Resolved {
+    use rampage_unpack::EntryKind;
     let find = |path: &str| entries.iter().position(|entry| rampage_unpack::normalize(&entry.path) == path);
     let mut pending: std::collections::VecDeque<String> =
         path.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
@@ -402,28 +421,24 @@ fn resolve_read(entries: &[rampage_unpack::Entry], path: &str) -> Resolved {
     }
     let current = resolved.join("/");
     let index = find(&current).ok_or_else(|| format!("no entry `{current}` in the image (fs_list lists them)"))?;
-    match entries[index].kind {
-        EntryKind::File => Ok((index, links)),
-        EntryKind::Dir => Err(format!(
-            "`{current}` is a directory: list it with prefix, read its files by path (with contains, a directory \
-             reads its files)"
-        )),
-        kind => {
-            let kind = serde_json::to_value(kind).ok();
-            let kind = kind.as_ref().and_then(Value::as_str).unwrap_or("special entry");
-            Err(format!("`{current}` is a {kind}, which holds no content"))
-        }
-    }
+    Ok((index, links))
 }
 
-/// With `contains`: the files directly in the directory `path` names (links followed), by path, at most
-/// [`MAX_DIRECTORY_READ_FILES`]; none when `path` is no directory.
-fn directory_files(entries: &[rampage_unpack::Entry], path: &str) -> Option<Vec<(usize, Vec<String>)>> {
-    // A directory resolves as the parent of a file inside it: `<dir>/.` collapses to the directory itself.
-    let normalized: Vec<&str> = path.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
-    let directory = entries.iter().position(|entry| {
-        rampage_unpack::normalize(&entry.path) == normalized.join("/") && entry.kind == rampage_unpack::EntryKind::Dir
-    })?;
+/// The files a directory in `read` gives (with `contains`).
+struct DirectoryFiles {
+    /// Each file's entry and the links followed to it, by path, at most [`MAX_DIRECTORY_READ_FILES`].
+    files: Vec<(usize, Vec<String>)>,
+    /// Files past that cap.
+    more: usize,
+}
+
+/// With `contains`: the files directly in the directory `path` names (the path's links and `..` followed as a read
+/// follows them, and each child's links too), by path; none when `path` is no directory.
+fn directory_files(entries: &[rampage_unpack::Entry], path: &str) -> Option<DirectoryFiles> {
+    let (directory, _) = resolve_entry(entries, path).ok()?;
+    if entries[directory].kind != rampage_unpack::EntryKind::Dir {
+        return None;
+    }
     let directory = rampage_unpack::normalize(&entries[directory].path);
     let mut children: Vec<&rampage_unpack::Entry> = entries
         .iter()
@@ -434,13 +449,13 @@ fn directory_files(entries: &[rampage_unpack::Entry], path: &str) -> Option<Vec<
         })
         .collect();
     children.sort_by(|a, b| a.path.cmp(&b.path));
-    Some(
-        children
-            .into_iter()
-            .filter_map(|child| resolve_read(entries, rampage_unpack::normalize(&child.path)).ok())
-            .take(MAX_DIRECTORY_READ_FILES)
-            .collect(),
-    )
+    let mut files: Vec<(usize, Vec<String>)> = children
+        .into_iter()
+        .filter_map(|child| resolve_read(entries, rampage_unpack::normalize(&child.path)).ok())
+        .collect();
+    let more = files.len().saturating_sub(MAX_DIRECTORY_READ_FILES);
+    files.truncate(MAX_DIRECTORY_READ_FILES);
+    Some(DirectoryFiles { files, more })
 }
 
 /// Whether `bytes` look like a binary file rather than text: in the first 8 KiB, more than 1% NUL bytes or more than
@@ -482,6 +497,8 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
     // whether the file came from a directory it named (with `contains`).
     let mut resolved: Vec<(String, Resolved, bool)> = Vec::new();
     let filtered = query.contains.is_some();
+    // Files past the cap of the directories read.
+    let mut files_more = 0usize;
     // Each file read, by entry index, formatted as it is read: reading stops once the page's bytes are spent.
     let mut read: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
     let mut budget = PAGE_BYTES;
@@ -493,7 +510,10 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
         &mut |entries| {
             for path in &query.paths {
                 match directory_files(entries, path).filter(|_| filtered) {
-                    Some(files) => resolved.extend(files.into_iter().map(|file| (path.clone(), Ok(file), true))),
+                    Some(directory) => {
+                        files_more += directory.more;
+                        resolved.extend(directory.files.into_iter().map(|file| (path.clone(), Ok(file), true)));
+                    }
                     None => resolved.push((path.clone(), resolve_read(entries, path), false)),
                 }
             }
@@ -519,7 +539,12 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
     )
     .map_err(|error| error.to_string())?;
     let mut files = Vec::new();
-    let mut listed = std::collections::HashSet::new();
+    // A file named itself is listed as named; a directory read listing it too would repeat it.
+    let mut listed: std::collections::HashSet<usize> = resolved
+        .iter()
+        .filter(|(_, _, from_directory)| !from_directory)
+        .filter_map(|(_, outcome, _)| outcome.as_ref().ok().map(|(index, _)| *index))
+        .collect();
     // Files a directory gave that hold no matching line: counted, not listed.
     let mut without_match = 0usize;
     for (path, outcome, from_directory) in resolved {
@@ -579,6 +604,10 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
     }
     if without_match != 0 {
         result["files_without_match"] = json!(without_match);
+    }
+    if files_more != 0 {
+        result["files_more"] = json!(files_more);
+        result["truncated"] = json!(true);
     }
     Ok(result)
 }
@@ -738,10 +767,17 @@ mod tests {
         ];
         let files: Vec<&str> = directory_files(&entries, "/etc/init.d/")
             .unwrap()
+            .files
             .into_iter()
             .map(|(index, _)| entries[index].path.as_str())
             .collect();
         assert_eq!(files, ["etc/real", "etc/init.d/b"]);
         assert!(directory_files(&entries, "etc/real").is_none());
+        // Past the cap, the files left are counted.
+        let names: Vec<String> = (0..MAX_DIRECTORY_READ_FILES + 3).map(|number| format!("d/f{number:03}")).collect();
+        let mut many = vec![entry("d", EntryKind::Dir, None)];
+        many.extend(names.iter().map(|name| entry(name, EntryKind::File, None)));
+        let capped = directory_files(&many, "d").unwrap();
+        assert_eq!((capped.files.len(), capped.more), (MAX_DIRECTORY_READ_FILES, 3));
     }
 }

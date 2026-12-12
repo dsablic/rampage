@@ -497,6 +497,10 @@ pub enum WorkerOperation {
     ParameterEvidence {
         enabled: bool,
     },
+    /// Type float-register parameters as floats (see `Decompiler::set_float_register_typing`).
+    FloatRegisters {
+        enabled: bool,
+    },
     /// Fold loads from read-only mappings into their values (see `Decompiler::set_read_only_folding`).
     FoldReadOnly {
         enabled: bool,
@@ -1467,6 +1471,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::CalleeInference { inference } => engine.set_callee_inference(inference),
             WorkerOperation::FoldReadOnly { enabled } => engine.set_read_only_folding(enabled),
             WorkerOperation::ParameterEvidence { enabled } => engine.set_parameter_evidence(enabled),
+            WorkerOperation::FloatRegisters { enabled } => engine.set_float_register_typing(enabled),
             WorkerOperation::EntryRegisters { registers } => engine.set_entry_registers(&registers),
             WorkerOperation::DefaultPrototype { model } => engine.set_default_prototype(&model),
             WorkerOperation::VirtualTables { tables, names } => engine.add_virtual_tables(&tables, &names),

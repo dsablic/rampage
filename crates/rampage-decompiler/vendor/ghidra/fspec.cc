@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 // Modified for rampage: a function without a name is called sub_<hex byte offset>, as rampage names it.
+// Modified for rampage: hard-float ARM inputs and call arguments in float argument registers are floats.
 #include "fspec.hh"
 #include "funcdata.hh"
 
@@ -650,6 +651,7 @@ ParamListStandard::ParamListStandard(const ParamListStandard &op2)
   thisbeforeret = op2.thisbeforeret;
   autoKilledByCall = op2.autoKilledByCall;
   coreBeforeFloat = op2.coreBeforeFloat;
+  floatRegisterTyping = op2.floatRegisterTyping;
   resourceStart = op2.resourceStart;
   for(list<ModelRule>::const_iterator iter=op2.modelRules.begin();iter!=op2.modelRules.end();++iter) {
     modelRules.emplace_back(*iter,&op2);
@@ -1364,11 +1366,13 @@ void ParamListStandard::fillinMap(ParamActive *active) const
     active->sortCoreBeforeFloat();
 }
 
-/// rampage: a float-class register entry holds the storage exactly (an `s` or `d` register, not part of one)
+/// rampage: a float-class register entry holds the storage exactly (an `s` or `d` register, not part of one), in a
+/// model whose caller declared the hard-float ABI (a soft-float ABI passes nothing in these registers, so a value
+/// found in one there is only scratch)
 bool ParamListStandard::isFloatRegisterInput(const Address &loc,int4 size) const
 
 {
-  if (!coreBeforeFloat || (size != 4 && size != 8)) return false;
+  if (!floatRegisterTyping || (size != 4 && size != 8)) return false;
   const ParamEntry *e = findEntry(loc,size,true);
   if (e == (const ParamEntry *)0 || e->getType() != TYPECLASS_FLOAT) return false;
   if (e->getSpace()->getType() == IPTR_SPACEBASE) return false;

@@ -234,6 +234,8 @@ pub struct Project {
     /// Cortex-M firmware only: flash words code reads or writes through a formed address, and the literal pools of
     /// and stores into Raw code regions, scanned once per project for the decompiler (`decompile::symbols`).
     pub(crate) code_data_accesses: OnceLock<crate::decompile::CodeDataAccesses>,
+    /// The vtable index and pure-virtual stubs a class-scoped search resolves its class in, built once.
+    pub(crate) class_index: OnceLock<(crate::virtual_calls::VirtualIndex, std::collections::BTreeSet<u64>)>,
 }
 
 /// A fresh analysis to store: the store, its key, and why an existing entry was rejected, if one was.
@@ -522,6 +524,7 @@ impl Project {
             parameter_evidence: std::sync::atomic::AtomicBool::new(true),
             mmio_accesses: OnceLock::new(),
             code_data_accesses: OnceLock::new(),
+            class_index: OnceLock::new(),
         }
     }
 
@@ -1824,9 +1827,12 @@ impl Project {
             });
             let blob = referenced_starts > 1;
             // A Go run joins several literals: its references are those of the literal holding the match.
-            let (refs_start, refs_end) = match literal.filter(|_| blob) {
-                Some(literal) => (literal.start.or(match_address).unwrap_or(string.address), literal.end),
-                None => (string.address, end),
+            // A run with one referenced literal, not at the run's start, is that literal: its references are the
+            // string's own, not a tail's.
+            let (refs_start, refs_end) = match literal.as_ref() {
+                Some(literal) if blob => (literal.start.or(match_address).unwrap_or(string.address), literal.end),
+                _ if referenced_starts == 1 => (starts[0], end),
+                _ => (string.address, end),
             };
             let refs = analysis.filter(|_| query.refs).map(|analysis| self.string_refs(analysis, refs_start, refs_end));
             StringRow {
@@ -2268,5 +2274,24 @@ mod tests {
         assert_eq!(refs.functions_total, 1);
         let json = serde_json::to_value(refs).unwrap();
         assert_eq!(json["tail_references"], 2);
+    }
+
+    /// Review: a Go run with one referenced literal that does not start the run is that literal; its references are
+    /// the string's own, not a tail's.
+    #[test]
+    fn a_go_run_with_one_referenced_literal_counts_its_references_as_the_strings() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/hello-go-x64.elf");
+        let project = Project::new(Binary::open(path).unwrap());
+        let query: StringsQuery = serde_json::from_value(serde_json::json!({"refs": true, "limit": 1000})).unwrap();
+        let program = &project.analysis().unwrap().program;
+        let mut offset_literals = 0;
+        for row in project.string_rows(&query).items.iter().filter(|row| row.note.is_none()) {
+            let refs = row.refs.as_ref().unwrap();
+            assert!(refs.references > 0 || refs.tail_references == 0, "{:#x}: {refs:?}", row.string.address);
+            if refs.references > 0 && program.xrefs_to(row.string.address).is_empty() {
+                offset_literals += 1;
+            }
+        }
+        assert!(offset_literals > 0, "the fixture has a run whose one literal starts past the run's start");
     }
 }

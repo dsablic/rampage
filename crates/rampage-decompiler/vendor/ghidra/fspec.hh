@@ -582,6 +582,7 @@ public:
 
   /// rampage: list recovered core-register inputs before floating-point register inputs (see ParamListStandard)
   virtual void setCoreBeforeFloat(bool val) {}
+  virtual void setFloatRegisterTyping(bool val) {}	///< rampage: see isFloatRegisterInput
 
   /// rampage: whether an input at the given storage is in a floating-point register of a model that orders core
   /// registers first (hard-float 32-bit ARM), so an input there with no other type is a float
@@ -604,6 +605,7 @@ protected:
   bool thisbeforeret;			///< Does a \b this parameter come before a hidden return parameter
   bool autoKilledByCall;		///< Are storage locations in \b this list automatically \e killed \e by \e call
   bool coreBeforeFloat = false;		///< rampage: order recovered core-register inputs before float ones
+  bool floatRegisterTyping = false;	///< rampage: float-class register inputs are floats (hard-float ABI only)
   vector<int4> resourceStart;		///< The starting group for each resource section
   list<ParamEntry> entry;		///< The ordered list of parameter entries
   vector<ParamEntryResolver *> resolverMap;	///< Map from space id to resolver
@@ -653,6 +655,7 @@ public:
   virtual void getRangeList(AddrSpace *spc,RangeList &res) const;
   virtual int4 getMaxDelay(void) const { return maxdelay; }
   virtual void setCoreBeforeFloat(bool val) { coreBeforeFloat = val; }
+  virtual void setFloatRegisterTyping(bool val) { floatRegisterTyping = val; }
   virtual bool isFloatRegisterInput(const Address &loc,int4 size) const;
   virtual bool isAutoKilledByCall(void) const { return autoKilledByCall; }
   virtual void decode(Decoder &decoder,vector<EffectRecord> &effectlist,bool normalstack);
@@ -807,6 +810,7 @@ public:
 
   /// rampage: list recovered core-register inputs before floating-point register inputs
   void setCoreBeforeFloat(bool val) { input->setCoreBeforeFloat(val); }
+  void setFloatRegisterTyping(bool val) { input->setFloatRegisterTyping(val); }
 
   /// rampage: see ParamList::isFloatRegisterInput
   bool isFloatRegisterInput(const Address &loc,int4 size) const { return input->isFloatRegisterInput(loc,size); }
@@ -1751,8 +1755,11 @@ public:
   void checkOutputTrialUse(Funcdata &data,vector<Varnode *> &trialvn);
   void buildInputFromTrials(Funcdata &data);
   /// rampage: whether the recovered (unlocked) argument at input slot \b slot of the call was passed in a hard-float
-  /// VFP argument register, from the storage its trial had (a constant argument keeps no storage of its own)
-  bool isFloatRegisterArgument(int4 slot,int4 size) const {
+  /// VFP argument register, from the storage its trial had (a constant argument keeps no storage of its own). Only
+  /// while the call still has the inputs recovery gave it (\b numInputs counts the call target too): once they
+  /// change, slots no longer line up with the recovered storage.
+  bool isFloatRegisterArgument(int4 slot,int4 size,int4 numInputs) const {
+    if (numInputs != (int4)recoveredArgs.size() + 1) return false;
     if (slot < 1 || slot > (int4)recoveredArgs.size()) return false;
     const VarnodeData &storage(recoveredArgs[slot-1]);
     return (int4)storage.size == size && isFloatRegisterInput(storage.getAddr(),size); }

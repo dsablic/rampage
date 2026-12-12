@@ -15,6 +15,7 @@
  */
 // Modified for rampage: preserve unlocked type-hint inference without analyst locks.
 // Modified for rampage: a constant passed as a locked integer parameter may still be a known string's address.
+// Modified for rampage: hard-float ARM inputs and call arguments in float argument registers are floats.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"

@@ -422,6 +422,7 @@ unsafe extern "C" {
     fn rampage_decomp_callee_inference(handle: *mut Opaque, effects: u8, prototypes: u8) -> *const c_char;
     fn rampage_decomp_fold_read_only(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_parameter_evidence(handle: *mut Opaque, enabled: u8) -> *const c_char;
+    fn rampage_decomp_float_registers(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_class_parameter(
         handle: *mut Opaque,
         entry: u64,
@@ -839,6 +840,16 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_parameter_evidence(self.handle, u8::from(enabled)) })
+    }
+
+    /// Types a parameter or call argument in a float-class argument register (32-bit ARM `s0`-`s15`, `d0`-`d7`)
+    /// that nothing else types as a float of its size, and a constant argument there prints as a float. Only for
+    /// code built for the hard-float ABI (an ARM ELF's header says so): soft-float code uses those registers as
+    /// scratch only. Off by default.
+    pub fn set_float_register_typing(&mut self, enabled: bool) -> Result<(), Error> {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_float_registers(self.handle, u8::from(enabled)) })
     }
 
     /// Whether this engine can still decompile: a failure that left the native state unsafe (a decoder error,

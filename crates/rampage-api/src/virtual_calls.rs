@@ -288,27 +288,52 @@ impl VirtualIndex {
         &self.owners[index].classes
     }
 
-    /// The tables of the class `name`: those of a class named exactly so, else those whose class name contains it
-    /// (case-insensitive).
-    pub(crate) fn tables_of_class(&self, name: &str) -> BTreeSet<usize> {
-        let exact: BTreeSet<usize> =
-            (0..self.owners.len()).filter(|&index| self.owners[index].classes.contains(name)).collect();
+    /// The class `name` names: one named exactly so, else the one class named so ignoring case, with every table
+    /// of it (a class with several bases has several); otherwise the classes it could mean (named so ignoring case,
+    /// or whose name contains it), each with its first table, for the caller to choose from.
+    pub(crate) fn class_named(&self, name: &str) -> ClassMatch {
+        let tables_of = |class: &str| -> BTreeSet<usize> {
+            (0..self.owners.len()).filter(|&index| self.owners[index].classes.contains(class)).collect()
+        };
+        let exact = tables_of(name);
         if !exact.is_empty() {
-            return exact;
+            return ClassMatch::Found(name.to_owned(), exact);
         }
+        let classes: BTreeSet<&String> = self.owners.iter().flat_map(|owner| &owner.classes).collect();
         let needle = name.to_lowercase();
-        (0..self.owners.len())
-            .filter(|&index| self.owners[index].classes.iter().any(|class| class.to_lowercase().contains(&needle)))
-            .collect()
+        let folded: Vec<&String> = classes.iter().copied().filter(|class| class.to_lowercase() == needle).collect();
+        if let [class] = folded.as_slice() {
+            return ClassMatch::Found((*class).clone(), tables_of(class));
+        }
+        let candidates: Vec<&String> = if folded.is_empty() {
+            classes.into_iter().filter(|class| class.to_lowercase().contains(&needle)).collect()
+        } else {
+            folded
+        };
+        ClassMatch::Candidates(
+            candidates
+                .into_iter()
+                .map(|class| {
+                    let first = tables_of(class).into_iter().next().unwrap_or_default();
+                    (class.clone(), self.owners[first].addresses.first().copied().unwrap_or_default())
+                })
+                .collect(),
+        )
     }
+}
+
+/// What a class name names: one class and its tables, or the classes it could mean (name, first vtable).
+pub(crate) enum ClassMatch {
+    Found(String, BTreeSet<usize>),
+    Candidates(Vec<(String, u64)>),
 }
 
 /// The functions a field search scoped to one class visits: its vtable's slot targets and the functions that
 /// reference the vtable (constructors and destructors storing the vptr).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ClassScope {
-    /// The vtable (slot 0).
-    pub vtable: u64,
+    /// Its vtables (slot 0): one, or each of a class with several bases.
+    pub vtables: Vec<u64>,
     /// Its class's name, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
@@ -329,7 +354,12 @@ impl Project {
     pub(crate) fn class_scope(&self, selector: &str) -> Result<ClassScope, ApiError> {
         let analysis = self.analysis()?;
         let program = &analysis.program;
-        let index = VirtualIndex::new(&self.binary);
+        // Built once per project: every page of a scoped search resolves its class again.
+        let (index, pure) = self.class_index.get_or_init(|| {
+            let index = VirtualIndex::new(&self.binary);
+            let pure = self.pure_virtual_stubs(analysis, &index);
+            (index, pure)
+        });
         let width = index.width();
         let address = crate::search::bare_search_value(&serde_json::Value::String(selector.to_owned()))
             .ok()
@@ -338,62 +368,58 @@ impl Project {
                 crate::search::SearchValue::Unsigned(value) => Some(value),
                 crate::search::SearchValue::Signed(_) => None,
             });
-        let table = match address {
-            Some(address) => index
-                .table_at(address)
-                .or_else(|| index.table_at(address.wrapping_add(2 * width)))
-                .ok_or_else(|| {
-                    ApiError::Invalid(format!(
-                        "no known vtable has slot 0 at {address:#x}: pass the `vtable` of a class_evidence \
-                         rtti_classes row, or a class name"
-                    ))
-                })?,
-            None => {
-                let tables = index.tables_of_class(selector);
-                let mut tables = tables.into_iter();
-                match (tables.next(), tables.len()) {
-                    (Some(table), 0) => table,
-                    (None, _) => {
-                        return Err(ApiError::Invalid(format!(
-                            "no vtable's class is named {selector:?}: class_evidence lists the classes with vtables"
-                        )));
-                    }
-                    (Some(first), _) => {
-                        let names: Vec<String> = std::iter::once(first)
-                            .chain(tables)
-                            .take(MAX_LISTED_CLASS_MATCHES)
-                            .map(|table| {
-                                let address = index.table_addresses(&BTreeSet::from([table]));
-                                let name = index.table_classes(table).iter().next().cloned().unwrap_or_default();
-                                format!("{name} ({:#x})", address.first().copied().unwrap_or_default())
-                            })
-                            .collect();
-                        return Err(ApiError::Invalid(format!(
-                            "{selector:?} names several classes' vtables: pass one class's exact name or its \
-                             vtable: {}",
-                            names.join(", ")
-                        )));
-                    }
-                }
+        let (class, tables) = match address {
+            Some(address) => {
+                let table = index
+                    .table_at(address)
+                    .or_else(|| index.table_at(address.wrapping_add(2 * width)))
+                    .ok_or_else(|| {
+                        ApiError::Invalid(format!(
+                            "no known vtable has slot 0 at {address:#x}: pass the `vtable` of a class_evidence \
+                             rtti_classes row, or a class name"
+                        ))
+                    })?;
+                (index.table_classes(table).iter().next().cloned(), BTreeSet::from([table]))
             }
+            None => match index.class_named(selector) {
+                ClassMatch::Found(class, tables) => (Some(class), tables),
+                ClassMatch::Candidates(candidates) if candidates.is_empty() => {
+                    return Err(ApiError::Invalid(format!(
+                        "no vtable's class is named {selector:?}: class_evidence lists the classes with vtables"
+                    )));
+                }
+                ClassMatch::Candidates(candidates) => {
+                    let named: Vec<String> = candidates
+                        .iter()
+                        .take(MAX_LISTED_CLASS_MATCHES)
+                        .map(|(name, vtable)| format!("{name} ({vtable:#x})"))
+                        .collect();
+                    let more = candidates.len().saturating_sub(MAX_LISTED_CLASS_MATCHES);
+                    return Err(ApiError::Invalid(format!(
+                        "no class is named exactly {selector:?}; pass one class's exact name or its vtable: {}{}",
+                        named.join(", "),
+                        if more > 0 { format!(" and {more} more") } else { String::new() }
+                    )));
+                }
+            },
         };
-        let vtable = index.table_addresses(&BTreeSet::from([table])).first().copied().unwrap_or_default();
-        let pure = self.pure_virtual_stubs(analysis, &index);
-        let slots: BTreeSet<u64> = index
-            .table_targets(table)
-            .into_iter()
+        let vtables = index.table_addresses(&tables);
+        let slots: BTreeSet<u64> = tables
+            .iter()
+            .flat_map(|&table| index.table_targets(table))
             .filter(|target| !pure.contains(target) && program.function_at(*target).is_some())
             .collect();
-        // Code forming the vtable's address: its address point, or the symbol two words before it.
-        let writers: BTreeSet<u64> = [vtable, vtable.wrapping_sub(2 * width)]
-            .into_iter()
+        // Code forming a vtable's address: its address point, or the symbol two words before it.
+        let writers: BTreeSet<u64> = vtables
+            .iter()
+            .flat_map(|&vtable| [vtable, vtable.wrapping_sub(2 * width)])
             .flat_map(|target| program.xrefs_to(target))
             .filter_map(|xref| analysis.function_containing(xref.from))
             .filter(|function| !slots.contains(function))
             .collect();
         Ok(ClassScope {
-            vtable,
-            class: index.table_classes(table).iter().next().cloned(),
+            vtables,
+            class,
             slots: slots.len(),
             vptr_writers: writers.len(),
             functions: slots.union(&writers).copied().collect(),
@@ -756,12 +782,19 @@ mod fixture_tests {
             assert!(stage.functions.contains(&function), "{function:#x} in {stage:?}");
         }
         assert!(!stage.functions.contains(&SMOOTH_SHAPE) && stage.vptr_writers >= 1, "{stage:?}");
+        // A name matching one class but for case names it.
         let smooth = project.class_scope("smooth").unwrap();
+        assert_eq!(smooth.class.as_deref(), Some("Smooth"));
         assert!(smooth.functions.contains(&SMOOTH_SHAPE) && !smooth.functions.contains(&STAGE_SHAPE), "{smooth:?}");
         // The vtable's address names the same class; a name no class has is refused.
-        let by_address = project.class_scope(&format!("{:#x}", stage.vtable)).unwrap();
-        assert_eq!(by_address.functions, stage.functions);
+        let by_address = project.class_scope(&format!("{:#x}", stage.vtables[0])).unwrap();
+        assert_eq!((&by_address.functions, by_address.class.as_deref()), (&stage.functions, Some("Stage")));
         assert!(project.class_scope("NoSuchClass").unwrap_err().to_string().contains("class_evidence"));
+        // Part of a name is no class: refused, listing the classes it could mean.
+        let part = project.class_scope("Smoo").unwrap_err().to_string();
+        assert!(part.contains("Smooth (0x") && part.contains("exact name"), "{part}");
+        let ambiguous = project.class_scope("S").unwrap_err().to_string();
+        assert!(ambiguous.contains("Smooth (0x") && ambiguous.contains("Stage (0x"), "{ambiguous}");
         // `block` (offset 8) is stored by setBlock (the constructor stores it as half of a pair, which field mode
         // does not match); another class's code does not store it.
         let search = |class: &str| {
@@ -775,6 +808,8 @@ mod fixture_tests {
         assert_eq!(functions, ["0x204ac"], "{page}");
         assert!(stage.functions.contains(&0x204ac));
         assert!(page["limitations"][0].as_str().unwrap().starts_with("Only class"), "{page}");
+        assert_eq!(page["class_scope"]["class"], "Stage", "{page}");
+        assert_eq!(page["class_scope"]["vtables"][0], format!("{:#x}", stage.vtables[0]), "{page}");
         assert_eq!(search("Wide")["total"], 0);
     }
 
@@ -837,6 +872,27 @@ mod fixture_tests {
         let setup = project.decompile(0x202bc).unwrap().code;
         let call = setup.lines().find(|line| line.contains("sub_202f4(")).unwrap();
         assert!(call.contains("1.0") && call.contains("3000.0") && !call.contains("0x3f800000"), "{setup}");
+    }
+
+    /// Only a hard-float ABI passes values in VFP registers: the same code in an ELF whose header does not declare
+    /// it (softfp, where s-registers are scratch) keeps an untyped s-register value untyped.
+    #[test]
+    fn float_register_typing_needs_the_hard_float_abi() {
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/float-args-arm.elf");
+        let mut bytes = std::fs::read(source).unwrap();
+        // e_flags (little-endian): clear EF_ARM_ABI_FLOAT_HARD.
+        let flags = u32::from_le_bytes(bytes[0x24..0x28].try_into().unwrap()) & !0x400;
+        bytes[0x24..0x28].copy_from_slice(&flags.to_le_bytes());
+        let directory = std::env::temp_dir().join(format!("rampage-softfp-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("softfp.elf");
+        std::fs::write(&path, &bytes).unwrap();
+        let project = Project::new(rampage_loaders::Binary::open(&path).unwrap());
+        let mix = project.decompile(0x202f4).unwrap().code;
+        std::fs::remove_dir_all(&directory).ok();
+        let signature: String = mix.lines().take_while(|line| !line.starts_with('{')).collect();
+        assert!(!signature.contains("float4 param_7"), "an unread s-register is no float here: {mix}");
     }
 
     #[test]

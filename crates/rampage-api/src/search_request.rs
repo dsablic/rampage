@@ -167,7 +167,7 @@ pub enum SearchRequestMode {
         reference: SearchRequestReference,
     },
     Field {
-        /// From the base register; decimal unless 0x (-8, "0x5c0").
+        /// Bytes from the base register, a number or string; decimal unless 0x (-8, "0x5c0").
         offset: SearchFieldOffset,
         /// any, read, write or address (add/lea forming it).
         #[serde(default)]
@@ -176,7 +176,7 @@ pub enum SearchRequestMode {
         #[serde(default)]
         #[schemars(with = "SearchFieldOffset")]
         value: Option<SearchFieldOffset>,
-        /// With value: list unfixed stores too.
+        /// With value: unfixed stores too.
         #[serde(default)]
         unknown_values: bool,
         /// Only one class: its vtable or name.
@@ -190,7 +190,7 @@ pub enum SearchRequestMode {
 pub struct SearchRequest {
     #[serde(deserialize_with = "mode_with_example")]
     pub mode: SearchRequestMode,
-    /// Half-open; endpoints are numbers, address strings or names.
+    /// Half-open; numbers, addresses or names.
     #[serde(default)]
     pub range: Option<SearchRequestRange>,
     /// Hit rows to skip, not a scan limit.

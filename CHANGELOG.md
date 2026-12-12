@@ -24,24 +24,28 @@ see the [stability policy](docs/stability.md) for what the version promises.
   branch inside the function, not a call.
 - `function_summary` (the brief) counts the calls the analysis resolves through a register (a MIPS `jalr` through
   the GOT, an x86 `call [slot]`) as calls, as `xrefs` and `find_main` do; only unresolved ones stay in
-  `indirect_calls`. MIPS lazy-binding stubs in an image without section headers are named after their imports
-  (`signal@plt`) when the code has a stub's shape, and import stubs are never inferred not to return. On a stripped
-  router web server, main went from 2 calls, no imports and 82 indirect calls to 39 calls, 28 imports and 1
-  indirect call.
-- Hard-float 32-bit ARM: a parameter or call argument in a VFP argument register (s0-s15, d0-d7) that nothing else
-  types is a float (`float4`), so a float only copied and passed on (or not read at all) is no longer `xunknown4`,
-  and float constants passed to an untyped callee print as floats (`1.0`, `3000.0`) rather than hex words.
-  x86, AArch64 and soft-float code are unchanged.
+  `indirect_calls` (an Objective-C send's edges to the methods it may reach stay a call of `objc_msgSend`). MIPS
+  lazy-binding stubs in an image without section headers are named after their imports
+  (`signal@plt`) when the code has a stub's shape, and import stubs are never inferred not to return. A stripped PIC
+  MIPS daemon's main went from 2 calls, no imports and 82 indirect calls to 39 calls, 28 imports and 1 indirect
+  call.
+- Hard-float 32-bit ARM (an ELF whose header declares the hard-float ABI): a parameter or call argument in a VFP
+  argument register (s0-s15, d0-d7) that nothing else types is a float (`float4`), so a float only copied and passed
+  on (or not read at all) is no longer `xunknown4`, and float constants passed to an untyped callee print as floats
+  (`1.0`, `3000.0`) rather than hex words. x86, AArch64, softfp ELF and raw images (Cortex-M firmware included)
+  are unchanged. `DECOMPILE_CACHE_VERSION` is 13, so stored decompilations are redone.
 - `list_strings` `refs` counts references to the string's first byte; references into its tail (a merged string
   other code uses as a string of its own) are counted apart as `tail_references` and `tail_functions`. A string that
   is the tail of others had reported 120 references from 64 functions; it now reports 1 from 1, plus 119 tail
-  references from 63 functions.
+  references from 63 functions. In a Go image, a run holding one referenced literal counts that literal's
+  references as the string's own.
 - `fs_list` `read` takes `contains` (one fragment or a list): only matching lines come back, numbered by their line
-  in the file, each file with `matched`; a directory in `read` then reads the files directly in it, listing those
-  with a match (`files_without_match` counts the rest).
-- `search` field mode takes `class` (a vtable address or class name): only that class's vtable slots and the
-  functions referencing its vtable (constructors, destructors) are visited, and the first limitation names the
-  scope.
+  in the file, each file with `matched`; a directory in `read` (links followed) then reads the files directly in it,
+  listing those with a match (`files_without_match` counts the rest, `files_more` those past 64), each file once.
+- `search` field mode takes `class` (a vtable address, or a class name matched exactly, else ignoring case; a
+  partial or ambiguous name is refused with candidates): only that class's vtable slots and the functions
+  referencing its vtables (constructors, destructors) are visited, and the result's `class_scope` names the class
+  and vtables.
 - The decompiler worker protocol is version 22: a request names the supervisor's build (the version and a hash of the
   vendored Ghidra sources, the shim, the bundled specifications and the worker's Rust), and a `rampage-worker` built
   from other sources refuses it, reported as unavailable; whole-binary evidence stops at the first refusal rather

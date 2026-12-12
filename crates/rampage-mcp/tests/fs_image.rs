@@ -748,3 +748,75 @@ async fn fs_list_read_returns_member_files_as_text() {
     assert_eq!(member["files"][0]["path"], "etc/device.conf", "{member}");
     assert!(member["files"][0]["text"].as_str().unwrap().len() > 10, "{member}");
 }
+
+/// A ustar archive of `(name, typeflag, link target, content)` entries: `b'0'` a file, `b'2'` a link, `b'5'` a
+/// directory.
+fn tar_entries(members: &[(&str, u8, &str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, kind, link, content) in members {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(if *kind == b'5' { b"0000755\0" } else { b"0000644\0" });
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = *kind;
+        header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(content);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0; 1024]);
+    out
+}
+
+/// Review: `contains` with a directory in `read` resolves the directory as a read resolves a path (a link to it
+/// followed), counts files without a matching line rather than listing them, and lists a file named both itself and
+/// through its directory once.
+#[tokio::test]
+async fn contains_reads_a_linked_directory_counts_files_without_a_match_and_lists_each_file_once() {
+    let client = connect(RampageServer::with_groups([Group::Carve])).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    let image = output.dir("scripts.tar");
+    let archive = tar_entries(&[
+        ("etc/", b'5', "", b""),
+        ("etc/rc.d/", b'5', "", b""),
+        ("etc/rc.d/scripts/", b'5', "", b""),
+        ("etc/rc.d/scripts/alpha", b'0', "", b"#!/bin/sh\nSTART=10\nDAEMON=/sbin/alpha\n"),
+        ("etc/rc.d/scripts/beta", b'0', "", b"#!/bin/sh\nnothing to see\n"),
+        ("etc/scripts", b'2', "rc.d/scripts", b""),
+    ]);
+    std::fs::write(&image, archive).unwrap();
+    let contains = json!(["START=", "DAEMON="]);
+    let through_link = json_of(
+        &call(&client, "fs_list", json!({ "path": image, "read": ["etc/scripts"], "contains": contains })).await,
+    );
+    let files = through_link["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{through_link}");
+    assert_eq!(files[0]["path"], "etc/rc.d/scripts/alpha", "{through_link}");
+    assert_eq!(files[0]["in"], "etc/scripts", "{through_link}");
+    assert_eq!(files[0]["text"], "    2\tSTART=10\n    3\tDAEMON=/sbin/alpha\n", "{through_link}");
+    assert_eq!(through_link["files_without_match"], 1, "{through_link}");
+    assert!(through_link.get("files_more").is_none(), "{through_link}");
+    // Named itself and reached through its directory: listed once, as named.
+    let both = json_of(
+        &call(
+            &client,
+            "fs_list",
+            json!({ "path": image, "read": ["etc/rc.d/scripts", "etc/rc.d/scripts/alpha"], "contains": contains }),
+        )
+        .await,
+    );
+    let files = both["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{both}");
+    assert!(files[0].get("in").is_none(), "{both}");
+    client.cancel().await.unwrap();
+}

@@ -338,6 +338,10 @@ public:
         return derivedPrototype(callee.getOffset());
     }
 
+    bool derivedCalleePrototype(const Address &callee) const override {
+        return !callee.isInvalid() && derivedPrototype && derivedPrototype(callee.getOffset());
+    }
+
     // Until buildLoader hands the image to `loader` (which the base destructor frees), we still own it. This
     // keeps ownership correct when init fails partway, so the error path neither leaks nor double-frees.
     ~MemArchitecture() override {
@@ -2727,6 +2731,15 @@ const char *rampage_decomp_callee_inference(void *h, uint8_t effects, uint8_t pr
     return mutate(handle, [&](bool &) {
         handle->inferCalleeEffects = effects != 0;
         handle->deriveCalleePrototypes = prototypes != 0;
+    });
+}
+
+// Whether an input or argument in a float-class argument register that nothing else types is a float: only for a
+// hard-float ABI the caller established (ParamListStandard::isFloatRegisterInput).
+const char *rampage_decomp_float_registers(void *h, uint8_t enabled) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &) {
+        for (auto &model : handle->arch->protoModels) model.second->setFloatRegisterTyping(enabled != 0);
     });
 }
 

@@ -115,3 +115,29 @@ async fn binaries_without_objective_c_have_no_sends() {
     let xrefs = call(&client, "xrefs", json!({ "path": fixture("hello-x64.elf"), "from": "main" })).await;
     assert!(xrefs["items"].as_array().unwrap().iter().all(|row| row.get("objc").is_none()));
 }
+
+/// Review: the brief counts the calls the analysis resolves at an indirect call, but an Objective-C send's edges to
+/// the methods it may reach are not calls of the function: an x86-64 send through `objc_msgSend`'s slot stays a
+/// call of that import.
+#[tokio::test]
+async fn a_brief_keeps_an_indirect_send_a_call_of_objc_msg_send() {
+    let client = connect().await;
+    let path = fixture("objc-dispatch-x64-stripped.macho");
+    let edges = call(&client, "xrefs", json!({ "path": path, "from": "-[Shape describe]" })).await;
+    let methods: Vec<String> = edges["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["objc"].is_object())
+        .map(|row| row["to"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!methods.is_empty(), "{edges}");
+    let brief = call(&client, "function_summary", json!({ "path": path, "at": "-[Shape describe]" })).await;
+    let calls: Vec<&str> =
+        brief["calls"].as_array().unwrap().iter().map(|row| row["address"].as_str().unwrap()).collect();
+    assert!(methods.iter().all(|method| !calls.contains(&method.as_str())), "{brief}");
+    assert!(
+        brief["imports"].as_array().unwrap().iter().any(|import| import.as_str().unwrap().contains("objc_msgSend")),
+        "{brief}"
+    );
+}

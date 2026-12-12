@@ -265,12 +265,42 @@ impl Project {
         let references = self.xrefs(XrefQuery::From(graph.address), None, None)?;
         let mut called: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         let mut slots: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        // An Objective-C send's edges to the methods it may reach are no calls of this function: the send calls
+        // the runtime entry it goes through (`objc_msgSend`, by its import slot), as a direct `bl` to its stub would.
+        let sends: Vec<(u64, &'static str)> = if references.items.iter().any(|row| row.objc.is_some()) {
+            self.objc_dispatch_for_function(graph.address)?
+                .map(|dispatch| {
+                    dispatch
+                        .sends
+                        .iter()
+                        .filter(|send| send.function == graph.address)
+                        .map(|send| (send.site, send.via))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for (site, via) in sends {
+            let slot =
+                self.binary.import_slots.iter().find(|slot| slot.name.strip_prefix('_').unwrap_or(&slot.name) == via);
+            if let Some(slot) = slot {
+                slots.entry(site).or_default().push(slot.address);
+            }
+        }
         for row in &references.items {
+            if row.objc.is_some() {
+                continue;
+            }
             if row.kind == rampage_analysis::discover::XrefKind::Call {
                 called.entry(row.from).or_default().push(row.to);
             } else if self.binary.import_slot(row.to).is_some() {
                 slots.entry(row.from).or_default().push(row.to);
             }
+        }
+        for targets in slots.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
         }
         // A call reference names the callee; else the import slot the call reads.
         let mut resolved = slots;

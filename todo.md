@@ -380,15 +380,16 @@ per-callee reach with peripheral accesses by hand.
   lazy-binding stubs, named only from a `.MIPS.stubs` section: without section headers a GOT entry's target is a
   stub when its code is `lw $t9, ...($gp)` then `jalr $t9` within three words, and every import stub is now kept
   from noreturn inference (a stub runs into the next one, which had made the first named one look like it never
-  returned). Router main: 2 calls, no imports, 82 indirect calls -> 39 calls, 28 imports, 1 indirect call (0.1 s). `function_graph` and `xrefs` did
-  not share the gap.
+  returned). A PIC MIPS daemon's main: 2 calls, no imports, 82 indirect calls -> 39 calls, 28 imports, 1 indirect
+  call (0.1 s). `function_graph` and `xrefs` did not share the gap. Review: an Objective-C send's dispatch edges
+  stay a call of `objc_msgSend`.
 - [x] **A float parameter that is only copied stays `xunknown4`**: a hard-float constructor's second VFP argument
   (passed on in `s1`/`s17`) is untyped, and a callee taking floats shows an extra parameter. Type parameters held in
   VFP argument registers as float where the register is only moved.
   Done: in the vendored Ghidra, an input (read or not), and a recovered call argument (by the storage its trial
-  had, kept per call since a constant argument has none), in a float-class register entry of a model ordering core
-  registers first (hard-float ARM only) with no other type is `float4`/`float8`; a locked but undefined parameter
-  type too. The constructor is `(xunknown4 *, astruct *, xunknown4, float4, float4)`. The "extra parameter" is
+  had, kept per call while its inputs are those recovery gave), in a float-class register entry with no other type
+  is `float4`/`float8`; an undefined parameter type locked by a derived prototype too. Only where the ELF header
+  declares the hard-float ABI (softfp and raw Cortex-M images keep s-register values untyped). The constructor is `(xunknown4 *, astruct *, xunknown4, float4, float4)`. The "extra parameter" is
   real: the callee reads s0-s3, s5 and s6, so its caller passes seven floats and s4 is a hole the callee ignores
   (nine parameters; s4 is now `float4` too). What was wrong was the caller: its call printed the float constants as
   hex words (now `1.0`, `3000.0`, `0.3`) and leaves out `r1`, which it passes on unchanged from its own parameter
@@ -398,18 +399,23 @@ per-callee reach with peripheral accesses by hand.
 - [x] **String refs count aliased tails**: a string that is the tail of others reports 120 references from 64
   functions. Count references to the string's own start, and report tail references apart.
   Done: `references`/`functions` count references to the first byte; `tail_references`/`tail_functions` the rest.
-  App string: 1 reference from 1 function, 119 tail references from 63 functions.
+  A large app's string: 1 reference from 1 function, 119 tail references from 63 functions. A Go run with one
+  referenced literal counts its references as the string's own.
 - [x] **`fs_list` `read` has no line filter**: 16 init scripts came back as 34 KB for a few lines each. Add a
   `contains` (or pattern) filter on read lines.
   Done: `contains` (string or list, as `list_strings`) keeps matching lines with their line numbers (`matched` per
   file, `offset`/`limit` count kept lines); a directory in `read` then reads its files (at most 64), listing only
-  files with a match. Router init scripts with three fragments: 23 files listed, 1 without a match, 5 KB.
+  files with a match. An image's init scripts with three fragments: 23 files listed, 1 without a match, 5 KB.
+  Review: the directory resolves as a read path (links, `..`), `files_more` past the cap, a file named twice once.
   Left: no regex; files in subdirectories are not read.
 - [x] **Writers of a field of one class**: field search over a whole app found 39 stores of 1 at offset 0; scoping
   to a class's methods (its vtable slots and constructor) would have named the one that mattered.
   Done: field mode `class` (vtable address or class name) visits the vtable's slot targets (pure-virtual stubs
-  left out) and the functions referencing the vtable. App: the class found by name scopes to 8 functions (0 of
-  the 39 stores; 0.3 s), the asked vtable to 41 functions (0 constant stores, 29 unfixed ones). Left: constructors inlined into other functions, and methods
+  left out) and the functions referencing the vtable. On a large app a class by its exact name scopes to 8
+  functions (0 of the 39 stores; 0.3 s), a vtable to 41 (0 constant stores, 29 unfixed ones); a name that is only
+  part of a class's is refused naming the class. Review: a name matches exactly, else ignoring case (several
+  matches or a partial one refused with up to 8 candidates); a class with several vtables is their union; the result
+  has `class_scope` (class, vtables, counts); the vtable index is built once per project. Left: constructors inlined into other functions, and methods
   reached only through a base class's table, are outside the scope.
 
 ### Gaps from the twelfth run: the same questions after the switch, prototype and virtual-reach waves (2026-12-11)

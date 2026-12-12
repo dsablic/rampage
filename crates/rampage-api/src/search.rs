@@ -497,6 +497,9 @@ pub struct SearchReport {
     /// stored, after the matches, as candidates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value_unknown: Option<ValueUnknownStores>,
+    /// A field search kept to one class: the class and vtables it resolved to and how many functions it visits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_scope: Option<ClassScopeSummary>,
     pub limitations: Vec<String>,
 }
 
@@ -801,6 +804,7 @@ fn native_report(project: &Project, query: &SearchQuery) -> Result<(SearchReport
             unscanned_bytes: 0,
             data_words: None,
             value_unknown: None,
+            class_scope: None,
             limitations: vec![
                 "Only production-discovered instruction boundaries and retained references are searched.".into(),
                 "Native discovery/cache initialization is not interruptible; cancellation is checked \
@@ -818,6 +822,18 @@ fn native_report(project: &Project, query: &SearchQuery) -> Result<(SearchReport
         },
         spans,
     ))
+}
+
+/// The class a field search was kept to, as the report states it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClassScopeSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// Slot-0 addresses, hex.
+    pub vtables: Vec<String>,
+    pub functions: usize,
+    pub slots: usize,
+    pub vptr_writers: usize,
 }
 
 fn search_native(
@@ -851,15 +867,21 @@ fn search_native(
         report.limitations.insert(
             0,
             format!(
-                "Only class {}'s code (vtable {:#x}): {} functions, {} vtable slots and {} more that reference the \
+                "Only class {}'s code (class_scope): {} functions, {} vtable slots and {} more that reference a \
                  vtable (constructors, destructors); an inlined constructor elsewhere is not visited.",
                 scope.class.as_deref().unwrap_or("?"),
-                scope.vtable,
                 scope.functions.len(),
                 scope.slots,
                 scope.vptr_writers
             ),
         );
+        report.class_scope = Some(ClassScopeSummary {
+            class: scope.class.clone(),
+            vtables: scope.vtables.iter().map(|vtable| format!("{vtable:#x}")).collect(),
+            functions: scope.functions.len(),
+            slots: scope.slots,
+            vptr_writers: scope.vptr_writers,
+        });
     }
     let code = project.search_code_controlled(&native_query, control)?;
     // The candidates ride in the page envelope: on the first page only, and fitted to their own byte budget.

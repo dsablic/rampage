@@ -90,6 +90,13 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     crate::debug_layout_import::validate_replay_source(project, annotations)?;
     let enabled = project.parameter_evidence.load(std::sync::atomic::Ordering::SeqCst);
     let mut operations = vec![WorkerOperation::ParameterEvidence { enabled }];
+    // Hard-float ARM only: the ELF header is the evidence; raw images (Cortex-M firmware) and soft-float code have
+    // none, and their s-registers stay untyped.
+    let hard_float =
+        project.binary.arch == rampage_arch::Arch::Arm && crate::evaluate::elf_arm_hard_float(&project.binary);
+    if hard_float {
+        operations.push(WorkerOperation::FloatRegisters { enabled: true });
+    }
     // Parameter evidence across calls: each direct callee's parameters are locked as its own decompilation recovers
     // them, with the types its own use derives, so a parameter passed through to a callee takes the callee's type and
     // a forwarding wrapper keeps the arguments it never reads. Firmware adds register effects below.
@@ -1043,6 +1050,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::ParameterEvidence { enabled } => engine
                 .set_parameter_evidence(enabled)
                 .map_err(|error| ApiError::Unavailable(format!("parameter evidence: {error}")))?,
+            WorkerOperation::FloatRegisters { enabled } => engine
+                .set_float_register_typing(enabled)
+                .map_err(|error| ApiError::Unavailable(format!("float registers: {error}")))?,
             WorkerOperation::DefaultPrototype { model } => engine
                 .set_default_prototype(&model)
                 .map_err(|error| ApiError::Unavailable(format!("default prototype: {error}")))?,

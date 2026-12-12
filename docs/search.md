@@ -139,10 +139,12 @@ first `stores` by address (`site`, `function`, instruction `text`, and `value: "
 target's p-code (the same evaluation as `read_data`'s `runtime_writers`); a target without it refuses the filter.
 
 `class` scopes a field search to one C++ class's code: a vtable address (slot 0, as `class_evidence` gives
-`vtable`, or the symbol two words before it) or a class name (exact, else the one class whose name contains it;
-several are refused with their vtables listed). The search visits that vtable's slot targets (pure-virtual stubs
-left out) and the functions that reference the vtable (the constructors and destructors storing the vptr), and its
-first limitation names the class and counts both. `{"kind": "field", "offset": 0, "value": 1, "class": "0x2000"}`
+`vtable`, or the symbol two words before it) or a class name (exact, else the one class named so ignoring case;
+a name that only part of a class name matches, or that several classes match ignoring case, is refused, listing up
+to eight candidates with their vtables). A class with several vtables (an MSVC class with several bases) is the
+union of its tables. The search visits the vtables' slot targets (pure-virtual stubs left out) and the functions
+that reference a vtable (the constructors and destructors storing the vptr). The result's `class_scope` names the
+class and its `vtables` and counts the functions, slots and vptr writers; its first limitation says the same. `{"kind": "field", "offset": 0, "value": 1, "class": "0x2000"}`
 answers which of the class's methods store 1 in its first member. A constructor inlined into another function, and
 methods reached only through a base class's table, are outside the scope.
 

@@ -100,9 +100,12 @@ a path starting with `/` is from the image's root.
 
 `contains` (one fragment or a list of up to 32, as `list_strings` takes it) keeps only the lines holding any of
 them, case-insensitively, each still numbered by its line in the file; each file then has `matched` (lines kept),
-and `offset`/`limit` count kept lines. With `contains`, a directory in `read` reads the files directly in it
-(links followed, at most 64): files with no matching line, or binary ones, are counted in `files_without_match`
-rather than listed, and each listed file names the directory as `in`. `<image>::etc/init.d` with `read: []` and
+and `offset`/`limit` count kept lines. With `contains`, a directory in `read` reads the files directly in it: the
+directory path is resolved as a file path is (links and `..` followed, so a link to a directory reads that
+directory), and each child link is followed too. At most 64 files are read per directory; past that the result has
+`files_more` (how many were left) and `truncated: true`. Files with no matching line, or binary ones, are counted in
+`files_without_match` rather than listed, each listed file names the directory as `in`, and a file also named in
+`read` itself is listed once, as named. `<image>::etc/init.d` with `read: []` and
 `contains: ["START=", "DAEMON="]` gives every init script's start order and program in one call. A member path
 reads the filesystem staging would pick (one of several carve finds, by which one holds the member) and names its
 `image_offset`.
