@@ -177,8 +177,7 @@ pub struct Program {
     /// The [`Program::noreturn`] functions that discovery inferred, rather than knew by name, sorted.
     #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "rampage_arch::hex::addresses")]
     pub inferred_noreturn: Vec<u64>,
-    /// Calls to a [`Program::noreturn`] callee, and unconditional calls followed by a literal-pool word their function
-    /// loads, sorted: each ends its block with no fall-through.
+    /// Calls to a [`Program::noreturn`] callee, sorted: each ends its block with no fall-through.
     #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "rampage_arch::hex::addresses")]
     pub noreturn_calls: Vec<u64>,
     /// Raw Cortex-M: the starts the record pass seeded from code pointers in data records, and its work.
@@ -1232,6 +1231,26 @@ fn explore(
                     exits.returns |= insn.conditional;
                     address = next;
                 }
+                // A `bl` into the function's own code is a branch, not a call: Thumb-1 has no long unconditional
+                // branch, so GCC reaches far labels of the same function with `bl` (the link register unused).
+                // Own code: an instruction already decoded or a branch target here, or, when a literal pool
+                // follows the `bl`, an address between the start and it.
+                Flow::Call(target)
+                    if !insn.conditional
+                        && target != start
+                        && !is_other_function(target)
+                        && (instructions.contains(&target)
+                            || branch_targets.contains(&target)
+                            || (start < target && target < address && loaded.contains(&next))) =>
+                {
+                    xrefs.push(Xref { to: target, from: address, kind: XrefKind::Jump });
+                    branch_targets.push(target);
+                    jumps.push(target);
+                    worklist.push(target);
+                    jump_targets.push(target);
+                    address = next;
+                    break;
+                }
                 Flow::Call(_) | Flow::IndirectCall => {
                     if let Flow::Call(target) = insn.flow {
                         xrefs.push(Xref { to: target, from: address, kind: XrefKind::Call });
@@ -1245,10 +1264,10 @@ fn explore(
                         break;
                     }
                     // A call followed by a literal-pool word the function loads does not come back: what follows
-                    // is data, so the callee is evidence of a function that never returns.
+                    // is data. The path ends here, and the callee is evidence of a function that never returns;
+                    // once it is inferred so, the call ends its block as a noreturn call above. Until then the
+                    // path neither returns nor stops, so the pool alone never makes the caller noreturn.
                     if !insn.conditional && loaded.contains(&next) {
-                        exits.stops = true;
-                        noreturn_calls.push(call);
                         if let Flow::Call(target) = insn.flow {
                             exits.pool_callees.insert(target);
                         }

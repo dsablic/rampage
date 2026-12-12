@@ -338,8 +338,8 @@ per-callee reach with peripheral accesses by hand.
   Done: `peripheral_map` `vectors: true` (no new tool; group `types`, so the default catalog is unchanged): every
   slot read with name (`Reset`, `HardFault`, `IRQ5`), `irq`, word, handler (Thumb bit cleared), function, `default`
   and `status` (`empty`, `erased`, `refused: <reason>`), paged (default 100) with `next_offset`; `default_handler`
-  (the target most slots share, or a lone short handler ending in `b .`, `self_loop`), `shared_handlers` (others two
-  or more slots name) and `unique_handlers`. It reads the table `vector_table` read, else the reset table at the Raw
+  (a shared short handler ending in `b .`, `self_loop`; else the target most slots share when it has 4 or more or a
+  quarter of them; else a lone self loop), `shared_handlers` (others two or more slots name) and `unique_handlers`. It reads the table `vector_table` read, else the reset table at the Raw
   base, else an ELF's (`raw_vectors::image_table`). `binary_info` cutting `vectors` now points there. `read_data` is
   raw-capable (takes `raw`, opens DfuSe/HEX/S-record by path; a code-only image such as MSP430 refuses explicitly).
   On the real DfuSe file: 80 slots (initial SP and 79 vectors) in 0.2 s, default handler with 24 slots (it calls
@@ -351,17 +351,22 @@ per-callee reach with peripheral accesses by hand.
   family memory map when no SVD is loaded (only where the family is identified by evidence).
   Done: `peripheral_map` `from`: the function's own blocks, then per direct call or tail jump in call-site order the
   callee and the blocks it and its calls reach (`NAME ACCESS`), `functions` read and `truncated` (6 calls deep, 256
-  functions; imports and callees that never return, the shared error and reset paths, not entered), paged. On the
-  real file `from` the HAL init lists 16 calls in 1.9 s (a DWT/debug setup first, then SysTick, then clock and
-  GPIO-like blocks; one walk of 16 hit the bound once crash paths were left out, seven before). Left (needs data, not code): no built-in vendor family memory maps exist, so blocks stay
+  functions, 4096 for a page with a note), `not_entered` (imports and shared error and reset paths that never
+  return: known by name, or inferred and called from 4 or more functions; other non-returning callees, main among
+  them, are entered; a note names those left out), paged; callees memoized per page. On the real file `from` the
+  HAL init lists 16 calls in 1.9 s (a DWT/debug setup first, then SysTick, then clock and GPIO-like blocks; five
+  walks hit the per-row bound, four shared crash and reset routines named as not entered), and `from` the reset
+  handler enters main (its row reads 256 functions and 17 blocks, truncated) in 1.9 s. Left (needs data, not code): no built-in vendor family memory maps exist, so blocks stay
   `periph_<base>` without an SVD; adding them means per-family tables and an evidence rule for the family (a
   device-ID register read, a known flash/RAM layout), which is a design of its own. Rows whose walks hit the bound
   still carry blocks of shared helpers.
 - [x] **Reset-handler decompile runs past a non-returning call** into unrelated code that follows it.
   Done: discovery read on past the reset handler's last call into its literal pool (no callee was known not to
   return), and the decompiler followed. Now an unconditional call whose fall-through is a word the same function
-  already loaded (a literal pool) ends its block as a noreturn call, and its callee is inferred never to return
-  when no path through it returns (`Exits::pool_callees` as evidence beside a noreturn call or trap). On the real
+  already loaded (a literal pool) ends its path, and its callee is inferred never to return when no path through
+  it returns (`Exits::pool_callees` as evidence beside a noreturn call or trap); the caller is inferred only through
+  that callee (review: the pool alone had made callers noreturn). A Thumb-1 `bl` into the function's own code
+  (decoded, a branch target, or before a pool right after it) is a far branch inside the function. On the real
   file the crash routine and the reset routine it ends in are inferred, so main is too (every path ends in one of
   them), and the reset handler decompiles to its six calls ending at main (was: the pool decoded as stores and a
   file-system check). Left: a pool loaded only by code explored after the call is not seen; a function that only

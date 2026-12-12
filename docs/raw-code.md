@@ -454,15 +454,17 @@ Cortex-M image works the same way; a hosted program gets an empty map with a not
 **Boot order.** `from` (a function address or name; the reset handler for boot order) lists each direct call the
 function makes (tail jumps too) in call-site order: the callee and the blocks it and the functions it calls touch,
 as `NAME ACCESS` (`SysTick w`, `periph_40015800 rw`), with `functions` read and `truncated` when the walk stopped
-(6 calls deep, 256 functions; imports and callees that never return, the error and reset paths every row would
-share, are not entered). `from` itself lists the function's own blocks. Rows page with `offset`/`limit`. Blocks
+(6 calls deep, 256 functions; 4096 functions for a page). Imports and the shared error and reset paths that never
+return (known by name, or called from 4 or more functions) are not entered and are named per row (`not_entered`) and
+in a note; other callees that never return, `main` after the reset handler, are entered. `from` itself lists the function's own blocks. Rows page with `offset`/`limit`. Blocks
 carry SVD names after `import_svd` and core block names on Cortex-M; other blocks are named by address (no vendor
 memory maps are built in).
 
 **The vector table.** `vectors: true` lists a Cortex-M image's exception vector table: every slot read (the 16 core
 slots, then external interrupts until the table ends) with its name (`Reset`, `HardFault`, `SysTick`, `IRQ5`), the
 stored word, the handler (Thumb bit cleared) and its function, or `empty`, `erased` or why the word was refused.
-`default_handler` is the handler most slots share (or the one handler that only branches to itself, `self_loop`),
+`default_handler` is a handler shared by two or more slots that only branches to itself (`self_loop`), else the
+handler most slots share when it has 4 or more or a quarter of them, else the one self loop,
 its slots marked `default`; `shared_handlers` groups other handlers two or more slots name. Rows page with
 `offset`/`limit` (default 100). It reads the table `vector_table` read on a Raw project (DfuSe, Intel HEX and
 S-record files that open by path included), else the reset table at the Raw base, and on an ELF the table in a

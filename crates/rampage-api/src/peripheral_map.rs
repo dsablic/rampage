@@ -144,6 +144,9 @@ pub struct PeripheralCallRow {
     pub blocks: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub more_blocks: usize,
+    /// Callees the walk left out: shared error and reset paths that never return (the first few).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_entered: Vec<String>,
 }
 
 /// The `from` function's own accesses, before its calls' rows.
@@ -781,6 +784,12 @@ impl Project {
 const FROM_DEPTH: usize = 6;
 /// Functions one `from` row's walk reads, the callee included.
 const FROM_FUNCTIONS: usize = 256;
+/// Functions all of one page's walks read together; past it the remaining rows are cut short.
+const FROM_WORK: usize = 4096;
+/// Distinct callers that make a never-returning callee a shared error or reset path, not entered by `from` walks.
+const SHARED_STOP_CALLERS: usize = 4;
+/// Callees not entered named per row.
+const MAX_NOT_ENTERED: usize = 4;
 
 /// `NAME ACCESS` per block, by address.
 fn block_summary(blocks: BTreeMap<&BlockKey, (usize, usize)>) -> Vec<String> {
@@ -820,9 +829,31 @@ impl Project {
         calls
     }
 
+    /// Whether a `from` walk leaves `callee` out: a callee known by name never to return (`abort`, a listed
+    /// panic), or one inferred so that at least [`SHARED_STOP_CALLERS`] functions call (a crash or reset routine
+    /// every error path ends in). Other never-returning callees, `main` after the reset handler among them, are
+    /// entered.
+    fn shared_stop(analysis: &crate::project::Analysis, callee: u64) -> bool {
+        use rampage_analysis::discover::XrefKind;
+        let program = &analysis.program;
+        if program.noreturn.binary_search(&callee).is_err() {
+            return false;
+        }
+        if program.inferred_noreturn.binary_search(&callee).is_err() {
+            return true;
+        }
+        let callers: BTreeSet<u64> = program
+            .xrefs_to(callee)
+            .iter()
+            .filter(|xref| xref.kind == XrefKind::Call)
+            .filter_map(|xref| analysis.function_containing(xref.from))
+            .collect();
+        callers.len() >= SHARED_STOP_CALLERS
+    }
+
     /// The `from` view: the root's own blocks, then per direct call in call-site order the blocks the callee and
-    /// the functions it calls (tail jumps included; imports and callees that never return not entered; bounded)
-    /// touch.
+    /// the functions it calls (tail jumps included; imports and shared error and reset paths not entered; bounded
+    /// per row and per page) touch.
     fn call_order(
         &self,
         analysis: &crate::project::Analysis,
@@ -846,61 +877,97 @@ impl Project {
         let name = |address: u64| self.function_name_in(&annotations, address);
         let calls = Self::calls_in_order(analysis, root);
         let own = block_summary(touches.get(&root).cloned().unwrap_or_default());
-        let mut truncated_rows = 0;
+        // Each function's callees, and whether a walk enters it, worked out once for the whole page.
+        let mut callees: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut entered: HashMap<u64, bool> = HashMap::new();
+        let mut work = 0;
+        let (mut truncated_rows, mut cut_rows) = (0, 0);
+        let mut not_entered_all: BTreeSet<u64> = BTreeSet::new();
         let page = crate::rows::Page::of(calls.iter().copied(), Some(query.offset), Some(query.limit.max(1)));
-        let rows: Vec<PeripheralCallRow> = page
-            .items
-            .into_iter()
-            .map(|(call, callee)| {
-                let mut walked = std::collections::HashSet::from([callee]);
-                let mut queue = std::collections::VecDeque::from([(callee, 0usize)]);
-                let mut truncated = false;
-                let mut blocks: BTreeMap<&BlockKey, (usize, usize)> = BTreeMap::new();
-                while let Some((function, level)) = queue.pop_front() {
-                    for (key, &(reads, writes)) in touches.get(&function).into_iter().flatten() {
-                        let counts = blocks.entry(key).or_default();
-                        counts.0 += reads;
-                        counts.1 += writes;
-                    }
-                    for (_, next) in Self::calls_in_order(analysis, function) {
-                        // Error and reset paths (callees that never return) would add the same blocks to every row.
-                        let stops = analysis.program.noreturn.binary_search(&next).is_ok();
-                        if next == root
-                            || stops
-                            || walked.contains(&next)
-                            || self.reached_import(analysis, next).is_some()
-                        {
-                            continue;
-                        }
-                        if level >= FROM_DEPTH || walked.len() >= FROM_FUNCTIONS {
-                            truncated = true;
-                            continue;
-                        }
-                        walked.insert(next);
-                        queue.push_back((next, level + 1));
-                    }
+        let mut rows = Vec::with_capacity(page.items.len());
+        for (call, callee) in page.items {
+            let mut walked = std::collections::HashSet::from([callee]);
+            let mut queue = std::collections::VecDeque::from([(callee, 0usize)]);
+            let (mut truncated, mut cut) = (false, false);
+            let mut not_entered: BTreeSet<u64> = BTreeSet::new();
+            let mut blocks: BTreeMap<&BlockKey, (usize, usize)> = BTreeMap::new();
+            while let Some((function, level)) = queue.pop_front() {
+                work += 1;
+                for (key, &(reads, writes)) in touches.get(&function).into_iter().flatten() {
+                    let counts = blocks.entry(key).or_default();
+                    counts.0 += reads;
+                    counts.1 += writes;
                 }
-                truncated_rows += usize::from(truncated);
-                let mut blocks = block_summary(blocks);
-                let more_blocks = blocks.len().saturating_sub(MAX_FUNCTION_BLOCKS);
-                blocks.truncate(MAX_FUNCTION_BLOCKS);
-                PeripheralCallRow {
-                    call,
-                    callee: name(callee),
-                    address: callee,
-                    functions: walked.len(),
-                    truncated,
-                    blocks,
-                    more_blocks,
+                let next_functions = callees.entry(function).or_insert_with(|| {
+                    Self::calls_in_order(analysis, function).into_iter().map(|(_, target)| target).collect()
+                });
+                for &next in next_functions.iter() {
+                    if next == root || walked.contains(&next) {
+                        continue;
+                    }
+                    let enters = *entered.entry(next).or_insert_with(|| {
+                        self.reached_import(analysis, next).is_none() && !Self::shared_stop(analysis, next)
+                    });
+                    if !enters {
+                        if self.reached_import(analysis, next).is_none() {
+                            not_entered.insert(next);
+                        }
+                        continue;
+                    }
+                    if work >= FROM_WORK {
+                        cut = true;
+                        continue;
+                    }
+                    if level >= FROM_DEPTH || walked.len() >= FROM_FUNCTIONS {
+                        truncated = true;
+                        continue;
+                    }
+                    walked.insert(next);
+                    queue.push_back((next, level + 1));
                 }
-            })
-            .collect();
+            }
+            truncated_rows += usize::from(truncated);
+            cut_rows += usize::from(cut);
+            let mut blocks = block_summary(blocks);
+            let more_blocks = blocks.len().saturating_sub(MAX_FUNCTION_BLOCKS);
+            blocks.truncate(MAX_FUNCTION_BLOCKS);
+            not_entered_all.extend(&not_entered);
+            rows.push(PeripheralCallRow {
+                call,
+                callee: name(callee),
+                address: callee,
+                functions: walked.len(),
+                truncated: truncated || cut,
+                blocks,
+                more_blocks,
+                not_entered: not_entered.iter().take(MAX_NOT_ENTERED).map(|&address| name(address)).collect(),
+            });
+        }
         let mut notes = report.notes;
         if truncated_rows > 0 {
             notes.push(format!(
                 "the walks of {} stopped at {FROM_DEPTH} calls deep or {FROM_FUNCTIONS} functions: from=<that callee> \
                  looks further",
                 plural(truncated_rows, "row")
+            ));
+        }
+        if cut_rows > 0 {
+            notes.push(format!(
+                "the page's walks read {FROM_WORK} functions, so {} cut short: a smaller limit, or offset, reads them \
+                 in full",
+                if cut_rows == 1 { "1 row was".to_owned() } else { format!("{cut_rows} rows were") }
+            ));
+        }
+        if !not_entered_all.is_empty() {
+            let names: Vec<String> =
+                not_entered_all.iter().take(MAX_NOT_ENTERED).map(|&address| name(address)).collect();
+            notes.push(format!(
+                "{} not entered, as shared error or reset paths that never return (known by name, or called from {} \
+                 or more functions): {}{}; from=<one> lists its blocks",
+                plural(not_entered_all.len(), "callee"),
+                SHARED_STOP_CALLERS,
+                names.join(", "),
+                if not_entered_all.len() > names.len() { ", ..." } else { "" }
             ));
         }
         let next_offset = page.offset + rows.len();

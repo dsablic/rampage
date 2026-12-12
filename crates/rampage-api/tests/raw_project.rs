@@ -1044,10 +1044,14 @@ fn cortex_m_find_main_follows_the_reset_handler_past_the_runtime_init() {
     assert_eq!(candidate["address"], format!("{main:#x}"), "{report:#}");
     assert_eq!(candidate["confidence"], "medium", "{report:#}");
     let evidence = candidate["evidence"].to_string();
-    // main pends PendSV through ICSR and loops; discovery infers it never returns (the reset handler's literal pool
-    // follows its call), which find_main takes as the evidence.
+    // main ends in its call of the scheduler start, which main's literal pool follows and which has no path that
+    // returns: discovery infers both never return, and find_main takes that (not the ICSR write) as the evidence.
     assert!(evidence.contains("calls through a table in a loop"), "{evidence}");
-    assert!(evidence.contains("ICSR") || evidence.contains("discovery found that"), "{evidence}");
+    assert!(
+        evidence.contains(&format!("{main:#x}, which never returns: discovery found that {main:#x} never returns")),
+        "{evidence}"
+    );
+    assert!(!evidence.contains("ICSR"), "{evidence}");
     assert!(report["limitations"].to_string().contains("Raw Cortex-M"), "{report:#}");
 }
 

@@ -478,3 +478,83 @@ fn vector_table_report_lists_every_slot_and_the_shared_default_handler() {
     let path = format!("{}/../../tests/fixtures/bin/hello-arm.elf", env!("CARGO_MANIFEST_DIR"));
     assert!(Project::new(Binary::open(path).unwrap()).vector_table_report(0, 10).is_err());
 }
+
+/// A synthetic table at 0x08000000: Reset `b .` at 0x100, a distinct `bx lr` stub per core handler, then the IRQs
+/// given as (slot, handler) pairs; `b .` at 0x190 and `movs r0, #1; bx lr` at 0x180 and 0x1a0.
+fn synthetic_table(irqs: &[u32]) -> Project {
+    let base = 0x0800_0000u32;
+    let mut image = vec![0u8; 0x200];
+    let mut put = |at: usize, word: u32| image[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    put(0, 0x2000_1000);
+    put(4, base + 0x101);
+    for slot in [2usize, 3, 4, 5, 6, 11, 12, 14, 15] {
+        put(4 * slot, base + 0x120 + 6 * slot as u32 + 1);
+    }
+    for (index, &handler) in irqs.iter().enumerate() {
+        put(4 * (16 + index), base + handler + 1);
+    }
+    let mut code = |at: usize, halfwords: &[u16]| {
+        for (index, half) in halfwords.iter().enumerate() {
+            image[at + 2 * index..at + 2 * index + 2].copy_from_slice(&half.to_le_bytes());
+        }
+    };
+    code(0x100, &[0xe7fe]);
+    for slot in [2usize, 3, 4, 5, 6, 11, 12, 14, 15] {
+        code(0x120 + 6 * slot, &[0x4770]);
+    }
+    code(0x180, &[0x2001, 0x4770]);
+    code(0x190, &[0xe7fe]);
+    code(0x1a0, &[0x2001, 0x4770]);
+    let options = RawCodeOptions {
+        profile: RawProfile::CortexM,
+        base: u64::from(base),
+        entry: None,
+        seeds: vec![],
+        vector_table: Some(u64::from(base)),
+        pointer_tables: false,
+        vector_table_search: false,
+    };
+    Project::new(Binary::from_raw_code(image, options).unwrap())
+}
+
+/// Review: two IRQs sharing a real handler among distinct stubs are no default handler; a shared `b .` is preferred
+/// over a larger group of a real handler.
+#[test]
+fn the_default_handler_needs_a_meaningful_share_and_prefers_a_self_loop() {
+    let report = synthetic_table(&[0x180, 0x180]).vector_table_report(0, 100).unwrap();
+    assert!(report.default_handler.is_none(), "{report:#?}");
+    assert_eq!(report.shared_handlers.len(), 1, "{report:#?}");
+    assert_eq!((report.shared_handlers[0].handler, report.shared_handlers[0].slots), (0x0800_0180, 2));
+    assert_eq!(report.shared_handlers[0].vectors, ["IRQ0", "IRQ1"]);
+    assert_eq!(report.unique_handlers, 9);
+    let report =
+        synthetic_table(&[0x190, 0x190, 0x190, 0x1a0, 0x1a0, 0x1a0, 0x1a0, 0x1a0]).vector_table_report(0, 100).unwrap();
+    let default = report.default_handler.as_ref().unwrap();
+    assert_eq!((default.handler, default.slots, default.self_loop), (0x0800_0190, 3, true), "{report:#?}");
+    assert_eq!((report.shared_handlers[0].handler, report.shared_handlers[0].slots), (0x0800_01a0, 5));
+}
+
+/// Review: `from` the reset handler enters main though main never returns (it ends in the scheduler start), and a
+/// callee known by name never to return (`exit`) is left out with a note.
+#[test]
+fn peripheral_map_from_enters_main_and_notes_the_callees_it_leaves_out() {
+    let project = Project::new(Binary::open(format!("{FIRMWARE}raw-cortex-m-records.elf")).unwrap());
+    let truth = |symbol: &str| truth("raw-cortex-m-records", symbol);
+    let report = map(&project, PeripheralMapQuery { from: Some(truth("reset_handler")), ..Default::default() });
+    let main = report.calls.iter().find(|row| row.address == truth("main")).expect("a row for main");
+    assert!(main.functions >= 2, "{report:#?}");
+    assert!(main.blocks.iter().any(|block| block == "SCB w"), "{report:#?}");
+    assert!(main.not_entered.is_empty() && !main.truncated, "{report:#?}");
+    // The libraries image: an assert-like routine (it ends in a call followed by its literal pool, reached from
+    // many functions) is inferred never to return; a walk that reaches it leaves it out, says so in the row and a
+    // note, while the row whose callee it is still lists it.
+    let project = Project::new(Binary::open(format!("{FIRMWARE}embedded-libs-m0.elf")).unwrap());
+    let report = map(&project, PeripheralMapQuery { from: Some(0x800_927e), ..Default::default() });
+    let left_out: Vec<&str> = report.calls.iter().flat_map(|row| row.not_entered.iter().map(String::as_str)).collect();
+    assert_eq!(left_out, ["sub_800d27c"], "{report:#?}");
+    let note = report.notes.iter().find(|note| note.contains("not entered")).expect("a note");
+    assert!(note.starts_with("1 callee not entered") && note.contains("functions): sub_800d27c;"), "{note}");
+    let report = map(&project, PeripheralMapQuery { from: Some(0x800_c99c), ..Default::default() });
+    let row = report.calls.iter().find(|row| row.address == 0x800_d27c).expect("the direct call is a row");
+    assert!(row.functions >= 1 && row.not_entered.is_empty(), "{report:#?}");
+}

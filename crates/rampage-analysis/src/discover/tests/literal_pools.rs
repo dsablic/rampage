@@ -66,9 +66,39 @@ fn a_call_followed_by_the_callers_literal_pool_never_returns() {
     assert_eq!(program.noreturn_calls, [BASE + 4]);
     // The caller, whose only path ends in that call, too.
     assert_eq!(program.inferred_noreturn, [BASE, BASE + 0xc]);
-    // A callee with a path that returns is not inferred, though the caller still stops before its pool.
+    // A callee with a path that returns is not inferred, and nor is the caller: it still stops before its pool, but
+    // the pool alone is no evidence about the caller.
     let program = run(&[0xe59f_0000, 0xeb00_0000, 0x0001_2345, BX_LR]);
     let caller = program.function_at(BASE).unwrap();
     assert_eq!(caller.blocks.iter().map(|block| block.end).max(), Some(BASE + 8), "{:?}", caller.blocks);
-    assert_eq!(program.inferred_noreturn, [BASE]);
+    assert!(program.inferred_noreturn.is_empty() && program.noreturn_calls.is_empty(), "{program:?}");
+}
+
+/// Thumb code at `BASE`, halfword by halfword.
+fn run_thumb(halfwords: &[u16]) -> Program {
+    let bytes = halfwords.iter().flat_map(|half| half.to_le_bytes()).collect();
+    let memory = FlatMemory { base: BASE, bytes };
+    let facts = crate::discover::ReturnFacts { seed_modes: [(BASE, true)].into(), ..Default::default() };
+    crate::discover::discover_with_noreturn(&memory, || decoder_for(Arch::Arm).unwrap(), &[BASE], &facts)
+}
+
+/// Thumb-1 has no long unconditional branch: GCC reaches a far label of the same function with `bl`, often with the
+/// function's literal pool right after it. That `bl` is a jump inside the function, not a call that never returns.
+#[test]
+fn a_thumb1_far_branch_before_a_literal_pool_is_a_jump_inside_the_function() {
+    // 0: ldr r1, [pc, #8] (the word at 0xc); 2: cmp r0, #0; 4: beq 0x10; 6: movs r0, #1; 8: bl 0x10 (far branch);
+    // c: .word 0x12345678; 10: adds r0, r0, r1; 12: bx lr
+    let code = [0x4902, 0x2800, 0xd004, 0x2001, 0xf000, 0xf802, 0x5678, 0x1234, 0x1840, 0x4770];
+    let program = run_thumb(&code);
+    let function = program.function_at(BASE).unwrap();
+    assert!(program.function_at(BASE + 0x10).is_none(), "{:?}", program.functions);
+    assert_eq!(function.end(), BASE + 0x14, "{:?}", function.blocks);
+    assert!(program.xrefs_to(BASE + 0x10).iter().all(|xref| xref.kind == XrefKind::Jump));
+    assert!(program.inferred_noreturn.is_empty() && program.noreturn_calls.is_empty(), "{program:?}");
+    // With no branch of its own to the label (a nop in place of the beq), the `bl` target is another function, which
+    // returns: the caller ends at its pool and is not inferred never to return.
+    let code = [0x4902, 0x2800, 0x46c0, 0x2001, 0xf000, 0xf802, 0x5678, 0x1234, 0x1840, 0x4770];
+    let program = run_thumb(&code);
+    assert!(program.function_at(BASE + 0x10).is_some(), "{:?}", program.functions);
+    assert!(program.inferred_noreturn.is_empty() && program.noreturn_calls.is_empty(), "{program:?}");
 }

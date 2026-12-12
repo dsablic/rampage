@@ -664,10 +664,15 @@ async fn read_data_and_the_vector_table_open_dfuse_and_hex_files_unasked() {
     let client = connect().await;
     let (text, failed) = call(&client, "enable_tools", json!({ "groups": ["types"] })).await;
     assert!(!failed, "{text}");
-    for path in [&dfuse, &hex] {
-        let path = path.to_string_lossy().into_owned();
+    for file in [&dfuse, &hex] {
+        let path = file.to_string_lossy().into_owned();
         let (text, failed) = call(&client, "read_data", json!({ "path": path, "at": "0x8000000", "size": 8 })).await;
         assert!(!failed && text.contains("0x8000000"), "{path}: {text}");
+        if file == &dfuse {
+            let read: Value = serde_json::from_str(&text).unwrap();
+            let expected: String = image[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(read["raw"]["spans"][0]["hex"], expected, "{text}");
+        }
         let (text, failed) = call(&client, "peripheral_map", json!({ "path": path, "vectors": true })).await;
         assert!(!failed, "{path}: {text}");
         let report: Value = serde_json::from_str(&text).unwrap();
@@ -681,5 +686,9 @@ async fn read_data_and_the_vector_table_open_dfuse_and_hex_files_unasked() {
     let arguments = json!({ "path": path, "raw": raw, "at": "0x8000004", "size": 4 });
     let (text, failed) = call(&client, "read_data", arguments).await;
     assert!(!failed, "{text}");
+    let read: Value = serde_json::from_str(&text).unwrap();
+    let expected: String = image[4..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(read["raw"]["spans"][0]["hex"], expected, "{text}");
+    assert_eq!(read["raw"]["spans"][0]["status"], "stored", "{text}");
     client.cancel().await.unwrap();
 }

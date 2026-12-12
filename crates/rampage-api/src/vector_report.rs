@@ -13,6 +13,8 @@ use crate::{ApiError, Project};
 const SYSTEM_VECTORS: usize = 16;
 /// Instructions a handler may have and still be read as a self loop (`push; mov r7, sp; b .`).
 const SELF_LOOP_INSTRUCTIONS: usize = 4;
+/// Slots a handler that is no self loop needs to be the default, unless it holds a quarter of the handler slots.
+const MIN_DEFAULT_SLOTS: usize = 4;
 /// Slots listed per group of handlers sharing a target.
 const MAX_GROUP_SLOTS: usize = 16;
 
@@ -157,11 +159,19 @@ impl Project {
         };
         let mut groups: Vec<HandlerGroup> = targets.iter().map(|(&handler, slots)| group(handler, slots)).collect();
         groups.sort_by_key(|group| (std::cmp::Reverse(group.slots), std::cmp::Reverse(group.self_loop), group.handler));
-        let loops: Vec<usize> = (0..groups.len()).filter(|&at| groups[at].self_loop).collect();
-        let default = match groups.first() {
-            Some(first) if first.slots >= 2 => Some(0),
-            _ => (loops.len() == 1).then(|| loops[0]),
+        // A shared self loop is the default first; else the most-shared handler, when its share is meaningful (two
+        // IRQs sharing a real handler are not a default); else the one self loop.
+        let handler_slots: usize = groups.iter().map(|group| group.slots).sum();
+        let meaningful = |group: &HandlerGroup| {
+            group.slots >= MIN_DEFAULT_SLOTS || group.slots * 4 >= handler_slots && group.slots >= 2
         };
+        let loops: Vec<usize> = (0..groups.len()).filter(|&at| groups[at].self_loop).collect();
+        let default = loops
+            .iter()
+            .copied()
+            .find(|&at| groups[at].slots >= 2)
+            .or_else(|| groups.first().filter(|first| meaningful(first)).map(|_| 0))
+            .or_else(|| (loops.len() == 1).then(|| loops[0]));
         let default_handler = default.map(|at| groups.remove(at));
         let unique_handlers = groups.iter().filter(|group| group.slots == 1).count();
         groups.retain(|group| group.slots >= 2);

@@ -337,8 +337,9 @@ an empty map with a note. `peripheral_access` counts the same accesses. Limits: 
 loaded from memory is not resolved, and a block of more than 1 KiB reached through bases with no base register in
 common splits into windows. `from` (a function) gives `from` (its own blocks) and `calls`: per direct call or tail
 jump in call-site order, the `callee`, the blocks it and the functions it calls reach (`NAME ACCESS`, by address),
-`functions` read and `truncated` past 6 calls deep or 256 functions (imports and callees that never return are not
-entered). `vectors: true` returns the Cortex-M vector
+`functions` read, `truncated` past 6 calls deep or 256 functions (4096 for a page), and `not_entered` (imports and
+shared error and reset paths that never return, known by name or called from 4 or more functions, are not entered;
+other non-returning callees such as `main` are). `vectors: true` returns the Cortex-M vector
 table instead: `slots`, `stop`, `default_handler` and `shared_handlers` (handler, function, slot count and names,
 `self_loop`), `unique_handlers`, and `rows` (index, name, `irq`, word, handler, function, `default`, `status`) paged
 by `offset`/`limit` (default 100) with `next_offset` ([raw code](raw-code.md#which-code-drives-which-peripheral)).
