@@ -338,6 +338,8 @@ const MAX_LINE_CHARS: usize = 2000;
 const HEX_HEAD_BYTES: usize = 64;
 /// Symbolic links followed for one path.
 const MAX_READ_LINKS: usize = 8;
+/// Files one directory in `read` (with `contains`) expands to at most.
+const MAX_DIRECTORY_READ_FILES: usize = 64;
 
 /// `fs_list`'s `read`: member files of an image returned as text.
 pub struct FsReadQuery {
@@ -352,12 +354,18 @@ pub struct FsReadQuery {
     pub limit: Option<usize>,
     /// Lines without their numbers.
     pub raw: bool,
+    /// Only lines containing any of these (case-insensitive), still numbered by their place in the file; a
+    /// directory in `paths` then reads the files directly in it, listing those with a matching line.
+    pub contains: Option<crate::Fragments>,
 }
+
+/// The entry a read path names and the links followed to it, or why there is none.
+type Resolved = Result<(usize, Vec<String>), String>;
 
 /// The entry `path` names, following symbolic links at every component (a link's target relative to the directory
 /// holding it, or from the root when absolute) and collapsing `.` and `..` (clamped at the root), with the links
 /// followed, or why there is none to read.
-fn resolve_read(entries: &[rampage_unpack::Entry], path: &str) -> Result<(usize, Vec<String>), String> {
+fn resolve_read(entries: &[rampage_unpack::Entry], path: &str) -> Resolved {
     use rampage_unpack::EntryKind;
     let find = |path: &str| entries.iter().position(|entry| rampage_unpack::normalize(&entry.path) == path);
     let mut pending: std::collections::VecDeque<String> =
@@ -396,13 +404,43 @@ fn resolve_read(entries: &[rampage_unpack::Entry], path: &str) -> Result<(usize,
     let index = find(&current).ok_or_else(|| format!("no entry `{current}` in the image (fs_list lists them)"))?;
     match entries[index].kind {
         EntryKind::File => Ok((index, links)),
-        EntryKind::Dir => Err(format!("`{current}` is a directory: list it with prefix, read its files by path")),
+        EntryKind::Dir => Err(format!(
+            "`{current}` is a directory: list it with prefix, read its files by path (with contains, a directory \
+             reads its files)"
+        )),
         kind => {
             let kind = serde_json::to_value(kind).ok();
             let kind = kind.as_ref().and_then(Value::as_str).unwrap_or("special entry");
             Err(format!("`{current}` is a {kind}, which holds no content"))
         }
     }
+}
+
+/// With `contains`: the files directly in the directory `path` names (links followed), by path, at most
+/// [`MAX_DIRECTORY_READ_FILES`]; none when `path` is no directory.
+fn directory_files(entries: &[rampage_unpack::Entry], path: &str) -> Option<Vec<(usize, Vec<String>)>> {
+    // A directory resolves as the parent of a file inside it: `<dir>/.` collapses to the directory itself.
+    let normalized: Vec<&str> = path.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    let directory = entries.iter().position(|entry| {
+        rampage_unpack::normalize(&entry.path) == normalized.join("/") && entry.kind == rampage_unpack::EntryKind::Dir
+    })?;
+    let directory = rampage_unpack::normalize(&entries[directory].path);
+    let mut children: Vec<&rampage_unpack::Entry> = entries
+        .iter()
+        .filter(|entry| {
+            let path = rampage_unpack::normalize(&entry.path);
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            parent == directory && path != directory
+        })
+        .collect();
+    children.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(
+        children
+            .into_iter()
+            .filter_map(|child| resolve_read(entries, rampage_unpack::normalize(&child.path)).ok())
+            .take(MAX_DIRECTORY_READ_FILES)
+            .collect(),
+    )
 }
 
 /// Whether `bytes` look like a binary file rather than text: in the first 8 KiB, more than 1% NUL bytes or more than
@@ -440,8 +478,10 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
     if !(1..=MAX_FS_PAGE).contains(&limit) {
         return Err(format!("limit must be in 1..={MAX_FS_PAGE}"));
     }
-    // Each path's entry (or why there is none), decided once the entries are known.
-    let mut resolved: Vec<Result<(usize, Vec<String>), String>> = Vec::new();
+    // Each path's entry (or why there is none), decided once the entries are known: the path asked for, and
+    // whether the file came from a directory it named (with `contains`).
+    let mut resolved: Vec<(String, Resolved, bool)> = Vec::new();
+    let filtered = query.contains.is_some();
     // Each file read, by entry index, formatted as it is read: reading stops once the page's bytes are spent.
     let mut read: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
     let mut budget = PAGE_BYTES;
@@ -451,10 +491,18 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
         &query.inner,
         Limits::default(),
         &mut |entries| {
-            resolved = query.paths.iter().map(|path| resolve_read(entries, path)).collect();
+            for path in &query.paths {
+                match directory_files(entries, path).filter(|_| filtered) {
+                    Some(files) => resolved.extend(files.into_iter().map(|file| (path.clone(), Ok(file), true))),
+                    None => resolved.push((path.clone(), resolve_read(entries, path), false)),
+                }
+            }
             let mut chosen = Vec::new();
-            for (index, _) in resolved.iter().flatten() {
-                if entries[*index].size <= MAX_READ_FILE_BYTES && !chosen.contains(index) {
+            for (_, found, _) in &resolved {
+                if let Ok((index, _)) = found
+                    && entries[*index].size <= MAX_READ_FILE_BYTES
+                    && !chosen.contains(index)
+                {
                     chosen.push(*index);
                 }
             }
@@ -471,7 +519,10 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
     )
     .map_err(|error| error.to_string())?;
     let mut files = Vec::new();
-    for (path, outcome) in query.paths.iter().zip(resolved) {
+    let mut listed = std::collections::HashSet::new();
+    // Files a directory gave that hold no matching line: counted, not listed.
+    let mut without_match = 0usize;
+    for (path, outcome, from_directory) in resolved {
         let (index, links) = match outcome {
             Ok(found) => found,
             Err(error) => {
@@ -479,9 +530,18 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
                 continue;
             }
         };
+        if from_directory && !listed.insert(index) {
+            continue;
+        }
         let entry = &entries[index];
+        if from_directory && read.get(&index).is_some_and(|file| file["matched"] == 0 || file["binary"] == true) {
+            without_match += 1;
+            continue;
+        }
         let mut file = json!({"path": entry.path, "size": entry.size});
-        if !links.is_empty() {
+        if from_directory {
+            file["in"] = json!(path);
+        } else if !links.is_empty() {
             file["requested"] = json!(path);
             file["links"] = json!(links);
         }
@@ -503,14 +563,24 @@ pub fn fs_read(query: &FsReadQuery) -> Result<Value, String> {
         }
         files.push(file);
     }
-    Ok(json!({
+    let mut result = json!({
         "path": query.path,
         "image_offset": query.at.offset,
         "layers": layers,
         "files": files,
         "hint": "next_offset continues a file (offset applies to every file read); lines are numbered from 1 unless \
                  line_numbers is false",
-    }))
+    });
+    if filtered {
+        result["hint"] = json!(
+            "only lines containing a contains fragment, numbered by their line in the file; offset and limit count \
+             those lines"
+        );
+    }
+    if without_match != 0 {
+        result["files_without_match"] = json!(without_match);
+    }
+    Ok(result)
 }
 
 /// One file's text as `fs_read` returns it (`lines_total`, `offset`, `text`, `next_offset`, `byte_capped`), its
@@ -532,10 +602,18 @@ fn text_file(bytes: &[u8], query: &FsReadQuery, limit: usize, budget: &mut usize
         lines.pop();
     }
     let total = lines.len();
+    let matcher = crate::rows::Matcher::any(query.contains.as_ref());
+    // Each kept line with its 0-based number in the file.
+    let kept: Vec<(usize, &[u8])> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| matcher.is_everything() || matcher.matches(&String::from_utf8_lossy(line)))
+        .map(|(number, line)| (number, *line))
+        .collect();
     let mut text = String::new();
     let mut shown = 0;
     let mut byte_capped = false;
-    for (number, line) in lines.iter().enumerate().skip(query.offset).take(limit) {
+    for &(number, line) in kept.iter().skip(query.offset).take(limit) {
         let line = shown_line(line);
         let row = if query.raw { format!("{line}\n") } else { format!("{:>5}\t{line}\n", number + 1) };
         // The row's size inside the JSON string, escapes included.
@@ -553,8 +631,11 @@ fn text_file(bytes: &[u8], query: &FsReadQuery, limit: usize, budget: &mut usize
         "lines_total": total,
         "offset": query.offset,
         "text": text,
-        "next_offset": (end < total).then_some(end),
+        "next_offset": (end < kept.len()).then_some(end),
     });
+    if !matcher.is_everything() {
+        file["matched"] = json!(kept.len());
+    }
     if byte_capped {
         file["byte_capped"] = json!(true);
         *budget = 0;
@@ -610,6 +691,7 @@ mod tests {
             offset: 0,
             limit: None,
             raw: true,
+            contains: None,
         };
         let mut budget = 1000;
         assert_eq!(text_file(b"", &query, 10, &mut budget, false)["lines_total"], 0);
@@ -618,5 +700,48 @@ mod tests {
         let mut budget = 1000;
         let file = text_file(&[b"a\n".as_slice(), &escapes].concat(), &query, 10, &mut budget, true);
         assert_eq!((file["next_offset"].as_u64(), file["byte_capped"].as_bool()), (Some(1), Some(true)), "{file}");
+    }
+
+    /// Thirteenth field run: 16 init scripts came back as 34 KB for a few lines each. `contains` keeps the matching
+    /// lines, numbered by their place in the file, and a directory then reads the files directly in it.
+    #[test]
+    fn contains_keeps_matching_lines_numbered_and_a_directory_reads_its_files() {
+        let query = FsReadQuery {
+            path: PathBuf::new(),
+            at: rampage_unpack::At::default(),
+            inner: Vec::new(),
+            paths: Vec::new(),
+            offset: 0,
+            limit: None,
+            raw: false,
+            contains: Some(crate::Fragments(vec!["start=".into(), "PROG=".into()])),
+        };
+        let script = b"#!/bin/sh\nSTART=19\nSTOP=50\n\nPROG=/usr/sbin/daemon\nstart() { :; }\n";
+        let mut budget = 10_000;
+        let file = text_file(script, &query, 10, &mut budget, false);
+        assert_eq!(file["text"], "    2\tSTART=19\n    5\tPROG=/usr/sbin/daemon\n", "{file}");
+        assert_eq!((file["matched"].as_u64(), file["lines_total"].as_u64()), (Some(2), Some(6)));
+        let second = FsReadQuery { offset: 1, ..query };
+        let file = text_file(script, &second, 10, &mut budget, false);
+        assert_eq!(
+            (file["text"].as_str(), file["next_offset"].is_null()),
+            (Some("    5\tPROG=/usr/sbin/daemon\n"), true)
+        );
+        let entries = [
+            entry("etc", EntryKind::Dir, None),
+            entry("etc/init.d", EntryKind::Dir, None),
+            entry("etc/init.d/b", EntryKind::File, None),
+            entry("etc/init.d/a", EntryKind::Symlink, Some("../real")),
+            entry("etc/init.d/sub", EntryKind::Dir, None),
+            entry("etc/init.d/sub/deep", EntryKind::File, None),
+            entry("etc/real", EntryKind::File, None),
+        ];
+        let files: Vec<&str> = directory_files(&entries, "/etc/init.d/")
+            .unwrap()
+            .into_iter()
+            .map(|(index, _)| entries[index].path.as_str())
+            .collect();
+        assert_eq!(files, ["etc/real", "etc/init.d/b"]);
+        assert!(directory_files(&entries, "etc/real").is_none());
     }
 }

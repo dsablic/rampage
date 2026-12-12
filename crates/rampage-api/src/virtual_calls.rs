@@ -277,6 +277,128 @@ impl VirtualIndex {
     pub(crate) fn width(&self) -> u64 {
         self.width
     }
+
+    /// The distinct targets of table `index`'s slots.
+    pub(crate) fn table_targets(&self, index: usize) -> BTreeSet<u64> {
+        self.tables[index].iter().flatten().copied().collect()
+    }
+
+    /// The class names table `index` belongs to.
+    pub(crate) fn table_classes(&self, index: usize) -> &BTreeSet<String> {
+        &self.owners[index].classes
+    }
+
+    /// The tables of the class `name`: those of a class named exactly so, else those whose class name contains it
+    /// (case-insensitive).
+    pub(crate) fn tables_of_class(&self, name: &str) -> BTreeSet<usize> {
+        let exact: BTreeSet<usize> =
+            (0..self.owners.len()).filter(|&index| self.owners[index].classes.contains(name)).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let needle = name.to_lowercase();
+        (0..self.owners.len())
+            .filter(|&index| self.owners[index].classes.iter().any(|class| class.to_lowercase().contains(&needle)))
+            .collect()
+    }
+}
+
+/// The functions a field search scoped to one class visits: its vtable's slot targets and the functions that
+/// reference the vtable (constructors and destructors storing the vptr).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ClassScope {
+    /// The vtable (slot 0).
+    pub vtable: u64,
+    /// Its class's name, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// Slot targets that are discovered functions (pure-virtual stubs left out).
+    pub slots: usize,
+    /// Functions referencing the vtable that are not slots.
+    pub vptr_writers: usize,
+    /// Every function visited, sorted.
+    pub functions: Vec<u64>,
+}
+
+/// Other classes a class name that matches several lists.
+const MAX_LISTED_CLASS_MATCHES: usize = 8;
+
+impl Project {
+    /// The class `selector` names (a vtable's slot 0 or the symbol two words before it, or a class name), as the
+    /// functions a field search scoped to it visits.
+    pub(crate) fn class_scope(&self, selector: &str) -> Result<ClassScope, ApiError> {
+        let analysis = self.analysis()?;
+        let program = &analysis.program;
+        let index = VirtualIndex::new(&self.binary);
+        let width = index.width();
+        let address = crate::search::bare_search_value(&serde_json::Value::String(selector.to_owned()))
+            .ok()
+            .flatten()
+            .and_then(|value| match value {
+                crate::search::SearchValue::Unsigned(value) => Some(value),
+                crate::search::SearchValue::Signed(_) => None,
+            });
+        let table = match address {
+            Some(address) => index
+                .table_at(address)
+                .or_else(|| index.table_at(address.wrapping_add(2 * width)))
+                .ok_or_else(|| {
+                    ApiError::Invalid(format!(
+                        "no known vtable has slot 0 at {address:#x}: pass the `vtable` of a class_evidence \
+                         rtti_classes row, or a class name"
+                    ))
+                })?,
+            None => {
+                let tables = index.tables_of_class(selector);
+                let mut tables = tables.into_iter();
+                match (tables.next(), tables.len()) {
+                    (Some(table), 0) => table,
+                    (None, _) => {
+                        return Err(ApiError::Invalid(format!(
+                            "no vtable's class is named {selector:?}: class_evidence lists the classes with vtables"
+                        )));
+                    }
+                    (Some(first), _) => {
+                        let names: Vec<String> = std::iter::once(first)
+                            .chain(tables)
+                            .take(MAX_LISTED_CLASS_MATCHES)
+                            .map(|table| {
+                                let address = index.table_addresses(&BTreeSet::from([table]));
+                                let name = index.table_classes(table).iter().next().cloned().unwrap_or_default();
+                                format!("{name} ({:#x})", address.first().copied().unwrap_or_default())
+                            })
+                            .collect();
+                        return Err(ApiError::Invalid(format!(
+                            "{selector:?} names several classes' vtables: pass one class's exact name or its \
+                             vtable: {}",
+                            names.join(", ")
+                        )));
+                    }
+                }
+            }
+        };
+        let vtable = index.table_addresses(&BTreeSet::from([table])).first().copied().unwrap_or_default();
+        let pure = self.pure_virtual_stubs(analysis, &index);
+        let slots: BTreeSet<u64> = index
+            .table_targets(table)
+            .into_iter()
+            .filter(|target| !pure.contains(target) && program.function_at(*target).is_some())
+            .collect();
+        // Code forming the vtable's address: its address point, or the symbol two words before it.
+        let writers: BTreeSet<u64> = [vtable, vtable.wrapping_sub(2 * width)]
+            .into_iter()
+            .flat_map(|target| program.xrefs_to(target))
+            .filter_map(|xref| analysis.function_containing(xref.from))
+            .filter(|function| !slots.contains(function))
+            .collect();
+        Ok(ClassScope {
+            vtable,
+            class: index.table_classes(table).iter().next().cloned(),
+            slots: slots.len(),
+            vptr_writers: writers.len(),
+            functions: slots.union(&writers).copied().collect(),
+        })
+    }
 }
 
 /// The first argument register, which holds `this`.
@@ -624,6 +746,38 @@ mod fixture_tests {
         }
     }
 
+    /// Thirteenth field run: a field search over a whole app found 39 stores of 1 at offset 0. `class` keeps to
+    /// one class's code: its vtable's slots and the functions referencing the vtable (its constructor).
+    #[test]
+    fn a_field_search_keeps_to_one_classes_code() {
+        let project = project();
+        let stage = project.class_scope("Stage").unwrap();
+        for function in [STAGE_CONSTRUCTOR, STAGE_SHAPE, STAGE_RUN] {
+            assert!(stage.functions.contains(&function), "{function:#x} in {stage:?}");
+        }
+        assert!(!stage.functions.contains(&SMOOTH_SHAPE) && stage.vptr_writers >= 1, "{stage:?}");
+        let smooth = project.class_scope("smooth").unwrap();
+        assert!(smooth.functions.contains(&SMOOTH_SHAPE) && !smooth.functions.contains(&STAGE_SHAPE), "{smooth:?}");
+        // The vtable's address names the same class; a name no class has is refused.
+        let by_address = project.class_scope(&format!("{:#x}", stage.vtable)).unwrap();
+        assert_eq!(by_address.functions, stage.functions);
+        assert!(project.class_scope("NoSuchClass").unwrap_err().to_string().contains("class_evidence"));
+        // `block` (offset 8) is stored by setBlock (the constructor stores it as half of a pair, which field mode
+        // does not match); another class's code does not store it.
+        let search = |class: &str| {
+            let request =
+                format!(r#"{{"mode": {{"kind": "field", "offset": 8, "access": "write", "class": "{class}"}}}}"#);
+            project.search_page(&crate::SearchRequest::from_json(request.as_bytes()).unwrap()).unwrap()
+        };
+        let page = search("Stage");
+        let functions: Vec<&str> =
+            page["hits"].as_array().unwrap().iter().filter_map(|hit| hit["code"]["native_function"].as_str()).collect();
+        assert_eq!(functions, ["0x204ac"], "{page}");
+        assert!(stage.functions.contains(&0x204ac));
+        assert!(page["limitations"][0].as_str().unwrap().starts_with("Only class"), "{page}");
+        assert_eq!(search("Wide")["total"], 0);
+    }
+
     #[test]
     fn a_hard_float_constructor_keeps_this_first() {
         let project = project();
@@ -642,22 +796,47 @@ mod fixture_tests {
     fn a_called_hard_float_constructor_lists_core_parameters_first() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/float-args-arm.elf");
         let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
-        let decompilation = project.decompile(0x20258).unwrap();
+        let decompilation = project.decompile(0x20310).unwrap();
         let code = &decompilation.code;
-        let signature = code.lines().find(|line| line.contains("sub_20258(")).unwrap();
+        let signature = code.lines().find(|line| line.contains("sub_20310(")).unwrap();
         assert!(signature.split_once('(').unwrap().1.split(',').next().unwrap().contains('*'), "this first: {code}");
-        // Parameters in order by storage: r0, r1, r2, then s0 and s1 (only stored, so typed as 4 unknown bytes).
-        let value = serde_json::to_value(&decompilation).unwrap();
-        let registers: Vec<String> = value["structure"]["signature"]["parameters"]
+        // Parameters in order by storage: r0, r1, r2, then s0 and s1 (only stored, typed float by their VFP
+        // argument registers).
+        assert_eq!(parameters(&decompilation), ["0x20", "0x24", "0x28", "0x300", "0x304"], "{code}");
+        assert!(code.contains("float4 param_4,") && code.contains("float4 param_5)"), "{code}");
+        let caller = project.decompile(0x201c8).unwrap().code;
+        let call = caller.lines().find(|line| line.contains("sub_20310(") && line.contains("right")).unwrap();
+        assert!(call.contains("\"right\",0x40,"), "core arguments first, floats after: {call}");
+    }
+
+    /// Each recovered parameter's storage address.
+    fn parameters(decompilation: &crate::Decompilation) -> Vec<String> {
+        let value = serde_json::to_value(decompilation).unwrap();
+        value["structure"]["signature"]["parameters"]
             .as_array()
             .unwrap()
             .iter()
             .map(|parameter| parameter["storage"]["address"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(registers, ["0x20", "0x24", "0x28", "0x300", "0x304"], "{code}");
-        let caller = project.decompile(0x201b0).unwrap().code;
-        let call = caller.lines().find(|line| line.contains("sub_20258(") && line.contains("right")).unwrap();
-        assert!(call.contains("\"right\",0x40,"), "core arguments first, floats after: {call}");
+            .collect()
+    }
+
+    /// Thirteenth field run: a hard-float parameter that is only copied (kept in s16 across a call, then passed on
+    /// in s0) stayed `xunknown4`; and a callee taking seven floats, one unused, has nine parameters, s4 included,
+    /// while its caller passes float constants that printed as hex words.
+    #[test]
+    fn hard_float_parameters_that_are_only_copied_are_floats() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/float-args-arm.elf");
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let pass_on = project.decompile(0x20294).unwrap().code;
+        let signature = pass_on.lines().find(|line| line.contains("sub_20294(")).unwrap();
+        assert!(signature.contains("float4 param_2"), "{pass_on}");
+        let mix = project.decompile(0x202f4).unwrap();
+        let expected = ["0x20", "0x24", "0x300", "0x304", "0x308", "0x30c", "0x310", "0x314", "0x318"];
+        assert_eq!(parameters(&mix), expected, "{}", mix.code);
+        assert!(mix.code.contains("float4 param_7,"), "the unread s4 is a float too: {}", mix.code);
+        let setup = project.decompile(0x202bc).unwrap().code;
+        let call = setup.lines().find(|line| line.contains("sub_202f4(")).unwrap();
+        assert!(call.contains("1.0") && call.contains("3000.0") && !call.contains("0x3f800000"), "{setup}");
     }
 
     #[test]

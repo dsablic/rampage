@@ -1844,17 +1844,24 @@ impl Project {
         })
     }
 
-    /// The functions whose code references `start..end` (a string), the first [`MAX_STRING_REF_FUNCTIONS`] by
-    /// address, with counts.
+    /// The functions whose code references the string at `start` (its first byte), the first
+    /// [`MAX_STRING_REF_FUNCTIONS`] by address, with counts; references into `start + 1..end` (a merged string's
+    /// tail that other code uses as a string of its own) are counted apart.
     fn string_refs(&self, analysis: &Analysis, start: u64, end: u64) -> StringRefs {
         let xrefs = &analysis.program.xrefs;
         let first = xrefs.partition_point(|xref| xref.to < start);
+        let inside = xrefs.partition_point(|xref| xref.to <= start);
         let last = xrefs.partition_point(|xref| xref.to < end.max(start + 1));
-        let sites = &xrefs[first..last];
+        let sites = &xrefs[first..inside];
+        let tails = &xrefs[inside..last];
         let functions: std::collections::BTreeSet<u64> =
             sites.iter().filter_map(|xref| analysis.function_containing(xref.from)).collect();
+        let tail_functions: std::collections::BTreeSet<u64> =
+            tails.iter().filter_map(|xref| analysis.function_containing(xref.from)).collect();
         StringRefs {
             references: sites.len(),
+            tail_references: tails.len(),
+            tail_functions: tail_functions.len(),
             functions_total: functions.len(),
             functions: functions
                 .into_iter()
@@ -1868,14 +1875,24 @@ impl Project {
     }
 }
 
+fn is_zero_count(count: &usize) -> bool {
+    *count == 0
+}
+
 /// Referencing functions a list_strings row names; `functions_total` counts them all.
 const MAX_STRING_REF_FUNCTIONS: usize = 4;
 
 /// The code referencing one string.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StringRefs {
-    /// References into the string from code (and data the analysis keeps).
+    /// References to the string's first byte from code (and data the analysis keeps).
     pub references: usize,
+    /// References inside it: to a tail another string shares (`"name"` inside `"long name"`), by other code.
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub tail_references: usize,
+    /// The functions making those tail references.
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub tail_functions: usize,
     pub functions_total: usize,
     /// The first functions by address.
     pub functions: Vec<StringRefFunction>,
@@ -2225,5 +2242,31 @@ mod tests {
         let graph = project.function_graph(address).unwrap();
         assert_eq!(graph.blocks.len(), 1);
         assert!(graph.edges.is_empty());
+    }
+
+    /// Thirteenth field run: a string whose tail other code uses as a string of its own (a linker merges
+    /// `"value"` into `"set value"`) counted every reference into its bytes. References to its first byte count;
+    /// those inside it are counted apart.
+    #[test]
+    fn string_refs_count_the_start_and_tail_references_apart() {
+        // lea rdi, [rip + "set value"]; lea rsi, [rip + "value"]; lea rdx, [rip + "value"]; ret
+        let code = "488d3df90f0000488d35f60f0000488d15ef0f0000c3";
+        let snapshot = format!(
+            r#"{{"format":"rampage-snapshot-v1","arch":"x86_64","data_big_endian":false,
+                "target":{{"platform":"default","compiler":"gcc"}},"provenance":"tail reference fixture",
+                "seeds":["0x1000"],
+                "regions":[{{"name":"text","address":"0x1000","permissions":"r-x","bytes":"{code}"}},
+                           {{"name":"rodata","address":"0x2000","permissions":"r--","bytes":"7365742076616c756500"}}]}}"#
+        );
+        let project = Project::new(Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap());
+        let query: StringsQuery =
+            serde_json::from_value(serde_json::json!({"contains": "set value", "refs": true})).unwrap();
+        let rows = project.string_rows(&query);
+        let row = rows.items.iter().find(|row| row.string.address == 0x2000).expect("the merged string");
+        let refs = row.refs.as_ref().unwrap();
+        assert_eq!((refs.references, refs.tail_references, refs.tail_functions), (1, 2, 1), "{refs:?}");
+        assert_eq!(refs.functions_total, 1);
+        let json = serde_json::to_value(refs).unwrap();
+        assert_eq!(json["tail_references"], 2);
     }
 }

@@ -5122,6 +5122,11 @@ void ActionInferTypes::buildLocaltypes(Funcdata &data)
     }
     else
       ct = vn->getLocalType(needsBlock);
+    // rampage: an input in a hard-float VFP argument register that nothing types (only copied or passed on) is a
+    // float of its size, as the calling convention passes there; any more specific use still wins.
+    if (vn->isInput() && !vn->isTypeLock() && ct->getMetatype() == TYPE_UNKNOWN
+        && data.getFuncProto().isFloatRegisterInput(vn->getAddr(),vn->getSize()))
+      ct = typegrp->getBase(vn->getSize(),TYPE_FLOAT);
     // A seed participates in the ordinary native specificity order; it never creates a lock.
     if (!vn->isTypeLock() && (entry == nullptr || !entry->getSymbol()->isTypeLocked()
         || entry->getSymbol()->isSizeTypeLocked())) {

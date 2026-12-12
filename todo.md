@@ -372,17 +372,45 @@ per-callee reach with peripheral accesses by hand.
   file-system check). Left: a pool loaded only by code explored after the call is not seen; a function that only
   spins (`b .`) with no such caller is still not inferred (treating any call-free closed loop as evidence made
   extended discoveries decline far more often, so it was dropped).
-- [ ] **`function_summary` misses PIC MIPS calls**: a MIPS PIC `main` shows `calls_total: 2` and no imports while
+- [x] **`function_summary` misses PIC MIPS calls**: a MIPS PIC `main` shows `calls_total: 2` and no imports while
   `find_main` reports 39 distinct calls; resolve `$t9`/GOT calls the way `find_main` does.
-- [ ] **A float parameter that is only copied stays `xunknown4`**: a hard-float constructor's second VFP argument
+  Done: the brief read only direct calls (`Flow::Call`); `find_main`, `xrefs` and reach use the analysis' call
+  references, which hold the GOT calls it resolves. The brief now counts a call reference (else an import-slot read)
+  at an indirect call as a call; only unresolved ones stay in `indirect_calls`/`notable`. The calls reached GNU ld
+  lazy-binding stubs, named only from a `.MIPS.stubs` section: without section headers a GOT entry's target is a
+  stub when its code is `lw $t9, ...($gp)` then `jalr $t9` within three words, and every import stub is now kept
+  from noreturn inference (a stub runs into the next one, which had made the first named one look like it never
+  returned). Router main: 2 calls, no imports, 82 indirect calls -> 39 calls, 28 imports, 1 indirect call (0.1 s). `function_graph` and `xrefs` did
+  not share the gap.
+- [x] **A float parameter that is only copied stays `xunknown4`**: a hard-float constructor's second VFP argument
   (passed on in `s1`/`s17`) is untyped, and a callee taking floats shows an extra parameter. Type parameters held in
   VFP argument registers as float where the register is only moved.
-- [ ] **String refs count aliased tails**: a string that is the tail of others reports 120 references from 64
+  Done: in the vendored Ghidra, an input (read or not), and a recovered call argument (by the storage its trial
+  had, kept per call since a constant argument has none), in a float-class register entry of a model ordering core
+  registers first (hard-float ARM only) with no other type is `float4`/`float8`; a locked but undefined parameter
+  type too. The constructor is `(xunknown4 *, astruct *, xunknown4, float4, float4)`. The "extra parameter" is
+  real: the callee reads s0-s3, s5 and s6, so its caller passes seven floats and s4 is a hole the callee ignores
+  (nine parameters; s4 is now `float4` too). What was wrong was the caller: its call printed the float constants as
+  hex words (now `1.0`, `3000.0`, `0.3`) and leaves out `r1`, which it passes on unchanged from its own parameter
+  (Ghidra's ancestor check refuses a call argument that is an unwritten input). Fixture: float-args.cpp gains
+  `pass_on` (a float kept in s16 and passed on) and `setup_mix`/`mix` (seven floats, s4 unused, r0/r1 passed on).
+  Left: that dropped pass-through argument (r0 and r1 in the fixture's `setup_mix`).
+- [x] **String refs count aliased tails**: a string that is the tail of others reports 120 references from 64
   functions. Count references to the string's own start, and report tail references apart.
-- [ ] **`fs_list` `read` has no line filter**: 16 init scripts came back as 34 KB for a few lines each. Add a
+  Done: `references`/`functions` count references to the first byte; `tail_references`/`tail_functions` the rest.
+  App string: 1 reference from 1 function, 119 tail references from 63 functions.
+- [x] **`fs_list` `read` has no line filter**: 16 init scripts came back as 34 KB for a few lines each. Add a
   `contains` (or pattern) filter on read lines.
-- [ ] **Writers of a field of one class**: field search over a whole app found 39 stores of 1 at offset 0; scoping
+  Done: `contains` (string or list, as `list_strings`) keeps matching lines with their line numbers (`matched` per
+  file, `offset`/`limit` count kept lines); a directory in `read` then reads its files (at most 64), listing only
+  files with a match. Router init scripts with three fragments: 23 files listed, 1 without a match, 5 KB.
+  Left: no regex; files in subdirectories are not read.
+- [x] **Writers of a field of one class**: field search over a whole app found 39 stores of 1 at offset 0; scoping
   to a class's methods (its vtable slots and constructor) would have named the one that mattered.
+  Done: field mode `class` (vtable address or class name) visits the vtable's slot targets (pure-virtual stubs
+  left out) and the functions referencing the vtable. App: the class found by name scopes to 8 functions (0 of
+  the 39 stores; 0.3 s), the asked vtable to 41 functions (0 constant stores, 29 unfixed ones). Left: constructors inlined into other functions, and methods
+  reached only through a base class's table, are outside the scope.
 
 ### Gaps from the twelfth run: the same questions after the switch, prototype and virtual-reach waves (2026-12-11)
 

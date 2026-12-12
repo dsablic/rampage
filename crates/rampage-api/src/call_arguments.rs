@@ -878,15 +878,15 @@ mod fixture_tests {
     /// register, kept across other calls.
     #[test]
     fn copies_of_callee_saved_registers_reach_their_origins() {
-        const MAKE_VOICE: u64 = 0x2015c;
-        const SCALED_CALL: u64 = 0x20174;
+        const MAKE_VOICE: u64 = 0x20174;
+        const SCALED_CALL: u64 = 0x2018c;
         let by_register = |arguments: &[super::CallArgument], name: &str| {
             arguments.iter().find(|argument| argument.register == name).cloned().unwrap_or_else(|| {
                 panic!("{name} in {arguments:#?}");
             })
         };
         // make_voice's parameters (r0-r2, s0) and scaled()'s result, through r4-r6, s16 and s18 across two calls.
-        let made = arguments("float-args-arm.elf", 0x20198);
+        let made = arguments("float-args-arm.elf", 0x201b0);
         let from = |name: &str| by_register(&made, name).from;
         assert_eq!(from("r0"), Some(format!("r0@{MAKE_VOICE:#x}")), "{made:#?}");
         assert_eq!(from("r1"), Some(format!("r1@{MAKE_VOICE:#x}")));
@@ -895,7 +895,7 @@ mod fixture_tests {
         assert_eq!(from("s1"), Some(format!("s0@{MAKE_VOICE:#x}")));
         assert!(made.iter().all(|argument| argument.value.is_none()), "{made:#?}");
         // pair's second construction: literal-pool floats loaded into s16 and s18 before two calls.
-        let second = arguments("float-args-arm.elf", 0x201fc);
+        let second = arguments("float-args-arm.elf", 0x20214);
         assert_eq!(by_register(&second, "s0").float.as_deref(), Some("44100.0"), "{second:#?}");
         assert_eq!(by_register(&second, "s1").float.as_deref(), Some("0.3"));
         assert_eq!(by_register(&second, "r1").string.as_deref(), Some("right"));

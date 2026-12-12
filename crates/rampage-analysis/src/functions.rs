@@ -330,27 +330,49 @@ where
 
 /// Names the lazy-binding stubs in a MIPS `.MIPS.stubs` section (GNU ld's), which jump to the dynamic linker
 /// rather than through the import's slot: until it is bound, an import's global GOT entry holds the address of its
-/// stub, so each stub takes the name of the import whose entry points at it.
+/// stub, so each stub takes the name of the import whose entry points at it. Without section headers (a stripped
+/// router binary) an entry's target counts as a stub when its code has a stub's shape ([`is_mips_lazy_stub`]).
 fn mips_stub_names(binary: &Binary) -> Vec<(u64, String)> {
     if !matches!(binary.arch, Arch::Mips | Arch::Mips64) {
         return Vec::new();
     }
-    let Some(stubs) = binary.sections.iter().find(|section| section.name == ".MIPS.stubs" && section.size > 0) else {
+    let stubs = binary.sections.iter().find(|section| section.name == ".MIPS.stubs" && section.size > 0);
+    if stubs.is_none() && !binary.sections.is_empty() {
         return Vec::new();
-    };
+    }
     let Some(got) = binary.target().got else { return Vec::new() };
     let width = binary.arch.default_pointer_size().unwrap_or(4);
     let mut names: Vec<(u64, String)> = binary
         .import_slots
         .iter()
         .filter_map(|slot| {
-            let stub = got.entry(slot.address, width).filter(|&stub| stub.wrapping_sub(stubs.address) < stubs.size)?;
+            let stub = got.entry(slot.address, width).filter(|&stub| match stubs {
+                Some(stubs) => stub.wrapping_sub(stubs.address) < stubs.size,
+                None => is_mips_lazy_stub(binary, stub),
+            })?;
             Some((stub, format!("{}@plt", slot.name)))
         })
         .collect();
     names.sort();
     names.dedup_by_key(|(stub, _)| *stub);
     names
+}
+
+/// Whether the code at `address` is a GNU ld MIPS lazy-binding stub: `lw`/`ld $t9, off($gp)` (the GOT's resolver
+/// entry), then within three instructions `jalr $t9` (`move $t7, $ra` and the `$t8` symbol index around it).
+fn is_mips_lazy_stub(binary: &Binary, address: u64) -> bool {
+    if !address.is_multiple_of(4) || !binary.is_code(address) {
+        return false;
+    }
+    let Some(bytes) = binary.read(address, 16) else { return false };
+    let word = |index: usize| {
+        let bytes: [u8; 4] = bytes[index * 4..index * 4 + 4].try_into().expect("four bytes");
+        if binary.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) }
+    };
+    // lw (0x23) or ld (0x37) with base $gp (28) and target $t9 (25).
+    let load = word(0) >> 16;
+    let loads_t9 = load == (0x23 << 10 | 28 << 5 | 25) || load == (0x37 << 10 | 28 << 5 | 25);
+    loads_t9 && (1..4).any(|index| word(index) == 0x0320_f809)
 }
 
 /// The GOT base a 32-bit x86 ELF's position-independent PLT reaches its slots through: `ebx` holds

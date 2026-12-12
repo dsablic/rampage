@@ -1364,6 +1364,17 @@ void ParamListStandard::fillinMap(ParamActive *active) const
     active->sortCoreBeforeFloat();
 }
 
+/// rampage: a float-class register entry holds the storage exactly (an `s` or `d` register, not part of one)
+bool ParamListStandard::isFloatRegisterInput(const Address &loc,int4 size) const
+
+{
+  if (!coreBeforeFloat || (size != 4 && size != 8)) return false;
+  const ParamEntry *e = findEntry(loc,size,true);
+  if (e == (const ParamEntry *)0 || e->getType() != TYPECLASS_FLOAT) return false;
+  if (e->getSpace()->getType() == IPTR_SPACEBASE) return false;
+  return e->justifiedContain(loc,size) == 0;
+}
+
 bool ParamListStandard::checkJoin(const Address &hiaddr,int4 hisize,const Address &loaddr,int4 losize) const
 
 {
@@ -4148,6 +4159,11 @@ void FuncProto::updateInputTypes(Funcdata &data,const vector<Varnode *> &trialli
 	pieces.type = vn->getHigh()->getType();
 	pieces.flags = 0;
       }
+      // rampage: an input in a hard-float VFP argument register that nothing types, read or not (a float the
+      // function ignores keeps the later ones in place), is a float of its size
+      if (pieces.type->getMetatype() == TYPE_UNKNOWN
+	  && isFloatRegisterInput(pieces.addr,pieces.type->getSize()))
+	pieces.type = data.getArch()->types->getBase(pieces.type->getSize(),TYPE_FLOAT);
       store->setInput(count,"",pieces);
       count += 1;
       vn->setMark();
@@ -5044,6 +5060,7 @@ FuncCallSpecs *FuncCallSpecs::clone(PcodeOp *newop) const
   res->paramshift = paramshift;
   // We are skipping activeinput, activeoutput
   res->isbadjumptable = isbadjumptable;
+  res->recoveredArgs = recoveredArgs;
   res->copy(*this);		// Copy the FuncProto portion
   return res;
 }
@@ -5765,6 +5782,7 @@ void FuncCallSpecs::buildInputFromTrials(Funcdata &data)
   vector<Varnode *> newparam;
 
   newparam.push_back(op->getIn(0)); // Preserve the fspec parameter
+  recoveredArgs.clear();
 
   if (isDotdotdot() && isInputLocked()){
     // if varargs, move the fixed args to the beginning of the list in order to
@@ -5784,6 +5802,10 @@ void FuncCallSpecs::buildInputFromTrials(Funcdata &data)
       isspacebase = true;
       off = spc->wrapOffset(stackoffset + off);	// Translate the parameter address relative to caller's spacebase
     }
+    recoveredArgs.push_back(VarnodeData());
+    recoveredArgs.back().space = addr.getSpace();
+    recoveredArgs.back().offset = addr.getOffset();
+    recoveredArgs.back().size = sz;
     if (paramtrial.isUnref()) {	// recovered unreferenced address as part of prototype
       vn = data.newVarnode(sz,Address(spc,off)); // We need to create the varnode
     }

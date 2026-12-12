@@ -134,7 +134,17 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before
   VFP ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the
   code, so a function taking a float before an integer shows the float later. Soft-float ELFs keep the default
-  model; their float values travel in core registers and are recovered as integers.
+  model; their float values travel in core registers and are recovered as integers. A hard-float parameter or
+  argument in a VFP argument register that nothing else types is shown as a float, though the code may pass a
+  vector or an integer's bits there. A call argument a caller passes on unchanged from its own parameter (`r1`
+  never written before the call) is left out of the call as Ghidra recovers it, so a call can show fewer arguments
+  than its callee's prototype; a callee that ignores one of its float registers still lists it (s4 among s0-s6).
+- `search` field mode's `class` visits the vtable's slot targets and the functions referencing the vtable: a
+  constructor inlined into another function, and methods reached only through a base class's table, are not visited.
+  `list_strings` `refs` counts references to a string's first byte; references into it are `tail_references`, and
+  a string reached only through a pointer table in data still shows the table's references.
+  `fs_list` `read` `contains` matches plain fragments (no patterns); a directory reads only the files directly in
+  it, at most 64.
 - `read_data`'s `runtime_writers` (on zero-fill bytes, and on initialised writable data with its
   `initial_value_note`) come from recorded references into the window; a store through a pointer
   computed at run time (an index, a pointer passed in) is not listed, and a stored value is given only when the

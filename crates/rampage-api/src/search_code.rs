@@ -240,6 +240,8 @@ pub struct CodeSearchQuery {
     max_instructions: usize,
     /// A field search with a value: list the stores whose value is not fixed in their block.
     unknown_values: bool,
+    /// Only these functions' blocks (a class's code).
+    functions: Option<BTreeSet<u64>>,
     max_hits: usize,
     max_bytes: u64,
     max_work: u64,
@@ -268,6 +270,7 @@ impl CodeSearchQuery {
             limit: 100,
             max_instructions: MAX_INSTRUCTIONS,
             unknown_values: false,
+            functions: None,
             max_hits: MAX_HITS,
             max_bytes: crate::search::MAX_SEARCH_SCAN_BYTES,
             max_work: crate::search::MAX_SEARCH_MATCH_WORK,
@@ -310,6 +313,12 @@ impl CodeSearchQuery {
     /// does not fix.
     pub fn with_unknown_values(mut self, unknown_values: bool) -> Self {
         self.unknown_values = unknown_values;
+        self
+    }
+
+    /// Visits only the blocks of these functions.
+    pub fn with_functions(mut self, functions: Option<BTreeSet<u64>>) -> Self {
+        self.functions = functions;
         self
     }
 
@@ -1543,6 +1552,18 @@ fn prepare_search<'a>(
         blocks.insert((block.start, block.end, function, index), (block, function));
         Ok(())
     };
+    if let Some(functions) = &query.functions {
+        prepared.blocks = Some(PreparedBlocks::new());
+        for &address in functions {
+            count(work)?;
+            charge_work(query, control, work, tree_work(program.functions.len()))?;
+            let Some(function) = program.function_at(address) else { continue };
+            for (index, block) in function.blocks.iter().enumerate() {
+                retain(&mut prepared, function.address, index, block, work)?;
+            }
+        }
+        return Ok(prepared);
+    }
     if let Some(sources) = sources {
         prepared.blocks = Some(PreparedBlocks::new());
         for source in sources {
@@ -3103,6 +3124,7 @@ mod tests {
             access: SearchFieldAccess::Any,
             value: None,
             unknown_values: false,
+            class: None,
         });
         assert!(most.match_work >= most.instructions * 34 && most.scan_bytes >= most.instructions * 36);
     }

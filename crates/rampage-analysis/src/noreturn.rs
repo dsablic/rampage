@@ -175,7 +175,8 @@ fn matches(pattern: &str, name: &str) -> bool {
 
 /// The functions, import stubs and thunks, and import slots in `binary` whose names say whether they return: the
 /// ones [`is_noreturn_name`] (or, for imports, [`is_noreturn_import`]) lists never do, nor does a call through a
-/// listed slot, and the ones that resume their caller through a saved context are never inferred noreturn.
+/// listed slot, and the ones that resume their caller through a saved context (or are stubs of unlisted imports) are
+/// never inferred noreturn.
 pub fn return_facts(binary: &Binary) -> ReturnFacts {
     return_facts_with_stub_names(binary, stub_names(binary))
 }
@@ -189,6 +190,10 @@ pub(crate) fn return_facts_with_stub_names(binary: &Binary, stubs: Vec<(u64, Str
     for (address, name, import) in code.chain(imports) {
         if if import { is_noreturn_import(&name) } else { is_noreturn_name(&name) } {
             facts.noreturn.insert(address);
+        } else if import {
+            // An import's stub returns as its import does: a MIPS lazy-binding stub calls the resolver and runs
+            // into the next stub, which would otherwise read as a function that never returns.
+            facts.returns.insert(address);
         }
         if listed(RETURNS_THROUGH_SAVED_CONTEXT, &name) {
             facts.returns.insert(address);

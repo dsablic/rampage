@@ -56,6 +56,7 @@ pub use member_path::{
     EmbeddedAt, MEMBER_SEPARATOR, MemberPath, embedded_filesystem, member_directory, member_offset, parse_member,
     stage_member,
 };
+pub use virtual_calls::ClassScope;
 pub mod evaluate;
 mod fid_signatures;
 pub mod file_layout;

@@ -167,18 +167,21 @@ pub enum SearchRequestMode {
         reference: SearchRequestReference,
     },
     Field {
-        /// Bytes from the base register: a number or string, decimal unless 0x (-8, "0x5c0").
+        /// From the base register; decimal unless 0x (-8, "0x5c0").
         offset: SearchFieldOffset,
-        /// any (default), read, write (read-modify-write is both) or address (add/lea forming it).
+        /// any, read, write or address (add/lea forming it).
         #[serde(default)]
         access: SearchFieldAccess,
         /// Keep only stores of this constant.
         #[serde(default)]
         #[schemars(with = "SearchFieldOffset")]
         value: Option<SearchFieldOffset>,
-        /// With value: also list stores of unfixed values.
+        /// With value: list unfixed stores too.
         #[serde(default)]
         unknown_values: bool,
+        /// Only one class: its vtable or name.
+        #[serde(default)]
+        class: Option<String>,
     },
 }
 
@@ -269,11 +272,12 @@ impl SearchRequest {
                 SearchMode::Instruction { mnemonic: mnemonic.clone(), operands: operands.clone() }
             }
             SearchRequestMode::References { target } => SearchMode::References { target: target.resolve(project)? },
-            SearchRequestMode::Field { offset, access, value, unknown_values } => SearchMode::Field {
+            SearchRequestMode::Field { offset, access, value, unknown_values, class } => SearchMode::Field {
                 offset: offset.offset()?,
                 access: *access,
                 value: value.as_ref().map(SearchFieldOffset::value).transpose()?,
                 unknown_values: *unknown_values,
+                class: class.as_deref().map(|class| project.class_scope(class)).transpose()?,
             },
             SearchRequestMode::FunctionsReferencing { reference } => SearchMode::FunctionsReferencing {
                 reference: match reference {

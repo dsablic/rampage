@@ -289,12 +289,12 @@ fn decompile_takes_several_functions_with_errors_per_function() {
     // Functions with locals on the stack (two constructed objects) do drop lines.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/float-args-arm.elf");
     let locals = rampage_api::Session::default().open(&path, None).unwrap();
-    let bare = call(&locals, "decompile", json!({"at": ["0x2015c", "0x201b0"], "declarations": false}));
+    let bare = call(&locals, "decompile", json!({"at": ["0x20174", "0x201c8"], "declarations": false}));
     let omitted: u64 =
         bare["functions"].as_array().unwrap().iter().filter_map(|row| row["declarations_omitted"].as_u64()).sum();
     assert!(omitted > 0, "{bare}");
     // view=full: the dropped lines' tokens go, and every other token's span still indexes the C.
-    for (project, at) in [(&project, "main"), (&project, "add"), (&locals, "0x2015c"), (&locals, "0x201b0")] {
+    for (project, at) in [(&project, "main"), (&project, "add"), (&locals, "0x20174"), (&locals, "0x201c8")] {
         let full = call(project, "decompile", json!({"at": at, "view": "full", "declarations": false}));
         let code = full["code"].as_str().unwrap();
         let tokens = full["tokens"].as_array().unwrap();

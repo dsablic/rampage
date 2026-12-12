@@ -259,23 +259,48 @@ impl Project {
         let (mut indirect_calls, mut indirect_jumps, mut returns) = (0, 0, 0);
         let mut notable = Vec::new();
         let mut notable_total = 0;
+        // The analysis resolves some indirect calls (a MIPS `jalr $t9` through the GOT, a `call [slot]`): their
+        // call references, and reads of an import slot at the call itself, are calls as `xrefs` and `find_main`
+        // count them.
+        let references = self.xrefs(XrefQuery::From(graph.address), None, None)?;
+        let mut called: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        let mut slots: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        for row in &references.items {
+            if row.kind == rampage_analysis::discover::XrefKind::Call {
+                called.entry(row.from).or_default().push(row.to);
+            } else if self.binary.import_slot(row.to).is_some() {
+                slots.entry(row.from).or_default().push(row.to);
+            }
+        }
+        // A call reference names the callee; else the import slot the call reads.
+        let mut resolved = slots;
+        resolved.extend(called);
         for line in &lines {
+            let callees: Vec<u64> = match line.flow {
+                rampage_arch::Flow::Call(target) => vec![target],
+                rampage_arch::Flow::IndirectCall => resolved.get(&line.address).cloned().unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for &target in &callees {
+                targets.insert(target);
+                let row = *call_index.entry(target).or_insert_with(|| {
+                    calls.push((target, 0));
+                    calls.len() - 1
+                });
+                calls[row].1 += 1;
+            }
             match line.flow {
-                rampage_arch::Flow::Call(target) => {
-                    targets.insert(target);
-                    let row = *call_index.entry(target).or_insert_with(|| {
-                        calls.push((target, 0));
-                        calls.len() - 1
-                    });
-                    calls[row].1 += 1;
-                }
-                rampage_arch::Flow::IndirectCall => indirect_calls += 1,
+                rampage_arch::Flow::IndirectCall if callees.is_empty() => indirect_calls += 1,
                 rampage_arch::Flow::IndirectJump => indirect_jumps += 1,
                 rampage_arch::Flow::Return => returns += 1,
                 _ => {}
             }
             let mnemonic = line.text.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-            let indirect = matches!(line.flow, rampage_arch::Flow::IndirectCall | rampage_arch::Flow::IndirectJump);
+            let indirect = match line.flow {
+                rampage_arch::Flow::IndirectCall => callees.is_empty(),
+                rampage_arch::Flow::IndirectJump => true,
+                _ => false,
+            };
             if indirect || notable_mnemonic(&mnemonic) {
                 notable_total += 1;
                 if notable.len() < BRIEF_ROWS {
@@ -305,7 +330,6 @@ impl Project {
             })
             .collect();
         // Data references: strings by their text, the rest by address and name.
-        let references = self.xrefs(XrefQuery::From(graph.address), None, None)?;
         let mut strings: Vec<String> = Vec::new();
         let mut data: Vec<serde_json::Value> = Vec::new();
         let (mut strings_total, mut data_total) = (0, 0);

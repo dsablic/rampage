@@ -303,7 +303,7 @@ impl Project {
 
     /// The pure-virtual stubs among the vtable slots: targets named `__cxa_pure_virtual` or `_purecall` (or an
     /// import stub of them), else, when none is named, targets found at different slot indices across tables.
-    fn pure_virtual_stubs(
+    pub(crate) fn pure_virtual_stubs(
         &self,
         analysis: &crate::project::Analysis,
         index: &crate::virtual_calls::VirtualIndex,

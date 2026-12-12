@@ -300,7 +300,8 @@ where
 pub struct ReturnFacts {
     /// Functions, import stubs and import slots that never return.
     pub noreturn: BTreeSet<u64>,
-    /// Functions never inferred noreturn: they resume their caller through a saved context, not a return.
+    /// Functions never inferred noreturn: they resume their caller through a saved context, not a return, or are
+    /// stubs of imports not known to end the program.
     pub returns: BTreeSet<u64>,
     /// The instruction set seeds are decoded in where the seed's source states it (`true` for Thumb):
     /// an ARM vtable slot's Thumb bit, in a library whose loader knows no Thumb ranges. A branch into the seed

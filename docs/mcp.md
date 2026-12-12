@@ -498,8 +498,9 @@ never at a row cap.
 
 `contains` takes one fragment or a list of up to 32 (`["/dev/", "/sys/class/gpio", "/etc/"]`), keeping strings
 that contain any of them, case-insensitively. `refs: true` adds to each row `refs`: `references` (code and data
-references into the string the analysis recorded), `functions_total` and the first four referencing
-`functions` by address (address and name), so one call answers which paths an app touches and where; it runs the
+references to the string's first byte the analysis recorded), `functions_total` and the first four referencing
+`functions` by address (address and name), and, when other code uses a tail of it as a string of its own (a
+linker merges `"value"` into `"set value"`), `tail_references` and `tail_functions` counting those apart, so one call answers which paths an app touches and where; it runs the
 cached analysis (in a Go run, the references into the literal holding the match). A list must hold no empty
 fragment. A file no loader opens is scanned raw, without analysis, and ignores `refs`. With `contains`, `list_strings` rows carry `match_address`, where the first fragment found matches
 inside the string. Go string
@@ -512,8 +513,10 @@ references in `search` (`functions_referencing`) end a Go literal the same way. 
 run by hand. Listing strings in a Go image runs the cached whole-program analysis.
 
 `function_summary` with no `view` returns a brief: `bytes`, `blocks`, `instructions`, `edges` and `returns`; the
-direct `calls` (target, name, count, and `import`/`library` when the target is an import or its stub; at most 32,
-`calls_total` counts all) and the `imports` called; `indirect_calls` and `indirect_jumps`; the `strings` it
+`calls` (target, name, count, and `import`/`library` when the target is an import or its stub; at most 32,
+`calls_total` counts all): direct calls, and indirect calls the analysis resolved (a MIPS `jalr` through the GOT, a
+`call [slot]` through an import slot), as `xrefs` lists them; the `imports` called; `indirect_calls` (the
+unresolved ones) and `indirect_jumps`; the `strings` it
 references (by text) and its other `data` references (address and name); `constants` (immediates of at least 0x100
 that are no address in the image, with their uses); and `notable` instructions (indirect transfers, system calls
 and traps, system-register and interrupt control, barriers), each list at most 32 with a total; and `switches`,

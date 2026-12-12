@@ -417,3 +417,28 @@ fn find_main_flags_a_candidate_that_runs_into_undecodable_bytes() {
     assert_eq!(candidate["address"], "0xbfc00500", "{report:#}");
     assert!(candidate["evidence"].to_string().contains("do not decode at 0xbfc00508"), "{candidate:#}");
 }
+
+/// Thirteenth field run: on a stripped MIPS PIC executable `function_summary` of main counted 2 calls and no
+/// imports while `find_main` listed 39 calls: the brief read only direct calls, not the calls the analysis resolves
+/// through the GOT (`lw $t9, ...($gp); jalr $t9`), and without section headers the lazy-binding stubs those calls
+/// reach had no import names. Both fixtures lose their section headers here.
+#[test]
+fn a_brief_counts_calls_through_the_got_without_section_headers() {
+    for name in ["router-gnu-mips", "router-mips"] {
+        let mut bytes = std::fs::read(format!("{DIR}{name}.elf")).unwrap();
+        bytes[0x20..0x24].fill(0);
+        bytes[0x2e..0x34].fill(0);
+        let binary = Binary::from_owned_native_bytes(bytes, rampage_arch::Arch::Mips).unwrap();
+        assert!(binary.sections.is_empty());
+        let project = Project::new(binary);
+        let brief = project.function_brief(truth(name, "main")).unwrap();
+        let imports: Vec<&str> =
+            brief["imports"].as_array().unwrap().iter().filter_map(|import| import.as_str()).collect();
+        assert!(imports.contains(&"getenv") && imports.contains(&"puts"), "{name}: {brief}");
+        assert!(brief["calls_total"].as_u64().unwrap() >= 3, "{name}: {brief}");
+        if name == "router-gnu-mips" {
+            let stubs = rampage_analysis::functions::stub_names(&project.binary);
+            assert!(stubs.iter().any(|(_, stub)| stub == "getenv@plt"), "{stubs:?}");
+        }
+    }
+}

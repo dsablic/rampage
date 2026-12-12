@@ -2771,6 +2771,10 @@
     "fs_list": {
       "group": "carve",
       "arguments": {
+        "contains": {
+          "type": "array|null|string",
+          "required": false
+        },
         "image_length": {
           "type": "integer|null|string",
           "required": false

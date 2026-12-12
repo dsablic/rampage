@@ -22,6 +22,26 @@ see the [stability policy](docs/stability.md) for what the version promises.
   it returns, is inferred never to return (the caller only through that callee): a reset handler's decompilation
   ran on past its last call into the pool that followed it. A Thumb-1 `bl` into its own function's code is a far
   branch inside the function, not a call.
+- `function_summary` (the brief) counts the calls the analysis resolves through a register (a MIPS `jalr` through
+  the GOT, an x86 `call [slot]`) as calls, as `xrefs` and `find_main` do; only unresolved ones stay in
+  `indirect_calls`. MIPS lazy-binding stubs in an image without section headers are named after their imports
+  (`signal@plt`) when the code has a stub's shape, and import stubs are never inferred not to return. On a stripped
+  router web server, main went from 2 calls, no imports and 82 indirect calls to 39 calls, 28 imports and 1
+  indirect call.
+- Hard-float 32-bit ARM: a parameter or call argument in a VFP argument register (s0-s15, d0-d7) that nothing else
+  types is a float (`float4`), so a float only copied and passed on (or not read at all) is no longer `xunknown4`,
+  and float constants passed to an untyped callee print as floats (`1.0`, `3000.0`) rather than hex words.
+  x86, AArch64 and soft-float code are unchanged.
+- `list_strings` `refs` counts references to the string's first byte; references into its tail (a merged string
+  other code uses as a string of its own) are counted apart as `tail_references` and `tail_functions`. A string that
+  is the tail of others had reported 120 references from 64 functions; it now reports 1 from 1, plus 119 tail
+  references from 63 functions.
+- `fs_list` `read` takes `contains` (one fragment or a list): only matching lines come back, numbered by their line
+  in the file, each file with `matched`; a directory in `read` then reads the files directly in it, listing those
+  with a match (`files_without_match` counts the rest).
+- `search` field mode takes `class` (a vtable address or class name): only that class's vtable slots and the
+  functions referencing its vtable (constructors, destructors) are visited, and the first limitation names the
+  scope.
 - The decompiler worker protocol is version 22: a request names the supervisor's build (the version and a hash of the
   vendored Ghidra sources, the shim, the bundled specifications and the worker's Rust), and a `rampage-worker` built
   from other sources refuses it, reported as unavailable; whole-binary evidence stops at the first refusal rather

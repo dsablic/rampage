@@ -44,7 +44,7 @@ The native request contains a tagged `mode` object:
 | `instruction` | `mnemonic`, `operands` | Whole-field case-insensitive ASCII globs |
 | `references` | `target` | Retained references to the exact target VA; a hit reached through a base register plus an offset (a structure field) carries `base` |
 | `functions_referencing` | `reference` | Distinct native functions with matching retained evidence |
-| `field` | `offset`, `access`, `value`, `unknown_values` | Functions that read, write or form the address of `[reg, #offset]`, with counts and sample sites; `value` keeps only stores of that constant, `unknown_values` lists the undecided stores |
+| `field` | `offset`, `access`, `value`, `unknown_values`, `class` | Functions that read, write or form the address of `[reg, #offset]`, with counts and sample sites; `value` keeps only stores of that constant, `unknown_values` lists the undecided stores, `class` visits one class's code only |
 
 Example byte request:
 
@@ -137,6 +137,14 @@ register set before a branch is missed: search without `value` to see every stor
 first `stores` by address (`site`, `function`, instruction `text`, and `value: "unknown"`), at most 100 and about
 14 KB (long names cut), on the first page (`offset` 0) only. The values come from the
 target's p-code (the same evaluation as `read_data`'s `runtime_writers`); a target without it refuses the filter.
+
+`class` scopes a field search to one C++ class's code: a vtable address (slot 0, as `class_evidence` gives
+`vtable`, or the symbol two words before it) or a class name (exact, else the one class whose name contains it;
+several are refused with their vtables listed). The search visits that vtable's slot targets (pure-virtual stubs
+left out) and the functions that reference the vtable (the constructors and destructors storing the vptr), and its
+first limitation names the class and counts both. `{"kind": "field", "offset": 0, "value": 1, "class": "0x2000"}`
+answers which of the class's methods store 1 in its first member. A constructor inlined into another function, and
+methods reached only through a base class's table, are outside the scope.
 
 Function-reference selectors include:
 

@@ -712,6 +712,10 @@ Datatype *TypeOpCall::getInputLocal(const PcodeOp *op,int4 slot) const
   if (param != (ProtoParameter*) 0) {
     if (param->isTypeLocked()) {
       ct = param->getType();
+      // rampage: an undefined parameter type locked from a derived prototype still lets a VFP argument be a float
+      if (ct->getMetatype() == TYPE_UNKNOWN && ct->getSize() == op->getIn(slot)->getSize()
+	  && fc->isFloatRegisterInput(param->getAddress(),param->getSize()))
+	return tlst->getBase(ct->getSize(),TYPE_FLOAT);
       if ((ct->getMetatype() != TYPE_VOID) && (ct->getSize() <= op->getIn(slot)->getSize())) // parameter may not match varnode
 	return ct;
     }
@@ -722,6 +726,11 @@ Datatype *TypeOpCall::getInputLocal(const PcodeOp *op,int4 slot) const
 	return ct;
     }
   }
+  // rampage: an unlocked argument recovered from a hard-float VFP argument register is a float of its size (a
+  // constant argument then prints as one); any more specific use of the value still wins.
+  if ((param == (ProtoParameter *)0 || !param->isTypeLocked())
+      && fc->isFloatRegisterArgument(slot,op->getIn(slot)->getSize()))
+    return tlst->getBase(op->getIn(slot)->getSize(),TYPE_FLOAT);
   return TypeOp::getInputLocal(op,slot);
 }
 

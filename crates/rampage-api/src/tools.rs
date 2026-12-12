@@ -448,11 +448,13 @@ struct FsListArgs {
     limit: Option<usize>,
     /// Files and bytes per directory, largest files, extensions and setuid files instead of entries.
     summary: Option<bool>,
-    /// Member files to return as text instead of entries (1..=16, links followed; binary files refused with a hex
-    /// head); offset/limit then page each file's lines.
+    /// Member files to return as text instead of entries (1..=16, links followed, binary refused); offset/limit
+    /// then page each file's lines.
     read: Option<Vec<String>>,
     /// With read: false returns the lines without their numbers.
     line_numbers: Option<bool>,
+    /// With read: keep lines containing any; a directory then reads its files.
+    contains: Option<crate::Fragments>,
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
@@ -997,7 +999,7 @@ pub fn file_tools() -> Vec<FileTool> {
             name: "fs_list",
             description: "List a firmware filesystem image (SquashFS, ext2/3/4, Android sparse, OTA payload.bin, cpio, \
                           tar, ZIP/APK, UBI/UBIFS, device tree, Inno Setup 6 installer) in any file: path, type, size, mode, link per entry, paged. image_offset reads one \
-                          embedded in a larger file; inner opens nested images (an OTA partition, a UBI volume, an image file). read \
+                          embedded in a larger file; inner opens nested images. read \
                           returns member files as text (init scripts, configuration), several per call.",
             input_schema: schema::<FsListArgs>(),
             handler: |_, input| {
@@ -1015,11 +1017,12 @@ pub fn file_tools() -> Vec<FileTool> {
                         offset: args.offset.unwrap_or(0),
                         limit: args.limit,
                         raw: !args.line_numbers.unwrap_or(true),
+                        contains: args.contains,
                     });
                     return with_located(outcome, located);
                 }
-                if args.line_numbers.is_some() {
-                    return Err("line_numbers applies to read".into());
+                if args.line_numbers.is_some() || args.contains.is_some() {
+                    return Err("line_numbers and contains apply to read".into());
                 }
                 let outcome = crate::fs_list(&crate::FsListQuery {
                     path: args.path,
@@ -3753,9 +3756,9 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "search",
-            "Search the image. mode.kind: bytes (hex with nibble wildcards), text (literal or regex), immediate \
-             (numeric operand value), instruction (mnemonic/operand globs), references (exact target), \
-             functions_referencing (an address, string, import or constant) or field (functions reading/writing \
+            "Search the image. mode.kind: bytes (hex, nibble wildcards), text (literal/regex), immediate \
+             (operand value), instruction (mnemonic/operand globs), references (target), \
+             functions_referencing (address, string, import, constant) or field (functions reading/writing \
              [reg, #offset]), e.g. \
              {\"mode\":{\"kind\":\"functions_referencing\",\"reference\":{\"kind\":\"string\",\"text\":\"hello\"}}}. \
              offset/limit page hits; an early stop gives resume_at.",

@@ -582,6 +582,10 @@ public:
 
   /// rampage: list recovered core-register inputs before floating-point register inputs (see ParamListStandard)
   virtual void setCoreBeforeFloat(bool val) {}
+
+  /// rampage: whether an input at the given storage is in a floating-point register of a model that orders core
+  /// registers first (hard-float 32-bit ARM), so an input there with no other type is a float
+  virtual bool isFloatRegisterInput(const Address &loc,int4 size) const { return false; }
 };
 
 /// \brief A standard model for parameters as an ordered list of storage resources
@@ -649,6 +653,7 @@ public:
   virtual void getRangeList(AddrSpace *spc,RangeList &res) const;
   virtual int4 getMaxDelay(void) const { return maxdelay; }
   virtual void setCoreBeforeFloat(bool val) { coreBeforeFloat = val; }
+  virtual bool isFloatRegisterInput(const Address &loc,int4 size) const;
   virtual bool isAutoKilledByCall(void) const { return autoKilledByCall; }
   virtual void decode(Decoder &decoder,vector<EffectRecord> &effectlist,bool normalstack);
   virtual ParamList *clone(void) const;
@@ -802,6 +807,9 @@ public:
 
   /// rampage: list recovered core-register inputs before floating-point register inputs
   void setCoreBeforeFloat(bool val) { input->setCoreBeforeFloat(val); }
+
+  /// rampage: see ParamList::isFloatRegisterInput
+  bool isFloatRegisterInput(const Address &loc,int4 size) const { return input->isFloatRegisterInput(loc,size); }
 
   /// \brief Given a list of output \e trials, derive the most likely output prototype
   ///
@@ -1407,6 +1415,9 @@ public:
   void setInternal(ProtoModel *m,Datatype *vt);				///< Set internal backing storage for \b this
   void setModel(ProtoModel *m);						///< Set the prototype model for \b this
   bool hasModel(void) const { return (model != (ProtoModel *)0); }	///< Does \b this prototype have a model
+  /// rampage: see ParamList::isFloatRegisterInput
+  bool isFloatRegisterInput(const Address &loc,int4 size) const {
+    return model != (ProtoModel *)0 && model->isFloatRegisterInput(loc,size); }
 
   bool hasMatchingModel(const ProtoModel *op2) const { return (model == op2); }	///< Does \b this use the given model
   const string &getModelName(void) const { return model->getName(); }	///< Get the prototype model name
@@ -1679,6 +1690,7 @@ class FuncCallSpecs : public FuncProto {
   bool isoutputactive;		///< Are we actively trying to recover output parameters
   bool isbadjumptable;		///< Was the call originally a jump-table we couldn't recover
   bool isstackoutputlock;	///< Do we have a locked output on the stack
+  vector<VarnodeData> recoveredArgs;	///< rampage: each recovered argument's storage, in input slot order
   Varnode *getSpacebaseRelative(void) const;	///< Get the active stack-pointer Varnode at \b this call site
   Varnode *buildParam(Funcdata &data,Varnode *vn,ProtoParameter *param,Varnode *stackref);
   int4 transferLockedInputParam(ProtoParameter *param);
@@ -1738,6 +1750,12 @@ public:
   void checkInputTrialUse(Funcdata &data,AliasChecker &aliascheck);
   void checkOutputTrialUse(Funcdata &data,vector<Varnode *> &trialvn);
   void buildInputFromTrials(Funcdata &data);
+  /// rampage: whether the recovered (unlocked) argument at input slot \b slot of the call was passed in a hard-float
+  /// VFP argument register, from the storage its trial had (a constant argument keeps no storage of its own)
+  bool isFloatRegisterArgument(int4 slot,int4 size) const {
+    if (slot < 1 || slot > (int4)recoveredArgs.size()) return false;
+    const VarnodeData &storage(recoveredArgs[slot-1]);
+    return (int4)storage.size == size && isFloatRegisterInput(storage.getAddr(),size); }
   void buildOutputFromTrials(Funcdata &data,vector<Varnode *> &trialvn);
   int4 getInputBytesConsumed(int4 slot) const;
   bool setInputBytesConsumed(int4 slot,int4 val) const;

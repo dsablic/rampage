@@ -65,6 +65,9 @@ pub enum SearchMode {
         /// With `value`: also list stores whose stored value is not fixed in their block, as candidates.
         #[serde(default)]
         unknown_values: bool,
+        /// Only one class's functions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<crate::virtual_calls::ClassScope>,
     },
 }
 
@@ -740,7 +743,7 @@ fn native_kind(mode: &SearchMode) -> Result<crate::search_code::CodeSearchKind, 
                 },
             )?),
         }),
-        SearchMode::Field { offset, access, value, unknown_values } => {
+        SearchMode::Field { offset, access, value, unknown_values, .. } => {
             if value.is_some() && matches!(access, SearchFieldAccess::Read | SearchFieldAccess::Address) {
                 return Err(invalid("a field value filter keeps stores: pass it with access write or any"));
             }
@@ -838,8 +841,26 @@ fn search_native(
         .with_page(query.offset, query.limit)?
         .with_bounds(query.budget.instructions as usize, query.budget.results)?
         .with_scan_bounds(query.budget.scan_bytes, query.budget.match_work)?
-        .with_unknown_values(matches!(query.mode, SearchMode::Field { unknown_values: true, .. }));
+        .with_unknown_values(matches!(query.mode, SearchMode::Field { unknown_values: true, .. }))
+        .with_functions(match &query.mode {
+            SearchMode::Field { class: Some(scope), .. } => Some(scope.functions.iter().copied().collect()),
+            _ => None,
+        });
     let (mut report, spans) = native_report(project, query)?;
+    if let SearchMode::Field { class: Some(scope), .. } = &query.mode {
+        report.limitations.insert(
+            0,
+            format!(
+                "Only class {}'s code (vtable {:#x}): {} functions, {} vtable slots and {} more that reference the \
+                 vtable (constructors, destructors); an inlined constructor elsewhere is not visited.",
+                scope.class.as_deref().unwrap_or("?"),
+                scope.vtable,
+                scope.functions.len(),
+                scope.slots,
+                scope.vptr_writers
+            ),
+        );
+    }
     let code = project.search_code_controlled(&native_query, control)?;
     // The candidates ride in the page envelope: on the first page only, and fitted to their own byte budget.
     if query.offset == 0 && !code.unknown_value_stores.is_empty() {
