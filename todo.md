@@ -923,7 +923,7 @@ found) and the appliance update again. Every fourth-run fix held but one (below)
   their load addresses, and a `raw` selector per element.
   Done: `carve` `dfuse` (targets, elements, suffix CRC) and `dfu_suffix`; `file_layout` `dfuse_image` with a `raw`
   selector per element (`cortex-m` + `vector_table` when it starts with a table), the off-by-16 candidate dropped;
-  raw-capable tools open a one-element Cortex-M file by path (the handheld's image: entry 0x8011650).
+  raw-capable tools open a one-element Cortex-M file by path.
 - [x] **zlib streams.** `decode_file_range` has gzip but not zlib (`78 01/5e/9c/da`, checksum-checked header);
   `carve` misses a zlib stream; `file_layout` found the container but not the codec. Add the codec, a carve
   candidate and a probe_compression match. Done: codec `zlib`; `carve` reports `zlib` after a 4 KiB trial inflate;
