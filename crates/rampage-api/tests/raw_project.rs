@@ -287,6 +287,7 @@ fn every_raw_capable_tool_answers_on_a_reviewed_msp430_project() {
         ("triage_report", json!({})),
         ("find_main", json!({})),
         ("network_surface", json!({})),
+        ("read_data", json!({ "at": "0x4400", "size": 4 })),
     ];
     assert_eq!(inputs.each_ref().map(|(name, _)| *name), RAW_CAPABLE_TOOLS);
     let export = owned.0.join("export.bin");
@@ -298,6 +299,11 @@ fn every_raw_capable_tool_answers_on_a_reviewed_msp430_project() {
         if name == "evaluate_function" {
             // The interpreter has no MSP430 semantics: an explicit refusal naming the processor.
             assert!(failed && text.contains("Msp430"), "{text}");
+            continue;
+        }
+        if name == "read_data" {
+            // A code-only image maps no data space to read.
+            assert!(failed && text.contains("code-only"), "{text}");
             continue;
         }
         assert!(!failed, "{name}: {text}");
@@ -554,6 +560,7 @@ fn cortex_m_raw_projects_serve_every_raw_capable_tool_with_native_evidence() {
         ("triage_report", json!({})),
         ("find_main", json!({})),
         ("network_surface", json!({})),
+        ("read_data", json!({ "at": format!("{:#x}", truth("BANNER")), "size": 8 })),
     ];
     assert_eq!(inputs.each_ref().map(|(name, _)| *name), RAW_CAPABLE_TOOLS);
     let export = owned.0.join("export.bin");
@@ -1037,7 +1044,10 @@ fn cortex_m_find_main_follows_the_reset_handler_past_the_runtime_init() {
     assert_eq!(candidate["address"], format!("{main:#x}"), "{report:#}");
     assert_eq!(candidate["confidence"], "medium", "{report:#}");
     let evidence = candidate["evidence"].to_string();
-    assert!(evidence.contains("calls through a table in a loop") && evidence.contains("ICSR"), "{evidence}");
+    // main pends PendSV through ICSR and loops; discovery infers it never returns (the reset handler's literal pool
+    // follows its call), which find_main takes as the evidence.
+    assert!(evidence.contains("calls through a table in a loop"), "{evidence}");
+    assert!(evidence.contains("ICSR") || evidence.contains("discovery found that"), "{evidence}");
     assert!(report["limitations"].to_string().contains("Raw Cortex-M"), "{report:#}");
 }
 

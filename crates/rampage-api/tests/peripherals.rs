@@ -411,3 +411,70 @@ fn peripheral_map_on_a_hosted_binary_is_empty_with_a_note() {
         assert_eq!(report.notes.len(), 1, "{name}: {report:?}");
     }
 }
+
+fn peripherals_raw_and_elf() -> [Project; 2] {
+    [
+        project("raw-cortex-m-peripherals"),
+        Project::new(Binary::open(format!("{FIRMWARE}raw-cortex-m-peripherals.elf")).unwrap()),
+    ]
+}
+
+/// `from`: per call reset_handler makes, in call order, the blocks the callee and its own calls reach.
+#[test]
+fn peripheral_map_from_lists_each_calls_blocks_in_call_order() {
+    let truth = |symbol: &str| truth("raw-cortex-m-peripherals", symbol);
+    for project in peripherals_raw_and_elf() {
+        let reset = truth("reset_handler");
+        let report = map(&project, PeripheralMapQuery { from: Some(reset), ..PeripheralMapQuery::default() });
+        let from = report.from.as_ref().unwrap();
+        assert_eq!(from.address, reset);
+        let calls: Vec<(u64, Vec<&str>)> =
+            report.calls.iter().map(|row| (row.address, row.blocks.iter().map(String::as_str).collect())).collect();
+        let expected = [
+            (truth("core_setup"), vec!["SysTick w", "NVIC w", "SCB w"]),
+            (truth("gpio_read"), vec!["periph_40020000 r"]),
+            (truth("route"), vec![]),
+            (truth("uart_configure"), vec!["periph_40015800 rw"]),
+            (truth("uart_write"), vec!["periph_40015800 rw"]),
+            (truth("gpio_set"), vec!["periph_40020000 w"]),
+        ];
+        assert_eq!(calls, expected, "{report:#?}");
+        assert!(report.calls.windows(2).all(|pair| pair[0].call < pair[1].call));
+        assert_eq!((report.total, from.calls), (6, 6));
+        // Paged: the second page starts at the third call.
+        let query = PeripheralMapQuery { from: Some(reset), offset: 2, limit: 2, ..Default::default() };
+        let page = project.map_peripherals(&query).unwrap();
+        let addresses: Vec<u64> = page.calls.iter().map(|row| row.address).collect();
+        assert_eq!(addresses, [truth("route"), truth("uart_configure")]);
+        assert!(page.next.as_deref().is_some_and(|next| next.contains("offset=4")), "{:?}", page.next);
+    }
+}
+
+/// `vectors`: every slot of the table with its handler and function, the shared default handler and its slots.
+#[test]
+fn vector_table_report_lists_every_slot_and_the_shared_default_handler() {
+    let truth = |symbol: &str| truth("raw-cortex-m-peripherals", symbol);
+    for project in peripherals_raw_and_elf() {
+        let report = project.vector_table_report(0, 100).unwrap();
+        assert_eq!((report.address, report.slots, report.total), (0x0800_0000, 16, 16));
+        let names: Vec<&str> = report.rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(&names[..4], ["initial_sp", "Reset", "NMI", "HardFault"]);
+        assert_eq!(names[15], "SysTick");
+        assert_eq!(report.rows[1].handler, Some(truth("reset_handler")));
+        let systick = project.function_name(truth("systick_handler"));
+        assert_eq!(report.rows[15].function.as_deref(), Some(systick.as_str()));
+        assert_eq!(report.rows[7].status.as_deref(), Some("empty"));
+        let default = report.default_handler.as_ref().unwrap();
+        assert_eq!((default.handler, default.slots), (truth("default_handler"), 8));
+        assert!(default.self_loop, "{default:?}");
+        assert_eq!(&default.vectors[..2], ["NMI", "HardFault"]);
+        assert!(report.rows[2].default && !report.rows[15].default && !report.rows[1].default);
+        assert!(report.shared_handlers.is_empty());
+        assert_eq!(report.unique_handlers, 1, "SysTick; Reset is never grouped");
+        let page = project.vector_table_report(14, 1).unwrap();
+        assert_eq!((page.rows.len(), page.rows[0].name.as_str(), page.next_offset), (1, "PendSV", Some(15)));
+    }
+    // Not M-profile: refused.
+    let path = format!("{}/../../tests/fixtures/bin/hello-arm.elf", env!("CARGO_MANIFEST_DIR"));
+    assert!(Project::new(Binary::open(path).unwrap()).vector_table_report(0, 10).is_err());
+}

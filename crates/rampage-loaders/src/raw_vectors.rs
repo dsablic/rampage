@@ -634,6 +634,28 @@ pub(crate) fn elf_table(binary: &crate::Binary) -> Option<VectorTable> {
     })
 }
 
+/// The Cortex-M vector table of an M-profile image, for a report: a Raw project's table as `vector_table` read it
+/// (when it was not refused), else the reset table at the Raw base judged as `vector_table: true` judges it, else an
+/// ELF's table as [`elf_table`] finds it. `None` on other targets or when no table checks out.
+pub fn image_table(binary: &crate::Binary) -> Option<VectorTable> {
+    if !binary.m_profile() {
+        return None;
+    }
+    let Some(raw) = binary.raw_code_image() else { return elf_table(binary) };
+    if let Some(table) = raw.vector_table().filter(|table| table.refused_reason.is_none()) {
+        return Some(table.clone());
+    }
+    let base = raw.base();
+    let bytes = binary.read_to_segment_end(base)?;
+    let table = read_reset_table_in(bytes, base, base, &|target| binary.is_code(target), &|_| false).ok()?;
+    table.refused_reason.is_none().then_some(table)
+}
+
+/// The name of vector slot `index`: `initial_sp`, a core exception's name, or `IRQ<n>`.
+pub fn slot_name(index: usize) -> String {
+    SYSTEM_NAMES.get(index).map_or_else(|| format!("IRQ{}", index - SYSTEM_VECTORS), |name| (*name).to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -331,15 +331,42 @@ app needs to start) about 8, Q3 (router boot services) about 4. A new Cortex-M q
 at boot, in what order, and which interrupt handlers are not the default) took about 22, most of them joining
 per-callee reach with peripheral accesses by hand.
 
-- [ ] **No vector table report**: `binary_info` keeps 16 of 79 vector rows with no paging; `read_data` refuses a
+- [x] **No vector table report**: `binary_info` keeps 16 of 79 vector rows with no paging; `read_data` refuses a
   DfuSe file and takes no `raw`; the table was decoded from `inspect_data` hex. Add a vector table view (all rows,
   paged; the shared default handler detected; handlers grouped by target; exception names for the core vectors) for
   raw, DfuSe, HEX and ELF Cortex-M targets, and let `read_data` take the same inputs as the other raw-capable tools.
-- [ ] **No boot-order peripheral view**: which device blocks each init callee touches, in call order, took a
+  Done: `peripheral_map` `vectors: true` (no new tool; group `types`, so the default catalog is unchanged): every
+  slot read with name (`Reset`, `HardFault`, `IRQ5`), `irq`, word, handler (Thumb bit cleared), function, `default`
+  and `status` (`empty`, `erased`, `refused: <reason>`), paged (default 100) with `next_offset`; `default_handler`
+  (the target most slots share, or a lone short handler ending in `b .`, `self_loop`), `shared_handlers` (others two
+  or more slots name) and `unique_handlers`. It reads the table `vector_table` read, else the reset table at the Raw
+  base, else an ELF's (`raw_vectors::image_table`). `binary_info` cutting `vectors` now points there. `read_data` is
+  raw-capable (takes `raw`, opens DfuSe/HEX/S-record by path; a code-only image such as MSP430 refuses explicitly).
+  On the real DfuSe file: 80 slots (initial SP and 79 vectors) in 0.2 s, default handler with 24 slots (it calls
+  the crash routine, so no `self_loop`), 48 unique handlers. Left: no grouping by what a handler does (several
+  distinct stubs that all call one crash routine count as distinct); a table built in RAM at run time is not read.
+- [x] **No boot-order peripheral view**: which device blocks each init callee touches, in call order, took a
   `function_graph` reach per callee joined with `peripheral_map` by hand. Give `peripheral_map` a `from` function:
   per direct callee in call order, the blocks its subtree touches (bounded), with block names from a built-in
   family memory map when no SVD is loaded (only where the family is identified by evidence).
-- [ ] **Reset-handler decompile runs past a non-returning call** into unrelated code that follows it.
+  Done: `peripheral_map` `from`: the function's own blocks, then per direct call or tail jump in call-site order the
+  callee and the blocks it and its calls reach (`NAME ACCESS`), `functions` read and `truncated` (6 calls deep, 256
+  functions; imports and callees that never return, the shared error and reset paths, not entered), paged. On the
+  real file `from` the HAL init lists 16 calls in 1.9 s (a DWT/debug setup first, then SysTick, then clock and
+  GPIO-like blocks; one walk of 16 hit the bound once crash paths were left out, seven before). Left (needs data, not code): no built-in vendor family memory maps exist, so blocks stay
+  `periph_<base>` without an SVD; adding them means per-family tables and an evidence rule for the family (a
+  device-ID register read, a known flash/RAM layout), which is a design of its own. Rows whose walks hit the bound
+  still carry blocks of shared helpers.
+- [x] **Reset-handler decompile runs past a non-returning call** into unrelated code that follows it.
+  Done: discovery read on past the reset handler's last call into its literal pool (no callee was known not to
+  return), and the decompiler followed. Now an unconditional call whose fall-through is a word the same function
+  already loaded (a literal pool) ends its block as a noreturn call, and its callee is inferred never to return
+  when no path through it returns (`Exits::pool_callees` as evidence beside a noreturn call or trap). On the real
+  file the crash routine and the reset routine it ends in are inferred, so main is too (every path ends in one of
+  them), and the reset handler decompiles to its six calls ending at main (was: the pool decoded as stores and a
+  file-system check). Left: a pool loaded only by code explored after the call is not seen; a function that only
+  spins (`b .`) with no such caller is still not inferred (treating any call-free closed loop as evidence made
+  extended discoveries decline far more often, so it was dropped).
 - [ ] **`function_summary` misses PIC MIPS calls**: a MIPS PIC `main` shows `calls_total: 2` and no imports while
   `find_main` reports 39 distinct calls; resolve `$t9`/GOT calls the way `find_main` does.
 - [ ] **A float parameter that is only copied stays `xunknown4`**: a hard-float constructor's second VFP argument

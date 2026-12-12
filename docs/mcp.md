@@ -335,7 +335,13 @@ rather than devices: 0x40000000 and up on a non-M-profile ARM image (Cortex-A/R 
 system ABI in the ELF header or an ABI note, or a C library's start routine) and any non-ARM/MIPS/Xtensa target get
 an empty map with a note. `peripheral_access` counts the same accesses. Limits: a base passed in an argument or
 loaded from memory is not resolved, and a block of more than 1 KiB reached through bases with no base register in
-common splits into windows.
+common splits into windows. `from` (a function) gives `from` (its own blocks) and `calls`: per direct call or tail
+jump in call-site order, the `callee`, the blocks it and the functions it calls reach (`NAME ACCESS`, by address),
+`functions` read and `truncated` past 6 calls deep or 256 functions (imports and callees that never return are not
+entered). `vectors: true` returns the Cortex-M vector
+table instead: `slots`, `stop`, `default_handler` and `shared_handlers` (handler, function, slot count and names,
+`self_loop`), `unique_handlers`, and `rows` (index, name, `irq`, word, handler, function, `default`, `status`) paged
+by `offset`/`limit` (default 100) with `next_offset` ([raw code](raw-code.md#which-code-drives-which-peripheral)).
 
 `integrity_checks` (group `formats`) finds checksum, CRC and digest fields and the ranges they cover in the
 original image, by bounded brute force, CRC code evidence and, with `emulate` (default), the image's own routine
@@ -976,10 +982,10 @@ section is the reference.
 Raw-capable tools (`binary_info`, `list_functions`, `disassemble`, `function_graph`, `xrefs`, `search`,
 `list_strings`, `analysis_diagnostics`, `entry_diagnostics`, `capabilities`, `rename`, `set_comment`,
 `annotate_batch`, `list_annotations`, `undo`, `redo`, `decompile`, `evaluate_function`, `check_claim`, `import_svd`,
-`peripheral_access`, `list_patches`, `patch_bytes`, `revert_patch`, `integrity_checks`, `export_image`,
-`identify_functions`, `lock_mechanisms`, `function_summary`, `find_crypto`, `triage`, `triage_report`,
-`find_main`, `network_surface`, and the file tool `inspect_data`) take an optional `raw` object in place of a native
-image. On a Raw project `network_surface` has no imports: it finds networking functions by the names `rename` or
+`peripheral_access`, `peripheral_map`, `list_patches`, `patch_bytes`, `revert_patch`, `integrity_checks`,
+`export_image`, `identify_functions`, `lock_mechanisms`, `function_summary`, `find_crypto`, `triage`,
+`triage_report`, `find_main`, `network_surface`, `read_data`, and the file tool `inspect_data`) take an optional
+`raw` object in place of a native image. On a Raw project `network_surface` has no imports: it finds networking functions by the names `rename` or
 `identify_functions` (apply=true) gave them, and its strings and capability tags still apply. `find_crypto`, `triage` and
 `triage_report` read every backed region (decoded ones included) at mapped addresses; `triage` adds a hint and
 `triage_report` a limitation saying which file-format facts (build time, libraries, imports, hardening, overlay,

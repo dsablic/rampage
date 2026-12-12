@@ -124,6 +124,7 @@ mod type_headers;
 mod type_library;
 mod typed_data;
 mod variables;
+mod vector_report;
 mod wasm;
 pub mod workflows;
 mod xrefs;
@@ -264,8 +265,8 @@ pub use pe_inspect::{
     MAX_RESOURCE_DECODE_BYTES, PeResourcesQuery, PeResourcesSummary, ResourceEntry, ResourceTypeCount,
 };
 pub use peripheral_map::{
-    PeripheralBlockRow, PeripheralFunctionBlock, PeripheralFunctionRow, PeripheralMapCounts, PeripheralMapQuery,
-    PeripheralMapReport, PeripheralRegisterUse,
+    PeripheralBlockRow, PeripheralCallRow, PeripheralFromRow, PeripheralFunctionBlock, PeripheralFunctionRow,
+    PeripheralMapCounts, PeripheralMapQuery, PeripheralMapReport, PeripheralRegisterUse,
 };
 pub use peripherals::{
     ImportSvdReport, ImportSvdRequest, PeripheralAccess, PeripheralAccessQuery, PeripheralRow, RegisterRow,
@@ -352,6 +353,7 @@ pub use typed_data::{
     TypedDataObject, TypedDataQuery, TypedDataReport,
 };
 pub use variables::{VariableDescriptor, VariableEditRequest, VariableEditResult};
+pub use vector_report::{HandlerGroup, VectorRow, VectorTableReport};
 pub use wasm::{MAX_WASM_PAGE, WasmList, WasmModulePage, wasm_module};
 pub use workflows::{
     Confidence as FindingConfidence, Excerpt, Finding, NextStep, ReportInput, ReportLimits, ReportTarget, Section,

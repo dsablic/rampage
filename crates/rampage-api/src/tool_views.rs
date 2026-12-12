@@ -143,10 +143,17 @@ fn shorten_lists(value: &mut Value, path: &str, rows: usize, projection: &mut Pr
                     let total = items.len();
                     if total > keep {
                         let rest = Value::Array(items.split_off(keep));
-                        let reason = format!(
-                            "rows {keep}.. omitted: the first {keep} of {total} kept; view=full lists every row \
-                             when it fits {MAX_TOOL_VIEW_BYTES} bytes"
-                        );
+                        let reason = if key == "vectors" {
+                            format!(
+                                "rows {keep}.. omitted: the first {keep} of {total} kept; peripheral_map with \
+                                 vectors: true pages every slot with its function and the shared default handler"
+                            )
+                        } else {
+                            format!(
+                                "rows {keep}.. omitted: the first {keep} of {total} kept; view=full lists every row \
+                                 when it fits {MAX_TOOL_VIEW_BYTES} bytes"
+                            )
+                        };
                         projection.record(&child, &rest, &reason)?;
                         object.entry(format!("{key}_count")).or_insert(json!(total));
                     }

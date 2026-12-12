@@ -203,6 +203,15 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   that only the LSDA names (`__cxa_end_cleanup` in a static C++ runtime) is missed, where before a constant that
   happened to point at the pad could seed it. A start a branch or call reaches strictly inside such a range is
   still kept (a noreturn call's fall-through, or a branch from misdecoded code).
+- A call is taken never to return when it falls through onto a word its own function loads (a literal pool), and its
+  callee is inferred never to return when, besides, no path through the callee returns. A pool word loaded only by
+  code explored after the call is not seen, a callee with any path that returns (or falls into data) is not
+  inferred, and a function that only spins (`b .`) with no such caller is still not inferred.
+- `peripheral_map` `from` names blocks by SVD (after `import_svd`), by the Cortex-M core blocks, or by address: no
+  vendor family memory maps are built in. Its walk per call stops at 6 calls deep or 256 functions, does not enter
+  imports or callees that never return (a peripheral set up only on such a path is left out) and does not follow
+  indirect calls; `vectors` reads only a reset-time Cortex-M table found as
+  `vector_table` finds one (a table built in RAM at run time is not listed), and groups only by handler address.
 - 32-bit ARM switches are followed only in GCC's inline forms, bounded by the compare right before the dispatch:
   A32 `cmp Rm, #N; ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` and Thumb `cmp Rm, #N; bhi`/`bhs default; tbb`/`tbh [pc, Rm]`
   (an IT block between them resets the bound). Branch

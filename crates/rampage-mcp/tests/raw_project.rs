@@ -649,3 +649,37 @@ fn ustar(name: &str, data: &[u8]) -> Vec<u8> {
     archive.resize(archive.len().div_ceil(512) * 512 + 1024, 0);
     archive
 }
+
+/// Thirteenth field run: read_data refused a DfuSe file ("Unknown file magic") and took no `raw`, and the vector table
+/// had to be decoded from hex. A DfuSe file and an Intel HEX file of Cortex-M firmware now open unasked for both.
+#[tokio::test]
+async fn read_data_and_the_vector_table_open_dfuse_and_hex_files_unasked() {
+    let directory = FixtureCopy::new();
+    let firmware = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/firmware");
+    let image = std::fs::read(firmware.join("raw-cortex-m-peripherals.bin")).unwrap();
+    let dfuse = directory.0.join("update.dfu");
+    std::fs::write(&dfuse, rampage_loaders::dfu::build(&[(0x0800_0000, &image)])).unwrap();
+    let hex = directory.0.join("firmware.hex");
+    std::fs::copy(firmware.join("raw-cortex-m-crc.hex"), &hex).unwrap();
+    let client = connect().await;
+    let (text, failed) = call(&client, "enable_tools", json!({ "groups": ["types"] })).await;
+    assert!(!failed, "{text}");
+    for path in [&dfuse, &hex] {
+        let path = path.to_string_lossy().into_owned();
+        let (text, failed) = call(&client, "read_data", json!({ "path": path, "at": "0x8000000", "size": 8 })).await;
+        assert!(!failed && text.contains("0x8000000"), "{path}: {text}");
+        let (text, failed) = call(&client, "peripheral_map", json!({ "path": path, "vectors": true })).await;
+        assert!(!failed, "{path}: {text}");
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((report["slots"].as_u64(), report["rows"][1]["name"].as_str()), (Some(16), Some("Reset")), "{text}");
+        assert!(report["default_handler"]["slots"].as_u64().is_some_and(|slots| slots >= 8), "{text}");
+    }
+    // A raw selector is taken too.
+    let path = dfuse.to_string_lossy().into_owned();
+    let raw = json!({ "offset": "0x125", "length": image.len(), "base_address": "0x8000000", "profile": "cortex-m",
+        "vector_table": true });
+    let arguments = json!({ "path": path, "raw": raw, "at": "0x8000004", "size": 4 });
+    let (text, failed) = call(&client, "read_data", arguments).await;
+    assert!(!failed, "{text}");
+    client.cancel().await.unwrap();
+}

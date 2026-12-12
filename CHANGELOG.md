@@ -8,6 +8,18 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- `peripheral_map` `vectors: true` lists a Cortex-M image's vector table (Raw, DfuSe, Intel HEX, S-record and ELF):
+  every slot with its exception or IRQ name, the handler with the Thumb bit cleared and its function, paged; the
+  shared default handler (the target most slots name, or a lone handler that branches to itself) with its slots
+  marked; other handlers several slots share grouped by target. `binary_info` points there when it cuts the list.
+- `peripheral_map` `from` gives boot order: for each call a function makes, in call-site order, the peripheral
+  blocks the callee and its calls reach (bounded), and the function's own blocks. From the reset handler it answers
+  which peripherals each init call sets up, which took a reach per callee joined by hand.
+- `read_data` takes `raw` and opens DfuSe, Intel HEX and S-record files by path as the other raw-capable tools do;
+  it refused a DfuSe file as an unknown format.
+- A call that falls through onto its function's literal pool ends its block, and its callee, when no path through
+  it returns, is inferred never to return: a reset handler's decompilation ran on past its last call into the pool
+  that followed it.
 - The decompiler worker protocol is version 22: a request names the supervisor's build (the version and a hash of the
   vendored Ghidra sources, the shim, the bundled specifications and the worker's Rust), and a `rampage-worker` built
   from other sources refuses it, reported as unavailable; whole-binary evidence stops at the first refusal rather

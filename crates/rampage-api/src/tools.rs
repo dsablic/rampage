@@ -1373,7 +1373,7 @@ fn sleigh_file_schema() -> Value {
 
 /// Project tools that serve a Raw Project opened with [`crate::Session::open_raw`]: each returns a result or an
 /// explicit typed refusal on Raw input. Clients offer the `raw` selector only on these.
-pub const RAW_CAPABLE_TOOLS: [&str; 35] = [
+pub const RAW_CAPABLE_TOOLS: [&str; 36] = [
     "binary_info",
     "list_functions",
     "disassemble",
@@ -1409,6 +1409,7 @@ pub const RAW_CAPABLE_TOOLS: [&str; 35] = [
     "triage_report",
     "find_main",
     "network_surface",
+    "read_data",
 ];
 
 /// File tools that take a `raw` selector in place of their native-image arguments, reading the Raw image without a
@@ -2167,6 +2168,12 @@ struct PeripheralMapArgs {
     /// Rows per function instead of per peripheral block.
     #[serde(default)]
     by_function: bool,
+    /// A function (Reset for boot order): per call it makes, in call order, the blocks the callee and its calls reach.
+    from: Option<String>,
+    /// The Cortex-M vector table instead: every slot with handler and function, the shared default handler, handlers
+    /// grouped by target (limit default 100).
+    #[serde(default)]
+    vectors: bool,
     offset: Option<usize>,
     /// Rows per page (default 16, at most 1000).
     limit: Option<usize>,
@@ -4458,17 +4465,38 @@ pub fn tools() -> Vec<Tool> {
             Group::Types,
             "peripheral_map",
             "Firmware peripheral map from loads/stores (no SVD needed): device-space blocks with the offsets read or \
-             written and the functions touching them, or by_function. Filter by function or start/end. Paginated.",
+             written and the functions touching them, or by_function. Filter by function or start/end. `from` gives \
+             the blocks each call of a function reaches, in call order (boot order from Reset); `vectors` lists the \
+             Cortex-M vector table. Paginated.",
             |project, args: PeripheralMapArgs| {
+                let limit = args.limit.unwrap_or(16).min(1000);
+                let offset = args.offset.unwrap_or(0);
+                if args.vectors {
+                    if args.function.is_some() || args.from.is_some() || args.start.is_some() || args.end.is_some() {
+                        return Err(ApiError::Invalid(
+                            "vectors lists the whole vector table: drop function, from, start and end".into(),
+                        ));
+                    }
+                    let report = project.vector_table_report(offset, args.limit.unwrap_or(100).min(1000))?;
+                    return serde_json::to_value(report).map_err(|error| ApiError::Invalid(error.to_string()));
+                }
+                if args.from.is_some() && (args.function.is_some() || args.by_function) {
+                    return Err(ApiError::Invalid("from lists one function's calls: drop function and by_function".into()));
+                }
                 let address = |text: Option<String>| text.map(|text| project.resolve(&text)).transpose();
-                project.map_peripherals(&crate::PeripheralMapQuery {
-                    function: address(args.function)?.map(|at| project.thumb_code_address(at).0),
+                let code = |text: Option<String>| {
+                    address(text).map(|found| found.map(|at| project.thumb_code_address(at).0))
+                };
+                let report = project.map_peripherals(&crate::PeripheralMapQuery {
+                    function: code(args.function)?,
                     start: address(args.start)?,
                     end: address(args.end)?,
                     by_function: args.by_function,
-                    offset: args.offset.unwrap_or(0),
-                    limit: args.limit.unwrap_or(16).min(1000),
-                })
+                    from: code(args.from)?,
+                    offset,
+                    limit,
+                })?;
+                serde_json::to_value(report).map_err(|error| ApiError::Invalid(error.to_string()))
             },
         ),
         tool(

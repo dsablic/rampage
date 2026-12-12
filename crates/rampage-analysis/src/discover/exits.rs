@@ -11,6 +11,9 @@ pub(super) struct Exits {
     pub stops: bool,
     /// Functions some path tail-calls or runs into that were not known never to return.
     pub tail_calls: BTreeSet<u64>,
+    /// Callees of calls whose fall-through is a literal-pool word this function loads: the code after the call is
+    /// data, so the callee is not expected to return.
+    pub pool_callees: BTreeSet<u64>,
 }
 
 impl Exits {
@@ -34,7 +37,8 @@ impl Exits {
 /// path through the function or the functions it tail-calls must end in a noreturn call or a trap. A cycle of tail
 /// calls with no such path is an infinite loop; it never returns either, and Ghidra calls it non-returning, but
 /// nothing proves it does not leave through something discovery cannot see, so it is not inferred, and its callers
-/// count it as returning.
+/// count it as returning. A caller's literal pool right after its call to a function counts as evidence too: the
+/// caller's code does not go on after the call.
 pub(super) fn never_returning(
     exits: &BTreeMap<u64, &Exits>,
     noreturn: &BTreeSet<u64>,
@@ -47,6 +51,7 @@ pub(super) fn never_returning(
         }
     }
     let callers_of = |function: u64| callers.get(&function).into_iter().flatten().copied();
+    let pooled: BTreeSet<u64> = exits.values().flat_map(|exit| exit.pool_callees.iter().copied()).collect();
     let mut set: BTreeSet<u64> = exits
         .iter()
         .filter(|&(function, exit)| !exit.returns && !returns.contains(function))
@@ -67,7 +72,14 @@ pub(super) fn never_returning(
             }
         }
         // Least fixpoint within it: the functions with evidence, and their tail callers.
-        let mut evidenced: BTreeSet<u64> = set.iter().copied().filter(|function| exits[function].stops).collect();
+        let mut evidenced: BTreeSet<u64> = set
+            .iter()
+            .copied()
+            .filter(|function| {
+                let exit = exits[function];
+                exit.stops || pooled.contains(function)
+            })
+            .collect();
         let mut pending: Vec<u64> = evidenced.iter().copied().collect();
         while let Some(function) = pending.pop() {
             for caller in callers_of(function).filter(|caller| set.contains(caller)) {
@@ -89,7 +101,7 @@ mod tests {
     use super::*;
 
     fn exits(returns: bool, stops: bool, tail_calls: &[u64]) -> Exits {
-        Exits { returns, stops, tail_calls: tail_calls.iter().copied().collect() }
+        Exits { returns, stops, tail_calls: tail_calls.iter().copied().collect(), ..Exits::default() }
     }
 
     fn infer(functions: &[(u64, Exits)]) -> Vec<u64> {
@@ -111,6 +123,17 @@ mod tests {
     fn a_cycle_with_no_noreturn_call_or_trap_is_not_inferred_nor_are_its_callers() {
         let functions = [(1, exits(false, false, &[2])), (2, exits(false, false, &[1])), (3, exits(false, true, &[1]))];
         assert!(infer(&functions).is_empty());
+    }
+
+    #[test]
+    fn a_callee_followed_by_a_literal_pool_never_returns() {
+        // 2 loops with no evidence of its own; 3's literal pool after its call to 2 is evidence. 4 loops, with none.
+        let pool = Exits { pool_callees: BTreeSet::from([2]), ..exits(true, true, &[]) };
+        let functions = [(2, exits(false, false, &[])), (3, pool), (4, exits(false, false, &[]))];
+        assert_eq!(infer(&functions), [2]);
+        // A callee with a path that returns is never inferred, whatever its callers' layout says.
+        let pool = Exits { pool_callees: BTreeSet::from([2]), ..exits(true, true, &[]) };
+        assert!(infer(&[(2, exits(true, false, &[])), (3, pool)]).is_empty());
     }
 
     #[test]

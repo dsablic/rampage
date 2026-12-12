@@ -177,7 +177,8 @@ pub struct Program {
     /// The [`Program::noreturn`] functions that discovery inferred, rather than knew by name, sorted.
     #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "rampage_arch::hex::addresses")]
     pub inferred_noreturn: Vec<u64>,
-    /// Calls to a [`Program::noreturn`] callee, sorted: each ends its block with no fall-through.
+    /// Calls to a [`Program::noreturn`] callee, and unconditional calls followed by a literal-pool word their function
+    /// loads, sorted: each ends its block with no fall-through.
     #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "rampage_arch::hex::addresses")]
     pub noreturn_calls: Vec<u64>,
     /// Raw Cortex-M: the starts the record pass seeded from code pointers in data records, and its work.
@@ -1041,6 +1042,8 @@ fn explore(
     let mut switch_tables = Vec::new();
     let mut unresolved_jumps = Vec::new();
     let mut decode_gates = Vec::new();
+    // Words the function's own instructions load (literal-pool entries among them), as they are decoded.
+    let mut loaded: BTreeSet<u64> = BTreeSet::new();
     let mut worklist = vec![start];
     // A conditional branch's fall-through is explored next; it keeps the decoder state only when no branch joins
     // it there.
@@ -1118,6 +1121,9 @@ fn explore(
             instructions.insert(address);
             if let Some(thumb) = decoder.instruction_mode() {
                 instruction_modes.push((address, thumb));
+            }
+            if insn.accesses {
+                loaded.extend(insn.data_ref);
             }
             let Some(mut next) = address.checked_add(u64::from(insn.len)) else {
                 exits.returns = true;
@@ -1236,6 +1242,16 @@ fn explore(
                     if stops {
                         exits.stops = true;
                         noreturn_calls.push(call);
+                        break;
+                    }
+                    // A call followed by a literal-pool word the function loads does not come back: what follows
+                    // is data, so the callee is evidence of a function that never returns.
+                    if !insn.conditional && loaded.contains(&next) {
+                        exits.stops = true;
+                        noreturn_calls.push(call);
+                        if let Flow::Call(target) = insn.flow {
+                            exits.pool_callees.insert(target);
+                        }
                         break;
                     }
                 }

@@ -2892,6 +2892,7 @@ pub(crate) fn peripheral_map(
         start: address(&args.start)?,
         end: address(&args.end)?,
         by_function: args.by_function,
+        from: None,
         offset: args.offset,
         limit: usize::try_from(args.limit).unwrap_or(usize::MAX),
     };

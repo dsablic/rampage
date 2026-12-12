@@ -52,6 +52,8 @@ pub struct PeripheralMapQuery {
     pub end: Option<u64>,
     /// Rows per function instead of per peripheral block.
     pub by_function: bool,
+    /// Rows per direct call this function makes, in call order: the blocks each callee's calls reach.
+    pub from: Option<u64>,
     pub offset: usize,
     pub limit: usize,
 }
@@ -124,6 +126,36 @@ pub struct PeripheralFunctionRow {
     pub more_blocks: usize,
 }
 
+/// One direct call of the `from` function and the peripheral blocks the callee and its calls reach.
+#[derive(Debug, Serialize)]
+pub struct PeripheralCallRow {
+    /// The call (or tail jump) instruction.
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub call: u64,
+    pub callee: String,
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    /// Functions the walk read, the callee included.
+    pub functions: usize,
+    /// The walk stopped at its depth or function bound.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// One `NAME ACCESS` per block, by address, e.g. `SysTick rw`.
+    pub blocks: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_blocks: usize,
+}
+
+/// The `from` function's own accesses, before its calls' rows.
+#[derive(Debug, Serialize)]
+pub struct PeripheralFromRow {
+    pub function: String,
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    pub calls: usize,
+    pub blocks: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PeripheralMapReport {
     pub counts: PeripheralMapCounts,
@@ -133,6 +165,10 @@ pub struct PeripheralMapReport {
     pub blocks: Vec<PeripheralBlockRow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<PeripheralFunctionRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<PeripheralFromRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<PeripheralCallRow>,
     /// Why the map is empty or partial, and how blocks are named.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -520,6 +556,8 @@ impl Project {
             offset: query.offset,
             blocks: Vec::new(),
             functions: Vec::new(),
+            from: None,
+            calls: Vec::new(),
             notes,
             next: None,
         };
@@ -635,6 +673,16 @@ impl Project {
             );
         }
         let limit = query.limit.max(1);
+        if let Some(address) = query.from {
+            let root = analysis
+                .program
+                .function_at(address)
+                .map(|function| function.address)
+                .or_else(|| analysis.function_containing(address))
+                .ok_or_else(|| ApiError::NotFound(format!("no discovered function contains {address:#x}")))?;
+            let report = empty(notes).with(counts, None);
+            return Ok(self.call_order(analysis, root, &collected.hits, &keys, query, report));
+        }
         if query.by_function {
             let mut rows: Vec<(u64, Blocks)> = per_function.into_iter().collect();
             rows.sort_by_key(|(address, blocks)| {
@@ -726,6 +774,145 @@ impl Project {
             })
             .collect();
         Ok(PeripheralMapReport { blocks, total: page.total, offset: page.offset, ..empty(notes) }.with(counts, next))
+    }
+}
+
+/// How many calls deep a `from` row's walk goes below the callee.
+const FROM_DEPTH: usize = 6;
+/// Functions one `from` row's walk reads, the callee included.
+const FROM_FUNCTIONS: usize = 256;
+
+/// `NAME ACCESS` per block, by address.
+fn block_summary(blocks: BTreeMap<&BlockKey, (usize, usize)>) -> Vec<String> {
+    blocks
+        .into_iter()
+        .map(|(key, (reads, writes))| {
+            let access = match (reads > 0, writes > 0) {
+                (true, true) => "rw",
+                (false, true) => "w",
+                _ => "r",
+            };
+            format!("{} {access}", key.name)
+        })
+        .collect()
+}
+
+impl Project {
+    /// The direct calls and tail jumps `function` makes, as (instruction, target) in instruction order.
+    fn calls_in_order(analysis: &crate::project::Analysis, function: u64) -> Vec<(u64, u64)> {
+        use rampage_analysis::discover::XrefKind;
+        let program = &analysis.program;
+        let Some(discovered) = program.function_at(function) else { return Vec::new() };
+        let (xrefs, by_source) = (&program.xrefs, &analysis.xrefs_by_source);
+        let mut calls = Vec::new();
+        for block in &discovered.blocks {
+            let first = by_source.partition_point(|&index| xrefs[index].from < block.start);
+            let last = by_source.partition_point(|&index| xrefs[index].from < block.end);
+            for xref in by_source[first..last].iter().map(|&index| xrefs[index]) {
+                let tail = xref.kind == XrefKind::Jump && xref.to != function && program.function_at(xref.to).is_some();
+                if xref.kind == XrefKind::Call || tail {
+                    calls.push((xref.from, xref.to));
+                }
+            }
+        }
+        calls.sort_unstable();
+        calls.dedup();
+        calls
+    }
+
+    /// The `from` view: the root's own blocks, then per direct call in call-site order the blocks the callee and
+    /// the functions it calls (tail jumps included; imports and callees that never return not entered; bounded)
+    /// touch.
+    fn call_order(
+        &self,
+        analysis: &crate::project::Analysis,
+        root: u64,
+        hits: &[Hit],
+        keys: &[(BlockKey, Option<String>)],
+        query: &PeripheralMapQuery,
+        report: PeripheralMapReport,
+    ) -> PeripheralMapReport {
+        // function -> block -> (reads, writes)
+        let mut touches: HashMap<u64, BTreeMap<&BlockKey, (usize, usize)>> = HashMap::new();
+        for (hit, (key, _)) in hits.iter().zip(keys) {
+            let counts = touches.entry(hit.function).or_default().entry(key).or_default();
+            if hit.write {
+                counts.1 += 1;
+            } else {
+                counts.0 += 1;
+            }
+        }
+        let annotations = self.annotations();
+        let name = |address: u64| self.function_name_in(&annotations, address);
+        let calls = Self::calls_in_order(analysis, root);
+        let own = block_summary(touches.get(&root).cloned().unwrap_or_default());
+        let mut truncated_rows = 0;
+        let page = crate::rows::Page::of(calls.iter().copied(), Some(query.offset), Some(query.limit.max(1)));
+        let rows: Vec<PeripheralCallRow> = page
+            .items
+            .into_iter()
+            .map(|(call, callee)| {
+                let mut walked = std::collections::HashSet::from([callee]);
+                let mut queue = std::collections::VecDeque::from([(callee, 0usize)]);
+                let mut truncated = false;
+                let mut blocks: BTreeMap<&BlockKey, (usize, usize)> = BTreeMap::new();
+                while let Some((function, level)) = queue.pop_front() {
+                    for (key, &(reads, writes)) in touches.get(&function).into_iter().flatten() {
+                        let counts = blocks.entry(key).or_default();
+                        counts.0 += reads;
+                        counts.1 += writes;
+                    }
+                    for (_, next) in Self::calls_in_order(analysis, function) {
+                        // Error and reset paths (callees that never return) would add the same blocks to every row.
+                        let stops = analysis.program.noreturn.binary_search(&next).is_ok();
+                        if next == root
+                            || stops
+                            || walked.contains(&next)
+                            || self.reached_import(analysis, next).is_some()
+                        {
+                            continue;
+                        }
+                        if level >= FROM_DEPTH || walked.len() >= FROM_FUNCTIONS {
+                            truncated = true;
+                            continue;
+                        }
+                        walked.insert(next);
+                        queue.push_back((next, level + 1));
+                    }
+                }
+                truncated_rows += usize::from(truncated);
+                let mut blocks = block_summary(blocks);
+                let more_blocks = blocks.len().saturating_sub(MAX_FUNCTION_BLOCKS);
+                blocks.truncate(MAX_FUNCTION_BLOCKS);
+                PeripheralCallRow {
+                    call,
+                    callee: name(callee),
+                    address: callee,
+                    functions: walked.len(),
+                    truncated,
+                    blocks,
+                    more_blocks,
+                }
+            })
+            .collect();
+        let mut notes = report.notes;
+        if truncated_rows > 0 {
+            notes.push(format!(
+                "the walks of {} stopped at {FROM_DEPTH} calls deep or {FROM_FUNCTIONS} functions: from=<that callee> \
+                 looks further",
+                plural(truncated_rows, "row")
+            ));
+        }
+        let next_offset = page.offset + rows.len();
+        PeripheralMapReport {
+            total: page.total,
+            offset: page.offset,
+            from: Some(PeripheralFromRow { function: name(root), address: root, calls: calls.len(), blocks: own }),
+            calls: rows,
+            notes,
+            next: (next_offset < page.total).then(|| format!("offset={next_offset} lists the next calls")),
+            ..report
+        }
     }
 }
 

@@ -4875,6 +4875,10 @@
           "type": "null|string",
           "required": false
         },
+        "from": {
+          "type": "null|string",
+          "required": false
+        },
         "function": {
           "type": "null|string",
           "required": false
@@ -4959,6 +4963,10 @@
         },
         "start": {
           "type": "null|string",
+          "required": false
+        },
+        "vectors": {
+          "type": "boolean",
           "required": false
         }
       }
@@ -5175,6 +5183,64 @@
         "path": {
           "type": "string",
           "required": false
+        },
+        "raw": {
+          "type": "null|object",
+          "required": false,
+          "fields": {
+            "base_address": {
+              "type": "integer|null|string",
+              "required": false
+            },
+            "decode": {
+              "type": "null|object",
+              "required": false
+            },
+            "entry": {
+              "type": "integer|null|string",
+              "required": false
+            },
+            "format": {
+              "type": "null|string",
+              "required": false
+            },
+            "length": {
+              "type": "integer|null|string",
+              "required": false
+            },
+            "offset": {
+              "type": "integer|null|string",
+              "required": false
+            },
+            "pointer_tables": {
+              "type": "boolean|null",
+              "required": false
+            },
+            "profile": {
+              "type": "string",
+              "required": true
+            },
+            "regions": {
+              "type": "array|null",
+              "required": false
+            },
+            "scatter_load": {
+              "type": "boolean|null",
+              "required": false
+            },
+            "seeds": {
+              "type": "array",
+              "required": false
+            },
+            "vector_table": {
+              "type": "boolean|integer|null|string",
+              "required": false
+            },
+            "writable": {
+              "type": "boolean|null",
+              "required": false
+            }
+          }
         },
         "size": {
           "type": "integer|null",

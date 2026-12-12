@@ -53,3 +53,22 @@ fn a_seed_with_a_stated_mode_decodes_in_it() {
     let plain = discover(&memory, || decoder_for(Arch::Arm).unwrap(), &[BASE, BASE + 4]);
     assert!(!plain.code_modes.contains(&(BASE + 4, true)), "{:?}", plain.code_modes);
 }
+
+/// Thirteenth field run: a reset handler's last call was followed by its literal pool, which discovery (and the
+/// decompiler after it) read on as code.
+#[test]
+fn a_call_followed_by_the_callers_literal_pool_never_returns() {
+    // 0: ldr r0, [pc, #0] (the word at 8); 4: bl 0xc; 8: .word 0x12345;
+    // c: bl 0x14; 10: b 0xc (a loop that calls); 14: bx lr
+    let program = run(&[0xe59f_0000, 0xeb00_0000, 0x0001_2345, 0xeb00_0000, 0xeaff_fffd, BX_LR]);
+    let caller = program.function_at(BASE).unwrap();
+    assert_eq!(caller.blocks.iter().map(|block| block.end).max(), Some(BASE + 8), "{:?}", caller.blocks);
+    assert_eq!(program.noreturn_calls, [BASE + 4]);
+    // The caller, whose only path ends in that call, too.
+    assert_eq!(program.inferred_noreturn, [BASE, BASE + 0xc]);
+    // A callee with a path that returns is not inferred, though the caller still stops before its pool.
+    let program = run(&[0xe59f_0000, 0xeb00_0000, 0x0001_2345, BX_LR]);
+    let caller = program.function_at(BASE).unwrap();
+    assert_eq!(caller.blocks.iter().map(|block| block.end).max(), Some(BASE + 8), "{:?}", caller.blocks);
+    assert_eq!(program.inferred_noreturn, [BASE]);
+}
