@@ -363,6 +363,19 @@ pub struct CodeSearchHit {
     pub decode_gate: Option<rampage_arch::DecodeGate>,
     /// For a field search: the function's uses of the field.
     pub field: Option<FieldAccessSummary>,
+    /// For a function row found by reference: the function's referencing instructions when `site` is not the only one.
+    pub sites: Option<ReferenceSites>,
+}
+
+/// Referencing instructions a function row lists; `total` counts them all.
+const MAX_REFERENCE_SITES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReferenceSites {
+    pub total: usize,
+    /// The first ones, by address.
+    #[serde(serialize_with = "rampage_arch::hex::addresses")]
+    pub first: Vec<u64>,
 }
 
 impl Serialize for CodeSearchHit {
@@ -384,6 +397,9 @@ impl Serialize for CodeSearchHit {
         }
         if let Some(field) = &self.field {
             map.serialize_entry("field", field)?;
+        }
+        if let Some(sites) = &self.sites {
+            map.serialize_entry("sites", sites)?;
         }
         map.end()
     }
@@ -417,6 +433,8 @@ pub struct CodeSearchReport {
     /// again with the range starting here (and the same end) continues the scan; sites in blocks overlapping it may
     /// be reported again.
     pub resume_at: Option<u64>,
+    /// Why no import of the name asked for was found.
+    pub import_note: Option<String>,
     pub limitations: Vec<String>,
     /// With a field value filter and `unknown_values`: the first stores (by site) whose value is not fixed.
     pub unknown_value_stores: Vec<UnknownValueStore>,
@@ -471,6 +489,7 @@ impl Project {
 
 fn cancelled_report(query: &CodeSearchQuery, limitation: &str) -> CodeSearchReport {
     CodeSearchReport {
+        import_note: None,
         hits: vec![],
         total: 0,
         total_is_lower_bound: true,
@@ -563,6 +582,8 @@ fn search_program(
     let reference_mode = matches!(&query.kind, CodeSearchKind::FunctionsReferencing(_) | CodeSearchKind::Field { .. });
     // A field search's uses by function, attached to each function's row at the end.
     let mut fields: BTreeMap<u64, FieldAccessSummary> = BTreeMap::new();
+    // A reference search's matching instructions by function (a block can belong to two scans of one function).
+    let mut reference_sites: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     // With a value filter: the field stores found, kept once their stored constants are known.
     let mut valued: Vec<(FieldAccess, CodeSearchHit)> = Vec::new();
     // Stores the filter left out because their block does not fix what they store, and the first of them.
@@ -579,6 +600,12 @@ fn search_program(
     // the range start is decoded from its own start, uncharged up to the range, so a resumed scan always reaches
     // further than the call before it.
     let mut counted = 0;
+    let odd_target = match &query.kind {
+        CodeSearchKind::FunctionsReferencing(CodeReference::Address(target)) => {
+            odd_pointer(project, &analysis.program, *target)
+        }
+        _ => None,
+    };
     'blocks: for block_index in 0..blocks.len() {
         if incomplete {
             break;
@@ -877,6 +904,7 @@ fn search_program(
                                     evidence: evidence("field_access", None, operand),
                                     decode_gate,
                                     field: None,
+                                    sites: None,
                                 },
                             ));
                             None
@@ -929,7 +957,9 @@ fn search_program(
                         references_read += 1;
                         work += 1;
                         match reference {
-                            CodeReference::Address(target) if xref.to == *target => {
+                            CodeReference::Address(target)
+                                if xref.to == *target || odd_target.is_some_and(|odd| xref.to == odd) =>
+                            {
                                 matched = Some(evidence("address_xref", Some(xref.to), None));
                             }
                             CodeReference::Import { .. } if import_targets.contains(&xref.to) => {
@@ -961,6 +991,9 @@ fn search_program(
             };
             let Some(evidence) = evidence else { continue };
             let key = if reference_mode { function } else { address };
+            if matches!(&query.kind, CodeSearchKind::FunctionsReferencing(_)) {
+                reference_sites.entry(function).or_default().insert(address);
+            }
             let mut text = text;
             let text_truncated = truncate_text(&mut text, MAX_TEXT);
             let hit = CodeSearchHit {
@@ -976,6 +1009,7 @@ fn search_program(
                 evidence,
                 decode_gate,
                 field: None,
+                sites: None,
             };
             retain_hit(&mut hits, &mut hit_cap, query.max_hits, hit, |function| {
                 project.function_name_in(&annotations, function)
@@ -1034,6 +1068,10 @@ fn search_program(
     }
     for hit in hits.values_mut() {
         hit.field = fields.remove(&hit.function);
+        hit.sites = reference_sites.remove(&hit.function).filter(|sites| sites.len() > 1).map(|sites| ReferenceSites {
+            total: sites.len(),
+            first: sites.into_iter().take(MAX_REFERENCE_SITES).collect(),
+        });
     }
     let scan_complete =
         !incomplete && invalid_blocks == 0 && unsupported_operands == 0 && unknown_gates == 0 && evidence_gaps == 0;
@@ -1095,23 +1133,39 @@ fn search_program(
         limitations
             .push("Source strings exceeded the bounded preview; only valid decoded prefixes were tested.".into());
     }
-    if matches!(&query.kind, CodeSearchKind::FunctionsReferencing(CodeReference::Import { .. })) {
+    if matches!(&query.kind, CodeSearchKind::FunctionsReferencing(CodeReference::Import { .. }))
+        && !import_targets.is_empty()
+    {
         limitations.push(
             "Import users follow retained slot xrefs and named, slot-linked stubs only; unnamed forwarding \
              functions and forwarding chains are not inferred."
                 .into(),
         );
     }
-    let missing_import_identity =
-        matches!(&query.kind, CodeSearchKind::FunctionsReferencing(CodeReference::Import { .. }))
-            && import_targets.is_empty();
-    if missing_import_identity {
-        limitations.push(
-            "No matching retained import slot identity was available; same-named symbols alone are not imports.".into(),
-        );
-    }
+    // A name the finished lookup found no import for: a complete import table settles that it is not imported.
+    let absent = match &query.kind {
+        CodeSearchKind::FunctionsReferencing(CodeReference::Import { name, library })
+            if import_targets.is_empty() && !incomplete =>
+        {
+            Some(crate::import_absence::explain(project, name, library.as_deref()))
+        }
+        _ => None,
+    };
+    let taken_for = match &query.kind {
+        CodeSearchKind::FunctionsReferencing(CodeReference::Import { name, .. }) => {
+            crate::import_absence::taken_for(project, name)
+        }
+        _ => None,
+    };
+    let doubted = matches!(&query.kind, CodeSearchKind::FunctionsReferencing(CodeReference::Import { name, .. })
+        if crate::import_absence::leaves_doubt(project, name));
+    let missing_import_identity = doubted || absent.as_ref().is_some_and(|absent| !absent.settled);
     let total_is_lower_bound =
         !scan_complete || hit_cap || unsupported_operands != 0 || source_truncated || missing_import_identity;
+    let import_note = match (taken_for, absent) {
+        (Some(taken), Some(absent)) => Some(format!("{taken} {}", absent.text)),
+        (taken, absent) => taken.or(absent.map(|absent| absent.text)),
+    };
     let total = hits.len() + usize::from(hit_cap);
     let resumable = matches!(
         stop_reason,
@@ -1142,6 +1196,7 @@ fn search_program(
         stop_reason = if hit_cap { SearchStopReason::ResultCap } else { SearchStopReason::IncompleteEvidence };
     }
     Ok(CodeSearchReport {
+        import_note,
         hits: hits.into_values().skip(query.offset).take(query.limit).collect(),
         total,
         total_is_lower_bound,
@@ -1211,7 +1266,7 @@ fn retain_hit(
 
 /// The blocks a scan visits, in (start, end, function, index) order.
 enum Visit<'a> {
-    /// The blocks preparation retained: for an address or string reference, only those holding a matching xref.
+    /// The blocks preparation retained: for an address, string or import reference, only those holding a matching xref.
     Retained(Vec<(&'a Block, u64)>),
     /// The analysis' sorted block index over the range, resolved as each block is visited, so a scan of the whole
     /// image costs nothing before its first instruction.
@@ -1488,11 +1543,17 @@ struct SourceInspection<'a> {
     truncated: &'a mut bool,
 }
 
+/// The odd code pointer to the Thumb or MIPS16e function at `address`, which code refers to it by as well.
+fn odd_pointer(project: &Project, program: &Program, address: u64) -> Option<u64> {
+    let odd = Some(address | 1).filter(|&odd| odd != address)?;
+    (project.pointed_function(program, odd) == Some(address)).then_some(odd)
+}
+
 /// Preparation is all-or-nothing: a partial inventory cannot establish the global address order.
 /// Entries and conservative tree-comparison work are charged before retention; there is no unbounded sort.
-/// String and address references visit only the blocks holding a retained xref that can match, so their
-/// cost follows the matching references rather than the size of the program. Every other search retains nothing
-/// here: it walks the analysis' sorted block index, so a whole-image scan starts at once and can always resume.
+/// String, address and import references visit only the blocks holding a retained xref that can match, so their
+/// cost follows the matching references rather than the size of the program (a constant is in no reference index).
+/// Every other search retains nothing here: it walks the analysis' sorted block index, so a whole-image scan starts at once and can always resume.
 fn prepare_search<'a>(
     project: &Project,
     analysis: &'a Analysis,
@@ -1507,21 +1568,25 @@ fn prepare_search<'a>(
     let mut prepared = Prepared::default();
     let sources = match &query.kind {
         CodeSearchKind::FunctionsReferencing(CodeReference::Import { name, library }) => {
-            prepared.import_targets = import_targets(
-                project,
-                program,
-                &analysis.xrefs_by_source,
-                name,
-                library.as_deref(),
-                query,
-                control,
-                work,
-                references,
-            )?;
-            None
+            let meant = crate::import_absence::meant(project, name);
+            for name in if meant.imports.is_empty() { vec![name.as_str()] } else { meant.imports } {
+                prepared.import_targets.extend(import_targets(
+                    project,
+                    program,
+                    &analysis.xrefs_by_source,
+                    name,
+                    library.as_deref(),
+                    query,
+                    control,
+                    work,
+                    references,
+                )?);
+            }
+            Some(reference_sources(program, &prepared.import_targets, None, query, control, work)?)
         }
         CodeSearchKind::FunctionsReferencing(CodeReference::Address(target)) => {
-            Some(reference_sources(program, &BTreeSet::from([*target]), None, query, control, work)?)
+            let targets = [Some(*target), odd_pointer(project, program, *target)].into_iter().flatten().collect();
+            Some(reference_sources(program, &targets, None, query, control, work)?)
         }
         CodeSearchKind::FunctionsReferencing(CodeReference::String(source)) => {
             prepared.string_targets = string_targets(project, program, source, query, control, work, inspection)?;
@@ -2407,6 +2472,72 @@ mod tests {
         assert!(!matched.contains(&earlier), "{needle:?}: {earlier:#x} ends at {start:#x}");
     }
 
+    fn import_users(project: &Project, name: &str, library: Option<&str>) -> CodeSearchReport {
+        let kind = CodeReference::Import { name: name.into(), library: library.map(str::to_owned) };
+        let query = CodeSearchQuery::new(CodeSearchKind::FunctionsReferencing(kind)).unwrap();
+        project.search_code(&query).unwrap()
+    }
+
+    /// Fifteenth field run: a name the image does not import was "incomplete evidence" and "a lower bound" though
+    /// the import table is complete.
+    #[test]
+    fn a_name_that_is_not_imported_is_a_settled_answer() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for (name, defined) in [
+            ("bin/hello-x64-dyn.elf", "main"),
+            ("mips/router-gnu-mips-sym.elf", "crc32_update"),
+            ("bin/hello-x64.exe", "main"),
+            ("bin/hello-arm64.macho", "_main"),
+        ] {
+            let project = Project::new(rampage_loaders::Binary::open(root.join(name)).unwrap());
+            let report = import_users(&project, "no_such_import", None);
+            let note = report.import_note.as_deref().unwrap_or_else(|| panic!("{name}: {report:?}"));
+            assert!(note.starts_with("Not imported: ") && !note.contains("is defined"), "{name}: {note}");
+            assert!(!report.total_is_lower_bound && report.total == 0, "{name}: {report:?}");
+            assert_eq!(report.stop_reason, SearchStopReason::Complete, "{name}");
+            if let Some(address) = project.symbol_address(defined) {
+                let note = import_users(&project, defined, None).import_note.unwrap();
+                assert!(note.contains(&format!("{defined} is defined in the image at {address:#x}")), "{name}: {note}");
+            } else {
+                assert!(name.ends_with(".exe"), "{name}: {defined}");
+            }
+        }
+        // A name spelled another way is pointed out; a name the image imports has users or a slot to look at.
+        let project = Project::new(rampage_loaders::Binary::open(root.join("bin/hello-arm64.macho")).unwrap());
+        let import = project.binary.imports.iter().find(|import| import.name.starts_with('_')).unwrap().name.clone();
+        let note = import_users(&project, import.trim_start_matches('_'), None).import_note.unwrap();
+        assert!(note.contains(&format!("The image imports {import}")), "{note}");
+        assert!(import_users(&project, &import, None).import_note.is_none());
+    }
+
+    /// Where the import table cannot be complete the total stays a lower bound, and the note says why.
+    #[test]
+    fn an_incomplete_import_table_keeps_the_uncertain_answer() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let statically = Project::new(rampage_loaders::Binary::open(root.join("bin/musl-static-x86_64.elf")).unwrap());
+        let mut packed = rampage_loaders::Binary::open(root.join("bin/hello-x64.exe")).unwrap();
+        packed.sections[0].name = "UPX0".into();
+        for (project, why) in [(statically, "statically linked"), (Project::new(packed), "UPX0 marks a packed image")] {
+            let report = import_users(&project, "no_such_import", None);
+            let note = report.import_note.as_deref().unwrap();
+            assert!(note.contains(why) && note.contains("lower bound"), "{note}");
+            assert!(report.total_is_lower_bound, "{report:?}");
+            assert_eq!(report.stop_reason, SearchStopReason::IncompleteEvidence);
+        }
+        // An import by ordinal may be the name asked for.
+        let mut binary = rampage_loaders::Binary::open(root.join("bin/hello-x64.exe")).unwrap();
+        binary.imports.push(Import { library: Some("WS2_32.dll".into()), name: "#23".into() });
+        let report = import_users(&Project::new(binary), "socket", None);
+        assert!(report.total_is_lower_bound, "{report:?}");
+        let note = report.import_note.unwrap();
+        assert!(note.contains("1 of the imports are by ordinal") && !note.starts_with("Not imported"), "{note}");
+        // A run-time lookup is worth a word where the image can do one.
+        let mut binary = rampage_loaders::Binary::open(root.join("bin/hello-x64.exe")).unwrap();
+        binary.imports.push(Import { library: Some("KERNEL32.dll".into()), name: "GetProcAddress".into() });
+        let note = import_users(&Project::new(binary), "no_such_import", None).import_note.unwrap();
+        assert!(note.starts_with("Not imported") && note.contains("It imports GetProcAddress"), "{note}");
+    }
+
     #[test]
     fn import_references_follow_slot_linked_stubs_and_keep_library_identity() {
         let mut binary = snapshot(
@@ -2439,6 +2570,52 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(sites(&project.search_code(&query).unwrap()), [0x4000]);
+    }
+
+    /// Fourteenth field run: an import's users were looked for by decoding the whole program, so on a large image the
+    /// instruction budget ended the scan before the first of them. Only the blocks holding a retained reference to
+    /// the slot or its stub are decoded, whatever lies before them.
+    #[test]
+    fn import_references_decode_only_referencing_blocks_whatever_the_program_size() {
+        let report = |extra_functions: u64| {
+            let filler = "c3".repeat(extra_functions as usize);
+            let mut regions = vec![
+                (0x10_0000, "r-x", "e8fb0f0000e8f60f0000c3"),
+                (0x10_1000, "r-x", "ff25fa0f0000"),
+                (0x10_2000, "rw-", "0000000000000000"),
+                (0x10_4000, "r-x", "ff15fadfffffc3"),
+            ];
+            if extra_functions != 0 {
+                regions.insert(0, (0x1000, "r-x", filler.as_str()));
+            }
+            let seeds: Vec<u64> =
+                (0..extra_functions).map(|index| 0x1000 + index).chain([0x10_0000, 0x10_4000]).collect();
+            let mut binary = snapshot("x86_64", &regions, &seeds);
+            binary.imports.push(Import { library: None, name: "puts".into() });
+            binary.import_slots.push(ImportSlot { address: 0x10_2000, name: "puts".into(), library: None });
+            binary.symbols.push(Symbol {
+                name: "puts@plt".into(),
+                address: 0x10_1000,
+                size: 6,
+                kind: SymbolKind::Function,
+            });
+            let query = CodeSearchQuery::new(CodeSearchKind::FunctionsReferencing(CodeReference::Import {
+                name: "puts".into(),
+                library: None,
+            }))
+            .unwrap()
+            .with_bounds(100, 100)
+            .unwrap();
+            Project::new(binary).search_code(&query).unwrap()
+        };
+        for report in [report(0), report(20_000)] {
+            // The caller of the stub (at two sites) and the caller through the slot; not the stub itself.
+            assert_eq!(sites(&report), [0x10_0000, 0x10_4000], "{report:?}");
+            assert_eq!(report.stop_reason, SearchStopReason::Complete);
+            assert!(!report.total_is_lower_bound);
+            let sites = ReferenceSites { total: 2, first: vec![0x10_0000, 0x10_0005] };
+            assert_eq!((report.hits[0].sites.as_ref(), report.hits[1].sites.as_ref()), (Some(&sites), None));
+        }
     }
 
     fn retained_search(project: &Project, analysis: &Analysis, query: &CodeSearchQuery) -> CodeSearchReport {

@@ -603,13 +603,43 @@ fn suggest_base(table: &VectorTable, length: u64, base: u64) -> Option<BaseAddre
 
 /// Sections GNU and LLVM linker scripts put a Cortex-M vector table in.
 const ELF_TABLE_SECTIONS: [&str; 4] = [".isr_vector", ".vectors", ".vector_table", ".isr_vectors"];
+/// Bytes of the initial stack pointer and the core exceptions.
+const SYSTEM_BYTES: u64 = 4 * SYSTEM_VECTORS as u64;
+
+/// Where the symbols say the table at `address` ends: after its object, and those behind it named as further parts of
+/// the table (Rust's `__EXCEPTIONS` and `__INTERRUPTS`); without a sized object, at the first named object or function
+/// past the core exceptions.
+fn table_end(binary: &crate::Binary, address: u64) -> Option<u64> {
+    let mut named: Vec<&crate::Symbol> = binary
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != crate::SymbolKind::Other && symbol.address & !1 >= address)
+        .collect();
+    named.sort_by_key(|symbol| symbol.address);
+    let part = |name: &str| {
+        let name = name.to_lowercase();
+        ["vector", "interrupt", "exception", "isr"].iter().any(|part| name.contains(part))
+    };
+    let mut end = address;
+    for symbol in named.iter().filter(|symbol| symbol.kind == crate::SymbolKind::Data && symbol.size > 0) {
+        if symbol.address == end && (end == address || part(&symbol.name)) {
+            end = end.saturating_add(symbol.size);
+        }
+    }
+    if end > address.saturating_add(4) {
+        return Some(end);
+    }
+    let past = address.saturating_add(SYSTEM_BYTES);
+    named.iter().find(|symbol| symbol.address & !1 >= past && !part(&symbol.name)).map(|symbol| symbol.address & !1)
+}
+
 /// Most candidate table addresses an ELF is probed at.
 const MAX_ELF_CANDIDATES: usize = 8;
 
 /// An M-profile ELF's vector table, for seeding its handlers as functions as a Raw project's `vector_table` does.
 /// Probed at a vector-table section, the lowest file-backed read-only mapping and the start of the entry's
 /// mapping, in that order; a table counts only when its Reset vector is the ELF entry. Handlers must lie in code. A
-/// table section's size bounds the table (the code after it is never read as vectors); otherwise it is bounded as
+/// table section's size, and the symbols, bound the table (the code after it is never read as vectors); otherwise it is bounded as
 /// [`read`] bounds it.
 pub(crate) fn elf_table(binary: &crate::Binary) -> Option<VectorTable> {
     let entry = binary.entry?;
@@ -628,7 +658,9 @@ pub(crate) fn elf_table(binary: &crate::Binary) -> Option<VectorTable> {
     let unbounded = lowest.into_iter().chain(entry_mapping).map(|address| (address, None));
     named.chain(unbounded).take(MAX_ELF_CANDIDATES).find_map(|(address, size)| {
         let bytes = binary.read_to_segment_end(address)?;
-        let length = size.map_or(bytes.len(), |size| usize::try_from(size).unwrap_or(usize::MAX).min(bytes.len()));
+        let named = table_end(binary, address).map(|end| end - address);
+        let size = size.into_iter().chain(named).min().unwrap_or(u64::MAX);
+        let length = usize::try_from(size).unwrap_or(usize::MAX).min(bytes.len());
         let table = read_with(&bytes[..length], address, address, &|target| binary.is_code(target)).ok()?;
         (table.reset() == Some(entry)).then_some(table)
     })

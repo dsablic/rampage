@@ -178,6 +178,7 @@ fn run_component_inner(
         max_request_bytes: protocol::MAX_REQUEST_BYTES,
         max_stdout_bytes: protocol::MAX_RESPONSE_BYTES,
         max_stderr_bytes: protocol::MAX_STDERR_BYTES,
+        argument_search: false,
     };
     permit.begin_supervision();
     let result = match checkpoint {

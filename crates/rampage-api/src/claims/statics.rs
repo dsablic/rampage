@@ -715,7 +715,7 @@ pub(crate) fn references(project: &Project, claim: &ReferencesClaim) -> Outcome 
     };
     let mut found: Vec<Reference> = Vec::new();
     for &target in &targets {
-        for xref in analysis.program.xrefs_to(target) {
+        for xref in project.references_to(&analysis.program, target) {
             let function = analysis.function_containing(xref.from);
             if function.is_some() || project.binary.is_code(xref.from) {
                 found.push(Reference { target, from: xref.from, function, via: None });

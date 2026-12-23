@@ -35,10 +35,26 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   first byte is shown as a pointer to a synthesized `astruct_<entry>_<register>`; an `int *` read at `p[0]` and
   `p[1]` is shown the same way, and the structure holds only the fields that function touches
   ([type propagation](type-propagation.md#parameter-types-from-a-functions-own-use)).
-- **Callee prototypes are derived only for plain integer callees.** A callee that reaches an indirect call or jump
-  (a switch table too), a system call, more than 64 functions, a float or vector parameter, varargs or type hints is left as
-  Ghidra recovers it, so a wrapper around one can still miss arguments it only forwards. A parameter its function
-  never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
+- **Callee prototypes are derived only for plain integer callees.** A callee that reaches an indirect call or jump (a
+  switch table too), a system call, more than 64 functions, a float or vector parameter, varargs or type hints is left
+  as Ghidra recovers it. A call to one still gets the register arguments its own code, or a function it passes them on
+  to unchanged, reads before any other call. An argument is left out rather than guessed: a value the caller computed
+  for something else, where the callee reads the register on some paths only; a parameter the callee reads only where
+  another path has given it a value of the callee's own (`if (c) b = 5; use(b);`), which a local variable that is not
+  always set looks like; a register the callee saves whole to its frame as a variadic function does, that is, with all
+  later ones (ARM, MIPS, RISC-V) or without using a later one directly (elsewhere), so optional arguments are missing,
+  and so is a last pointer parameter kept in memory; all that Ghidra did not find itself at a call where the callee
+  skips a register (alignment before a `long long` or, with soft floats, a `double`; an unused parameter); a `double` in
+  a hard-float ARM register, of which Ghidra shows a half at most (`(float4)level`); an argument on the stack that the
+  first decompilation does not show, unless the callee's own code reads it (a register's own value stored there only
+  where it is read on every path, and none the callee only passes on); and everything in images with MSVC vtables.
+  Functions of more than 16,384 raw p-code operations are not searched, nor are callees of more than 8,192 read, nor the
+  `switch` cases of callees of more than 1,024; a `WARNING` comment above the code says when that, a failure or the time
+  limit left the search undone (batch results, which carry no text, do not). A static executable or firmware does not
+  say which system it is for, so `open` there may show a mode its flags do not call for, and a static `open` or `fcntl`
+  known only by its symbol, not identified as the library's, may show leftover registers as optional arguments.
+  Decompiling a function whose calls miss arguments takes about twice as long, since it is done again with them. A
+  parameter its function never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
   ([type propagation](type-propagation.md#parameter-types-from-callees)).
 - **Shared class types need `recover_classes` with `apply`, and come from direct calls and RTTI vtables.** It
   groups parameters passed unchanged to a direct callee and the `this` of methods one class's vtable lists; without
@@ -110,7 +126,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - `function_graph` `reach_depth` follows direct calls, tail jumps, calls through import slots and calls through
   `this`'s vtable in methods of known vtables only: a virtual call on another object (one a constructor just built,
   a member, a parameter), a call through a secondary vtable and function pointers are not followed, so the reach
-  is a lower bound. `this` is followed through register copies in address order, so a copy made on one branch only
+  is a lower bound; `import_summary` says so (`complete: false`) when it sees such a call or a taken function
+  address in the subtree (at most 500,000 instructions are searched for them), or data the code refers to that holds a
+  function's address (one level: not data behind a pointer in that data). `this` is followed through register copies in address order, so a copy made on one branch only
   can still be taken for it. Each virtual call reaches the slot in every table that holds the calling method,
   which can include classes whose objects never reach it; `virtual: "own_class"` keeps to the root's own class,
   judged from RTTI base names (a table without RTTI bases counts as own, and with `own_class` or a named vtable a
@@ -121,6 +139,26 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   slot first and `this` second (x86-64 rsi, or rdx in a PE; 32-bit ARM r1), and its virtual calls are not found.
   MSVC x64 control-flow guard calls through `__guard_dispatch_icall_fptr` with the slot loaded into rax are
   followed; the `__guard_check_icall_fptr` form (check, then `call rax`) is not.
+- `xrefs` `data_references` compare whole pointers: an address stored as an offset from the table or the image base
+  (relative vtables, ObjC and Swift metadata, exception tables), split, scaled, unaligned or encrypted is not found,
+  nor one the program writes at run time. In an image without relocations for its pointers an aligned number that
+  happens to equal an entry counts (`evidence: word_value`), and a real pointer inside a stretch that looks like
+  text or compressed data does not (the note names it). Without relocations, a pointer in code counts
+  only when discovered code reads it, beside another function pointer, under a data symbol, or in a record of addresses
+  and small numbers that code refers to; any other is named as not proven. A record code reaches only through an
+  indexed absolute address (x86 `[table + rax*8]`) has no such reference, since those are not recorded.
+  Neither has one named only by another record or by code discovery did not reach. Where discovery decoded data of a
+  stripped image as code, a table word can show as the code reference of such an instruction.
+  In an ELF without section headers and a Raw image, whose code and data are not told apart, code that discovery did
+  not reach is read as data. Unwind and exception tables, and sections that are neither data nor code, are never
+  searched, and Android's packed relocations are not decoded (the note says so).
+- In an image linked at a low address a function's address is a plausible number, and constants in instructions are not
+  taken for addresses. Without relocations, a function pointer below 0x10000 with no other function pointer within four
+  words (a lone callback beside a period or flags) is named as not proven, not counted; so are the entries of a vector
+  table in an ELF not marked as M-profile. Numbers that equal two functions side by side still count.
+- `read_data` `points_to` follows one level and shows words, not fields by width: give the record a type
+  (`apply_data_type`) for those. Without relocations, a number of 0x10000 or more that equals a known address still
+  reads as a pointer.
 - `xrefs` call `args` are read from the call's block; an argument the block sets by a register copy is followed back
   through copies, earlier in the block and into dominating blocks no other path between writes, to a constant or to
   `from` (a parameter or call result). A value computed by anything but a copy or constant, a conditional write, a
@@ -131,22 +169,24 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   32-bit ARM lists VFP argument registers only for an ELF whose header flags the hard-float ABI (not from
   `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or store followed by a return;
   `calls_slots` reads the first 12 instructions of each slot.
-- Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before
-  VFP ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the
-  code, so a function taking a float before an integer shows the float later. Soft-float ELFs keep the default
-  model; their float values travel in core registers and are recovered as integers. In an ELF whose header
-  declares the hard-float ABI, a parameter or argument in a VFP argument register that nothing else types is shown
-  as a float, though the code may pass a vector or an integer's bits there; softfp code (no such flag, s-registers
-  only scratch) and raw images (Cortex-M firmware with an FPU included: nothing says which ABI it was built for)
-  keep those values untyped. A call argument a caller passes on unchanged from its own parameter (`r1`
-  never written before the call) is left out of the call as Ghidra recovers it, so a call can show fewer arguments
-  than its callee's prototype; a callee that ignores one of its float registers still lists it (s4 among s0-s6).
+- Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before VFP
+  ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the code, so
+  a function taking a float before an integer shows the float later. Soft-float ELFs keep the default model; their float
+  values travel in core registers and are recovered as integers. In an ELF whose header declares the hard-float ABI, a
+  parameter or argument in a VFP argument register that nothing else types is shown as a float, though the code may pass
+  a vector or an integer's bits there; softfp code (no such flag, s-registers only scratch) and raw images (Cortex-M
+  firmware with an FPU included: nothing says which ABI it was built for) keep those values untyped. A float result a
+  function also stores is returned (`float4`) only when the code after a direct call reads `s0` before writing it; one
+  that callers only pass on, a function called only through pointers, two floats in `s0` and `s1` (`float _Complex`),
+  and a `double` in `d0` still read as `void`. If no caller reads the second of two floats, the result shows as the
+  first. Where a function uses both `s0` and the wider register over it, a call's result can show as `extraout_s0` or
+  `in_d0`. A callee that ignores one of its float registers still lists it (s4 among s0-s6).
 - `search` field mode's `class` visits the vtable's slot targets and the functions referencing the vtable: a
   constructor inlined into another function, and methods reached only through a base class's table, are not visited.
   `list_strings` `refs` counts references to a string's first byte; references into it are `tail_references`, and
   a string reached only through a pointer table in data still shows the table's references.
   `fs_list` `read` `contains` matches plain fragments (no patterns); a directory reads only the files directly in
-  it, at most 64 (`files_more` counts the rest).
+  it, at most 64 (`files_more` counts the rest, `subdirectories_not_read` the directories left out, all of them with `limit: 0`).
 - `read_data`'s `runtime_writers` (on zero-fill bytes, and on initialised writable data with its
   `initial_value_note`) come from recorded references into the window; a store through a pointer
   computed at run time (an index, a pointer passed in) is not listed, and a stored value is given only when the
@@ -227,7 +267,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   walks at 4096 functions together, the rest of its rows cut short with a note), does not enter imports or shared
   error and reset paths that never return (known by name, or inferred and called from 4 or more functions; each row
   names them, so a peripheral set up only on such a path is left out but not silently) and does not follow
-  indirect calls; `vectors` reads only a reset-time Cortex-M table found as
+  indirect calls. A row's `uses_string` is a string the callee itself references, chosen by how few functions use it:
+  it can be a message rather than the module's name, and a callee whose strings are all common has none. `vectors` reads only a reset-time Cortex-M table found as
   `vector_table` finds one (a table built in RAM at run time is not listed), and groups only by handler address: a
   default handler is a shared `b .` loop, else a handler with 4 or more slots or a quarter of them, so distinct stubs
   that all call one crash routine name none.

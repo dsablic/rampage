@@ -5,7 +5,7 @@ use rampage_decompiler::Decompiler;
 use rampage_decompiler::worker::WorkerOperation;
 use rampage_loaders::SymbolKind;
 
-use crate::{ApiError, Project, annotations::Annotations};
+use crate::{ApiError, Project, annotations::Annotations, project::PointerTable};
 
 fn canonical(name: &str) -> &str {
     name.strip_suffix("@plt").or_else(|| name.strip_suffix("@got")).unwrap_or(name)
@@ -41,7 +41,7 @@ pub(super) fn specialize_imports(
     let posix = posix_context(annotations, options, language_id)?;
     let mut specialized = Vec::with_capacity(operations.len());
     for operation in operations.drain(..) {
-        if let WorkerOperation::RuntimePrototype { address, indirect, name, optional } = operation {
+        if let WorkerOperation::RuntimePrototype { address, indirect, name, optional, library } = operation {
             let declaration =
                 crate::import_types::import_prototype(&name, options.platform, language_id, organization, posix);
             if let Some(prototype) = declaration {
@@ -50,7 +50,7 @@ pub(super) fn specialize_imports(
                 && !name.starts_with("_recv@")
                 && !name.starts_with("_CreateFileW@")
             {
-                specialized.push(WorkerOperation::RuntimePrototype { address, indirect, name, optional });
+                specialized.push(WorkerOperation::RuntimePrototype { address, indirect, name, optional, library });
             }
         } else {
             specialized.push(operation);
@@ -96,6 +96,9 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         project.binary.arch == rampage_arch::Arch::Arm && crate::evaluate::elf_arm_hard_float(&project.binary);
     if hard_float {
         operations.push(WorkerOperation::FloatRegisters { enabled: true });
+    }
+    if let Some(flags) = mode_flags(&project.binary) {
+        operations.push(WorkerOperation::ModeFlags { flags });
     }
     // Parameter evidence across calls: each direct callee's parameters are locked as its own decompilation recovers
     // them, with the types its own use derives, so a parameter passed through to a callee takes the callee's type and
@@ -164,7 +167,16 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         let prototype = prototype.map(str::to_owned);
         operations.push(WorkerOperation::Symbol { address, name: display });
         if let Some(name) = prototype {
-            operations.push(WorkerOperation::RuntimePrototype { address, indirect: false, name, optional: true });
+            let library = stubs.contains_key(&address)
+                || binary.relocated().is_some_and(|object| object.externs.iter().any(|item| item.address == address))
+                || annotations.identity(address).is_some_and(|identified| canonical(identified) == name);
+            operations.push(WorkerOperation::RuntimePrototype {
+                address,
+                indirect: false,
+                name,
+                optional: true,
+                library,
+            });
         }
     }
     for slot in &binary.import_slots {
@@ -175,6 +187,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
             indirect: true,
             name: canonical(&slot.name).to_owned(),
             optional: true,
+            library: true,
         });
     }
     // Listed and inferred noreturn callees, so decompiled callers stop at calls to them as discovery does.
@@ -214,6 +227,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.extend(xtensa_operations(&project.binary));
     operations.extend(virtual_tables(project, annotations));
     operations.extend(known_strings(project, &analysis.program));
+    operations.extend(pointer_table_names(project, annotations));
     Ok(operations)
 }
 
@@ -233,9 +247,10 @@ const MAX_KNOWN_STRING: usize = 4096;
 /// where the image's constants may be addresses ([`Memory::lowest_immediate_address`]).
 fn known_strings(project: &Project, program: &rampage_analysis::discover::Program) -> Option<WorkerOperation> {
     use rampage_analysis::memory::Memory;
-    let packed = project
-        .known_strings
-        .get_or_init(|| rampage_decompiler::worker::pack_strings(&referenced_strings(project, program)));
+    let (packed, _) = project.known_strings.get_or_init(|| {
+        let (strings, tables) = referenced_strings(project, program);
+        (rampage_decompiler::worker::pack_strings(&strings), tables)
+    });
     (!packed.is_empty()).then(|| WorkerOperation::Strings {
         packed: packed.clone(),
         integer_floor: project.binary.lowest_immediate_address(),
@@ -255,18 +270,99 @@ fn c_string(bytes: &[u8]) -> Option<usize> {
     shaped.then_some(length)
 }
 
+/// Slots of a code pointer table counted.
+const MAX_TABLE_SLOTS: u32 = 1024;
+
+/// The table of pointers at `address`, if one starts there, whose first bytes may only happen to be text: 0x00414240
+/// reads "@BA". The words say so, not the text's length. All point to code (a vtable's slot 0, a method or handler
+/// table: discovered functions' entries), or all to the start of data (a list of names: strings with a NUL before them,
+/// or data symbols). One such word alone is no evidence, since a short string's bytes can equal some such address: it
+/// takes two, or a data symbol of that very size, or for code an Itanium vtable's header before it (offset to top, then
+/// the type info's address). Where a data symbol covers several words and all point to strings, those need no NUL before
+/// them: the first may follow a number.
+fn pointer_table(
+    binary: &rampage_loaders::Binary,
+    program: &rampage_analysis::discover::Program,
+    data_symbols: &std::collections::BTreeMap<u64, u64>,
+    address: u64,
+    width: u64,
+) -> Option<PointerTable> {
+    if width < 4 || !address.is_multiple_of(width) {
+        return None;
+    }
+    // Any mapped bytes: a Raw image's copied RAM region holds tables too.
+    let word = |at: u64| {
+        let bytes = binary.read_to_segment_end(at)?.get(..width as usize)?;
+        let join = |value: u64, &byte: &u8| value << 8 | u64::from(byte);
+        Some(if binary.big_endian { bytes.iter().fold(0, join) } else { bytes.iter().rev().fold(0, join) })
+    };
+    let entry = |value: u64| {
+        // An ARM code pointer's low bit selects Thumb.
+        let target = if binary.arch == rampage_arch::Arch::Arm { value & !1 } else { value };
+        program.function_at(target).is_some()
+    };
+    let data = |value: u64, first: bool| {
+        let text = || {
+            let bytes = binary.read_to_segment_end(value - 1)?;
+            ((first || bytes.first() == Some(&0)) && c_string(bytes.get(1..)?).is_some()).then_some(())
+        };
+        value != 0 && (data_symbols.contains_key(&value) || text().is_some())
+    };
+    let header = || {
+        let Some(top) = address.checked_sub(2 * width).and_then(word) else { return false };
+        let Some(info) = word(address - width) else { return false };
+        let below = if width == 4 { i64::from(top as u32 as i32) } else { top as i64 };
+        (-0x10_0000..=0).contains(&below)
+            && below % width as i64 == 0
+            && info != 0
+            && info.is_multiple_of(width)
+            && binary.segment_containing(info).is_some()
+    };
+    let symbol = data_symbols.get(&address).copied();
+    let covered = symbol.filter(|&size| size > width && size.is_multiple_of(width)).is_some_and(|size| {
+        (0..size / width)
+            .all(|slot| address.checked_add(slot * width).and_then(word).is_some_and(|value| data(value, true)))
+    });
+    let table = |code: bool| {
+        // A symbol's table ends with it.
+        let most = symbol.filter(|&size| size >= width).map_or(MAX_TABLE_SLOTS, |size| {
+            u32::try_from(size / width).map_or(MAX_TABLE_SLOTS, |slots| slots.min(MAX_TABLE_SLOTS))
+        });
+        let slots = (0..most)
+            .take_while(|&slot| {
+                let value = address.checked_add(u64::from(slot) * width).and_then(word);
+                value.is_some_and(|value| if code { entry(value) } else { data(value, covered) })
+            })
+            .count() as u32;
+        let backed = symbol == Some(width) || code && header();
+        (slots >= 2 || slots == 1 && backed).then_some(PointerTable { address, slots, code })
+    };
+    table(true).or_else(|| table(false))
+}
+
 /// [`known_strings`]' list, `(address, length with the NUL)` by address: each data reference's target that starts a
 /// C string ([`c_string`]) in a read-only region (any region of a Raw image), outside discovered instructions where
 /// code regions hold constants ([`Project::instruction_spans`]).
-fn referenced_strings(project: &Project, program: &rampage_analysis::discover::Program) -> Vec<(u64, u64)> {
+/// Then the pointer tables whose first bytes would have read as a string ([`pointer_table`]).
+fn referenced_strings(
+    project: &Project,
+    program: &rampage_analysis::discover::Program,
+) -> (Vec<(u64, u64)>, Vec<PointerTable>) {
     use rampage_analysis::discover::XrefKind;
     let binary = &project.binary;
     // Go keeps its literals unterminated and back to back (a length travels with each pointer), so a run of text
     // there is many literals, and a pointer into it no C string.
     if binary.go_table.is_some() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let raw = binary.raw_code_image().is_some();
+    let mut tables = Vec::new();
+    let data_symbols: std::collections::BTreeMap<u64, u64> = binary
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind == SymbolKind::Data)
+        .map(|symbol| (symbol.address, symbol.size))
+        .collect();
     let width = u64::from(binary.arch.default_pointer_size().unwrap_or(4));
     let spans = project.instruction_spans();
     // A load of the bytes themselves (`ldr r0, [pc, #8]` of the pool word 0x00636261) reads a constant that only
@@ -292,7 +388,7 @@ fn referenced_strings(project: &Project, program: &rampage_analysis::discover::P
     let mut targets: Vec<u64> =
         program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Data).map(|xref| xref.to).collect();
     targets.dedup();
-    targets
+    let strings = targets
         .into_iter()
         .filter_map(|address| {
             let segment = binary.segment_containing(address)?;
@@ -301,6 +397,10 @@ fn referenced_strings(project: &Project, program: &rampage_analysis::discover::P
             }
             let bytes = binary.read_to_segment_end(address)?;
             let length = c_string(bytes)?;
+            if let Some(table) = pointer_table(binary, program, &data_symbols, address, width) {
+                tables.push(table);
+                return None;
+            }
             let text = std::str::from_utf8(&bytes[..length]).ok()?;
             if let Some(spans) = &spans
                 && !crate::project::text_outside_instructions(spans, address, length as u64, text.chars().count())
@@ -311,6 +411,75 @@ fn referenced_strings(project: &Project, program: &rampage_analysis::discover::P
             let length = length as u64 + 1;
             let constant = length <= 2 * width && loads_contents(address);
             (!constant).then_some((address, length))
+        })
+        .collect();
+    (strings, tables)
+}
+
+/// `vtable_<class>` for an Itanium vtable's symbol.
+fn vtable_name(symbol: &str) -> Option<String> {
+    let class = rampage_analysis::language::vtable_class(&rampage_analysis::language::demangle(symbol)?)?;
+    let class: String = class.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    Some(format!("vtable_{class}"))
+}
+
+/// The flags with which `open` takes a mode on the image's system, where that is certain: a Mach-O image, or a Linux
+/// executable or library by its dynamic linker or C library, on an architecture whose values are checked here. Static
+/// executables and firmware do not say which system or C library they are for (newlib's `O_CREAT` is not Linux's).
+fn mode_flags(binary: &rampage_loaders::Binary) -> Option<u32> {
+    use rampage_arch::Arch;
+    let details = match &binary.details {
+        rampage_loaders::Details::MachO(_) => return Some(0x200),
+        rampage_loaders::Details::Elf(details) => details,
+        _ => return None,
+    };
+    let linker = |path: &str| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        ["ld-linux", "ld-musl-", "ld-uClibc", "ld64-uClibc"].iter().any(|known| name.starts_with(known))
+            || matches!(path, "/system/bin/linker" | "/system/bin/linker64")
+    };
+    let linux = details.interpreter.as_deref().is_some_and(linker)
+        || details.needed.iter().any(|name| name == "libc.so.6" || name.starts_with("libc.musl-") || linker(name));
+    let create = match binary.arch {
+        Arch::Mips | Arch::Mips64 => 0x100,
+        Arch::X86 | Arch::X86_64 | Arch::Arm | Arch::Aarch64 | Arch::Riscv32 | Arch::Riscv64 => 0x40,
+        Arch::PowerPc | Arch::PowerPc64 => 0x40,
+        _ => return None,
+    };
+    // `O_TMPFILE` without the `O_DIRECTORY` in it.
+    linux.then_some(create | 0x40_0000)
+}
+
+/// The names of the pointer tables that would have read as strings, where one is known: the analyst's, a data
+/// symbol's, or `vtable_<class>` for slot 0 of an Itanium vtable, whose symbol (`_ZTV...`) is two words before it.
+/// Without one, the constant prints as an address.
+fn pointer_table_names(project: &Project, annotations: &Annotations) -> Vec<WorkerOperation> {
+    let binary = &project.binary;
+    let Some((_, tables)) = project.known_strings.get() else { return Vec::new() };
+    let width = u64::from(binary.arch.default_pointer_size().unwrap_or(4));
+    let header = 2 * width;
+    let symbol = |address: u64| {
+        binary.symbols.iter().find(|symbol| symbol.address == address && symbol.kind == SymbolKind::Data)
+    };
+    tables
+        .iter()
+        .filter_map(|&PointerTable { address, slots, code }| {
+            let vtable = || vtable_name(&symbol(address.checked_sub(header)?)?.name);
+            let name = annotations
+                .name(address)
+                .map(str::to_owned)
+                .or_else(|| symbol(address).map(|symbol| symbol.name.clone()))
+                .or_else(|| code.then(vtable).flatten())
+                .filter(|name| c_identifier(name))?;
+            // Tables can lie back to back: one ends where the next starts.
+            let next = tables.iter().map(|table| table.address).filter(|&next| next > address).min();
+            let room = next.map_or(u64::from(slots), |next| ((next - address) / width).max(1));
+            Some(WorkerOperation::PointerTable {
+                address,
+                code,
+                slots: slots.min(room.min(u64::from(MAX_TABLE_SLOTS)) as u32),
+                name,
+            })
         })
         .collect()
 }
@@ -964,11 +1133,14 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::Import { slot, target, name } => {
                 engine.add_import(slot, target, &name).map_err(|error| failure(slot, "register import", error))?
             }
-            WorkerOperation::RuntimePrototype { address, indirect, name, .. } => {
+            WorkerOperation::RuntimePrototype { address, indirect, name, library, .. } => {
                 if let Some(prototype) = engine.c_prototype(&name) {
-                    engine
-                        .apply_prototype(address, indirect, &prototype)
-                        .map_err(|error| failure(address, "apply runtime prototype", error))?;
+                    let applied = if library {
+                        engine.apply_runtime_prototype(address, indirect, &prototype)
+                    } else {
+                        engine.apply_prototype(address, indirect, &prototype)
+                    };
+                    applied.map_err(|error| failure(address, "apply runtime prototype", error))?;
                 }
             }
             WorkerOperation::ParseTypes { declarations } => {
@@ -1028,6 +1200,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::DataRegion { first, last, prefix } => engine
                 .add_data_region(first, last, &prefix)
                 .map_err(|error| failure(first, "name data region", error))?,
+            WorkerOperation::PointerTable { address, slots, code, name } => engine
+                .add_pointer_table(address, slots, code, &name)
+                .map_err(|error| failure(address, "name a pointer table", error))?,
             WorkerOperation::Strings { packed, integer_floor } => {
                 let strings = rampage_decompiler::worker::unpack_strings(&packed)
                     .map_err(|error| failure(0, "add strings", error))?;
@@ -1050,6 +1225,10 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::ParameterEvidence { enabled } => engine
                 .set_parameter_evidence(enabled)
                 .map_err(|error| ApiError::Unavailable(format!("parameter evidence: {error}")))?,
+            WorkerOperation::ModeFlags { flags } => engine.set_mode_flags(flags),
+            WorkerOperation::ResultRegister { address, register } => engine
+                .set_result_register(address, &register)
+                .map_err(|error| failure(address, "record the result register", error))?,
             WorkerOperation::FloatRegisters { enabled } => engine
                 .set_float_register_typing(enabled)
                 .map_err(|error| ApiError::Unavailable(format!("float registers: {error}")))?,
@@ -1241,7 +1420,7 @@ mod tests {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(path);
             Project::new(rampage_loaders::Binary::open(path).unwrap())
         };
-        let registered = |project: &Project| referenced_strings(project, &project.analysis().unwrap().program);
+        let registered = |project: &Project| referenced_strings(project, &project.analysis().unwrap().program).0;
         for path in ["bin/hello-x64.elf", "bin/hello-x64.exe", "bin/hello-arm.elf"] {
             let project = open(path);
             let strings = registered(&project);
@@ -1264,6 +1443,56 @@ mod tests {
         let code = pe.decompile(0x1_4000_1b80).unwrap().code;
         assert!(code.contains("(\"Address %p has no image-section\","), "{code}");
         assert!(registered(&open("bin/hello-go-x64.elf")).is_empty());
+    }
+
+    #[test]
+    fn a_vtable_symbol_names_its_first_slot() {
+        assert_eq!(vtable_name("_ZTV5Stage").as_deref(), Some("vtable_Stage"));
+        assert_eq!(vtable_name("_ZTVN3amp5StageE").as_deref(), Some("vtable_amp__Stage"));
+        assert_eq!(vtable_name("_ZTI5Stage"), None);
+        assert_eq!(vtable_name("plain_methods"), None);
+    }
+
+    /// Code pointer tables whose bytes read as text are told apart by their words: two entries, or one after an
+    /// Itanium vtable's header. A real string, and one entry with nothing to back it, are no table.
+    #[test]
+    fn pointer_tables_are_known_by_their_words() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/passed-args-arm.elf");
+        let bytes = std::fs::read(path).unwrap();
+        let slots = |bytes: Vec<u8>, address: u64| {
+            let binary = rampage_loaders::Binary::from_owned_native_bytes(bytes, rampage_arch::Arch::Arm).unwrap();
+            let project = Project::new(binary);
+            let program = &project.analysis().unwrap().program;
+            let table = |symbols: &[(u64, u64)]| {
+                pointer_table(&project.binary, program, &symbols.iter().copied().collect(), address, 4)
+                    .map(|table| (table.slots, table.code))
+            };
+            (table(&[]), table(&[(address, 4)]), table(&[(address, 8)]))
+        };
+        // The table's two words, then "LED".
+        let (table, label) = (0x42471c_u64, 0x424724_u64);
+        let words = [0x414240_u32, 0x41424c].map(u32::to_le_bytes).concat();
+        let at = bytes.windows(8).position(|window| window == words).unwrap();
+        assert_eq!(&bytes[at + 8..at + 12], b"LED\0");
+        assert_eq!(slots(bytes.clone(), table).0, Some((2, true)));
+        assert_eq!(slots(bytes.clone(), label), (None, None, None));
+        let patched = |values: [u32; 3]| {
+            let mut bytes = bytes.clone();
+            bytes[at..at + 12].copy_from_slice(&values.map(u32::to_le_bytes).concat());
+            bytes
+        };
+        assert_eq!(slots(patched([0, table as u32, 0x414240]), label).0, Some((1, true)));
+        // One entry alone: a symbol of its size makes it a table, a longer one (`char s[8] = "@BA"`) does not.
+        let entry = (None, Some((1, true)), None);
+        assert_eq!(slots(patched([0, 0, 0x414240]), label), entry);
+        assert_eq!(slots(patched([0x4141_4141, table as u32, 0x414240]), label), entry);
+        // Pointers to text: here to the "LED" after them.
+        assert_eq!(slots(patched([label as u32, label as u32, 0x0044_454c]), table).0, Some((2, false)));
+        let one = slots(patched([label as u32, 0, 0x0044_454c]), table);
+        assert_eq!(one, (None, Some((1, false)), None));
+        // Into the text, not to its start.
+        assert_eq!(slots(patched([label as u32 + 1, label as u32 + 1, 0x0044_454c]), table).0, None);
     }
 
     /// M-profile ELF executables get the Cortex-M settings by their build attributes; A-profile ARM Linux
@@ -1295,8 +1524,20 @@ mod tests {
     #[test]
     fn selected_windows_recv_replaces_generic_catalog_before_the_analyst_signature() {
         let mut operations = vec![
-            WorkerOperation::RuntimePrototype { address: 0x1000, indirect: false, name: "recv".into(), optional: true },
-            WorkerOperation::RuntimePrototype { address: 0x2000, indirect: true, name: "recv".into(), optional: true },
+            WorkerOperation::RuntimePrototype {
+                address: 0x1000,
+                indirect: false,
+                name: "recv".into(),
+                optional: true,
+                library: false,
+            },
+            WorkerOperation::RuntimePrototype {
+                address: 0x2000,
+                indirect: true,
+                name: "recv".into(),
+                optional: true,
+                library: false,
+            },
             WorkerOperation::Prototype {
                 address: 0x1000,
                 indirect: false,
@@ -1323,12 +1564,19 @@ mod tests {
     #[test]
     fn default_model_does_not_promote_recv_to_a_posix_source_but_keeps_portable_memcpy() {
         let mut operations = vec![
-            WorkerOperation::RuntimePrototype { address: 0x1000, indirect: false, name: "recv".into(), optional: true },
+            WorkerOperation::RuntimePrototype {
+                address: 0x1000,
+                indirect: false,
+                name: "recv".into(),
+                optional: true,
+                library: false,
+            },
             WorkerOperation::RuntimePrototype {
                 address: 0x2000,
                 indirect: false,
                 name: "memcpy".into(),
                 optional: true,
+                library: false,
             },
         ];
         specialize_imports(

@@ -4,6 +4,7 @@
 mod context;
 mod entry;
 mod entry_plan;
+mod float_results;
 mod go_abi;
 mod image;
 mod isolated;
@@ -540,7 +541,9 @@ impl Project {
             }
             return Ok(out);
         }
+        let results = float_results::plan(self, functions);
         let mut engine = self.build_decompiler(&options, &annotations)?;
+        symbols::apply(results.clone(), &mut engine)?;
         let program = &self.analysis()?.program;
         for (address, name) in named {
             let thumb =
@@ -549,9 +552,10 @@ impl Project {
                 engine.decompile(address, &name, thumb)?;
                 engine.structured_result()
             });
-            if outcome.is_err() && !engine.usable() {
-                // Its failure left the native state unsafe: the rest go to a fresh engine.
+            if !engine.usable() {
+                // Whether it has a result or not, it left the native state unsafe: the rest go to a fresh engine.
                 engine = self.build_decompiler(&options, &annotations)?;
+                symbols::apply(results.clone(), &mut engine)?;
             }
             out.push((address, outcome.map_err(|error| error.to_string())));
         }
@@ -656,7 +660,9 @@ impl Project {
             .raw_interpretation_identity()
             .map_err(|error| ApiError::Invalid(format!("decompilation Raw identity unavailable: {error}")))?
             .map(|identity| format!("{}:{}", identity.schema, identity.sha256));
-        if slot.engine_interpretation != interpretation || slot.names != *annotations.names() {
+        // The function before may have left the engine unusable, with or without a result.
+        let broken = slot.engine.as_ref().is_some_and(|engine| !engine.usable());
+        if broken || slot.engine_interpretation != interpretation || slot.names != *annotations.names() {
             slot.engine = None;
         }
         if slot.identities != *annotations.identities()
@@ -709,6 +715,7 @@ impl Project {
         if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ApiError::Unavailable("decompilation cancelled".to_owned()));
         }
+        symbols::apply(float_results::plan(self, &[start]), decompiler)?;
         let code = decompiler.decompile(start, &name, thumb).map_err(native_decompile_error)?;
         crate::debug_layout_import::validate_replay_source(self, &annotations)?;
         crate::debug_type_import::validate_replay_source(self, &annotations)?;
@@ -954,6 +961,7 @@ impl Project {
         )?;
         let thumb = self.binary.has_code_modes()
             && context::mode_at(&self.binary.target(), &self.analysis()?.program.code_modes, address);
+        symbols::apply(float_results::plan(self, &[address]), &mut engine)?;
         let code = engine.decompile(address, &name, thumb).map_err(native_decompile_error)?;
         if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ApiError::Unavailable("decompilation cancelled".into()));

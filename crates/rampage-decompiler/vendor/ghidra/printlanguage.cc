@@ -401,6 +401,9 @@ void PrintLanguage::emitAtom(const Atom &atom)
   case casetoken:
     emit->tagCaseLabel(atom.name, atom.highlight, atom.op, atom.ptr_second.intValue);
     break;
+  case commenttoken:
+    emit->tagComment(atom.name,atom.highlight,atom.op->getAddr().getSpace(),atom.op->getAddr().getOffset());
+    break;
   case blanktoken:
     break;			// Print nothing
   }

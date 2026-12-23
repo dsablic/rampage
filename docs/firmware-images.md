@@ -103,8 +103,13 @@ them, case-insensitively, each still numbered by its line in the file; each file
 and `offset`/`limit` count kept lines. With `contains`, a directory in `read` reads the files directly in it: the
 directory path is resolved as a file path is (links and `..` followed, so a link to a directory reads that
 directory), and each child link is followed too. At most 64 files are read per directory; past that the result has
-`files_more` (how many were left) and `truncated: true`. Files with no matching line, or binary ones, are counted in
-`files_without_match` rather than listed, each listed file names the directory as `in`, and a file also named in
+`files_more` (how many were left) and `truncated: true`. Files with no matching line are counted in
+`files_without_match` rather than listed, and binary ones, which are not searched, in `files_binary_not_searched`.
+Subdirectories are not entered: `subdirectories_not_read` gives how many there are, the files below them and the
+first 16 paths to name in `read`, so an empty `files` with it set is not "no match in the tree" (a directory that
+only its files' paths name counts too, and can be read). The same call with `limit: 0` reads no file and pages the
+whole list from `offset` (`next_offset` continues it), and that of `links_not_resolved`. `links_not_resolved` gives the links that lead nowhere (a
+missing target, a loop) and `special_entries_not_read` counts devices, pipes and sockets. Each listed file names the directory as `in`, and a file also named in
 `read` itself is listed once, as named. `<image>::etc/init.d` with `read: []` and
 `contains: ["START=", "DAEMON="]` gives every init script's start order and program in one call. A member path
 reads the filesystem staging would pick (one of several carve finds, by which one holds the member) and names its

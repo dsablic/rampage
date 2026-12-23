@@ -170,6 +170,7 @@ public:
     fieldtoken,			///< Emit atom as structure field
     bitfieldtoken,		///< Emit atom as structure bitfield
     casetoken,			///< Emit atom as a \e case label
+    commenttoken,		///< rampage: Emit atom as a comment within an expression
     blanktoken			///< For anonymous types
   };
 

@@ -1094,6 +1094,9 @@ fn ticked(names: &BTreeSet<String>) -> String {
 fn graph(project: &Project, program: &Program, containing: impl Fn(u64) -> Option<u64>) -> Graph {
     let mut graph = Graph::default();
     for xref in &program.xrefs {
+        // Code takes a Thumb or MIPS16e function's address as its odd pointer.
+        let taken = (xref.kind == XrefKind::Data).then(|| project.pointed_function(program, xref.to)).flatten();
+        let xref = &rampage_analysis::discover::Xref { to: taken.unwrap_or(xref.to), ..*xref };
         let Some(from) = containing(xref.from) else {
             if program.function_at(xref.to).is_some() {
                 graph.data_referenced.insert(xref.to);
@@ -1308,7 +1311,7 @@ impl Survey<'_> {
             targets.dedup();
             let mut sites: BTreeSet<(u64, u64, bool)> = BTreeSet::new();
             for &target in &targets {
-                for xref in analysis.program.xrefs_to(target) {
+                for xref in self.project.references_to(&analysis.program, target) {
                     let Some(function) = analysis.function_containing(xref.from) else { continue };
                     if targets.binary_search(&function).is_ok() {
                         continue;

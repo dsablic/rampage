@@ -411,6 +411,9 @@ pub struct SearchCodeEvidence {
     pub text_truncated: bool,
     pub flow: rampage_arch::Flow,
     pub native: crate::search_code::CodeSearchEvidence,
+    /// For a functions_referencing row with several referencing instructions: how many, and the first ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sites: Option<crate::search_code::ReferenceSites>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -500,6 +503,10 @@ pub struct SearchReport {
     /// A field search kept to one class: the class and vtables it resolved to and how many functions it visits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_scope: Option<ClassScopeSummary>,
+    /// A search for the users of an import the image does not have: that the name is not imported, or why the import
+    /// table cannot tell, and where the image defines it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_note: Option<String>,
     pub limitations: Vec<String>,
 }
 
@@ -805,6 +812,7 @@ fn native_report(project: &Project, query: &SearchQuery) -> Result<(SearchReport
             data_words: None,
             value_unknown: None,
             class_scope: None,
+            import_note: None,
             limitations: vec![
                 "Only production-discovered instruction boundaries and retained references are searched.".into(),
                 "Native discovery/cache initialization is not interruptible; cancellation is checked \
@@ -902,8 +910,9 @@ fn search_native(
         || code.stop_reason == SearchStopReason::IncompleteEvidence && code.resume_at.is_none();
     report.truncated = !finished;
     report.budget.match_work = code.match_work;
+    report.import_note = code.import_note;
     report.limitations.extend(code.limitations);
-    if code.stop_reason == SearchStopReason::IncompleteEvidence && finished {
+    if code.stop_reason == SearchStopReason::IncompleteEvidence && finished && report.import_note.is_none() {
         report.limitations.push(
             "The scan finished (truncated false, no resume_at): it reached every block in range, but the evidence \
              counted above was missing for some instructions, so the total is a lower bound; searching again does \
@@ -949,6 +958,7 @@ fn search_native(
                 text_truncated: hit.text_truncated,
                 flow: hit.flow,
                 native: hit.evidence,
+                sites: hit.sites,
             }),
             loaded_by: None,
         });
@@ -1093,7 +1103,7 @@ fn search_references(
         }
         let mut hits: BTreeMap<u64, Vec<rampage_analysis::discover::XrefKind>> = BTreeMap::new();
         // The same retained target index used by Project::xrefs(To(target)); never an immediate search.
-        for xref in analysis.program.xrefs_to(target) {
+        for xref in project.references_to(&analysis.program, target) {
             if control.cancelled() {
                 report.stop_reason = SearchStopReason::Cancelled;
                 break;

@@ -708,6 +708,18 @@ async fn fs_list_read_returns_member_files_as_text() {
     assert!(files[4]["error"].as_str().unwrap().contains("no entry"), "{read}");
     assert!(files[5]["next_offset"].is_null(), "{read}");
 
+    // Fourteenth field run: a directory read says what it did not look at, so no match is not mistaken for no text.
+    let tree = json!({ "path": image, "read": ["usr", "bin"], "contains": "no such text" });
+    let tree = json_of(&call(&client, "fs_list", tree).await);
+    assert_eq!(tree["files"], json!([]), "{tree}");
+    assert_eq!(tree["files_binary_not_searched"], 1, "{tree}");
+    let skipped = &tree["subdirectories_not_read"];
+    assert_eq!(skipped["paths"], json!(["usr/share"]), "{tree}");
+    assert!(skipped["total"] == 1 && skipped["files_below"].as_u64() > Some(1), "{tree}");
+    let leaf = json!({ "path": image, "read": ["etc"], "contains": "no such text" });
+    let leaf = json_of(&call(&client, "fs_list", leaf).await);
+    assert!(leaf.get("subdirectories_not_read").is_none() && leaf["files_without_match"] == 2, "{leaf}");
+
     // Lines page with offset/limit, with or without their numbers.
     let page = json_of(
         &call(

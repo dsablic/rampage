@@ -228,8 +228,20 @@ impl Project {
     }
 }
 
-/// Rows each list of a brief function summary holds at most; the totals count every one.
+/// Rows each list of a brief function summary holds at most; the totals count every one, and the next offsets page
+/// calls and references.
 const BRIEF_ROWS: usize = 32;
+/// Data words holding the function's address that a brief names.
+const BRIEF_DATA_REFERENCES: usize = 3;
+
+/// Rows of a brief to skip. A brief with either set holds only the lists that offset pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BriefPage {
+    /// Callees, in first-call order.
+    pub calls: usize,
+    /// Strings, data, constants and notable instructions: each list from this row.
+    pub references: usize,
+}
 
 /// Mnemonics worth naming in a brief summary: system calls, traps, system-register and interrupt control, waits and
 /// barriers that order device access.
@@ -247,6 +259,12 @@ impl Project {
     /// counts), the strings and other data it references, the constants it uses and its notable instructions
     /// (indirect transfers, system calls, system registers, barriers).
     pub fn function_brief(&self, address: u64) -> Result<serde_json::Value, ApiError> {
+        self.function_brief_page(address, BriefPage::default())
+    }
+
+    /// [`Project::function_brief`] from the rows `page` names: `calls_next_offset` and `references_next_offset` say
+    /// where the next page of each starts.
+    pub fn function_brief_page(&self, address: u64, page: BriefPage) -> Result<serde_json::Value, ApiError> {
         use serde_json::json;
         let graph = self.function_graph(address)?;
         let analysis = self.analysis()?;
@@ -333,7 +351,7 @@ impl Project {
             };
             if indirect || notable_mnemonic(&mnemonic) {
                 notable_total += 1;
-                if notable.len() < BRIEF_ROWS {
+                if notable_total > page.references && notable.len() < BRIEF_ROWS {
                     notable.push(json!({"address": format!("{:#x}", line.address), "text": line.text}));
                 }
             }
@@ -346,6 +364,7 @@ impl Project {
         let calls: Vec<serde_json::Value> = calls
             .iter()
             .zip(reached)
+            .skip(page.calls)
             .take(BRIEF_ROWS)
             .map(|(&(target, count), reached)| {
                 let mut row =
@@ -380,15 +399,19 @@ impl Project {
                     continue;
                 }
                 strings_total += 1;
-                if strings.len() < BRIEF_ROWS {
+                if strings_total > page.references && strings.len() < BRIEF_ROWS {
                     strings.push(text);
                 }
             } else {
                 data_total += 1;
-                if data.len() < BRIEF_ROWS {
+                if data_total > page.references && data.len() < BRIEF_ROWS {
                     let mut row = json!({"address": format!("{target:#x}")});
                     if let Some(name) = self.symbolic_name_at(target) {
                         row["name"] = json!(name);
+                    } else if let Some(function) = self.pointed_function(&analysis.program, target) {
+                        // A code pointer with its ISA bit set names the function below it.
+                        row["name"] = json!(self.function_name(function));
+                        row["function"] = json!(format!("{function:#x}"));
                     }
                     data.push(row);
                 }
@@ -424,15 +447,14 @@ impl Project {
         let constants_total = constants.len();
         let constants: Vec<serde_json::Value> = constants
             .into_iter()
+            .skip(page.references)
             .take(BRIEF_ROWS)
             .map(|(value, uses)| json!({"value": format!("{value:#x}"), "uses": uses}))
             .collect();
         // The switches discovery resolved: each dispatch is what inspect_jump_table takes.
-        let switches: Vec<serde_json::Value> = analysis
-            .program
-            .function_at(graph.address)
-            .map(|function| function.switches.as_slice())
-            .unwrap_or_default()
+        let resolved_switches =
+            analysis.program.function_at(graph.address).map_or(&[][..], |function| function.switches.as_slice());
+        let switches: Vec<serde_json::Value> = resolved_switches
             .iter()
             .take(BRIEF_ROWS)
             .map(|switch| {
@@ -470,6 +492,56 @@ impl Project {
             "next": "view summary, code or full gives the block graph (function_graph is the graph tool); decompile \
                      gives C",
         });
+        if resolved_switches.len() > BRIEF_ROWS {
+            brief["switches_total"] = json!(resolved_switches.len());
+        }
+        let next = |offset: usize, total: usize| {
+            let end = offset.saturating_add(BRIEF_ROWS);
+            (end < total).then_some(end)
+        };
+        let longest = strings_total.max(data_total).max(constants_total).max(notable_total);
+        if let Some(offset) = next(page.calls, calls_total) {
+            brief["calls_next_offset"] = json!(offset);
+        }
+        if let Some(offset) = next(page.references, longest) {
+            brief["references_next_offset"] = json!(offset);
+        }
+        if page != BriefPage::default() {
+            // A later page repeats none of what the first one said: only the lists it pages.
+            let calls = ["calls", "calls_total", "calls_next_offset"];
+            let references = [
+                "strings",
+                "strings_total",
+                "data",
+                "data_total",
+                "constants",
+                "constants_total",
+                "notable",
+                "notable_total",
+                "references_next_offset",
+            ];
+            if let Some(fields) = brief.as_object_mut() {
+                fields.retain(|key, _| {
+                    let key = key.as_str();
+                    matches!(key, "address" | "name")
+                        || page.calls != 0 && calls.contains(&key)
+                        || page.references != 0 && references.contains(&key)
+                });
+            }
+            return Ok(brief);
+        }
+        // Who holds this function's address: code never names a handler that only a table names.
+        if let Some(held) = self.data_references(graph.address, 0, Some(BRIEF_DATA_REFERENCES))?
+            && (held.total > 0 || held.not_counted.is_some())
+        {
+            brief["data_references"] = json!({"total": held.total, "first": held.items});
+            if let Some(left_out) = held.not_counted {
+                brief["data_references"]["not_counted"] = json!(left_out);
+            }
+            if held.total > held.items.len() {
+                brief["data_references"]["next"] = json!("xrefs to this function lists them all");
+            }
+        }
         if lines.iter().any(|line| line.decode_gate.is_some()) {
             brief["note"] = json!("some instructions have unknown successors: the graph may stop early there");
         }

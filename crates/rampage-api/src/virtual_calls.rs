@@ -237,6 +237,45 @@ impl VirtualIndex {
         self.member_of.get(&function).into_iter().flatten().copied().collect()
     }
 
+    /// The class and slot number of the table slot stored at `at`, which holds `function`.
+    pub(crate) fn slot_at(&self, function: u64, at: u64) -> Option<(Option<&str>, u64)> {
+        self.member_of.get(&function)?.iter().find_map(|&index| {
+            let owner = &self.owners[index];
+            owner.addresses.iter().find_map(|&address| {
+                let offset = at.checked_sub(address).filter(|offset| offset.is_multiple_of(self.width))?;
+                let slot = offset / self.width;
+                let held = *self.tables[index].get(usize::try_from(slot).ok()?)?;
+                (held == Some(function)).then(|| (owner.classes.iter().next().map(String::as_str), slot))
+            })
+        })
+    }
+
+    /// Whether `address` is a known table's slot 0, or the start of its symbol two words before.
+    pub(crate) fn names_table(&self, address: u64) -> bool {
+        self.table_at(address).is_some() || self.table_at(address.wrapping_add(2 * self.width)).is_some()
+    }
+
+    /// How many classes the calls `(calling method, slot)` were followed into together: the distinct sets of
+    /// implementations the holding tables give those slots. A class that inherits all of them from another counts
+    /// with that one, as does a class holding only some of the calling methods and agreeing on those.
+    pub(crate) fn merged_classes(&self, calls: &BTreeSet<(u64, usize)>) -> usize {
+        let mut bodies: BTreeMap<usize, BTreeMap<usize, u64>> = BTreeMap::new();
+        for &(function, slot) in calls {
+            for &table in self.member_of.get(&function).into_iter().flatten() {
+                if let Some(&Some(target)) = self.tables[table].get(slot) {
+                    bodies.entry(table).or_default().insert(slot, target);
+                }
+            }
+        }
+        let distinct: BTreeSet<&BTreeMap<usize, u64>> = bodies.values().collect();
+        let contained = |part: &BTreeMap<usize, u64>| {
+            distinct.iter().any(|whole| {
+                whole.len() > part.len() && part.iter().all(|(slot, target)| whole.get(slot) == Some(target))
+            })
+        };
+        distinct.iter().filter(|part| !contained(part)).count()
+    }
+
     /// The table whose slot 0 is at `address`.
     pub(crate) fn table_at(&self, address: u64) -> Option<usize> {
         self.owners.iter().position(|owner| owner.addresses.contains(&address))
@@ -349,17 +388,22 @@ pub struct ClassScope {
 const MAX_LISTED_CLASS_MATCHES: usize = 8;
 
 impl Project {
+    /// The known vtables and their pure-virtual stubs, built once per project.
+    pub(crate) fn class_index(&self) -> Result<&(VirtualIndex, BTreeSet<u64>), ApiError> {
+        let analysis = self.analysis()?;
+        Ok(self.class_index.get_or_init(|| {
+            let index = VirtualIndex::new(&self.binary);
+            let pure = self.pure_virtual_stubs(analysis, &index);
+            (index, pure)
+        }))
+    }
+
     /// The class `selector` names (a vtable's slot 0 or the symbol two words before it, or a class name), as the
     /// functions a field search scoped to it visits.
     pub(crate) fn class_scope(&self, selector: &str) -> Result<ClassScope, ApiError> {
         let analysis = self.analysis()?;
         let program = &analysis.program;
-        // Built once per project: every page of a scoped search resolves its class again.
-        let (index, pure) = self.class_index.get_or_init(|| {
-            let index = VirtualIndex::new(&self.binary);
-            let pure = self.pure_virtual_stubs(analysis, &index);
-            (index, pure)
-        });
+        let (index, pure) = self.class_index()?;
         let width = index.width();
         let address = crate::search::bare_search_value(&serde_json::Value::String(selector.to_owned()))
             .ok()

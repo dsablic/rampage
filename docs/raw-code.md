@@ -456,7 +456,10 @@ function makes (tail jumps too) in call-site order: the callee and the blocks it
 as `NAME ACCESS` (`SysTick w`, `periph_40015800 rw`), with `functions` read and `truncated` when the walk stopped
 (6 calls deep, 256 functions; 4096 functions for a page). Imports and the shared error and reset paths that never
 return (known by name, or called from 4 or more functions) are not entered and are named per row (`not_entered`) and
-in a note; other callees that never return, `main` after the reset handler, are entered. `from` itself lists the function's own blocks. Rows page with `offset`/`limit`. Blocks
+in a note; other callees that never return, `main` after the reset handler, are entered. `uses_string` helps to
+recognise a bare `sub_` callee: of the strings the callee itself references (4 to 64 characters, at least 3 letters),
+the one the fewest functions reference, at most 8 (a literal-pool word that happens to spell text is none); of equals a name or tag before a phrase, then the shorter. It is a
+string the callee uses, often its log tag, and not its name; a callee with none has no such field. `from` itself lists the function's own blocks. Rows page with `offset`/`limit`. Blocks
 carry SVD names after `import_svd` and core block names on Cortex-M; other blocks are named by address (no vendor
 memory maps are built in).
 
@@ -465,7 +468,7 @@ slots, then external interrupts until the table ends) with its name (`Reset`, `H
 stored word, the handler (Thumb bit cleared) and its function, or `empty`, `erased` or why the word was refused.
 `default_handler` is a handler shared by two or more slots that only branches to itself (`self_loop`), else the
 handler most slots share when it has 4 or more or a quarter of them, else the one self loop,
-its slots marked `default`; `shared_handlers` groups other handlers two or more slots name. Rows page with
+its slots marked `default`; `shared_handlers` groups other handlers two or more slots name; both list all their slots. Rows page with
 `offset`/`limit` (default 100). It reads the table `vector_table` read on a Raw project (DfuSe, Intel HEX and
 S-record files that open by path included), else the reset table at the Raw base, and on an ELF the table in a
 vector-table section or at the start of the image whose Reset is the entry.

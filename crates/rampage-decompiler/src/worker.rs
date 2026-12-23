@@ -100,6 +100,9 @@ impl Drop for CleanupNotification<'_, '_> {
     }
 }
 
+/// How long the worker may look for arguments calls leave out, in milliseconds from its start; 0 not at all.
+const ARGUMENT_SEARCH_ENV: &str = "RAMPAGE_WORKER_ARGUMENT_SEARCH_MS";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerRequest {
@@ -451,6 +454,9 @@ pub enum WorkerOperation {
         name: String,
         #[serde(default)]
         optional: bool,
+        /// The function is the library's, imported or identified, not the program's own of that name.
+        #[serde(default)]
+        library: bool,
     },
     /// Mark a registered function, or an import slot's function, as never returning.
     NoReturn {
@@ -471,6 +477,13 @@ pub enum WorkerOperation {
     Strings {
         packed: Vec<u64>,
         integer_floor: Option<u64>,
+    },
+    /// Name a table of pointers to code or text (see `Decompiler::add_pointer_table`).
+    PointerTable {
+        address: u64,
+        slots: u32,
+        code: bool,
+        name: String,
     },
     /// Name unnamed globals in `first..=last` by region (see `Decompiler::add_data_region`).
     DataRegion {
@@ -500,6 +513,15 @@ pub enum WorkerOperation {
     /// Type float-register parameters as floats (see `Decompiler::set_float_register_typing`).
     FloatRegisters {
         enabled: bool,
+    },
+    /// The flags with which `open` takes a mode (see `Decompiler::set_mode_flags`).
+    ModeFlags {
+        flags: u32,
+    },
+    /// The register a function's callers read its result from (see `Decompiler::set_result_register`).
+    ResultRegister {
+        address: u64,
+        register: String,
     },
     /// Fold loads from read-only mappings into their values (see `Decompiler::set_read_only_folding`).
     FoldReadOnly {
@@ -644,6 +666,9 @@ pub struct WorkerConfig {
     pub max_request_bytes: usize,
     pub max_stdout_bytes: usize,
     pub max_stderr_bytes: usize,
+    /// Whether the worker decompiles a function again to add arguments its calls leave out; without it the result says
+    /// it did not. [`run_supervised`] runs a request again without it where the worker died with it.
+    pub argument_search: bool,
 }
 
 impl Default for WorkerConfig {
@@ -655,6 +680,7 @@ impl Default for WorkerConfig {
             max_request_bytes: MAX_REQUEST_BYTES,
             max_stdout_bytes: MAX_STDOUT_BYTES,
             max_stderr_bytes: MAX_STDERR_BYTES,
+            argument_search: true,
         }
     }
 }
@@ -774,7 +800,22 @@ pub fn run_supervised(
 ) -> Result<WorkerOutput, WorkerError> {
     let started = std::time::Instant::now();
     let measurement = Measurement::new(started, false);
-    run_supervised_inner(request, config, cancellation, started, &measurement)
+    let result = run_supervised_inner(request, config, cancellation, started, &measurement);
+    // The search for missing arguments may be what the worker ran out of memory or crashed in, and it must not cost
+    // the decompilation. A larger batch is split by its caller, down to the function at fault.
+    let decompiles = !request.validate_only && request.type_query.is_none();
+    let single = request.batch.as_ref().is_none_or(|batch| batch.functions.len() == 1);
+    if !config.argument_search
+        || !decompiles
+        || !single
+        || !matches!(result, Err(WorkerError::MemoryLimit { .. } | WorkerError::Exit { .. }))
+    {
+        return result;
+    }
+    let config = WorkerConfig { argument_search: false, ..config.clone() };
+    let measurement = Measurement::new(started, false);
+    let second = run_supervised_inner(request, &config, cancellation, started, &measurement);
+    if second.is_ok() { second } else { result }
 }
 
 /// Opt-in host-only observations, retained even when supervision fails. This does not change the wire protocol.
@@ -1325,7 +1366,45 @@ fn validate_layout_operations(
     Ok(())
 }
 
+/// Decompiles the functions of `batch`, each within its limit.
+fn decompile_batch(engine: &mut Decompiler, batch: &WorkerBatch) -> Result<Vec<WorkerBatchResult>, String> {
+    let mut results: Vec<WorkerBatchResult> = Vec::with_capacity(batch.functions.len());
+    let limit = std::time::Duration::from_millis(batch.time_limit_ms);
+    for function in &batch.functions {
+        // A function can break the engine and still have its result. Every later one would fail: fail the batch, which
+        // the caller splits to isolate that one.
+        if !engine.usable() {
+            let before = results.last().map_or(0, |result| result.address);
+            return Err(format!("the decompiler became unusable at {before:#x}"));
+        }
+        if function.name.contains('\0') || function.address > engine.address_highest() {
+            results.push(WorkerBatchResult {
+                address: function.address,
+                structure: None,
+                error: Some("invalid function".to_owned()),
+            });
+            continue;
+        }
+        let mut decompile = || {
+            engine.decompile(function.address, &function.name, function.thumb)?;
+            engine.structured_result()
+        };
+        let outcome = if batch.time_limit_ms == 0 { decompile() } else { crate::with_time_limit(limit, decompile) };
+        if outcome.is_err() && !engine.usable() {
+            return Err(format!("the decompiler became unusable at {:#x}", function.address));
+        }
+        results.push(match outcome {
+            Ok(structure) => WorkerBatchResult { address: function.address, structure: Some(structure), error: None },
+            Err(error) => {
+                WorkerBatchResult { address: function.address, structure: None, error: Some(error.to_string()) }
+            }
+        });
+    }
+    Ok(results)
+}
+
 fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
+    let started = std::time::Instant::now();
     validate_layout_operations(&request, None).map_err(|error| match error {
         WorkerError::Protocol(message) => message,
         other => other.to_string(),
@@ -1386,6 +1465,14 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
         .map_err(|error| error.to_string())?;
     let modes: Vec<_> = request.code_modes.iter().map(|mode| (mode.address, mode.thumb)).collect();
     engine.set_code_modes(&modes).map_err(|error| error.to_string())?;
+    let search = std::env::var(ARGUMENT_SEARCH_ENV).ok().and_then(|limit| limit.parse().ok());
+    engine.set_argument_search(match search {
+        None => crate::ArgumentSearch::On { limit: None },
+        Some(0) => crate::ArgumentSearch::Skipped,
+        Some(limit) => crate::ArgumentSearch::On {
+            limit: Some(std::time::Duration::from_millis(limit).saturating_sub(started.elapsed())),
+        },
+    });
     let mut protected_types = BTreeMap::new();
     let mut type_declarations = Vec::new();
     let mut declaration_bytes = 2usize;
@@ -1450,8 +1537,9 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
                 let modes: Vec<_> = modes.into_iter().map(|mode| (mode.address, mode.thumb)).collect();
                 engine.set_code_modes(&modes)
             }
-            WorkerOperation::RuntimePrototype { address, indirect, name, optional } => {
+            WorkerOperation::RuntimePrototype { address, indirect, name, optional, library } => {
                 match engine.c_prototype(&name) {
+                    Some(declaration) if library => engine.apply_runtime_prototype(address, indirect, &declaration),
                     Some(declaration) => engine.apply_prototype(address, indirect, &declaration),
                     None if optional => Ok(()),
                     None => Err(crate::Error::Ghidra(format!("no runtime prototype for {name:?}"))),
@@ -1464,6 +1552,9 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::Strings { packed, integer_floor } => {
                 unpack_strings(&packed).and_then(|strings| engine.add_strings(&strings, integer_floor))
             }
+            WorkerOperation::PointerTable { address, slots, code, name } => {
+                engine.add_pointer_table(address, slots, code, &name)
+            }
             WorkerOperation::VolatileRange { first, last } => engine.add_volatile_range(first, last),
             WorkerOperation::ReadOnlyRange { first, last, read_only } => {
                 engine.set_read_only_range(first, last, read_only)
@@ -1472,6 +1563,11 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::FoldReadOnly { enabled } => engine.set_read_only_folding(enabled),
             WorkerOperation::ParameterEvidence { enabled } => engine.set_parameter_evidence(enabled),
             WorkerOperation::FloatRegisters { enabled } => engine.set_float_register_typing(enabled),
+            WorkerOperation::ModeFlags { flags } => {
+                engine.set_mode_flags(flags);
+                Ok(())
+            }
+            WorkerOperation::ResultRegister { address, register } => engine.set_result_register(address, &register),
             WorkerOperation::EntryRegisters { registers } => engine.set_entry_registers(&registers),
             WorkerOperation::DefaultPrototype { model } => engine.set_default_prototype(&model),
             WorkerOperation::VirtualTables { tables, names } => engine.add_virtual_tables(&tables, &names),
@@ -1497,35 +1593,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
         if batch.functions.len() > MAX_BATCH_FUNCTIONS {
             return Err(format!("a batch decompiles at most {MAX_BATCH_FUNCTIONS} functions"));
         }
-        let mut results = Vec::with_capacity(batch.functions.len());
-        let limit = std::time::Duration::from_millis(batch.time_limit_ms);
-        for function in &batch.functions {
-            if function.name.contains('\0') || function.address > engine.address_highest() {
-                results.push(WorkerBatchResult {
-                    address: function.address,
-                    structure: None,
-                    error: Some("invalid function".to_owned()),
-                });
-                continue;
-            }
-            let mut decompile = || {
-                engine.decompile(function.address, &function.name, function.thumb)?;
-                engine.structured_result()
-            };
-            let outcome = if batch.time_limit_ms == 0 { decompile() } else { crate::with_time_limit(limit, decompile) };
-            // Every later function would fail too: fail the batch, which the caller splits to isolate this one.
-            if outcome.is_err() && !engine.usable() {
-                return Err(format!("the decompiler became unusable at {:#x}", function.address));
-            }
-            results.push(match outcome {
-                Ok(structure) => {
-                    WorkerBatchResult { address: function.address, structure: Some(structure), error: None }
-                }
-                Err(error) => {
-                    WorkerBatchResult { address: function.address, structure: None, error: Some(error.to_string()) }
-                }
-            });
-        }
+        let results = decompile_batch(&mut engine, batch)?;
         let organization = engine.data_organization();
         return Ok(WorkerOutput {
             batch: Some(results),
@@ -2643,6 +2711,9 @@ mod unix {
         let mut command = Command::new(executable);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         command.env(CONTROL_ENV, format!("{}:{control_fd}", control.version()));
+        // The rest of the time is for ending the analysis step under way and returning the result.
+        let search = config.timeout.saturating_sub(started.elapsed()).mul_f64(0.75).as_millis();
+        command.env(ARGUMENT_SEARCH_ENV, if config.argument_search { search.to_string() } else { "0".to_owned() });
         // SAFETY: only signal-safe setrlimit/fcntl operations run here; the parent's fd flags stay unchanged.
         unsafe {
             command.pre_exec(move || {
@@ -4840,6 +4911,25 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_dies_is_run_again_without_the_argument_search() {
+        let fixture = Fixture::new("printf '%s\\n' \"$RAMPAGE_WORKER_ARGUMENT_SEARCH_MS\" >> \"$0.runs\"; exit 3");
+        let runs = || {
+            let path = format!("{}.runs", fixture.executable.display());
+            let text = fs::read_to_string(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            text.lines().map(|line| line.parse::<u64>().unwrap()).collect::<Vec<_>>()
+        };
+        let result = run_supervised(&request(), &fixture.config(), None);
+        assert!(matches!(result, Err(WorkerError::Exit { .. })), "{result:?}");
+        let limits = runs();
+        assert!(matches!(limits[..], [1..=3750, 0]), "{limits:?}");
+        // Nothing to look for arguments in.
+        let result = run_supervised(&WorkerRequest { validate_only: true, ..request() }, &fixture.config(), None);
+        assert!(matches!(result, Err(WorkerError::Exit { .. })), "{result:?}");
+        assert_eq!(runs().len(), 1);
+    }
+
+    #[test]
     fn already_cancelled_never_spawns_a_child() {
         let fixture = Fixture::new("exit 0");
         let result = run_supervised(&request(), &fixture.config(), Some(&AtomicBool::new(true)));
@@ -5035,6 +5125,39 @@ mod tests {
             },
         ];
         request
+    }
+
+    #[test]
+    fn a_function_that_breaks_the_engine_and_has_a_result_fails_only_what_follows_it() {
+        // `stores` keeps esi and edi and calls through a pointer; two functions call it and return 0.
+        let mut code = vec![0x89, 0x35, 0xfa, 0x6f, 0, 0, 0x89, 0x3d, 0xf8, 0x6f, 0, 0];
+        code.extend([0xff, 0x15, 0xf6, 0x6f, 0, 0, 0xc3]);
+        for back in [0xda, 0xca] {
+            code.resize(code.len().next_multiple_of(16), 0xcc);
+            code.extend([0x50, 0xe8, back, 0xff, 0xff, 0xff, 0x31, 0xc0, 0x59, 0xc3]);
+        }
+        let engine = || {
+            let segments = [crate::Segment { base: 0x1000, bytes: &code, writable: false }];
+            let mut engine = Decompiler::open(Arch::X86_64, false, &segments).unwrap();
+            engine.set_symbol(0x1000, "stores").unwrap();
+            engine.set_callee_inference(crate::CalleeInference { register_effects: true, prototypes: true }).unwrap();
+            engine.set_parameter_evidence(true).unwrap();
+            engine.set_argument_search(crate::ArgumentSearch::Breaking);
+            engine
+        };
+        let batch = |addresses: &[u64]| WorkerBatch {
+            functions: addresses
+                .iter()
+                .map(|&address| WorkerFunction { address, name: format!("caller_{address:x}"), thumb: false })
+                .collect(),
+            time_limit_ms: 0,
+        };
+        // The second would fail for the first one's fault: the caller splits the batch.
+        let error = decompile_batch(&mut engine(), &batch(&[0x1020, 0x1030])).unwrap_err();
+        assert!(error.contains("unusable at 0x1020"), "{error}");
+        let mut alone = engine();
+        let results = decompile_batch(&mut alone, &batch(&[0x1020])).unwrap();
+        assert!(results[0].structure.is_some() && results[0].error.is_none() && !alone.usable());
     }
 
     #[test]

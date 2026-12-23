@@ -10,6 +10,7 @@ use rampage_signatures::{SignatureDb, named_functions};
 use serde::Deserialize;
 
 mod agent_bench_run;
+mod arguments_run;
 mod bundle;
 mod flywheel_code;
 mod flywheel_code_sandbox;
@@ -78,6 +79,13 @@ enum Command {
         #[arg(long)]
         stripped: Option<PathBuf>,
     },
+    /// Measure how often decompiled C shows the wrong arguments or results, against debug info: decompiles every
+    /// function of the argument corpus with the given rampage executable and prints a table by processor and
+    /// optimisation level, the worst cases and what was not scored (docs/benchmarks.md).
+    Arguments(arguments_run::ArgumentsArgs),
+    /// Print the argument corpus's truth for one build, from its DWARF, code and clang's dumps; run by
+    /// tests/fixtures/build-argument-shapes.sh.
+    ArgumentTruth(arguments_run::ArgumentTruthArgs),
     /// Write an ELF copy without debug sections and symbols; preserve code layout for twin verification.
     Strip {
         input: PathBuf,
@@ -331,6 +339,8 @@ fn main() -> ExitCode {
             truth(&symbolized, stripped.as_deref(), &library, &program, dwarf, dwarf_file.as_deref())
         }
         Command::TypeTruth { debug, stripped } => type_truth(&debug, stripped.as_deref()),
+        Command::Arguments(args) => arguments_run::run(args),
+        Command::ArgumentTruth(args) => arguments_run::build_truth(args),
         Command::Strip { input, output, keep_symbols } => strip(&input, &output, keep_symbols),
         Command::StripPe { input, output } => strip_pe_file(&input, &output),
         Command::PeNames { pe, pdb, explain, hash_entry } => {

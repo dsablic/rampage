@@ -198,6 +198,37 @@ fn a_switch_proven_across_blocks_is_inspected_from_its_dispatch() {
     );
 }
 
+/// Fourteenth field run: a brief listed 32 of 39 callees and 32 of 58 data references with no way to the rest.
+#[test]
+fn a_brief_pages_its_callees_and_references() {
+    let mut words = Vec::new();
+    for index in 0..40u32 {
+        let (at, callee, literal) = (0x100 + 8 * index, 0x300 + 4 * index, 0x400 + 4 * index);
+        words.push((at, 0xeb00_0000 | ((callee - at - 8) / 4))); // bl callee
+        words.push((at + 4, 0xe59f_0000 | (literal - at - 12))); // ldr r0, [pc, #n] (the literal)
+        words.push((callee, 0xe12f_ff1e)); // bx lr
+        words.push((literal, 0x0100_0000 + index));
+    }
+    words.push((0x100 + 8 * 40, 0xe12f_ff1e));
+    let words: Vec<(usize, [u8; 4])> = words.iter().map(|&(at, word)| (at as usize, word.to_le_bytes())).collect();
+    let words: Vec<(usize, &[u8])> = words.iter().map(|(at, bytes)| (*at, &bytes[..])).collect();
+    let project = raw_at(rampage_loaders::RawProfile::ArmA32, &words, &[0x1_0100], 0x1_0000);
+    let first = project.function_brief(0x1_0100).unwrap();
+    assert_eq!((first["calls_total"].as_u64(), first["data_total"].as_u64()), (Some(40), Some(40)), "{first}");
+    assert_eq!((first["calls_next_offset"].as_u64(), first["references_next_offset"].as_u64()), (Some(32), Some(32)));
+    let list = |brief: &serde_json::Value, key: &str| brief[key].as_array().cloned().unwrap_or_default();
+    let calls = project.function_brief_page(0x1_0100, rampage_api::BriefPage { calls: 32, references: 0 }).unwrap();
+    let data = project.function_brief_page(0x1_0100, rampage_api::BriefPage { calls: 0, references: 32 }).unwrap();
+    // A later page holds only the lists it pages, and ends.
+    assert!(calls.get("data").is_none() && calls.get("calls_next_offset").is_none(), "{calls}");
+    assert!(data.get("calls").is_none() && data.get("references_next_offset").is_none(), "{data}");
+    for (key, rest) in [("calls", &calls), ("data", &data)] {
+        let all: Vec<_> = [list(&first, key), list(rest, key)].concat();
+        let distinct: std::collections::BTreeSet<&str> = all.iter().filter_map(|row| row["address"].as_str()).collect();
+        assert_eq!((all.len(), distinct.len()), (40, 40), "{key}: {all:?}");
+    }
+}
+
 /// An odd literal that names Thumb code halfway into an A32 instruction an explored function decoded is a
 /// constant, not a pointer: no function starts there, and the A32 function stays whole. A direct `blx` to the
 /// same address still makes it a start. The image is based where literals may be addresses.

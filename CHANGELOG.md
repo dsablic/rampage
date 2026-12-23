@@ -8,6 +8,93 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- `xrefs` `to` a function lists the data words holding its address as `data_references`, apart from the code
+  references: vtable slots, handler tables, constructor lists, factory pointers, each with its section, what holds it
+  and the evidence (a relocation, or an aligned word equal to the entry with the right ISA bit). Such a function had
+  only "no direct reference"; that note now says what data was searched. `function_summary` shows the first three, and
+  the `import_summary` of `function_graph` counts functions named by data the code refers to as a reason it is not
+  complete. An odd (Thumb, MIPS16e) code pointer given as `to` finds its function. An address in code where no function
+  was discovered is searched for as well. Counted wherever they lie: words the image's relocations name (chained binds
+  to weak functions the image defines among them, marked `bound_by_name`) and entries of a recognised vector table;
+  elsewhere in code, words that discovered code reads, that stand beside another function's pointer, or in a record
+  code refers to, so tables merged into the code of a stripped image are found. What was not searched, not decoded or
+  not counted is named, next to code references too. In firmware linked at address 0, where most functions' addresses
+  are plausible numbers, such a value counts only near another function's pointer; where only values speak for a
+  pointer the note says so.
+- `xrefs`, `search`, claims and the call graphs find references to a Thumb or MIPS16e function made through its odd
+  code pointer; they were recorded, but only listed for the odd address.
+- A vector table ends with its symbol, or before the next object; a table right behind it was read as interrupts.
+- A relocation with a hostile symbol index no longer makes the string table read as imports.
+- `xrefs` pages carry `next_offset`, one numbering over code rows and data words, and are cut to whole rows where a
+  long page passed the result limit and broke off inside the JSON.
+- `search` `functions_referencing` a name the image does not import answers with `import_note`: not imported, an exact
+  0, where the import table is complete, with the address when the image defines the name; it said "incomplete
+  evidence". Static (static PIE too), packed and Raw images, and any with an empty import table, keep the uncertain
+  answer, with the reason. Names as rampage prints them (`operator new(unsigned long)`, `foo@plt`) find the import,
+  whatever is left out of return type, template arguments, parameters and qualifiers, and the note names it; special
+  symbols (`vtable for ns::Q`) match their own kind, in `c++filt`'s spelling too. An import
+  that shares the name but was not matched is named and keeps the total from being exact.
+- Imports of a dynamic ELF without section headers that exports nothing (an empty GNU hash table) are listed: the
+  length of the symbol table is taken from the relocations, and a warning says that the file does not record it.
+- `function_graph` `reach_depth` says when the overrides of several classes were followed together
+  (`import_summary.classes_merged`, the classes with implementations of their own, and a note), and names the root's vtables to restrict the walk to. The default is
+  unchanged.
+- `fs_list` `read` with `contains` and `limit: 0` pages every path of `subdirectories_not_read` and
+  `links_not_resolved`, which stopped at 16. Paths in `read` that do not exist keep their error.
+- `read_data` words have `points_to`: the function (a Thumb or MIPS16e pointer's ISA bit read), object or register a
+  pointer leads to, and the first four words of plain data there (`words_more` counts the rest of a sized object).
+  Where relocations list every pointer only the words they name have it, small addresses included, and
+  `numbers_equal_to_addresses` counts the others that equal an address. The data references of `function_summary` name
+  MIPS16e and microMIPS functions too.
+- `search` `functions_referencing` an import is answered from the reference index, as an address or string already
+  was: only blocks holding a reference to the import's slot or stub are decoded. On a large image the instruction
+  budget had ended the scan with 0 hits. A function referencing the target from several instructions lists them in
+  `code.sites` (every `functions_referencing` kind).
+- `function_graph` `reach_depth` gives `import_summary` on its first page: each import the subtree calls once, those
+  only read apart, and `complete`, with the reasons when the walk may have missed some (depth limit, unresolved
+  indirect calls, undecodable code, functions whose address is taken). `limit: 0` returns the summary without the
+  rows, and with `offset` pages the names. `depth_limited_functions` now counts functions at the limit that call an
+  import not listed, not only those that call further functions.
+- `peripheral_map` `from` rows carry `uses_string`, a distinctive string the callee itself references (often its log
+  tag); `vectors` lists every slot of `default_handler` and `shared_handlers`, which stopped at 16 unmarked.
+- `function_summary` (the brief) pages: `calls_next_offset` and `references_next_offset`, passed as `callee_offset`
+  and `reference_offset`, reach the callees, strings, data and constants past the first 32.
+- `fs_list` `read` of a directory with `contains` gives `subdirectories_not_read` (how many, the files below them and
+  the first paths) and counts binary files, which are not searched, in `files_binary_not_searched`; they were counted
+  in `files_without_match`. Links that lead nowhere (`links_not_resolved`) and special entries are counted too, a
+  directory without an entry of its own can be read, and a directory of thousands of entries no longer takes time
+  quadratic in them.
+- Decompiled calls keep register arguments the caller only passes on: its own parameter still in place (`r1` never
+  written, `s0` only copied aside), or a value loaded for the call and stored as well. They were left out where the
+  callee's prototype is not derived (float parameters, indirect calls). A register is added only when the callee's own
+  code reads it as a parameter, on any path. What the caller computed for something else is added only when the callee
+  reads the register on every path, and what an earlier call left in one never is, unless it is that call's result. When
+  in doubt the argument stays out: registers a callee saves to its frame the way a variadic one does are not added,
+  whether or not it reads them back, nor is a register that on some path already holds a value of the callee's own (a
+  local variable that is not always set reads the same), and an alignment hole or a parameter the callee does not use
+  adds nothing for that call. This holds on every architecture: `exit(main())` shows its argument in a static musl
+  program. The function is decompiled again for this, which takes about as long as the first time where an argument is
+  missing (two of the largest functions tried went from 2.1 to 3.8 s and from 0.8 to 1.3 s) and little where none is;
+  the arguments the first decompilation shows stay as they are, or the call is left alone. If the second one fails or
+  runs out of time, or the function is too large (16,384 p-code operations), the first result is returned with a
+  `WARNING` comment that says so, and one that failed or ran out of time is not stored. A call that now fills every
+  argument register shows one on the stack only if the first decompilation did, or if the callee reads that place on the
+  stack as a parameter: what else lies there is the caller's own frame (`push {r3, lr}`, a local). The mark
+  `/* inferred */` follows each argument added this way, in a register or on the stack, and a parameter left out before
+  a later argument leaves its register in its place (`/* r1 left out */`).
+- Decompiled calls of `open`, `openat` and `fcntl` (and their `64` forms) and `ioctl` show at most one argument after
+  the fixed ones. `open` and `openat` show none when their flags are a constant without `O_CREAT` or `O_TMPFILE`, in
+  Linux images (by their dynamic linker or C library; MIPS has its own values) and Mach-O. A prototype from you or from
+  debug info is taken as it is, and a function of the program's own with such a name (one neither imported nor
+  identified as the library's) shows all its arguments. `open64`, `openat64` and `fcntl64` now have prototypes.
+- A function decompiled a second time in one session no longer prints the address of a global (`&uRam20000000`) as a
+  number.
+- Hard-float ARM ELF: a function that leaves its result in `s0` and stores it too returns `float4` instead of `void`,
+  when the code after a call to it reads `s0`, and no caller reads `s1` as well (two floats came back, which stay
+  `void`).
+- A constant addressing a table of pointers, to code (a vtable) or to strings, whose first bytes are printable no longer
+  prints as a string: it prints as the table's name (a symbol, the name given with `rename`, or `vtable_<class>` from a
+  vtable symbol), else as an address. `DECOMPILE_CACHE_VERSION` is 14, so stored decompilations are redone.
 - `peripheral_map` `vectors: true` lists a Cortex-M image's vector table (Raw, DfuSe, Intel HEX, S-record and ELF):
   every slot with its exception or IRQ name, the handler with the Thumb bit cleared and its function, paged; the
   shared default handler (a shared handler that branches to itself, else one with 4 or more slots or a quarter of

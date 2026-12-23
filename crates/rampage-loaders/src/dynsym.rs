@@ -33,7 +33,13 @@ const DT_INIT_ARRAYSZ: u64 = 27;
 const DT_FINI_ARRAYSZ: u64 = 28;
 const DT_PREINIT_ARRAY: u64 = 32;
 const DT_PREINIT_ARRAYSZ: u64 = 33;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+/// Android's packed `REL` and `RELA` tables, which are not decoded.
+const DT_ANDROID_REL: u64 = 0x6000_000f;
+const DT_ANDROID_RELA: u64 = 0x6000_0011;
 const DT_GNU_HASH: u64 = 0x6fff_fef5;
+const DT_VERSYM: u64 = 0x6fff_fff0;
 const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
 
 const EM_MIPS: u16 = 8;
@@ -306,12 +312,16 @@ pub(crate) struct Dynamic {
     /// The values relative relocations store, by the address they fill.
     pub(crate) relative_addends: std::collections::BTreeMap<u64, u64>,
     pub(crate) warnings: Vec<String>,
+    /// Why [`Dynamic::symbols`] may lack symbols no relocation names.
+    pub(crate) symbols_unproven: Option<String>,
     pub(crate) is_64: bool,
     /// The file offset just past the program header table.
     pub(crate) headers_end: u64,
     /// The address ranges of the tables the dynamic section names (itself, the hash tables, the symbol and string
     /// tables, the relocation tables): data, never code.
     pub(crate) tables: Vec<std::ops::Range<u64>>,
+    /// The symbol version table (`.gnu.version`), two bytes a symbol: runs of `0x00010001`.
+    pub(crate) versions: Option<std::ops::Range<u64>>,
     /// The MIPS GOT layout, which the loader completes with [`Dynamic::symbols`]'s count.
     pub(crate) mips_got: Option<crate::slots::MipsGot>,
 }
@@ -323,7 +333,22 @@ pub(crate) fn read(data: &[u8], symbols: bool) -> Option<Dynamic> {
     let mut dynamic = Dynamic { is_64: image.is_64, ..Dynamic::default() };
     if symbols {
         match symbol_table(&image, &mut dynamic.warnings) {
-            Ok(table) => dynamic.symbols = table,
+            Ok(table) => {
+                dynamic.symbols = table;
+                let read = dynamic.symbols.len();
+                let past = highest_relocated_symbol(&image).filter(|&at| at >= read as u64);
+                if let Some(highest) = past {
+                    dynamic.warnings.push(format!(
+                        "dynamic symbol table: a relocation names symbol {highest}, past the {read} read"
+                    ));
+                }
+                if exports_no_hashed_symbol(&image) {
+                    dynamic.symbols_unproven = Some(format!(
+                        "dynamic symbol table: its length is not recorded (DT_GNU_HASH is empty), so only the {read} \
+                         entries relocations reach were read"
+                    ));
+                }
+            }
             Err(warning) => {
                 dynamic.warnings.push(format!("dynamic symbol table (from PT_DYNAMIC) unreadable: {warning}"))
             }
@@ -335,6 +360,10 @@ pub(crate) fn read(data: &[u8], symbols: bool) -> Option<Dynamic> {
     dynamic.initializers = initializers(&image, &dynamic.relative_addends);
     dynamic.headers_end = image.headers_end;
     dynamic.tables = tables(&image);
+    dynamic.versions = image.value(DT_VERSYM).and_then(|start| {
+        let count = symbol_count(&image).ok().flatten()? as u64;
+        Some(start..start.checked_add(count.checked_mul(2)?)?)
+    });
     Some(dynamic)
 }
 
@@ -373,9 +402,49 @@ fn tables(image: &Image) -> Vec<std::ops::Range<u64>> {
     found.into_iter().flatten().filter(|range| range.start < range.end).collect()
 }
 
+/// The highest symbol index a dynamic relocation names.
+fn highest_relocated_symbol(image: &Image) -> Option<u64> {
+    let found = relocations(image, &mut Vec::new());
+    found.iter().map(|relocation| u64::from(relocation.symbol)).max().filter(|&symbol| symbol != 0)
+}
+
+/// Whether an empty `DT_GNU_HASH` is all that could give the symbol table's length. GNU ld then writes 1 as its first
+/// hashed symbol and lld the number of symbols, so the length is not known.
+fn exports_no_hashed_symbol(image: &Image) -> bool {
+    if image.value(DT_MIPS_SYMTABNO).or(image.value(DT_HASH)).is_some() {
+        return false;
+    }
+    let Some(hash) = image.value(DT_GNU_HASH) else { return false };
+    let header = |index: u64| element(hash, index, 4).and_then(|at| image.read(at, 4));
+    let (Some(buckets), Some(bloom)) = (header(0), header(2)) else { return false };
+    let start = element(16, bloom, image.pointer_size()).and_then(|size| hash.checked_add(size));
+    buckets <= MAX_GNU_HASH_WORDS
+        && (0..buckets).all(|index| {
+            let bucket = start.and_then(|start| element(start, index, 4)).and_then(|at| image.read(at, 4));
+            bucket == Some(0)
+        })
+}
+
 /// How many entries the dynamic symbol table has: `DT_MIPS_SYMTABNO`, `DT_HASH`'s chain count, or one past the
-/// highest symbol `DT_GNU_HASH` reaches. `None` when the file records none of them.
+/// highest symbol `DT_GNU_HASH` reaches; where that table is empty, at least one past the highest symbol a relocation
+/// names. `None` when the file records none of them.
 pub(crate) fn symbol_count(image: &Image) -> Result<Option<usize>, String> {
+    let room = symbol_room(image).and_then(|room| usize::try_from(room).ok()).unwrap_or(usize::MAX);
+    Ok(recorded_symbol_count(image)?.map(|count| count.min(room)))
+}
+
+/// How many entries lie between the start of the dynamic symbol table and the next table the dynamic section names:
+/// no more can belong to it, whatever a count or a relocation says.
+fn symbol_room(image: &Image) -> Option<u64> {
+    let table = image.value(DT_SYMTAB)?;
+    let tags = [DT_STRTAB, DT_HASH, DT_GNU_HASH, DT_REL, DT_RELA, DT_JMPREL, DT_RELR, DT_VERSYM];
+    let starts = tags.iter().filter_map(|&tag| image.value(tag)).chain(image.dynamic_range.map(|(at, _)| at));
+    let next = starts.filter(|&start| start > table).min()?;
+    Some((next - table) / if image.is_64 { 24 } else { 16 })
+}
+
+/// The number of symbols the file's own records give, before [`symbol_room`] bounds it.
+fn recorded_symbol_count(image: &Image) -> Result<Option<usize>, String> {
     let checked = |count: u64| {
         usize::try_from(count).ok().filter(|&count| count <= MAX_SYMBOLS).ok_or_else(|| format!("{count} symbols"))
     };
@@ -403,7 +472,10 @@ pub(crate) fn symbol_count(image: &Image) -> Result<Option<usize>, String> {
             highest = highest.max(Some(bucket));
         }
     }
-    let Some(mut index) = highest else { return checked(first).map(Some) };
+    let Some(mut index) = highest else {
+        let used = highest_relocated_symbol(image).filter(|&symbol| symbol < MAX_SYMBOLS as u64);
+        return checked(first.max(used.map_or(0, |symbol| symbol + 1))).map(Some);
+    };
     if index < first {
         return Err("DT_GNU_HASH bucket below its first symbol".into());
     }
@@ -438,6 +510,11 @@ fn symbol_table(image: &Image, warnings: &mut Vec<String>) -> Result<Vec<Dynamic
     let Some(count) = symbol_count(image)? else {
         return Err("no DT_HASH, DT_GNU_HASH or DT_MIPS_SYMTABNO gives its length".into());
     };
+    if let Some(recorded) = recorded_symbol_count(image)?.filter(|&recorded| recorded > count) {
+        warnings.push(format!(
+            "dynamic symbol table: {recorded} symbols would run into another table, so {count} were read"
+        ));
+    }
     let readable = image.readable(table, entry, count);
     let string_table = image
         .offset_of(strings, strings_size)
@@ -519,6 +596,61 @@ fn relocations(image: &Image, warnings: &mut Vec<String>) -> Vec<Relocation> {
             let (symbol, kind) =
                 if image.is_64 { ((info >> 32) as u32, info as u32) } else { ((info >> 8) as u32, info as u32 & 0xff) };
             found.push(Relocation { offset, symbol, kind, addend });
+        }
+    }
+    found
+}
+
+/// The words `DT_RELR` relocates, and whether they are all of the relocations [`relocations`] does not read.
+#[derive(Debug, Default)]
+pub(crate) struct Relr {
+    /// Each word's address; the word itself holds the addend.
+    pub(crate) addresses: Vec<u64>,
+    /// Nothing was left out: no packed Android table, no table past the file or the caps.
+    pub(crate) complete: bool,
+    /// What was left out, when something was.
+    pub(crate) reason: String,
+}
+
+/// Decodes `DT_RELR`: an even entry is an address to relocate, an odd one a bitmap of the words after the last.
+pub(crate) fn relr(data: &[u8]) -> Relr {
+    let Some(image) = Image::parse(data) else { return Relr::default() };
+    let packed = [(DT_ANDROID_REL, "DT_ANDROID_REL"), (DT_ANDROID_RELA, "DT_ANDROID_RELA")]
+        .into_iter()
+        .find(|&(tag, _)| image.value(tag).is_some());
+    let entries: u64 = [(DT_REL, DT_RELSZ), (DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)]
+        .iter()
+        .filter_map(|&(_, size)| image.value(size))
+        .fold(0, |sum, size| sum.saturating_add(size / (2 * image.pointer_size())));
+    let reason = match packed {
+        Some((_, tag)) => format!("the Android packed relocation table ({tag}) is not decoded"),
+        None => "the relocation tables run past the file or the reader's limit".into(),
+    };
+    let complete = packed.is_none() && entries < MAX_RELOCATIONS as u64;
+    let mut found = Relr { addresses: Vec::new(), complete, reason };
+    let (Some(table), Some(size)) = (image.value(DT_RELR), image.value(DT_RELRSZ)) else { return found };
+    let word = image.pointer_size();
+    let wanted = usize::try_from(size / word).unwrap_or(usize::MAX);
+    let count = image.readable(table, word, wanted.min(MAX_RELOCATIONS));
+    found.complete &= count == wanted;
+    let mut next = 0u64;
+    for index in 0..count {
+        let Some(entry) = element(table, index as u64, word).and_then(|at| image.read(at, word as usize)) else {
+            found.complete = false;
+            break;
+        };
+        if entry & 1 == 0 {
+            found.addresses.push(entry);
+            next = entry.wrapping_add(word);
+        } else {
+            let bits = 8 * word - 1;
+            let set = (0..bits).filter(|bit| entry >> (bit + 1) & 1 == 1);
+            found.addresses.extend(set.map(|bit| next.wrapping_add(bit * word)));
+            next = next.wrapping_add(bits * word);
+        }
+        if found.addresses.len() > MAX_RELOCATIONS {
+            found.complete = false;
+            break;
         }
     }
     found

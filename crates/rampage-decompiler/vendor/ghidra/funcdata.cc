@@ -111,6 +111,9 @@ Funcdata::Funcdata(const string &nm,const string &disp,Scope *scope,const Addres
       // Missing a symbol, build unique id based on address
       id = 0x57AB12CD;
       id = (id << 32) | (addr.getOffset() & 0xffffffff);
+      // rampage: a jump table in a function without a symbol is recovered in another one at the same address
+      while(glb->symboltab->resolveScope(id) != (Scope *)0)
+	id += ((uint8)1) << 32;
     }
     ScopeLocal *newMap = new ScopeLocal(id,stackid,this,glb);
     glb->symboltab->attachScope(newMap,scope);		// This may throw and delete newMap

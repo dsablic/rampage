@@ -36,6 +36,28 @@ float and keeps each call's recovered argument storage (`recoveredArgs`, used wh
 those); `coreaction.cc` (`buildLocaltypes`) types such a function input as a float; `typeop.cc`
 (`TypeOpCall::getInputLocal`) types such a call argument as a float, through an undefined parameter type only when
 the callee's prototype was derived (`architecture.hh`, `derivedCalleePrototype`).
+Arguments a call leaves out: `architecture.hh` (`consumedArguments`) asks the shim which argument registers a call
+passes where it left out some its callee is known to read as parameters; `coreaction.cc`
+(`ActionFuncLink::funcLinkInput`) starts a trial for each at the call; `fspec.hh` marks those left out before
+(`callee_consumes`, and `callee_always` where the callee reads the register on every path) and exposes a call's
+`recoveredArgs`, and `fspec.cc` (`checkInputTrialUse`) accepts for them the caller's own unwritten input and, with
+`callee_always`, a value the caller also uses elsewhere, but not what an earlier call clobbered unless it is that call's
+result (`isResultRegister`). The shim fills the list after a first pass, from the callees' own code, decompiles the
+function again, and checks the calls of the two against each other (`compareCalls` in `shim.cc`); `override.hh` adds
+`clearIndirect` and `clearDeadcodeDelay`, so that a second analysis starts from neither the indirect calls the first one
+resolved nor the delays it was restarted for, and `hasDeadcodeDelays`, so that one gets the second turn the first one
+had.
+Comments on arguments: `architecture.hh` (`argumentComments`) lets `printc.cc` (`opCall`) print one before or after an
+argument, through a new atom in `printlanguage.hh`/`printlanguage.cc` (`commenttoken`).
+Optional arguments: `architecture.hh` (`optionalArguments`) bounds how many a variadic call keeps after the fixed ones
+(`fspec.cc`, `deriveCallInputMap`, which `coreaction.cc`'s `ActionActiveParam` calls).
+Arguments on the stack: `architecture.hh` (`allowsStackArgument`) lets the same function drop those of an unlocked call
+from the first one refused on. The shim refuses, in the second pass, one the first did not have and the callee does not
+read (`passesOnStack`).
+A result callers read: `architecture.hh` (`callersReadResult`) lets `coreaction.cc` (`ActionReturnRecovery`) keep a
+return value the function also stores. Without answers from the shim, all of these behave as upstream.
+`funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can
+be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.
 Other vendored sources are unchanged.
 
 Ghidra is Copyright the National Security Agency, licensed under the Apache License 2.0; `vendor/ghidra/LICENSE`
@@ -227,15 +249,15 @@ enables it programmatically. Sessions select a sibling worker automatically when
 `tools/install.sh` installs the worker and CLI together, optionally with the UI. Direct `Project` construction
 remains explicitly opt-in; `Session::open` also selects a sibling worker when present. Worker protocol version 15
 carries ordered symbol/type/prototype/global/mode, `no_return`, data-name/region, volatile-range, read-only folding,
-callee-inference, local-variable, soft-type-hint and layout-assertion operations, entry register values (MIPS `$t9`
-and `$gp`) and the Xtensa call0 model; code-mode points are packed into one string, so a large Raw image stays within
-the JSON depth and node limits. Mismatched request or response versions are rejected, and since version 22 a request
-names the supervisor's build (`rampage-build-stamp`: the version and a hash of the vendored Ghidra sources, the shim,
-the bundled specifications and the worker's Rust): a worker built from other sources refuses it instead of
-decompiling with its own engine. Install (or rebuild: `cargo build -p rampage-cli -p rampage-worker`) CLI and worker
-together. The protocol bounds input/output, drains pipes concurrently, cancels/times out and reaps failed children
-without native fallback. Hard wire limits are 128 MiB requests, 16 MiB stdout and 64 KiB stderr. Defaults are 30
-seconds and one GiB memory. Linux uses hard AS/DATA limits; macOS samples RSS and can overshoot between samples.
+callee-inference, pointer-table name, result-register, local-variable, soft-type-hint and layout-assertion operations,
+entry register values (MIPS `$t9` and `$gp`) and the Xtensa call0 model; code-mode points are packed into one string, so
+a large Raw image stays within the JSON depth and node limits. Mismatched request or response versions are rejected, and
+since version 22 a request names the supervisor's build (`rampage-build-stamp`: the version and a hash of the vendored
+Ghidra sources, the shim, the bundled specifications and the worker's Rust): a worker built from other sources refuses
+it instead of decompiling with its own engine. Install (or rebuild: `cargo build -p rampage-cli -p rampage-worker`) CLI
+and worker together. The protocol bounds input/output, drains pipes concurrently, cancels/times out and reaps failed
+children without native fallback. Hard wire limits are 128 MiB requests, 16 MiB stdout and 64 KiB stderr. Defaults are
+30 seconds and one GiB memory. Linux uses hard AS/DATA limits; macOS samples RSS and can overshoot between samples.
 Supervision is supported on 64-bit Linux/macOS and is not an OS sandbox. All native C ABI operations contain C++
 exceptions; unexpected partial native failures poison the handle and retain unsafe state until process exit rather
 than risking cleanup through corrupt ownership. In-process mode must still be limited to trusted inputs: exception

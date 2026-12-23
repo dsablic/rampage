@@ -534,6 +534,75 @@ fn the_default_handler_needs_a_meaningful_share_and_prefers_a_self_loop() {
     assert_eq!((report.shared_handlers[0].handler, report.shared_handlers[0].slots), (0x0800_01a0, 5));
 }
 
+/// Fourteenth field run: the default handler's group listed 16 of its 24 slots and said nothing of the rest.
+#[test]
+fn handler_groups_list_every_slot() {
+    let irqs: Vec<u32> = [0x190; 24].into_iter().chain([0x1a0; 20]).collect();
+    let report = synthetic_table(&irqs).vector_table_report(0, 1).unwrap();
+    let default = report.default_handler.as_ref().unwrap();
+    assert_eq!((default.handler, default.slots, default.vectors.len()), (0x0800_0190, 24, 24), "{report:#?}");
+    let shared = &report.shared_handlers[0];
+    assert_eq!((shared.slots, shared.vectors.len(), shared.vectors[19].as_str()), (20, 20, "IRQ43"), "{report:#?}");
+}
+
+/// Fourteenth field run: boot-order rows were bare `sub_` names. A row carries the string its callee references that
+/// the fewest functions reference; none when all it has is a string everything uses.
+#[test]
+fn peripheral_map_from_rows_carry_a_distinctive_string() {
+    let base = 0x0800_0000u32;
+    let mut image = vec![0u8; 0x400];
+    let mut words = |at: usize, words: &[u32]| {
+        for (index, word) in words.iter().enumerate() {
+            image[at + 4 * index..at + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    words(0, &[0x2000_1000, base + 0x101]);
+    let (shared, tag, message, name) = (base + 0x300, base + 0x320, base + 0x340, base + 0x360);
+    // Eleven callees, each `ldr r0, [pc, #4]; ldr r1, [pc, #8]; bx lr; nop` and two literals.
+    // The fourth loads a word that reads as "SPI1" and the zero after it: a literal, not a string it uses.
+    let literals = [[tag, shared], [shared, shared], [message, name], [0x3149_5053, 0]];
+    for callee in 0..11 {
+        let [first, second] = literals.get(callee).copied().unwrap_or([shared, shared]);
+        words(0x180 + 16 * callee, &[0x4902_4801, 0xbf00_4770, first, second]);
+    }
+    let mut halfwords = vec![0xb500u16];
+    for callee in 0..11u32 {
+        let offset = (0x180 + 16 * callee) - (0x102 + 4 * callee + 4);
+        halfwords.extend([0xf000 | (offset >> 12) as u16, 0xf800 | ((offset >> 1) & 0x7ff) as u16]);
+    }
+    // A peripheral access: `ldr r2, [pc, #4]; str r2, [r2]; pop {pc}`, its literal at the next word.
+    let at = 0x100 + 2 * halfwords.len();
+    let literal = (at + 6).next_multiple_of(4);
+    let load = 0x4a00 | ((literal - ((at + 4) & !3)) / 4) as u16;
+    halfwords.extend([load, 0x6012, 0xbd00]);
+    for (index, half) in halfwords.iter().enumerate() {
+        image[0x100 + 2 * index..0x102 + 2 * index].copy_from_slice(&half.to_le_bytes());
+    }
+    image[literal..literal + 4].copy_from_slice(&0x4002_0000u32.to_le_bytes());
+    for (address, text) in
+        [(shared, "Init done"), (tag, "clock_tag"), (message, "no uart clock"), (name, "uart_driver")]
+    {
+        let at = (address - base) as usize;
+        image[at..at + text.len()].copy_from_slice(text.as_bytes());
+    }
+    let options = RawCodeOptions {
+        profile: RawProfile::CortexM,
+        base: u64::from(base),
+        entry: None,
+        seeds: vec![],
+        vector_table: Some(u64::from(base)),
+        pointer_tables: false,
+        vector_table_search: false,
+    };
+    let project = Project::new(Binary::from_raw_code(image, options).unwrap());
+    let from = Some(u64::from(base) + 0x100);
+    let report = map(&project, PeripheralMapQuery { from, limit: 100, ..Default::default() });
+    let strings: Vec<Option<&str>> = report.calls.iter().map(|row| row.uses_string.as_deref()).collect();
+    // One function each: a name comes before a message.
+    assert_eq!(strings[..3], [Some("clock_tag"), None, Some("uart_driver")], "{report:#?}");
+    assert!(strings.len() == 11 && strings[3..].iter().all(Option::is_none), "{report:#?}");
+}
+
 /// Review: `from` the reset handler enters main though main never returns (it ends in the scheduler start), and a
 /// callee known by name never to return (`exit`) is left out with a note.
 #[test]

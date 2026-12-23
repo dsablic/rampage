@@ -2,6 +2,7 @@
 //! relinks one executable instead of one per file. Select a file's tests with `--test integration <file>::`.
 
 mod abi;
+mod argument_search;
 mod be8;
 mod context;
 mod darwin_abi;

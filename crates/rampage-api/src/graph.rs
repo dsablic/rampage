@@ -126,12 +126,20 @@ const MAX_REACH_LISTED_IMPORTS: usize = 300;
 const MAX_REACH_FUNCTIONS: usize = 50_000;
 /// Other vtables holding an `own_class` root that a reach note names.
 const MAX_LISTED_OTHER_TABLES: usize = 16;
+/// Vtables holding the root that the note on merged classes names.
+const MAX_LISTED_ROOT_TABLES: usize = 4;
 /// The deepest call path a reach walk follows.
 pub const MAX_REACH_DEPTH: u32 = 64;
 /// Bytes of a name a reach view lists; longer (C++) names are cut, marked with `...`.
 const MAX_REACH_NAME_BYTES: usize = 160;
 /// The JSON bytes a reach view fits its lists to, below the tool result limit.
 const MAX_REACH_RESULT_BYTES: usize = 56_000;
+/// The JSON bytes of import names a reach summary lists; the rest are counted.
+const MAX_REACH_SUMMARY_BYTES: usize = 16_000;
+/// Instructions a reach summary decodes looking for calls nothing resolved.
+const MAX_REACH_SUMMARY_INSTRUCTIONS: usize = 500_000;
+/// Functions a reach summary's reason names as examples.
+const MAX_REACH_EXAMPLES: usize = 4;
 
 /// Cuts `imports` and `functions` (each nearest first) until their JSON fits `budget` bytes: the deepest
 /// functions go first, down to one row, then the deepest imports, so a page always advances. Returns whether the
@@ -185,10 +193,48 @@ pub struct ReachedImport {
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub via: u64,
     pub via_name: String,
+    /// The name uncut: what tells two imports apart.
+    #[serde(skip)]
+    full_name: String,
     /// Only read through its slot, never called directly or through the slot: a data import (`stdout`,
     /// `environ`), or a function the code loads into a register (to call there, or to pass its address on).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+}
+
+/// What the whole subtree needs from outside: each import's name once, however many functions call it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportSummary {
+    /// The walk reached everything the code calls: no limit stopped it, and no call or taken function address it did
+    /// not follow was found. Otherwise `incomplete` says what may call further imports.
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
+    pub called: Vec<String>,
+    /// Imports only read through their slot: data (`stdout`), or functions loaded to be called or passed on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only_read: Vec<String>,
+    /// Classes with implementations of their own of a virtual call that were all followed (`virtual: all`): the names
+    /// are the union of theirs, more than an object of one class needs. A class that only inherits is not counted.
+    /// Absent when no call had several.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub classes_merged: usize,
+    /// Names listed before this page (`limit: 0` with `offset`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset: usize,
+    /// Names after this page.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: usize,
+    /// Where they start: the `offset` to pass with `limit: 0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+}
+
+/// `count` of `noun`, with the first few addresses.
+fn with_examples(count: usize, noun: &str, examples: impl Iterator<Item = u64>) -> String {
+    let named: Vec<String> = examples.take(MAX_REACH_EXAMPLES).map(|address| format!("{address:#x}")).collect();
+    let more = if count > named.len() { ", ..." } else { "" };
+    format!("{} ({}{more})", crate::peripheral_map::plural(count, noun), named.join(", "))
 }
 
 /// Which classes' vtables a reach follows calls through `this`'s vtable in.
@@ -211,9 +257,9 @@ pub enum ReachVirtual {
 pub struct ReachOptions {
     /// 1..=[`MAX_REACH_DEPTH`].
     pub max_depth: u32,
-    /// Function rows to skip.
+    /// Function rows to skip; with `limit` 0, import names of the summary to skip.
     pub offset: usize,
-    /// Function rows to list, at most [`MAX_REACH_LISTED_FUNCTIONS`].
+    /// Function rows to list, at most [`MAX_REACH_LISTED_FUNCTIONS`]; 0 leaves the import and function rows out.
     pub limit: usize,
     pub r#virtual: ReachVirtual,
 }
@@ -247,6 +293,9 @@ pub struct FunctionReach {
     /// Internal functions reached, the root left out.
     pub functions_reached: usize,
     pub imports_total: usize,
+    /// On the first page: the names of every import the subtree calls, and whether the walk found them all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_summary: Option<ImportSummary>,
     /// Imports by depth, then name.
     pub imports: Vec<ReachedImport>,
     /// Internal functions by depth, direct calls before virtual ones, then address: a page from
@@ -391,6 +440,15 @@ impl Project {
         }
         let (mut virtual_calls, mut virtual_cut) = (0usize, 0usize);
         let mut virtual_targets: HashSet<u64> = HashSet::new();
+        // The calls through a slot that several classes fill differently: the classes a default reach adds together.
+        let mut merged_calls: std::collections::BTreeSet<(u64, usize)> = std::collections::BTreeSet::new();
+        // Call sites followed through the vtable, and functions whose address the code takes (a callback, a thread
+        // entry): the import summary's evidence of what the walk did not follow.
+        let mut virtual_sites: HashSet<u64> = HashSet::new();
+        let mut taken: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        // Functions whose address the data the code refers to holds (a callback record, a handler table).
+        let mut held: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut data_read: HashSet<u64> = HashSet::new();
         let mut calls_through = |site: u64| {
             let (Some(decoder), Some(bytes)) = (decoder.as_mut(), self.binary.read_to_segment_end(site)) else {
                 return false;
@@ -416,6 +474,17 @@ impl Project {
                         break;
                     }
                     let slot = self.binary.import_slot(xref.to).is_some();
+                    if xref.kind == XrefKind::Data && !slot {
+                        let target = self.pointed_function(program, xref.to);
+                        // A vtable's methods are reached through objects of its class, not taken by this code.
+                        if target.is_none() && data_read.insert(xref.to) {
+                            let functions = self.functions_held_at(xref.to)?;
+                            if !functions.is_empty() && !virtual_index.names_table(xref.to) {
+                                held.extend(functions);
+                            }
+                        }
+                        taken.extend(target);
+                    }
                     // A jump to another function's start is a tail call; a read of an import slot is a call
                     // through it.
                     let call = match xref.kind {
@@ -440,7 +509,13 @@ impl Project {
             {
                 for call in self.virtual_calls(&virtual_index, function, decoder.as_mut(), &scope)? {
                     virtual_calls += 1;
+                    if !call.targets.is_empty() {
+                        virtual_sites.insert(call.site);
+                    }
                     virtual_cut += call.cut;
+                    if scope == VirtualScope::All && call.targets.len() + call.cut > 1 {
+                        merged_calls.insert((function, call.slot));
+                    }
                     fallbacks += usize::from(call.fell_back);
                     for target in call.targets {
                         if target == function || seen.contains_key(&target) {
@@ -452,13 +527,15 @@ impl Project {
                 }
             }
             if depth == max_depth {
-                // Only an unvisited internal function would be followed one level deeper.
-                depth_limited += usize::from(targets.iter().any(|&(target, _, _)| {
-                    !depth_of.contains_key(&target)
-                        && !imports.contains_key(&target)
-                        && program.function_at(target).is_some()
-                        && self.reached_import(analysis, target).is_none()
-                }));
+                // Every function nearer the root is read by now: whatever is not recorded lies one call deeper.
+                let mut deeper = false;
+                for (target, called, _) in targets {
+                    match imports.get_mut(&target) {
+                        Some(import) => import.read_only &= !called,
+                        None => deeper |= !depth_of.contains_key(&target) && !unknown.contains(&target),
+                    }
+                }
+                depth_limited += usize::from(deeper);
                 continue;
             }
             for (target, called, through_vtable) in targets {
@@ -470,7 +547,8 @@ impl Project {
                     imports.insert(
                         target,
                         ReachedImport {
-                            name: reach_name(name),
+                            name: reach_name(name.clone()),
+                            full_name: name,
                             library,
                             address: target,
                             depth: depth + 1,
@@ -502,19 +580,93 @@ impl Project {
         }
         let functions_reached = order.len();
         let imports_total = imports.len();
+        let rows = options.limit > 0;
+        let import_summary = if options.offset == 0 || !rows {
+            let outside =
+                |target: &u64| !depth_of.contains_key(target) && self.reached_import(analysis, *target).is_none();
+            taken.retain(outside);
+            held.retain(|target| outside(target) && !taken.contains(target));
+            let mut incomplete = Vec::new();
+            if depth_limited > 0 {
+                incomplete
+                    .push(format!("{depth_limited} functions at depth {max_depth} call further: raise reach_depth"));
+            }
+            if capped {
+                incomplete.push(format!("the walk stopped at {MAX_REACH_FUNCTIONS} functions"));
+            }
+            if virtual_cut > 0 {
+                incomplete.push(format!("{virtual_cut} virtual-call targets were not followed"));
+            }
+            if !unknown.is_empty() {
+                let mut targets: Vec<u64> = unknown.iter().copied().collect();
+                targets.sort_unstable();
+                incomplete
+                    .push(with_examples(targets.len(), "call target", targets.into_iter()) + " start no function");
+            }
+            let functions = std::iter::once(root).chain(order.iter().map(|&(_, address)| address));
+            let unresolved = self.unresolved_calls(analysis, functions, &virtual_sites)?;
+            if !unresolved.sites.is_empty() {
+                incomplete.push(
+                    with_examples(unresolved.sites.len(), "indirect call", unresolved.sites.iter().copied())
+                        + " not resolved (function pointers, virtual calls)",
+                );
+            }
+            if !unresolved.undecodable.is_empty() {
+                incomplete.push(
+                    with_examples(
+                        unresolved.undecodable.len(),
+                        "undecodable instruction",
+                        unresolved.undecodable.iter().copied(),
+                    ) + ": the code after was not read",
+                );
+            }
+            if !unresolved.gated.is_empty() {
+                incomplete.push(
+                    with_examples(unresolved.gated.len(), "instruction", unresolved.gated.iter().copied())
+                        + " with unknown successors: the code after was not read",
+                );
+            }
+            if unresolved.unread > 0 {
+                incomplete.push(format!(
+                    "{} not searched for indirect calls",
+                    crate::peripheral_map::plural(unresolved.unread, "function")
+                ));
+            }
+            if !taken.is_empty() {
+                incomplete.push(
+                    with_examples(taken.len(), "function", taken.iter().copied())
+                        + " whose address is taken (callbacks, thread entries) not entered",
+                );
+            }
+            if !held.is_empty() {
+                incomplete.push(
+                    with_examples(held.len(), "function", held.iter().copied())
+                        + " whose address stands in data the code refers to (tables, callback records) not entered",
+                );
+            }
+            if imports.values().any(|import| import.name.trim_start_matches('_').starts_with("objc_msgSend")) {
+                incomplete.push("Objective-C sends may call methods the walk does not follow".into());
+            }
+            let mut summary = import_summary(&imports, incomplete, options.offset);
+            summary.classes_merged = virtual_index.merged_classes(&merged_calls);
+            Some(summary)
+        } else {
+            None
+        };
         let mut imports: Vec<ReachedImport> = imports.into_values().collect();
         imports.sort_by(|a, b| (a.depth, &a.name, a.address).cmp(&(b.depth, &b.name, b.address)));
-        imports.truncate(MAX_REACH_LISTED_IMPORTS);
+        imports.truncate(if rows { MAX_REACH_LISTED_IMPORTS } else { 0 });
         // Nearest first; at one depth, direct calls before calls through the vtable.
         order.sort_unstable_by_key(|&(depth, address)| (depth, virtual_targets.contains(&address), address));
-        let offset = options.offset.min(order.len());
+        // With limit 0 the offset pages the summary's names.
+        let offset = if rows { options.offset.min(order.len()) } else { 0 };
         // Later pages list functions only: the imports are on the first.
         if offset > 0 {
             imports.clear();
         }
         let mut functions: Vec<ReachedFunction> = order[offset..]
             .iter()
-            .take(options.limit.clamp(1, MAX_REACH_LISTED_FUNCTIONS))
+            .take(options.limit.min(MAX_REACH_LISTED_FUNCTIONS))
             .map(|&(depth, address)| ReachedFunction {
                 address,
                 name: reach_name(self.function_name(address)),
@@ -522,7 +674,8 @@ impl Project {
                 r#virtual: virtual_targets.contains(&address),
             })
             .collect();
-        let over_budget = fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES);
+        let summary_bytes = serde_json::to_string(&import_summary).map_or(0, |text| text.len());
+        let over_budget = fit_reach_lists(&mut imports, &mut functions, MAX_REACH_RESULT_BYTES - summary_bytes);
         let next_offset = offset + functions.len();
         // A page always lists a row when one is left, so the next offset is past this one.
         let functions_next_offset = (next_offset < order.len() && next_offset > offset).then_some(next_offset);
@@ -557,7 +710,12 @@ impl Project {
             notes.push("One function row alone passes the result budget; the result may be refused.".into());
         }
         match options.r#virtual {
-            ReachVirtual::All => {}
+            ReachVirtual::All => {
+                let classes = virtual_index.merged_classes(&merged_calls);
+                if classes > 1 {
+                    notes.insert(0, merged_note(&virtual_index, root, classes));
+                }
+            }
             ReachVirtual::None => notes.push("Calls through this's vtable were not followed (virtual none).".into()),
             _ => notes.push(
                 "Calls through this's vtable resolve only in virtual_tables, in methods those tables hold; virtual \
@@ -600,11 +758,22 @@ impl Project {
         }
         if offset > 0 {
             notes.push("Imports are listed on the first page (offset 0) only.".into());
+        } else if !rows {
+            notes.push("limit 0: the import and function rows are left out.".into());
         } else if imports.len() < imports_total {
             notes.push(format!(
-                "{} of {imports_total} imports are listed, the nearest first; the deeper ones did not fit the \
-                 result.",
+                "{} of {imports_total} import rows are listed, the nearest first; the deeper ones did not fit the \
+                 result (import_summary names every import).",
                 imports.len()
+            ));
+        }
+        if let Some(summary) = &import_summary
+            && let Some(next) = summary.next_offset
+        {
+            notes.push(format!(
+                "import_summary lists {} of {} import names: limit 0 with offset {next} lists the next.",
+                summary.called.len() + summary.only_read.len(),
+                next + summary.more
             ));
         }
         Ok(FunctionReach {
@@ -613,9 +782,10 @@ impl Project {
             max_depth,
             functions_reached,
             imports_total,
+            import_summary,
             truncated: depth_limited > 0
                 || capped
-                || offset == 0 && imports_total > imports.len()
+                || rows && offset == 0 && imports_total > imports.len()
                 || functions_next_offset.is_some(),
             imports,
             functions,
@@ -630,9 +800,340 @@ impl Project {
     }
 }
 
+/// What a default reach adds together: `classes` classes' overrides, and how to follow only one class, naming the
+/// tables that hold `root` when it is a method.
+fn merged_note(index: &crate::virtual_calls::VirtualIndex, root: u64, classes: usize) -> String {
+    let holders = index.holder_tables(root);
+    let mut named: Vec<String> = Vec::new();
+    for &table in holders.iter().take(MAX_LISTED_ROOT_TABLES) {
+        let class = index.table_classes(table).iter().next();
+        let class = class.map_or("class unknown".to_owned(), |class| reach_name(class.clone()));
+        let address = index.table_addresses(&std::iter::once(table).collect());
+        named.extend(address.first().map(|address| format!("{address:#x} ({class})")));
+    }
+    let more = holders.len().saturating_sub(named.len());
+    let restrict = if named.is_empty() {
+        "The start is no method of a known class: pass virtual as one vtable's address (class_evidence lists them), \
+         or none, to restrict the walk."
+            .to_owned()
+    } else {
+        format!(
+            "The start is a method of a known class: for that class alone pass virtual own_class, or one vtable: \
+             {}{}.",
+            named.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() }
+        )
+    };
+    format!(
+        "Calls through this's vtable were followed into the overrides of {classes} classes together (classes that only inherit \
+         them not counted), so the \
+         functions and imports are those of any of them, not of one object. {restrict}"
+    )
+}
+
+/// The summary of `imports`: names once each, those called anywhere before those only read, from name `offset` within
+/// [`MAX_REACH_SUMMARY_BYTES`] (always one at least, cut when it alone passes them).
+fn import_summary(
+    imports: &std::collections::BTreeMap<u64, ReachedImport>,
+    incomplete: Vec<String>,
+    offset: usize,
+) -> ImportSummary {
+    // A stub and a slot of one import are one name.
+    let mut names: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
+    for import in imports.values() {
+        *names.entry(&import.full_name).or_default() |= !import.read_only;
+    }
+    let mut names: Vec<(&str, bool)> = names.into_iter().collect();
+    names.sort_by_key(|&(name, called)| (!called, name));
+    let offset = offset.min(names.len());
+    let (mut called, mut only_read) = (Vec::new(), Vec::new());
+    let mut budget = MAX_REACH_SUMMARY_BYTES;
+    for &(name, is_called) in &names[offset..] {
+        let cost = serde_json::to_string(name).map_or(usize::MAX, |text| text.len() + 1);
+        let first = called.is_empty() && only_read.is_empty();
+        if cost > budget && !first {
+            break;
+        }
+        let shown = if cost > budget { reach_name(name.to_owned()) } else { name.to_owned() };
+        budget = budget.saturating_sub(cost);
+        if is_called { called.push(shown) } else { only_read.push(shown) }
+    }
+    let end = offset + called.len() + only_read.len();
+    ImportSummary {
+        complete: incomplete.is_empty(),
+        incomplete,
+        called,
+        only_read,
+        classes_merged: 0,
+        offset,
+        more: names.len() - end,
+        next_offset: (end < names.len()).then_some(end),
+    }
+}
+
+/// What in a reach's functions the walk could not follow.
+#[derive(Default)]
+struct UnresolvedCalls {
+    /// Indirect calls and jumps that nothing resolved.
+    sites: std::collections::BTreeSet<u64>,
+    /// Where discovery stopped at bytes that decode as no instruction (or at none), on a path that leads there.
+    undecodable: std::collections::BTreeSet<u64>,
+    /// Valid instructions whose successors are unknown.
+    gated: std::collections::BTreeSet<u64>,
+    /// Functions left unread past [`MAX_REACH_SUMMARY_INSTRUCTIONS`], or that could not be decoded.
+    unread: usize,
+}
+
+impl Project {
+    /// What the walk of `functions` could not follow: code after an undecodable instruction or one with unknown
+    /// successors, and the indirect calls and jumps with no reference to a call target or an import slot, that are
+    /// no resolved switch and not among `followed` (calls through a vtable).
+    fn unresolved_calls(
+        &self,
+        analysis: &crate::project::Analysis,
+        functions: impl Iterator<Item = u64>,
+        followed: &std::collections::HashSet<u64>,
+    ) -> Result<UnresolvedCalls, ApiError> {
+        use rampage_analysis::discover::XrefKind;
+        let program = &analysis.program;
+        let (xrefs, by_source) = (&program.xrefs, &analysis.xrefs_by_source);
+        let resolved = |site: u64| {
+            let first = by_source.partition_point(|&index| xrefs[index].from < site);
+            by_source[first..]
+                .iter()
+                .map(|&index| xrefs[index])
+                .take_while(|xref| xref.from == site)
+                .any(|xref| xref.kind != XrefKind::Data || self.binary.import_slot(xref.to).is_some())
+        };
+        let mut found = UnresolvedCalls::default();
+        let mut decoder = crate::decoder::project_decoder(self)?;
+        if self.binary.has_code_modes() {
+            decoder.set_code_modes(&program.code_modes);
+        }
+        // Whether discovery read the code at `address`: part of `function`, or a function of its own.
+        let read = |function: &rampage_analysis::discover::DiscoveredFunction, address: u64| {
+            function.contains(address) || program.function_at(address).is_some()
+        };
+        let mut left = MAX_REACH_SUMMARY_INSTRUCTIONS;
+        for function in functions {
+            let Some(discovered) = program.function_at(function) else { continue };
+            if left == 0 {
+                found.unread += 1;
+                continue;
+            }
+            let mut unread = false;
+            // Where a path leads that discovery did not read: undecodable, unless it decodes now (a literal pool
+            // discovery took for data).
+            let mut leads = Vec::new();
+            if discovered.blocks.is_empty() {
+                leads.push(function);
+            }
+            for block in &discovered.blocks {
+                let size = block.end.saturating_sub(block.start);
+                let Some(code) = self.binary.code_from(block.start) else {
+                    unread = true;
+                    continue;
+                };
+                let code = &code[..code.len().min(usize::try_from(size).unwrap_or(usize::MAX))];
+                decoder.begin_run();
+                let mut offset = 0;
+                // The delay slots left of the last transfer, and whether the block's last transfer or plain
+                // instruction goes on past its end.
+                let (mut slots, mut goes_on) = (0, false);
+                while offset < code.len() {
+                    let site = block.start + offset as u64;
+                    let instruction = decoder.decode(&code[offset..], site);
+                    if decoder.decode_gate().is_some() {
+                        found.gated.insert(site);
+                        goes_on = false;
+                        break;
+                    }
+                    if instruction.flow == Flow::Invalid {
+                        found.undecodable.insert(site);
+                        goes_on = false;
+                        break;
+                    }
+                    if slots > 0 {
+                        slots -= 1;
+                    } else {
+                        goes_on = matches!(
+                            instruction.flow,
+                            Flow::Next | Flow::Call(_) | Flow::IndirectCall | Flow::ConditionalJump(_)
+                        ) && !program.is_noreturn_call(site);
+                        if !matches!(instruction.flow, Flow::Next | Flow::Halt) {
+                            slots = decoder.instruction_delay_slots().unwrap_or(self.binary.arch.delay_slots());
+                        }
+                        if let Flow::Jump(target) | Flow::ConditionalJump(target) = instruction.flow {
+                            leads.push(target);
+                        }
+                    }
+                    let indirect = match instruction.flow {
+                        Flow::IndirectCall => true,
+                        Flow::IndirectJump => !discovered.switches.iter().any(|switch| switch.jump == site),
+                        _ => false,
+                    };
+                    if indirect && !followed.contains(&site) && !resolved(site) {
+                        found.sites.insert(site);
+                    }
+                    offset += usize::from(instruction.len.max(1));
+                    left = left.saturating_sub(1);
+                }
+                if goes_on {
+                    leads.push(block.end);
+                }
+            }
+            for at in leads.into_iter().filter(|&at| !read(discovered, at)) {
+                // A word the code loads is its literal pool: a call before it is taken not to come back.
+                if program.xrefs_to(at).iter().any(|xref| xref.kind == XrefKind::Data) {
+                    continue;
+                }
+                let Some(code) = self.binary.code_from(at) else {
+                    found.undecodable.insert(at);
+                    continue;
+                };
+                decoder.begin_run();
+                if decoder.decode(code, at).flow == Flow::Invalid {
+                    found.undecodable.insert(at);
+                }
+            }
+            found.unread += usize::from(unread);
+        }
+        Ok(found)
+    }
+}
+
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    /// An x86-64 image of code regions, with imports as (name, `<name>@plt` stub address); slots from 0x9000.
+    fn image_with_imports(regions: &[(u64, &str)], imports: &[(&str, u64)]) -> Project {
+        let regions: Vec<_> = regions
+            .iter()
+            .map(|(address, bytes)| {
+                serde_json::json!({
+                    "name": format!("code-{address:x}"), "address": format!("{address:#x}"),
+                    "permissions": "r-x", "bytes": bytes,
+                })
+            })
+            .collect();
+        let snapshot = serde_json::json!({
+            "format": "rampage-snapshot-v1", "arch": "x86_64", "big_endian": false,
+            "provenance": "Owned reach test bytes; never executed",
+            "regions": regions, "entry": "0x1000", "seeds": ["0x1000"],
+        });
+        let mut binary = rampage_loaders::Binary::from_snapshot_bytes(serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        for (index, (name, stub)) in imports.iter().enumerate() {
+            binary.import_slots.push(rampage_loaders::ImportSlot {
+                address: 0x9000 + 8 * index as u64,
+                name: (*name).to_owned(),
+                library: None,
+            });
+            binary.symbols.push(rampage_loaders::Symbol {
+                name: format!("{name}@plt"),
+                address: *stub,
+                size: 6,
+                kind: rampage_loaders::SymbolKind::Function,
+            });
+        }
+        Project::new(binary)
+    }
+
+    /// `call target` at `site`.
+    fn call(site: u64, target: u64) -> String {
+        let offset = (target.wrapping_sub(site + 5) as u32).to_le_bytes();
+        format!("e8{}", rampage_arch::hex::bytes(&offset))
+    }
+
+    fn summary(project: &Project, max_depth: u32) -> ImportSummary {
+        project.function_reach(0x1000, max_depth).unwrap().import_summary.unwrap()
+    }
+
+    /// Review: imports called by the functions at the depth limit were dropped without a word, so
+    /// main -> helper -> puts at depth 1 was "complete" with nothing called.
+    #[test]
+    fn imports_past_the_depth_limit_make_the_summary_incomplete() {
+        let main = call(0x1000, 0x1010) + "c3";
+        let helper = call(0x1010, 0x2000) + "c3";
+        let project =
+            image_with_imports(&[(0x1000, &main), (0x1010, &helper), (0x2000, "ff25fa6f0000")], &[("puts", 0x2000)]);
+        let near = summary(&project, 1);
+        assert!(!near.complete && near.incomplete[0].contains("raise reach_depth"), "{near:#?}");
+        let deep = summary(&project, 2);
+        assert!(deep.complete && deep.called == ["puts"], "{deep:#?}");
+        // Nothing is left out when the function at the limit calls only what is already listed.
+        let main = call(0x1000, 0x1010) + &call(0x1005, 0x2000) + "c3";
+        let project =
+            image_with_imports(&[(0x1000, &main), (0x1010, &helper), (0x2000, "ff25fa6f0000")], &[("puts", 0x2000)]);
+        let near = summary(&project, 1);
+        assert!(near.complete && near.called == ["puts"], "{near:#?}");
+    }
+
+    /// Review: code past an undecodable instruction (0x06 in 64-bit mode) is not read, and the summary did not say
+    /// so: after a call, at a branch target, and after a plain instruction.
+    #[test]
+    fn undecodable_code_makes_the_summary_incomplete() {
+        let after_call = call(0x1000, 0x2000) + "06" + &call(0x1006, 0x2010) + "c3";
+        let at_target = call(0x1000, 0x2000) + "740190" + "06c3";
+        let after_plain = call(0x1000, 0x2000) + "9006c3";
+        for code in [after_call, at_target, after_plain] {
+            let regions = [(0x1000, code.as_str()), (0x2000, "ff25fa6f0000"), (0x2010, "ff25f26f0000")];
+            let project = image_with_imports(&regions, &[("puts", 0x2000), ("getenv", 0x2010)]);
+            let found = summary(&project, 64);
+            assert_eq!(found.called, ["puts"], "{code}: {found:#?}");
+            assert!(
+                !found.complete && found.incomplete.iter().any(|why| why.contains("undecodable")),
+                "{code}: {found:#?}"
+            );
+        }
+    }
+
+    /// Review: names were cut to 160 bytes before they were compared, so two long ones became one.
+    #[test]
+    fn long_import_names_stay_distinct() {
+        let long = "x".repeat(200);
+        let (first, second) = (format!("{long}_a"), format!("{long}_b"));
+        let main = call(0x1000, 0x2000) + &call(0x1005, 0x2010) + "c3";
+        let regions = [(0x1000, main.as_str()), (0x2000, "ff25fa6f0000"), (0x2010, "ff25f26f0000")];
+        let project = image_with_imports(&regions, &[(&first, 0x2000), (&second, 0x2010)]);
+        assert_eq!(summary(&project, 1).called, [first, second]);
+    }
+
+    /// Review: names past the summary's byte budget were counted and nowhere to be had. `limit: 0` pages them.
+    #[test]
+    fn every_import_name_is_reachable_by_paging() {
+        let names: Vec<String> = (0..150).map(|index| format!("import_{index:03}_{}", "y".repeat(180))).collect();
+        let stubs: Vec<(&str, u64)> =
+            names.iter().enumerate().map(|(index, name)| (name.as_str(), 0x2000 + 16 * index as u64)).collect();
+        let mut main: String =
+            stubs.iter().enumerate().map(|(index, &(_, stub))| call(0x1000 + 5 * index as u64, stub)).collect();
+        main.push_str("c3");
+        let stub_code: Vec<(u64, String)> = stubs
+            .iter()
+            .enumerate()
+            .map(|(index, &(_, stub))| {
+                let offset = (0x9000 + 8 * index as u64 - (stub + 6)) as u32;
+                (stub, format!("ff25{}", rampage_arch::hex::bytes(&offset.to_le_bytes())))
+            })
+            .collect();
+        let mut regions = vec![(0x1000, main.as_str())];
+        regions.extend(stub_code.iter().map(|(stub, code)| (*stub, code.as_str())));
+        let project = image_with_imports(&regions, &stubs);
+        let first = project.function_reach(0x1000, 1).unwrap();
+        assert!(first.notes.iter().any(|note| note.contains("of 150 import names")), "{:?}", first.notes);
+        let (mut paged, mut offset, mut pages) = (Vec::new(), 0, 0);
+        loop {
+            let options = ReachOptions { offset, limit: 0, ..ReachOptions::depth(1) };
+            let page = serde_json::to_value(project.function_reach_with(0x1000, options).unwrap()).unwrap();
+            let summary = &page["import_summary"];
+            paged.extend(summary["called"].as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()));
+            pages += 1;
+            let Some(next) = summary["next_offset"].as_u64() else { break };
+            offset = next as usize;
+        }
+        assert_eq!(paged, names);
+        assert!(pages > 1);
+    }
 
     /// tests/fixtures/src/vcall-classes.cpp: `Stage::run` calls `shape` through `this`'s vtable; `Smooth`
     /// derives from `Stage`, inherits `run` and overrides `shape` (which calls a helper directly).
@@ -658,6 +1159,11 @@ mod reach_tests {
         let keys: Vec<(u32, bool)> = all.functions.iter().map(|row| (row.depth, row.r#virtual)).collect();
         assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "depth, then direct before virtual: {keys:?}");
         assert!(all.functions_next_offset.is_none() && all.virtual_tables.is_empty());
+        // Fifteenth field run: the default adds the overrides of every class together and said so nowhere.
+        assert!(all.import_summary.as_ref().unwrap().classes_merged >= 2, "{all:#?}");
+        let note = &all.notes[0];
+        assert!(note.contains("overrides of 2 classes together") && note.contains("virtual own_class"), "{note}");
+        assert!(note.contains("(Stage") || note.contains("Stage)"), "{note}");
 
         // One row a page: each page continues where the last stopped, and together they are the whole list.
         let mut paged = Vec::new();
@@ -683,6 +1189,8 @@ mod reach_tests {
         let own = project.function_reach_with(STAGE_RUN, options(ReachVirtual::OwnClass, 0, 100)).unwrap();
         assert!(addresses(&own).contains(&STAGE_SHAPE) && !addresses(&own).contains(&SMOOTH_SHAPE), "{own:#?}");
         assert_eq!(own.virtual_tables.len(), 1, "{own:#?}");
+        assert_eq!(own.import_summary.as_ref().unwrap().classes_merged, 0, "{own:#?}");
+        assert!(!own.notes.iter().any(|note| note.contains("classes together")), "{own:#?}");
         assert!(own.notes.iter().any(|note| note.starts_with("1 other vtables hold this method")), "{own:#?}");
         // Naming Smooth's vtable follows its override instead.
         let index = crate::virtual_calls::VirtualIndex::new(&project.binary);
@@ -753,6 +1261,7 @@ mod reach_tests {
         let mut imports: Vec<ReachedImport> = (0..300)
             .map(|index| ReachedImport {
                 name: name.clone(),
+                full_name: String::new(),
                 library: None,
                 address: index,
                 depth: 1,

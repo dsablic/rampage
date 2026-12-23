@@ -196,6 +196,14 @@ public:
 };
 typedef rangemap<ParamEntryRange> ParamEntryResolver;	///< A map from offset to ParamEntry
 
+/// \brief rampage: a register a call passes an argument in, whether the function called is known to read it as a
+/// parameter, and whether it does so whichever way it runs
+struct ConsumedArgument {
+  VarnodeData storage;
+  bool reads;
+  bool always;
+};
+
 /// \brief A register or memory register that may be used to pass a parameter or return value
 ///
 /// The parameter recovery utilities (see ParamActive) use this to denote a putative
@@ -223,7 +231,9 @@ public:
     indcreate_formed = 0x80,	///< The trial is built out of an indirect creation
     condexe_effect = 0x100,	///< This trial may be affected by conditional execution
     ancestor_realistic = 0x200,	///< Trial has a realistic ancestor
-    ancestor_solid = 0x400	///< Solid movement into the Varnode
+    ancestor_solid = 0x400,	///< Solid movement into the Varnode
+    callee_consumes = 0x800,	///< rampage: the callee's own code reads this storage as a parameter
+    callee_always = 0x1000	///< rampage: the callee reads it whichever way it runs
   };
 private:
   uint4 flags;			///< Boolean properties of the trial
@@ -265,6 +275,9 @@ public:
   bool hasAncestorRealistic(void) const { return ((flags & ancestor_realistic)!=0); }	///< Does \b this have a realistic ancestor
   void setAncestorSolid(void) { flags |= ancestor_solid; }	///< Mark \b this as showing solid movement into Varnode
   bool hasAncestorSolid(void) const { return ((flags & ancestor_solid)!=0); }	///< Does \b this show solid movement into Varnode
+  void setCalleeConsumes(bool always) { flags |= always ? (callee_consumes | callee_always) : callee_consumes; }	///< rampage: Mark \b this as read by the callee as a parameter
+  bool isCalleeConsumed(void) const { return ((flags & callee_consumes)!=0); }	///< rampage: Does the callee read \b this as a parameter
+  bool isCalleeAlwaysConsumed(void) const { return ((flags & callee_always)!=0); }	///< rampage: Does the callee read \b this on every path
   int4 slotGroup(void) const { return entry->getSlot(addr,size-1); }	///< Get position of \b this within its parameter \e group
   void setAddress(const Address &ad,int4 sz) { addr=ad; size=sz; }	///< Reset the memory range of \b this trial
   ParamTrial splitHi(int4 sz) const;			///< Create a trial representing the first part of \b this
@@ -272,6 +285,7 @@ public:
   bool testShrink(const Address &newaddr,int4 sz) const;	///< Test if \b this trial can be made smaller
   bool operator<(const ParamTrial &b) const;		///< Sort trials in formal parameter order
   void setFixedPosition(int4 pos) { fixedPosition = pos; }  ///< Set fixed position
+  int4 getFixedPosition(void) const { return fixedPosition; }	///< rampage: Get fixed position
   static bool fixedPositionCompare(const ParamTrial &a, const ParamTrial &b); ///< Sort by fixed position; stable for fixedPosition = -1
 };
 
@@ -1754,6 +1768,8 @@ public:
   void checkInputTrialUse(Funcdata &data,AliasChecker &aliascheck);
   void checkOutputTrialUse(Funcdata &data,vector<Varnode *> &trialvn);
   void buildInputFromTrials(Funcdata &data);
+  void deriveCallInputMap(const Architecture *glb,ParamActive *active) const;	///< rampage: derive the inputs, within Architecture::optionalArguments
+  const vector<VarnodeData> &getRecoveredArguments(void) const { return recoveredArgs; }	///< rampage: storage of each recovered argument
   /// rampage: whether the recovered (unlocked) argument at input slot \b slot of the call was passed in a hard-float
   /// VFP argument register, from the storage its trial had (a constant argument keeps no storage of its own). Only
   /// while the call still has the inputs recovery gave it (\b numInputs counts the call target too): once they

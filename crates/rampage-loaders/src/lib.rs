@@ -14,6 +14,7 @@ pub mod imx;
 pub mod labels;
 pub mod linkage;
 mod load;
+mod loaded_pointers;
 mod macho;
 mod model;
 pub mod msvc;
@@ -44,6 +45,7 @@ pub use linkage::{
     LinkageLimitation, LinkageLimits, LinkageMetadata, LinkageStatus, LinkageSymbol, linkage_metadata,
 };
 pub use load::{Binary, Embedded, ImageAt, InventorySourceContext, LoadError};
+pub use loaded_pointers::LoadedPointers;
 pub use model::{Export, Format, Import, ImportSlot, Perms, Section, SectionKind, Segment, Symbol, SymbolKind};
 pub use raw::{
     CORTEX_M_SRAM, MAX_RAW_BYTES, MAX_RAW_NATIVE_BYTES, MAX_RAW_REGIONS, MAX_RAW_SEEDS, RawCodeImage, RawCodeOptions,

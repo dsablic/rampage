@@ -13,6 +13,7 @@ internal milestone numbers they were recorded under.
 
 | Report | Contents |
 | --- | --- |
+| [Arguments and results against debug info](benchmarks/arguments-2026-12-23.md) | How often the C drops or invents a parameter or argument, or shows `void` for a value, on 18 builds for six processors: 2,112 of 2,390 functions have the right parameters and 2,439 of 2,860 calls the right arguments. |
 | [Suite v4 with radare2's MCP server (Haiku)](benchmarks/r2mcp-haiku-2026-11-21.md) | One `claude-haiku-5-5` pass of suite v4 through r2mcp 1.9.0 (radare2 6.2.6, r2ghidra), beside rampage 1.10.0's: 10/20 against 17/20 strict, most of r2mcp's misses being tools its default set leaves out. |
 | [Flywheel headroom](benchmarks/flywheel-headroom-2026-11-21.md) | What library identification, embedded library identification and parameter type classes still miss, how much of it is reachable, and how much a trivial baseline or one-feature miner takes; picks libid for the unattended code loop. |
 | [Acceptance pass on independently built inputs](benchmarks/acceptance-2026-11-20.md) | The 2026-11-20 acceptance set: OpenWrt, MicroPython ESP32/ESP8266, Debian zlib for mipsel and an F-Droid APK pair through the MCP tools, plus eight Haiku tasks; 17 of 20 checks pass after the fixes it led to. |
@@ -369,6 +370,64 @@ Its four controlled cases passed 15 selected assertions (x64/ARM64 greeting call
 x64 arguments). That pass is bounded integration coverage, not a general decompilation accuracy percentage, and it is a
 recorded result, not a rerun against the current tree. See the
 [corpus runner reference](decompiler-corpus.md) for identity scope, assertion denominators and resource limits.
+
+### Arguments and results against debug info
+
+`rampage-eval arguments` decompiles stripped programs and compares the C with what their debug info declares. It takes
+the rampage binary to measure, so two builds can be compared, and runs in about a minute:
+
+```sh
+cargo build --release -p rampage-cli -p rampage-worker -p rampage-eval
+target/release/rampage-eval arguments --rampage target/release/rampage --json new.json \
+    --baseline docs/benchmarks/arguments-2026-12-23.json
+```
+
+It prints a table per processor and optimisation level, what could not be scored and why, and the worst cases with the C
+line and the declared prototype or source call. `--baseline` adds how each build's right, wrong, halved and unjudged
+counts changed and the new cases, wrong values first; it warns when the baseline was measured on another corpus.
+`--build arm-hard-O2` measures one build, and `--trace FILE` writes every judgement, right ones included. The report
+names the binary, the `rampage-worker` beside it, which holds the decompiler (`RAMPAGE_WORKER` is ignored), and the
+corpus by SHA-256. The command fails when any function gives no usable C.
+
+| Compared | With |
+| --- | --- |
+| A function's parameters: right, missing, invented, halved | The registers and stack words the calling convention gives the declared ones |
+| `void` or a value, both mistakes apart; a 64-bit result shown in one register is counted, not a mistake | The declared result |
+| Each direct call's arguments: right, missing, invented, halved | The callee's prototype |
+| A variadic call's extra arguments | The types of the arguments in the source |
+| The value shown for a constant argument: right, wrong, not judged | The literal in the source, in that argument's own register or stack word |
+
+A wrong value is listed before every other mistake: a parameter or a leftover register where the program passes `0.25`
+reads as a fact, which a missing argument does not. Integer, float and double literals are compared, with their sign and
+conversions; strings and addresses are not. The C as printed is judged, and the engine's own list only gives a rounded
+float its exact bits. Any spelling of the constant is right: its bit pattern, a cast, a double in two halves, a local
+the C assigns it once and always before the call, or a read-only variable that holds it. What the C does not make plain
+is not judged, by reason; most often it is unknown which register a shown argument is in, because the call leaves
+another out.
+
+**Other values are not compared**, with one exception: an argument shown as a register the C never sets (`in_`,
+`extraout_`, `unaff_`, or a parameter the caller does not have) is a wrong value, unless the callee never reads it. That
+includes a register that does hold the right value where the C does not say so, such as the result of a call shown as
+`void`. So a call counted as right has the right arguments in number and place, and may still name the wrong variable.
+
+Counted apart, not as mistakes: a parameter the function never reads, a wide value shown in register-sized pieces, the
+registers a variadic function saves. A wide argument shown by half is never right. Not compared: types and widths,
+names, and the order of parameters where integers and floats use separate registers (the C may list `f0` before `x0`).
+Where the engine gives no storage for a call's arguments, a leftover register among them or the callee's shown prototype
+says where they are; failing that they are compared by count and size, and an absent argument is then put down to a
+parameter the callee never reads, if there is one. A double that could be two pieces, or one half beside another
+register, is then not scored.
+
+The corpus (`tests/fixtures/arguments`) is C and C++ written for this, built by clang for x86-64, AArch64, hard-float Arm,
+soft-float and hard-float Cortex-M and big-endian MIPS32 at `-O0`, `-O2` and `-Os`. `tests/fixtures/build-argument-shapes.sh`
+rebuilds it and the truth files. GCC's code is not covered, and the shapes are picked to be hard, so the
+rates say how two versions compare, not how often ordinary programs go wrong.
+
+The test suite runs four of the builds and fails when a function gives no C, a constant argument has a wrong value, more
+parameters or arguments are invented or more leftovers passed than in the baseline, or fewer are scored or shown right
+(`GATES` in `crates/rampage-eval/tests/arguments.rs`: move a number when the decompiler improves). The other numbers are
+printed, not gated. A second test alters the C and checks that this gate fails. The [2026-12-23
+baseline](benchmarks/arguments-2026-12-23.md) has the numbers and the main causes.
 
 ## Earlier measurements
 

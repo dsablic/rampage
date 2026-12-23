@@ -116,7 +116,7 @@ pub struct LanguageSymbol {
 
 /// The class a vtable belongs to, from its demangled name. The Itanium demanglers spell it `vtable for Foo`
 /// (c++filt) or `{vtable(Foo)}` (cpp_demangle); MSVC spells it ``Foo::`vftable'``.
-fn vtable_class(demangled: &str) -> Option<String> {
+pub fn vtable_class(demangled: &str) -> Option<String> {
     let name = demangled
         .strip_prefix("vtable for ")
         .or_else(|| demangled.strip_prefix("{vtable(").and_then(|rest| rest.strip_suffix(")}")))

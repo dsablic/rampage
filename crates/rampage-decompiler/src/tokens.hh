@@ -76,6 +76,14 @@ public:
             EmitNoMarkup::tagField(text, color, type, offset, op);
         });
     }
+    // Only a comment within an expression comes in one piece; the others are printed word by word, and are no tokens.
+    void tagComment(const std::string &text, syntax_highlight color, const ghidra::AddrSpace *space,
+                    ghidra::uintb offset) override {
+        bool whole = text.size() > 4 && text.compare(0, 2, "/*") == 0 && text.compare(text.size() - 2, 2, "*/") == 0;
+        auto emit = [&] { EmitNoMarkup::tagComment(text, color, space, offset); };
+        if (whole) record({text, "comment", offset, true}, emit);
+        else emit();
+    }
 };
 
 inline void collectFlow(ghidra::Funcdata *function, std::vector<Token> &tokens) {

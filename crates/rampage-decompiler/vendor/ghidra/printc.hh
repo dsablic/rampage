@@ -99,6 +99,7 @@ protected:
   static OpToken boolean_or;		///< The \e boolean \e or operator
   static OpToken boolean_xor;		///< The \e boolean \e xor operator
   static OpToken assignment;		///< The \e assignment operator
+  static OpToken comment_space;		///< rampage: between an argument and a comment about it
   static OpToken comma;			///< The \e comma operator (for parameter lists)
   static OpToken new_op;		///< The \e new operator
   static OpToken multequal;		///< The \e in-place \e multiplication operator

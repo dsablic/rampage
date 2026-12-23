@@ -1053,7 +1053,13 @@ pub(super) fn prepare(
         operations.push(WorkerOperation::Symbol { address, name });
         if let Some(raw) = identity.raw.filter(|name| !name.is_empty()) {
             let name = canonical(raw).to_owned();
-            operations.push(WorkerOperation::RuntimePrototype { address, indirect: false, name, optional: true });
+            operations.push(WorkerOperation::RuntimePrototype {
+                address,
+                indirect: false,
+                name,
+                optional: true,
+                library: identity.import,
+            });
         }
         if identity.noreturn() || context.noreturn_wrappers.contains(&address) {
             operations.push(WorkerOperation::NoReturn { address, indirect: false });
@@ -1069,6 +1075,7 @@ pub(super) fn prepare(
             indirect: true,
             name: canonical(&import.name).to_owned(),
             optional: true,
+            library: true,
         });
         if is_noreturn_import(&import.name) {
             operations.push(WorkerOperation::NoReturn { address, indirect: true });

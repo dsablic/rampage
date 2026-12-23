@@ -135,6 +135,10 @@ pub struct PeripheralCallRow {
     pub callee: String,
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub address: u64,
+    /// A distinctive string the callee itself references (a log tag, a module name, a message): evidence of what it
+    /// is, not its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uses_string: Option<String>,
     /// Functions the walk read, the callee included.
     pub functions: usize,
     /// The walk stopped at its depth or function bound.
@@ -791,6 +795,15 @@ const SHARED_STOP_CALLERS: usize = 4;
 /// Callees not entered named per row.
 const MAX_NOT_ENTERED: usize = 4;
 
+/// Functions that may reference a string before it says nothing about any of them.
+const DISTINCTIVE_FUNCTIONS: usize = 8;
+/// Bytes of a string that still reads as a tag, name or short message.
+const DISTINCTIVE_BYTES: usize = 64;
+/// Letters it needs: fewer is as likely a format or data that happens to print.
+const DISTINCTIVE_LETTERS: usize = 3;
+/// References read to a string, and strings weighed per callee.
+const DISTINCTIVE_WORK: usize = 256;
+
 /// `NAME ACCESS` per block, by address.
 fn block_summary(blocks: BTreeMap<&BlockKey, (usize, usize)>) -> Vec<String> {
     blocks
@@ -851,6 +864,65 @@ impl Project {
         callers.len() >= SHARED_STOP_CALLERS
     }
 
+    /// The string `function` itself references that the fewest functions reference (at most
+    /// [`DISTINCTIVE_FUNCTIONS`]); of equals, one without spaces or `%` (a tag or name before a message), then the
+    /// shorter. None when it references no such string. A word the function itself loads (its literal pool) is no
+    /// string, whatever its bytes spell.
+    fn distinctive_string(
+        &self,
+        analysis: &crate::project::Analysis,
+        decoder: &mut dyn rampage_arch::Disassembler,
+        function: u64,
+    ) -> Option<String> {
+        use rampage_analysis::discover::XrefKind;
+        let program = &analysis.program;
+        let (xrefs, by_source) = (&program.xrefs, &analysis.xrefs_by_source);
+        let mut targets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for block in &program.function_at(function)?.blocks {
+            let first = by_source.partition_point(|&index| xrefs[index].from < block.start);
+            let last = by_source.partition_point(|&index| xrefs[index].from < block.end);
+            for xref in by_source[first..last].iter().map(|&index| xrefs[index]) {
+                if xref.kind == XrefKind::Data {
+                    targets.entry(xref.to).or_default().push(xref.from);
+                }
+            }
+        }
+        // Whether the instruction at `site` loads the word at `target` itself.
+        let mut loads = |site: u64, target: u64| {
+            let Some(code) = self.binary.code_from(site) else { return false };
+            decoder.begin_run();
+            let instruction = decoder.decode(code, site);
+            instruction.accesses && instruction.data_ref == Some(target)
+        };
+        targets
+            .into_iter()
+            .take(DISTINCTIVE_WORK)
+            .filter(|&(target, _)| analysis.function_containing(target).is_none())
+            .filter_map(|(target, sites)| {
+                let text = crate::listing::string_at(&self.binary, target)?.trim().to_owned();
+                let letters = text.bytes().filter(u8::is_ascii_alphabetic).count();
+                if text.len() > DISTINCTIVE_BYTES || letters < DISTINCTIVE_LETTERS {
+                    return None;
+                }
+                if sites.iter().all(|&site| loads(site, target)) {
+                    return None;
+                }
+                let references = program.xrefs_to(target);
+                if references.len() > DISTINCTIVE_WORK {
+                    return None;
+                }
+                let users: BTreeSet<u64> = references
+                    .iter()
+                    .filter(|xref| xref.kind == XrefKind::Data)
+                    .filter_map(|xref| analysis.function_containing(xref.from))
+                    .collect();
+                let phrase = text.contains(|letter: char| letter.is_whitespace() || letter == '%');
+                (users.len() <= DISTINCTIVE_FUNCTIONS).then_some((users.len(), phrase, text.len(), target, text))
+            })
+            .min()
+            .map(|(.., text)| text)
+    }
+
     /// The `from` view: the root's own blocks, then per direct call in call-site order the blocks the callee and
     /// the functions it calls (tail jumps included; imports and shared error and reset paths not entered; bounded
     /// per row and per page) touch.
@@ -885,6 +957,12 @@ impl Project {
         let mut not_entered_all: BTreeSet<u64> = BTreeSet::new();
         let page = crate::rows::Page::of(calls.iter().copied(), Some(query.offset), Some(query.limit.max(1)));
         let mut rows = Vec::with_capacity(page.items.len());
+        let mut decoder = crate::decoder::project_decoder(self).ok();
+        if let Some(decoder) = &mut decoder
+            && self.binary.has_code_modes()
+        {
+            decoder.set_code_modes(&analysis.program.code_modes);
+        }
         for (call, callee) in page.items {
             let mut walked = std::collections::HashSet::from([callee]);
             let mut queue = std::collections::VecDeque::from([(callee, 0usize)]);
@@ -936,6 +1014,9 @@ impl Project {
                 call,
                 callee: name(callee),
                 address: callee,
+                uses_string: decoder
+                    .as_mut()
+                    .and_then(|decoder| self.distinctive_string(analysis, decoder.as_mut(), callee)),
                 functions: walked.len(),
                 truncated: truncated || cut,
                 blocks,

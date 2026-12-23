@@ -1584,6 +1584,17 @@ pub fn xrefs(out: &mut impl Write, path: &Path, target: XrefTarget, options: &Op
             .unwrap_or_default();
         writeln!(out, "{:#018x} {kind} {:#018x}{to_name}  (in {from_function}){base}", row.from, row.to)?;
     }
+    if let XrefQuery::To(address) = query
+        && let Some(data) = project.data_references(address, 0, Some(usize::MAX))?
+    {
+        for word in &data.items {
+            let holder = word.holder.as_deref().or(word.section.as_deref()).unwrap_or("?");
+            writeln!(out, "{:#018x} data word {:#018x}  (in {holder})", word.at, data.address)?;
+        }
+        if let Some(left_out) = &data.not_counted {
+            writeln!(out, "not counted: {left_out}")?;
+        }
+    }
     Ok(())
 }
 

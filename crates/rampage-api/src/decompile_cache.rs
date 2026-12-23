@@ -7,7 +7,8 @@
 //! process, or the supervised worker with its limits and executable) and every annotation except comments and the
 //! findings ledger ([`crate::annotations::Annotations::decompile_fingerprint`]). An edit therefore invalidates by
 //! changing the key: a comment or finding keeps every stored decompilation; any other edit makes every one miss,
-//! and each is recomputed when next asked for. Only successful results are stored. External specifications
+//! and each is recomputed when next asked for. Only successful results are stored, and none whose search for left out
+//! arguments did not finish. External specifications
 //! (`GHIDRA_INSTALL_DIR`), which can change without rampage knowing, disable it.
 //!
 //! The row is untrusted: it is used only when the store's checksum and framing match and the body decodes
@@ -27,7 +28,7 @@ use crate::{AnalysisStore, Project};
 /// Bump whenever the decompilation pipeline (the engine, the symbol, type and propagation plans, or the result
 /// shape) changes for the same key inputs. `decompile_cache_golden` (tests/integration) records digests of the
 /// decompiled C per fixture function and OS under this version and fails when they change but the version did not.
-pub const DECOMPILE_CACHE_VERSION: u32 = 13;
+pub const DECOMPILE_CACHE_VERSION: u32 = 14;
 
 /// A stored decompilation as kept in the store: everything [`Decompilation`] holds except what is recomputed from
 /// it (`recovery_status` and `variables`, both functions of `structure`).
@@ -141,6 +142,10 @@ impl<'a> Entry<'a> {
 
     /// Stores `decompilation` (best effort: a busy or failing store only skips the write).
     pub(crate) fn store(&self, decompilation: &Decompilation) {
+        // One that took too long, or that the worker was run again for, may be better another time.
+        if decompilation.code.starts_with(rampage_decompiler::ARGUMENT_SEARCH_UNFINISHED) {
+            return;
+        }
         // A switch flipped while this decompiled may have reached the plan: never store under the old key.
         if decompilation.address != self.address || self.evidence.0.load(Ordering::SeqCst) != self.evidence.1 {
             return;

@@ -5727,7 +5727,11 @@ void FuncCallSpecs::checkInputTrialUse(Funcdata &data,AliasChecker &aliascheck)
     }
     else {
       if (ancestorReal.execute(op,slot,&trial,true)) {
-	if (data.ancestorOpUse(maxancestor,vn,op,trial,0,0)) {
+	// rampage: a value the callee reads as a parameter whichever way it runs is one whatever else the caller does
+	// with it, unless it is what an earlier call left in a register that is not its result
+	bool consumed = trial.isCalleeAlwaysConsumed()
+	  && (!trial.isIndCreateFormed() || data.getArch()->isResultRegister(trial.getAddress(),trial.getSize()));
+	if (consumed || data.ancestorOpUse(maxancestor,vn,op,trial,0,0)) {
 	  trial.markActive();
 	  if (trial.hasCondExeEffect())
 	    activeinput.markNeedsFinalCheck();
@@ -5735,8 +5739,13 @@ void FuncCallSpecs::checkInputTrialUse(Funcdata &data,AliasChecker &aliascheck)
 	else
 	  trial.markInactive();
       }
-      else if (vn->isInput())	// Not likely a parameter but maybe
-	trial.markInactive();
+      else if (vn->isInput()) {	// Not likely a parameter but maybe
+	// rampage: the caller passes its own parameter on in place, as the callee reads it
+	if (trial.isCalleeConsumed() && !vn->isUnaffected())
+	  trial.markActive();
+	else
+	  trial.markInactive();
+      }
       else
 	trial.markNoUse();	// An ancestor is unaffected, an unusual input, or killed by a call
     }
@@ -5766,6 +5775,52 @@ void FuncCallSpecs::checkOutputTrialUse(Funcdata &data,vector<Varnode *> &trialv
       curtrial.markActive();
     else
       curtrial.markInactive(); // don't call markNoUse, the value may be returned but not used
+  }
+}
+
+/// Derive the inputs of \b this call from its trials as the model does. A callee that takes only so many arguments after
+/// its fixed ones (Architecture::optionalArguments) then keeps no more, none that is a float, and none at all where the
+/// first was filled in for the sake of a later one. An unlocked call keeps the arguments on the stack up to the first one
+/// Architecture::allowsStackArgument refuses. (rampage)
+/// \param glb is the architecture
+/// \param active is the collection of input trials
+void FuncCallSpecs::deriveCallInputMap(const Architecture *glb,ParamActive *active) const
+
+{
+  int4 most = -1;
+  if (isDotdotdot() && isInputLocked())
+    most = glb->optionalArguments(*this,*active);
+  if (most < 0) {
+    deriveInputMap(active);
+    if (isInputLocked()) return;
+    bool refused = false;
+    for(int4 i=0;i<active->getNumTrials();++i) {	// Sorted by the model: the stack in order
+      ParamTrial &trial(active->getTrial(i));
+      if (!trial.isUsed() || trial.getAddress().getSpace()->getType() != IPTR_SPACEBASE) continue;
+      refused = refused || !glb->allowsStackArgument(*this,trial);
+      if (refused)
+	trial.markNoUse();
+    }
+    return;
+  }
+  vector<Address> seen;		// Trials with a value of their own
+  for(int4 i=0;i<active->getNumTrials();++i)
+    if (active->getTrial(i).isActive())
+      seen.push_back(active->getTrial(i).getAddress());
+  deriveInputMap(active);
+  int4 count = 0;
+  for(int4 i=0;i<active->getNumTrials();++i) {
+    ParamTrial &trial(active->getTrial(i));
+    if (!trial.isUsed() || trial.getFixedPosition() >= 0) continue;
+    bool isfloat = trial.getEntry() != (const ParamEntry *)0 && trial.getEntry()->getType() == TYPECLASS_FLOAT;
+    if (!isfloat) {
+      if (count < most && find(seen.begin(),seen.end(),trial.getAddress()) != seen.end()) {
+	count += 1;
+	continue;
+      }
+      count = most;		// Nothing after one left out
+    }
+    trial.markNoUse();
   }
 }
 

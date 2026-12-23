@@ -55,6 +55,24 @@ pub fn with_time_limit<R>(limit: std::time::Duration, work: impl FnOnce() -> R) 
     work()
 }
 
+/// How arguments that calls leave out are looked for. Whatever ends the search, the decompilation there was before it
+/// is the result, with a warning that says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgumentSearch {
+    /// Not at all, and the result says so.
+    Skipped,
+    /// Within `limit` from now.
+    On { limit: Option<std::time::Duration> },
+    /// Fails after its work is done, for tests.
+    Failing,
+    /// Fails so that the engine cannot be used after ([`Decompiler::usable`]), for tests.
+    Breaking,
+}
+
+/// The first line of a decompilation whose search for arguments calls leave out ended before it was done, for lack of
+/// time or by a failure: the same function may decompile better another time, so it is no result to keep.
+pub const ARGUMENT_SEARCH_UNFINISHED: &str = "/* WARNING: Looking for arguments calls leave out did not finish */";
+
 use rampage_arch::Arch;
 
 /// Ghidra's decompiler library keeps process-global state and is not built for concurrent use, so every call
@@ -172,6 +190,7 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
     ("write", "{ssize_t} write(int4 fd, void *buf, {size_t} n)"),
     ("close", "int4 close(int4 fd)"),
     ("open", "int4 open(char *path, int4 flags, ...)"),
+    ("open64", "int4 open64(char *path, int4 flags, ...)"),
     ("unlink", "int4 unlink(char *path)"),
     ("access", "int4 access(char *path, int4 mode)"),
     ("dup", "int4 dup(int4 fd)"),
@@ -226,6 +245,7 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
     ("unsetenv", "int4 unsetenv(char *name)"),
     // unistd / files (more)
     ("fcntl", "int4 fcntl(int4 fd, int4 cmd, ...)"),
+    ("fcntl64", "int4 fcntl64(int4 fd, int4 cmd, ...)"),
     ("ioctl", "int4 ioctl(int4 fd, {ulong} request, ...)"),
     ("stat", "int4 stat(char *path, void *buf)"),
     ("fstat", "int4 fstat(int4 fd, void *buf)"),
@@ -277,6 +297,7 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
     ("difftime", "float8 difftime({time_t} end, {time_t} start)"),
     ("getppid", "{pid_t} getppid(void)"),
     ("openat", "int4 openat(int4 dirfd, char *path, int4 flags, ...)"),
+    ("openat64", "int4 openat64(int4 dirfd, char *path, int4 flags, ...)"),
     ("creat", "int4 creat(char *path, {mode_t} mode)"),
     ("umask", "{mode_t} umask({mode_t} mask)"),
     ("chmod", "int4 chmod(char *path, {mode_t} mode)"),
@@ -405,7 +426,13 @@ unsafe extern "C" {
         has_target: u8,
         name: *const c_char,
     ) -> *const c_char;
-    fn rampage_decomp_prototype(handle: *mut Opaque, addr: u64, indirect: u8, text: *const c_char) -> *const c_char;
+    fn rampage_decomp_prototype(
+        handle: *mut Opaque,
+        addr: u64,
+        indirect: u8,
+        runtime: u8,
+        text: *const c_char,
+    ) -> *const c_char;
     fn rampage_decomp_noreturn(handle: *mut Opaque, addr: u64, indirect: u8) -> *const c_char;
     fn rampage_decomp_tail_call(handle: *mut Opaque, site: u64) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
@@ -416,6 +443,13 @@ unsafe extern "C" {
         integers: u8,
         integer_floor: u64,
     ) -> *const c_char;
+    fn rampage_decomp_pointer_table(
+        handle: *mut Opaque,
+        addr: u64,
+        slots: u32,
+        code: u8,
+        name: *const c_char,
+    ) -> *const c_char;
     fn rampage_decomp_data_region(handle: *mut Opaque, first: u64, last: u64, prefix: *const c_char) -> *const c_char;
     fn rampage_decomp_volatile_range(handle: *mut Opaque, first: u64, last: u64) -> *const c_char;
     fn rampage_decomp_read_only_range(handle: *mut Opaque, first: u64, last: u64, read_only: u8) -> *const c_char;
@@ -423,6 +457,8 @@ unsafe extern "C" {
     fn rampage_decomp_fold_read_only(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_parameter_evidence(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_float_registers(handle: *mut Opaque, enabled: u8) -> *const c_char;
+    fn rampage_decomp_mode_flags(handle: *mut Opaque, flags: u32);
+    fn rampage_decomp_result_register(handle: *mut Opaque, entry: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_class_parameter(
         handle: *mut Opaque,
         entry: u64,
@@ -469,6 +505,7 @@ unsafe extern "C" {
     ) -> *const c_char;
     fn rampage_decomp_function(handle: *mut Opaque, addr: u64, name: *const c_char, thumb: u8) -> *mut c_char;
     fn rampage_decomp_set_time_limit(handle: *mut Opaque, milliseconds: u64);
+    fn rampage_decomp_argument_search(handle: *mut Opaque, mode: u8, milliseconds: u64);
     fn rampage_decomp_usable(handle: *mut Opaque) -> u8;
     fn rampage_decomp_free_string(text: *mut c_char);
     fn rampage_decomp_token_count(handle: *mut Opaque) -> usize;
@@ -739,11 +776,24 @@ impl Decompiler {
 
     /// Applies one C signature by address, not by its declaration's name. `indirect` addresses an import slot.
     pub fn apply_prototype(&mut self, address: u64, indirect: bool, declaration: &str) -> Result<(), Error> {
+        self.give_prototype(address, indirect, false, declaration)
+    }
+
+    /// [`Self::apply_prototype`] for a function known to be the C library's ([`Self::c_prototype`]): calls to `open`,
+    /// `openat`, `fcntl` and `ioctl` then take one argument after the fixed ones at most, which a prototype somebody
+    /// gave a function of that name does not say.
+    pub fn apply_runtime_prototype(&mut self, address: u64, indirect: bool, declaration: &str) -> Result<(), Error> {
+        self.give_prototype(address, indirect, true, declaration)
+    }
+
+    fn give_prototype(&mut self, address: u64, indirect: bool, runtime: bool, declaration: &str) -> Result<(), Error> {
         self.valid_address(address)?;
         let declaration = CString::new(declaration).map_err(|_| Error::Ghidra("prototype contains NUL".to_owned()))?;
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle and a live C declaration; the returned error belongs to the handle.
-        ffi_result(unsafe { rampage_decomp_prototype(self.handle, address, u8::from(indirect), declaration.as_ptr()) })
+        ffi_result(unsafe {
+            rampage_decomp_prototype(self.handle, address, u8::from(indirect), u8::from(runtime), declaration.as_ptr())
+        })
     }
     /// Marks the registered function at `address` (or, when `indirect`, the import slot's function) as never
     /// returning, so decompiled callers end their control flow at calls to it.
@@ -793,6 +843,15 @@ impl Decompiler {
                 integer_floor.unwrap_or(0),
             )
         })
+    }
+
+    /// Names the table of `slots` pointers at `address`, to code (a vtable's slot 0) or to text: a constant that is its
+    /// address prints as the name.
+    pub fn add_pointer_table(&mut self, address: u64, slots: u32, code: bool, name: &str) -> Result<(), Error> {
+        let name = CString::new(name).map_err(|_| Error::Ghidra("pointer table name contains NUL".to_owned()))?;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle and a live C string; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_pointer_table(self.handle, address, slots, u8::from(code), name.as_ptr()) })
     }
 
     /// Names unnamed globals in `first..=last` as `<prefix>_<hex address>` (`ram_20000004`). Regions must not overlap.
@@ -850,6 +909,43 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_float_registers(self.handle, u8::from(enabled)) })
+    }
+
+    /// Records that callers of the function at `entry` read `register` (`s0`, `d0`) after the call before writing it,
+    /// so it holds the function's result: Ghidra alone takes a value the function also stores as stored only, and
+    /// the function as `void`. Seen by the function's own decompilation only. A register its code leaves as it was,
+    /// or that a call it makes last clobbered, is still no result.
+    pub fn set_result_register(&mut self, entry: u64, register: &str) -> Result<(), Error> {
+        let register = CString::new(register).map_err(|_| Error::Ghidra("register name contains NUL".to_owned()))?;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle and NUL-terminated name; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_result_register(self.handle, entry, register.as_ptr()) })
+    }
+
+    /// The flags with which `open` and `openat` take a mode on the image's system: `O_CREAT`, and `O_TMPFILE` where there
+    /// is one. A call whose flags are a constant without any then shows no mode. Without this (or with 0) every call may
+    /// show one. Neither these two nor `fcntl` and `ioctl` ever show more than one argument after the fixed ones.
+    pub fn set_mode_flags(&mut self, flags: u32) {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle.
+        unsafe { rampage_decomp_mode_flags(self.handle, flags) }
+    }
+
+    /// Whether [`Self::decompile`] decompiles a function again to add arguments its calls leave out (on by default).
+    pub fn set_argument_search(&mut self, search: ArgumentSearch) {
+        let (mode, milliseconds) = match search {
+            ArgumentSearch::Skipped => (0, 0),
+            ArgumentSearch::On { limit: None } => (1, 0),
+            ArgumentSearch::On { limit: Some(limit) } => match u64::try_from(limit.as_millis()) {
+                Ok(0) => (0, 0),
+                milliseconds => (1, milliseconds.unwrap_or(u64::MAX).min(u64::MAX >> 24)),
+            },
+            ArgumentSearch::Failing => (2, 0),
+            ArgumentSearch::Breaking => (3, 0),
+        };
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle.
+        unsafe { rampage_decomp_argument_search(self.handle, mode, milliseconds) }
     }
 
     /// Whether this engine can still decompile: a failure that left the native state unsafe (a decoder error,

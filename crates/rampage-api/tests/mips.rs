@@ -227,6 +227,15 @@ fn compressed_instruction_sets_are_reported_as_not_decoded() {
         assert!(page.note.as_deref().is_some_and(|note| note.contains(&warning)), "{:?}", page.note);
         // The MIPS32 code is still analysed.
         assert!(page.page.total > 0);
+        // A code pointer with the ISA bit names its function: its instruction set is not known, so either parity does.
+        if isa == "microMIPS" {
+            let function = page.page.items[0].address;
+            let xrefs = |to: u64| {
+                let args = serde_json::json!({"to": format!("{to:#x}")});
+                rampage_api::tools::call(&rampage_api::tools::tools(), &project, "xrefs", args).0
+            };
+            assert!(xrefs(function | 1).contains("ISA bit set"), "{}", xrefs(function | 1));
+        }
     }
     // The MIPS16e flag on a 32-bit image turns MIPS16e decoding on, with no warning; a program with no MIPS16e code
     // analyses as before.

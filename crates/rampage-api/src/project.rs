@@ -168,6 +168,14 @@ impl PdbPreview<'_> {
     }
 }
 
+/// A table of pointers to code, or to text, at `address`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerTable {
+    pub(crate) address: u64,
+    pub(crate) slots: u32,
+    pub(crate) code: bool,
+}
+
 pub struct Project {
     pub binary: Binary,
     names: Names,
@@ -200,8 +208,8 @@ pub struct Project {
     /// Strings of at least `DEFAULT_STRING_LENGTH` characters, scanned once.
     strings: OnceLock<Vec<FoundString>>,
     /// The strings code points at, as the decompiler registers them (packed, see
-    /// [`rampage_decompiler::worker::pack_strings`]), found once.
-    pub(crate) known_strings: OnceLock<Vec<u64>>,
+    /// [`rampage_decompiler::worker::pack_strings`]), and the code pointer tables among them, found once.
+    pub(crate) known_strings: OnceLock<(Vec<u64>, Vec<PointerTable>)>,
     /// The embedded decompiler, built once over the executable segments on first use. Behind a mutex because
     /// Ghidra's decompiler is not thread-safe and a project is shared across threads.
     pub(crate) decompiler: std::sync::Mutex<crate::decompile::DecompilerState>,
@@ -234,6 +242,12 @@ pub struct Project {
     /// Cortex-M firmware only: flash words code reads or writes through a formed address, and the literal pools of
     /// and stores into Raw code regions, scanned once per project for the decompiler (`decompile::symbols`).
     pub(crate) code_data_accesses: OnceLock<crate::decompile::CodeDataAccesses>,
+    /// The absolute pointers the image's relocation records place, read once on first use.
+    pub(crate) loaded_pointers: OnceLock<rampage_loaders::LoadedPointers>,
+    /// The data words holding function entries, indexed once on first use ([`crate::data_pointers`]).
+    pub(crate) data_pointers: OnceLock<std::sync::Arc<crate::data_pointers::DataPointers>>,
+    /// The words holding the last address asked for at which no function was discovered.
+    pub(crate) sought_pointers: std::sync::Mutex<Option<(u64, std::sync::Arc<crate::data_pointers::DataPointers>)>>,
     /// The vtable index and pure-virtual stubs a class-scoped search resolves its class in, built once.
     pub(crate) class_index: OnceLock<(crate::virtual_calls::VirtualIndex, std::collections::BTreeSet<u64>)>,
 }
@@ -524,6 +538,9 @@ impl Project {
             parameter_evidence: std::sync::atomic::AtomicBool::new(true),
             mmio_accesses: OnceLock::new(),
             code_data_accesses: OnceLock::new(),
+            loaded_pointers: OnceLock::new(),
+            data_pointers: OnceLock::new(),
+            sought_pointers: std::sync::Mutex::new(None),
             class_index: OnceLock::new(),
         }
     }

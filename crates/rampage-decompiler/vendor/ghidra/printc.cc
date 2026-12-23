@@ -56,6 +56,7 @@ OpToken PrintC::boolean_and = { "&&", "", 2, 22, false, OpToken::binary, 1, 0, (
 OpToken PrintC::boolean_xor = { "^^", "", 2, 20, false, OpToken::binary, 1, 0, (OpToken *)0 };
 OpToken PrintC::boolean_or = { "||", "", 2, 18, false, OpToken::binary, 1, 0, (OpToken *)0 };
 OpToken PrintC::assignment = { "=", "", 2, 14, false, OpToken::binary, 1, 5, (OpToken *)0 };
+OpToken PrintC::comment_space = { "", "", 2, 3, true, OpToken::space, 1, 0, (OpToken *)0 };
 OpToken PrintC::comma = { ",", "", 2, 2, true, OpToken::binary, 0, 0, (OpToken *)0 };
 OpToken PrintC::new_op = { "", "", 2, 62, false, OpToken::space, 1, 0, (OpToken *)0 };
 
@@ -641,7 +642,30 @@ void PrintC::opCall(const PcodeOp *op)
   int4 skip = -1;
   int4 count = op->numInput() - 1;	// Number of parameter expressions printed
   count -= (skip < 0) ? 0 : 1;		// Subtract one if "this" is hidden
-  if (count > 0) {
+  // rampage: comments about arguments
+  vector<string> before(count),after(count);
+  if (count > 0)
+    glb->argumentComments(*fc,before,after);
+  bool commented = false;
+  for(int4 i=0;i<count;++i)
+    commented = commented || !before[i].empty() || !after[i].empty();
+  if (commented) {
+    for(int4 i=0;i<count;++i) {
+      if (i < count-1)
+	pushOp(&comma,op);
+      if (!after[i].empty())
+	pushOp(&comment_space,op);
+      if (!before[i].empty()) {
+	pushOp(&comment_space,op);
+	pushAtom(Atom(before[i],commenttoken,EmitMarkup::comment_color,op));
+      }
+      pushVn(op->getIn(i+1),op,mods);
+      recurse();		// The argument before what follows it
+      if (!after[i].empty())
+	pushAtom(Atom(after[i],commenttoken,EmitMarkup::comment_color,op));
+    }
+  }
+  else if (count > 0) {
     for(int4 i=0;i<count-1;++i)
       pushOp(&comma,op);
     // implied vn's pushed on in reverse order for efficiency

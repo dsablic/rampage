@@ -444,7 +444,7 @@ struct FsListArgs {
     /// Entries to skip.
     offset: Option<usize>,
     /// Entries per page, 1..=1000 (default 200).
-    #[schemars(range(min = 1, max = 1000))]
+    #[schemars(range(min = 0, max = 1000))]
     limit: Option<usize>,
     /// Files and bytes per directory, largest files, extensions and setuid files instead of entries.
     summary: Option<bool>,
@@ -453,7 +453,7 @@ struct FsListArgs {
     read: Option<Vec<String>>,
     /// With read: false returns the lines without their numbers.
     line_numbers: Option<bool>,
-    /// With read: keep lines containing any; a directory then reads its files.
+    /// With read: keep lines containing any; a directory then reads its files (limit 0: paths left out).
     contains: Option<crate::Fragments>,
 }
 
@@ -1542,7 +1542,7 @@ struct FunctionGraphArgs {
     reach_depth: Option<u32>,
     /// reach page start (functions_next_offset).
     offset: Option<usize>,
-    /// reach page size (100).
+    /// reach page size (100); 0: import summary only.
     limit: Option<usize>,
     /// reach via this's vtable: all, own_class, none or a vtable.
     r#virtual: Option<String>,
@@ -1556,10 +1556,10 @@ struct FunctionSummaryArgs {
     /// summary/code views: first graph block of a fitted page (the previous page's graph.blocks_next_offset).
     #[serde(default)]
     block_offset: usize,
-    /// summary/code views: first reference row of a fitted page (references.items_next_offset).
+    /// First reference row (references_next_offset; in a view items_next_offset).
     #[serde(default)]
     reference_offset: usize,
-    /// summary/code views: first callee of a fitted page (callees_next_offset).
+    /// First callee (calls_next_offset; in a view callees_next_offset).
     #[serde(default)]
     callee_offset: usize,
 }
@@ -3608,9 +3608,9 @@ pub struct DisassembleArgs {
 
 #[derive(serde::Deserialize, JsonSchema)]
 pub struct XrefsArgs {
-    /// List references to this address or name (callers, readers).
+    /// Address or name referenced.
     pub to: Option<String>,
-    /// List references made by the function at this address or name.
+    /// Function (address or name) making the references.
     pub from: Option<String>,
     /// Rows to skip.
     pub offset: Option<usize>,
@@ -3668,6 +3668,74 @@ fn fitted(report: Result<WorkflowReport, ApiError>) -> Result<WorkflowReport, Ap
         report.fit(MAX_RESULT_CHARS);
         report
     })
+}
+
+/// Bytes the rows of one `xrefs` page take at most, leaving room in a result for its notes.
+const MAX_XREF_ROWS_BYTES: usize = 48_000;
+
+/// How many of `rows` fit in `room` JSON bytes, which it takes from; one row always fits an untouched page.
+fn rows_that_fit(rows: &[Value], room: &mut usize) -> usize {
+    let mut kept = 0;
+    for row in rows {
+        let cost = row.to_string().len() + 1;
+        if cost > *room && (kept > 0 || *room < MAX_XREF_ROWS_BYTES) {
+            break;
+        }
+        *room = room.saturating_sub(cost);
+        kept += 1;
+    }
+    kept
+}
+
+/// Completes the JSON of an `xrefs` page: its code rows cut to what a result holds and, for `to`, the data words
+/// holding that address. Those follow the code rows in one numbering, which `offset`, `limit` and `next_offset` page.
+fn page_references(
+    project: &Project,
+    value: &mut Value,
+    to: Option<u64>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<(), ApiError> {
+    let invalid = |error: serde_json::Error| ApiError::Invalid(error.to_string());
+    let (offset, limit) = (offset.unwrap_or(0), page_limit(limit).unwrap_or(DEFAULT_PAGE));
+    let total = value["total"].as_u64().unwrap_or(0) as usize;
+    let mut room = MAX_XREF_ROWS_BYTES;
+    let mut shown = 0;
+    if let Some(rows) = value["items"].as_array_mut() {
+        shown = rows_that_fit(rows, &mut room);
+        rows.truncate(shown);
+    }
+    let mut all = total;
+    if let Some(address) = to {
+        let code_done = offset.saturating_add(shown) >= total;
+        let wanted = if code_done { limit.saturating_sub(shown) } else { 0 };
+        let data = project.data_references(address, offset.saturating_sub(total), Some(wanted))?;
+        // With no reference of either kind the notes say what was not counted or read.
+        let says_more = |data: &crate::DataReferences| {
+            total > 0 && (data.not_counted.is_some() || data.not_read.is_some() || data.total_is_lower_bound)
+        };
+        if let Some(mut data) = data.filter(|data| data.total > 0 || says_more(data)) {
+            all += data.total;
+            let rows: Vec<Value> =
+                data.items.iter().map(serde_json::to_value).collect::<Result<_, _>>().map_err(invalid)?;
+            let kept = rows_that_fit(&rows, &mut room);
+            data.items.truncate(kept);
+            shown += kept;
+            let mut view = serde_json::to_value(&data).map_err(invalid)?;
+            if data.total > 0 {
+                view["note"] = Value::from(
+                    "data words holding this address, not calls: xrefs to an `at` (or its object's start) finds the code \
+                 that reads it. They are numbered after the code rows",
+                );
+            }
+            value["data_references"] = view;
+        }
+    }
+    let next = offset.saturating_add(shown);
+    if shown > 0 && next < all {
+        value["next_offset"] = Value::from(next);
+    }
+    Ok(())
 }
 
 pub(crate) fn page_limit(limit: Option<usize>) -> Option<usize> {
@@ -3787,10 +3855,12 @@ pub fn tools() -> Vec<Tool> {
             |project, arguments: FunctionSummaryArgs| {
                 let (at, thumb_note) = project.thumb_code_address(project.resolve(&arguments.at)?);
                 let Some(view) = arguments.view else {
-                    if arguments.block_offset != 0 || arguments.reference_offset != 0 || arguments.callee_offset != 0 {
-                        return Err(ApiError::Invalid("the *_offset arguments page a view: pass view too".into()));
+                    if arguments.block_offset != 0 {
+                        return Err(ApiError::Invalid("block_offset pages a view: pass view too".into()));
                     }
-                    return project.function_brief(at).map(|value| with_note(value, thumb_note));
+                    let page =
+                        crate::BriefPage { calls: arguments.callee_offset, references: arguments.reference_offset };
+                    return project.function_brief_page(at, page).map(|value| with_note(value, thumb_note));
                 };
                 let summary = project.function_summary(at)?;
                 let entry = summary.graph.address;
@@ -4319,8 +4389,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Core,
             "xrefs",
-            "Cross-references: `to` for who calls or reads an address, `from` for what a function references. \
-             Paginated; call rows carry register args set in their block.",
+            "Cross-references: `to` for who calls or reads an address (data_references: data words holding it), \
+             `from` for what a function references. Paged; call rows carry register args set in their block.",
             |project, arguments: XrefsArgs| {
                 let mut notes = Vec::new();
                 let query = match (arguments.to, arguments.from) {
@@ -4332,10 +4402,23 @@ pub fn tools() -> Vec<Tool> {
                     }
                     _ => return Err(ApiError::Invalid("pass exactly one of `to` and `from`".to_owned())),
                 };
+                let query = match query {
+                    // An odd code pointer names the function below it, whose references carry the bare address.
+                    XrefQuery::To(address) => match project.function_pointed_at(address) {
+                        Some(function) if function != address && project.xrefs(query, None, Some(0))?.total == 0 => {
+                            notes.push(format!(
+                                "{address:#x} is the code pointer (ISA bit set) to the function at {function:#x}, \
+                                 whose references these are"
+                            ));
+                            XrefQuery::To(function)
+                        }
+                        _ => query,
+                    },
+                    _ => query,
+                };
                 let page = project.xrefs(query, arguments.offset, page_limit(arguments.limit))?;
-                if let XrefQuery::To(address) = query
-                    && page.total == 0
-                {
+                let to = if let XrefQuery::To(address) = query { Some(address) } else { None };
+                if let Some(address) = to.filter(|_| page.total == 0) {
                     notes.extend(project.xrefs_to_empty_notes(address)?);
                 }
                 let calls: Vec<u64> = page
@@ -4372,6 +4455,7 @@ pub fn tools() -> Vec<Tool> {
                         crate::call_arguments::MAX_ARGUMENT_SITES
                     ));
                 }
+                page_references(project, &mut value, to, arguments.offset, arguments.limit)?;
                 if !notes.is_empty() {
                     value["notes"] = Value::from(notes);
                 }
@@ -4600,7 +4684,8 @@ pub fn tools() -> Vec<Tool> {
             Group::Types,
             "read_data",
             "Read a bounded data window of the image or a snapshot with its typed fields, array elements and strings \
-             (from apply_data_type), keeping raw bytes, backing status and byte order. Pointers are not followed.",
+             (from apply_data_type), keeping raw bytes, backing status and byte order. points_to: a \
+             pointer's target and first words.",
             |project, args: ReadDataArgs| {
                 let report =
                     project.read_data(&crate::TypedDataQuery { address: project.resolve(&args.at)?, size: args.size })?;
@@ -4626,6 +4711,8 @@ pub fn tools() -> Vec<Tool> {
                 } else if !initialised.is_empty() {
                     initial_values_view(project, &mut value, &initialised)?;
                 }
+                let room = MAX_RESULT_CHARS.saturating_sub(value.to_string().len() + 1024);
+                project.add_pointer_targets(&report.raw, &mut value, room)?;
                 Ok(value)
             },
         ),

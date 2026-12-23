@@ -208,7 +208,16 @@ impl Project {
         };
         let mut selected: Vec<(Xref, Option<&rampage_analysis::objc_dispatch::Send>)> = match query {
             XrefQuery::To(address) => {
-                let mut rows: Vec<_> = analysis.program.xrefs_to(address).iter().map(|&xref| (xref, None)).collect();
+                let references = self.references_to(&analysis.program, address);
+                // One instruction can name a function both ways, bare and with its ISA bit.
+                let twice = |xref: &Xref| {
+                    xref.to & 1 == 1
+                        && references
+                            .iter()
+                            .any(|other| other.to != xref.to && other.from == xref.from && other.kind == xref.kind)
+                };
+                let mut rows: Vec<_> =
+                    references.iter().filter(|xref| !twice(xref)).map(|&xref| (xref, None)).collect();
                 // An import's slot is read only by its stub: the stub's callers are the import's callers too.
                 if let Some(stub) = self.import_stub(address) {
                     rows.extend(analysis.program.xrefs_to(stub).iter().map(|&xref| (xref, None)));
@@ -277,7 +286,11 @@ impl Project {
                 to: xref.to,
                 kind: xref.kind,
                 from_function: analysis.function_containing(xref.from).map(|function| self.function_name(function)),
-                to_name: self.name_at(xref.to),
+                to_name: self.name_at(xref.to).or_else(|| {
+                    // An odd code pointer names the function below it.
+                    let function = self.pointed_function(&analysis.program, xref.to);
+                    function.filter(|&function| function != xref.to).map(|function| self.function_name(function))
+                }),
                 objc: send.map(ObjcEdge::of),
                 access: if writes.contains(&(xref.from, xref.to)) || field.is_some_and(|field| field.write) {
                     Some("write")
@@ -352,11 +365,40 @@ impl Project {
                 ));
             }
         }
-        notes.push(
-            "No direct reference from discovered code: calls through function pointers or computed addresses, and \
-             code discovery did not reach, are not resolved."
-                .to_owned(),
-        );
+        notes.push(match self.data_references(address, 0, Some(0))? {
+            Some(data) if data.total > 0 => format!(
+                "No direct reference from discovered code{}: {} (data_references){}. Code discovery did not reach is \
+                 not covered.",
+                if data.function.is_none() { ", and no discovered function starts there" } else { "" },
+                if data.total_is_lower_bound {
+                    format!("at least {} data words hold its address", data.total)
+                } else if data.total == 1 {
+                    "1 data word holds its address".to_owned()
+                } else {
+                    format!("{} data words hold its address", data.total)
+                },
+                if data.proven {
+                    ", so it is reached through a pointer read from there"
+                } else {
+                    ". Their values equal it, which is likely but not proven to make them pointers to it"
+                }
+            ),
+            Some(data) if data.function.is_none() => format!(
+                "No direct reference from discovered code; no discovered function starts at {address:#x}, and {}. Calls \
+                 through function pointers or computed addresses, and code discovery did not reach, are not resolved.",
+                self.data_references_note(address)?
+            ),
+            Some(_) => format!(
+                "No direct reference from discovered code, and {}. Calls through addresses computed at run time, \
+                 and code discovery did not reach, are not resolved.",
+                self.data_references_note(address)?
+            ),
+            None => format!(
+                "No direct reference from discovered code: calls through function pointers or computed addresses, and \
+                 code discovery did not reach, are not resolved; {}.",
+                self.data_references_note(address)?
+            ),
+        });
         Ok(notes)
     }
 

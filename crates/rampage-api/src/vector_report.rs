@@ -15,8 +15,6 @@ const SYSTEM_VECTORS: usize = 16;
 const SELF_LOOP_INSTRUCTIONS: usize = 4;
 /// Slots a handler that is no self loop needs to be the default, unless it holds a quarter of the handler slots.
 const MIN_DEFAULT_SLOTS: usize = 4;
-/// Slots listed per group of handlers sharing a target.
-const MAX_GROUP_SLOTS: usize = 16;
 
 #[derive(Debug, Serialize)]
 pub struct VectorRow {
@@ -49,7 +47,7 @@ pub struct HandlerGroup {
     pub handler: u64,
     pub function: String,
     pub slots: usize,
-    /// Slot names, the first few.
+    /// Every slot's name, in table order (a table holds at most 256 slots).
     pub vectors: Vec<String>,
     /// The handler's first instruction branches to itself (`b .`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -154,7 +152,7 @@ impl Project {
             handler,
             function: name(handler),
             slots: slots.len(),
-            vectors: slots.iter().take(MAX_GROUP_SLOTS).map(|&index| raw_vectors::slot_name(index)).collect(),
+            vectors: slots.iter().map(|&index| raw_vectors::slot_name(index)).collect(),
             self_loop: self_loop(handler),
         };
         let mut groups: Vec<HandlerGroup> = targets.iter().map(|(&handler, slots)| group(handler, slots)).collect();

@@ -661,6 +661,12 @@ JumpTable *Funcdata::recoverJumpTable(Funcdata &partial,PcodeOp *op,FlowInfo *fl
   mode = earlyJumpTableFail(op);
   if (mode != JumpTable::success)
     return (JumpTable *)0;
+  // rampage: each recovery analyzes all the flow so far, too much for a scratch function (one without a symbol), of
+  // which there is one per callee, unless it is small
+  if (functionSymbol == (FunctionSymbol *)0 && distance(beginOpAll(),endOpAll()) > 1024) {
+    mode = JumpTable::fail_normal;
+    return (JumpTable *)0;
+  }
   JumpTable trialjt;
   mode = stageJumpTable(partial,&trialjt,op,flow);
   if (mode != JumpTable::success)

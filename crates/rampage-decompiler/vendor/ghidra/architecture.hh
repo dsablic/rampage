@@ -257,6 +257,23 @@ public:
   /// \brief rampage: whether the locked prototype of the function at \b callee was derived from its own use (callee
   /// inference) rather than given by an analyst or a library. None by default.
   virtual bool derivedCalleePrototype(const Address &callee) const { return false; }
+  /// \brief rampage: the argument registers of the direct call at \b site, where its own recovery left out some the
+  /// callee is known to read as parameters (null where it did not). None by default.
+  virtual const vector<ConsumedArgument> *consumedArguments(const Address &site) const { return (const vector<ConsumedArgument> *)0; }
+  /// \brief rampage: whether a direct call may pass the argument recovered at \b trial on the stack (its address is an
+  /// offset from the stack pointer at the callee's entry). Always by default.
+  virtual bool allowsStackArgument(const FuncCallSpecs &call,const ParamTrial &trial) const { return true; }
+  /// \brief rampage: comments to print before and after each argument of a direct call (empty for none), by argument.
+  /// None by default.
+  virtual void argumentComments(const FuncCallSpecs &call,vector<string> &before,vector<string> &after) const {}
+  /// \brief rampage: how many arguments a variadic call passes at most after the fixed ones, whose trials \b active
+  /// holds, or -1 for any number. Any number by default.
+  virtual int4 optionalArguments(const FuncCallSpecs &call,ParamActive &active) const { return -1; }
+  /// \brief rampage: whether a function returns a value of one register in the given storage. Never by default.
+  virtual bool isResultRegister(const Address &loc,int4 size) const { return false; }
+  /// \brief rampage: whether callers of the function at \b entry read all of the given storage as its result. Never by
+  /// default.
+  virtual bool callersReadResult(const Address &entry,const Address &loc,int4 size) const { return false; }
   virtual void encode(Encoder &encoder) const;		///< Encode \b this architecture to a stream
   virtual void restoreXml(DocumentStorage &store);	///< Restore the Architecture state from XML documents
   virtual void nameFunction(const Address &addr,string &name) const;	///< Pick a default name for a function

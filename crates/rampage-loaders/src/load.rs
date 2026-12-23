@@ -1168,6 +1168,7 @@ impl Binary {
         }
 
         let mut warnings = dynamic_warnings;
+        warnings.extend(dynamic.as_ref().and_then(|dynamic| dynamic.symbols_unproven.clone()));
         let mut imports = parsed
             .imports()
             .and_then(|imports| {
@@ -1609,6 +1610,10 @@ impl Binary {
     fn code_range_containing(&self, address: u64) -> Option<&Range<u64>> {
         let index = self.code_ranges.partition_point(|range| range.end <= address);
         self.code_ranges.get(index).filter(|range| range.contains(&address))
+    }
+
+    pub(crate) fn mips_got_layout(&self) -> Option<crate::slots::MipsGot> {
+        self.mips_got
     }
 
     pub(crate) fn pe_layout(&self) -> Option<crate::msvc::PeLayout> {

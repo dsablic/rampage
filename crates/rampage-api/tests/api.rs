@@ -219,6 +219,42 @@ fn function_reach_lists_imports_by_depth_and_counts_internal_functions() {
     assert!(deep.functions.windows(2).all(|pair| pair[0].depth <= pair[1].depth));
 }
 
+/// Fourteenth field run: "what does this need from outside" was put together by hand. The first page of a reach
+/// names every import of the subtree once, and says whether something not followed may need more.
+#[test]
+fn function_reach_summarizes_the_imports_of_the_whole_subtree() {
+    let project = Session::default().open(&fixture("hello-x64-dyn.elf"), None).unwrap();
+    let main = project.resolve("main").unwrap();
+    let reach = project.function_reach(main, 64).unwrap();
+    let summary = reach.import_summary.as_ref().unwrap();
+    assert!(summary.complete && summary.incomplete.is_empty(), "{reach:#?}");
+    let mut names: Vec<&str> = reach.imports.iter().map(|import| import.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(summary.called, names, "{reach:#?}");
+    // limit 0: the summary alone.
+    let options = rampage_api::ReachOptions { limit: 0, ..rampage_api::ReachOptions::depth(64) };
+    let alone = project.function_reach_with(main, options).unwrap();
+    assert!(alone.imports.is_empty() && alone.functions.is_empty() && !alone.truncated, "{alone:#?}");
+    assert_eq!(alone.import_summary.unwrap().called, names);
+    let later = project.function_reach_with(main, rampage_api::ReachOptions { offset: 1, limit: 10, ..options });
+    assert!(later.unwrap().import_summary.is_none());
+
+    // A static binary: a depth limit, then the function pointers libc calls through, leave it incomplete.
+    let project = Session::default().open(&fixture("hello-x64.elf"), None).unwrap();
+    let main = project.resolve("main").unwrap();
+    let near = project.function_reach(main, 1).unwrap().import_summary.unwrap();
+    assert!(!near.complete && near.incomplete[0].contains("raise reach_depth"), "{near:#?}");
+    let deep = project.function_reach(main, 64).unwrap().import_summary.unwrap();
+    assert!(!deep.complete && deep.incomplete.iter().any(|reason| reason.contains("indirect call")), "{deep:#?}");
+
+    // An import only loaded from its slot is kept apart from the called ones.
+    let project = Session::default().open(&fixture("hello-x64.exe"), None).unwrap();
+    let summary = project.function_reach(0x1_4000_1060, 1).unwrap().import_summary.unwrap();
+    assert!(summary.only_read.iter().any(|name| name == "Sleep"), "{summary:#?}");
+    assert!(summary.called.iter().any(|name| name == "SetUnhandledExceptionFilter"), "{summary:#?}");
+}
+
 /// Review of the ninth-run fix: every read of an import slot counted as a call, with nothing telling a call through
 /// the slot from a load of it.
 #[test]

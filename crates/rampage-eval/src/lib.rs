@@ -18,6 +18,7 @@
 
 pub mod agent_bench;
 pub mod agent_bench_artifact;
+pub mod arguments;
 pub mod parity_agent;
 pub mod parity_graph;
 pub mod parity_processors;

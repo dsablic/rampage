@@ -213,7 +213,7 @@ impl TypeTruth {
 type Unit<'a> = gimli::Unit<EndianSlice<'a, RunTimeEndian>>;
 
 /// The class of the type a `DW_AT_type` names; no attribute is `void`.
-fn class_of(
+pub(crate) fn class_of(
     unit: &Unit<'_>,
     reference: Option<AttributeValue<EndianSlice<'_, RunTimeEndian>>>,
 ) -> Result<TypeClass, String> {

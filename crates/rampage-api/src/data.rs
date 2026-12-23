@@ -227,7 +227,14 @@ impl<'a> View<'a> {
             && address & 1 != 0
             && self.binary.thumb.iter().any(|range| range.contains(&(address & !1)))
             && self.binary.is_code(address & !1);
-        let address = if thumb { address & !1 } else { address };
+        // An odd pointer into 32-bit MIPS code names a MIPS16e or microMIPS function where a symbol or a function
+        // table marks one at the even address.
+        let compressed = self.binary.arch == Arch::Mips
+            && address & 1 != 0
+            && self.binary.is_code(address & !1)
+            && (self.binary.mips16_ranges().iter().any(|range| range.contains(&(address & !1)))
+                || self.binary.undecoded_isa().is_some() && declared_function(self.binary, address & !1));
+        let address = if thumb || compressed { address & !1 } else { address };
         let segment = self.segment(address)?;
         let mut preview = String::new();
         let mut terminated = false;
@@ -247,7 +254,11 @@ impl<'a> View<'a> {
         Some(DataTarget {
             address,
             evidence,
-            address_adjustment: thumb.then_some("thumb_bit_with_declared_mode"),
+            address_adjustment: if thumb {
+                Some("thumb_bit_with_declared_mode")
+            } else {
+                compressed.then_some("mips_isa_bit_with_declared_mode")
+            },
             permissions: segment.perms,
             code_range: self.binary.is_code(address),
             declared_function_start: false,
@@ -256,6 +267,12 @@ impl<'a> View<'a> {
             ascii_preview: (preview.len() >= 4).then_some(preview),
         })
     }
+}
+
+/// Whether the image's own metadata starts a function at `address`.
+fn declared_function(binary: &Binary, address: u64) -> bool {
+    binary.function_starts.contains(&address)
+        || binary.symbols.iter().any(|symbol| symbol.address == address && symbol.kind == SymbolKind::Function)
 }
 
 fn check_metadata(binary: &Binary) -> Result<(), ApiError> {
@@ -459,6 +476,20 @@ fn inspect_static_data_with_widths(
             span.ascii.as_mut().unwrap().push(if (0x20..=0x7e).contains(&byte) { char::from(byte) } else { '.' });
         }
     }
+    let bound = (query.address..end).any(|at| binary.import_slot(at).is_some());
+    let own_symbols: BTreeSet<u64> = if bound && binary.relocated().is_none() {
+        let loaded = binary.loaded_pointers();
+        let by_name = |at: &u64| loaded.bound_by_name.binary_search(at).is_ok();
+        loaded
+            .words
+            .iter()
+            .filter(|(at, _)| !by_name(at))
+            .map(|&(at, _)| at)
+            .filter(|at| (query.address..end).contains(at))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut words = Vec::new();
     for (index, chunk) in bytes.chunks_exact(usize::from(word_size)).enumerate() {
         let address = query.address + (index * usize::from(word_size)) as u64;
@@ -467,7 +498,9 @@ fn inspect_static_data_with_widths(
             let fold = |value: u64, &byte: &u8| value << 8 | u64::from(byte);
             if binary.big_endian { bytes.iter().fold(0, fold) } else { bytes.iter().rev().fold(0, fold) }
         });
-        let import = binary.import_slot(address).map(|import| DataImport {
+        // A slot bound to a symbol the image itself defines is a pointer to it, unless another library's may win.
+        let slot = binary.import_slot(address).filter(|_| !own_symbols.contains(&address));
+        let import = slot.map(|import| DataImport {
             name: display_name(&import.name),
             library: import.library.as_deref().map(display_name),
         });
@@ -506,11 +539,7 @@ fn inspect_static_data_with_widths(
         words.iter().filter_map(|word| word.candidate.as_ref().map(|target| target.address)).collect();
     for word in &mut words {
         let Some(target) = &mut word.candidate else { continue };
-        target.declared_function_start = binary.function_starts.contains(&target.address)
-            || binary
-                .symbols
-                .iter()
-                .any(|symbol| symbol.address == target.address && symbol.kind == SymbolKind::Function);
+        target.declared_function_start = declared_function(binary, target.address);
     }
     let labels: Vec<_> = binary
         .symbols

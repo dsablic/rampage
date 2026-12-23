@@ -1551,8 +1551,23 @@ void ActionFuncLink::funcLinkInput(FuncCallSpecs *fc,Funcdata &data)
       data.opInsertInput(op,data.newVarnode(param->getSize(),param->getAddress()),op->numInput());
     }
   }
-  if (!inputlocked && !varargs)
+  if (!inputlocked && !varargs) {
+    // rampage: registers the callee is known to read as parameters are trials even where the caller never names them
+    const vector<ConsumedArgument> *consumed = (const vector<ConsumedArgument> *)0;
+    if (!fc->getEntryAddress().isInvalid())
+      consumed = data.getArch()->consumedArguments(fc->getOp()->getAddr());
+    if (consumed != (const vector<ConsumedArgument> *)0) {
+      PcodeOp *op = fc->getOp();
+      for(int4 i=0;i<consumed->size();++i) {
+	const VarnodeData &storage((*consumed)[i].storage);
+	active->registerTrial(storage.getAddr(),storage.size);
+	if ((*consumed)[i].reads)
+	  active->getTrial(active->getNumTrials()-1).setCalleeConsumes((*consumed)[i].always);
+	data.opInsertInput(op,data.newVarnode(storage.size,storage.getAddr()),op->numInput());
+      }
+    }
     data.applyCallInferenceHint(fc,false);
+  }
   if (spacebase != (AddrSpace *)0)	// If we need it, create the stackplaceholder
     fc->createPlaceholder(data, spacebase);
 }
@@ -1795,7 +1810,7 @@ int4 ActionActiveParam::apply(Funcdata &data)
 	  if (activeinput->needsFinalCheck())
 	    fc->finalInputCheck();
 	  fc->resolveModel(activeinput);
-	  fc->deriveInputMap(activeinput);
+	  fc->deriveCallInputMap(data.getArch(),activeinput);
 	  fc->buildInputFromTrials(data);
 	  fc->clearActiveInput();
 	  count += 1;
@@ -2000,9 +2015,13 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
 	vn = op->getIn(slot);
 	if (data.hasDirectCallReturnEvidence(op,slot))
 	  trial.markActive();
-	else if (ancestorReal.execute(op,slot,&trial,false))
-	  if (data.ancestorOpUse(maxancestor,vn,op,trial,0,0))
+	else if (ancestorReal.execute(op,slot,&trial,false)) {
+	  // rampage: a value callers read after the call is the result, also where the function stores it as well
+	  if (data.getArch()->callersReadResult(data.getAddress(),trial.getAddress(),trial.getSize()))
+	    trial.markActive();
+	  else if (data.ancestorOpUse(maxancestor,vn,op,trial,0,0))
 	    trial.markActive(); // This varnode sees active use as a parameter
+	}
 	count += 1;
       }
     }

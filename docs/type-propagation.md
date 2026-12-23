@@ -89,6 +89,25 @@ give a misleading prototype:
 - its parameters would not keep their registers when laid out again by the calling convention (an AArch64 `x8`
   result pointer read as a parameter).
 
+A call to a callee left unlocked still shows the register arguments Ghidra drops there: a parameter the function only
+passes on in place, or a loaded value it also stores. Each one is added when the callee's own code reads the register
+before writing it or calling anything, on any path, and its own decompilation keeps it as a parameter; or when it hands
+it on, untouched, to a function that does. Where some path has already given the register a value not made from the one
+it had, a read of it counts only if no path leaves it unread: the callee may have a local variable there that is not
+always set. If the callee does so on every path, the call takes whatever value the register holds for certain; if only
+on some, only one the caller itself was given or made for the call. Registers saved whole to the callee's frame may be a
+variadic function's unnamed ones, and count as read only where that is ruled out: a later register is read and not
+saved, or, on ARM, MIPS and RISC-V, not all later ones are saved. Once every argument register is filled, Ghidra also
+takes what lies at the bottom of the caller's frame for arguments. One the first decompilation did not show stays only
+where the callee's own decompilation reads that place on the stack as a parameter: on every path, or on some for a value
+made for the call or given to the caller on the stack. A register stored there as the caller got it may only be saved,
+and a variadic callee reads what not every call passes. The first one refused ends the list. Nothing else about the
+callee is assumed, and no argument is taken away or given another value: a call that would lose one keeps what it had
+(except a value on the stack left from an earlier call, once that call takes it). The search decompiles the function
+again, and its first decompilation is the result if that fails. `/* inferred */` after an argument means that only the
+callee's code says it is one: neither the call itself nor a prototype does. `/* r1 left out */` in an argument's place
+means that the callee reads a parameter there and the caller's value for it is not known.
+
 An analyst's local edits in a callee (`edit_variable`) stay in its own decompilation: its lock is what it recovers
 without them (and without synthesized structures), so an edit never takes arguments away from its callers or reaches
 them (`propagate_types` does that). Turned

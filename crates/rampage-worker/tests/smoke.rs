@@ -210,7 +210,13 @@ fn worker_resolves_import_runtime_prototypes_in_selected_target_abi() {
     ]);
     request.operations = vec![
         WorkerOperation::Import { slot: 0x3000, target: None, name: "puts@got".to_owned() },
-        WorkerOperation::RuntimePrototype { address: 0x3000, indirect: true, name: "puts".to_owned(), optional: false },
+        WorkerOperation::RuntimePrototype {
+            address: 0x3000,
+            indirect: true,
+            name: "puts".to_owned(),
+            optional: false,
+            library: false,
+        },
     ];
     let output = run_supervised(&request, &config(), None).unwrap();
     assert!(output.text.contains("puts@got(\"greeting\")"), "{}", output.text);
@@ -225,6 +231,7 @@ fn failed_setup_and_unknown_runtime_prototypes_report_operation_index() {
             indirect: false,
             name: "unknown_runtime".to_owned(),
             optional: false,
+            library: false,
         },
     ] {
         let mut request = request();
@@ -270,6 +277,7 @@ fn worker_resolves_runtime_prototype_widths_using_windows_compiler_selection() {
             indirect: false,
             name: "strtol".to_owned(),
             optional: false,
+            library: false,
         },
     ];
     request.decompile.name = "converted".to_owned();

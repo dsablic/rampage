@@ -285,6 +285,66 @@ fn chained_fixups(
     Ok(())
 }
 
+/// A chained bind the dynamic linker may satisfy from this image itself: no dylib is named for it.
+pub(crate) struct OwnBind {
+    pub(crate) address: u64,
+    pub(crate) name: String,
+    pub(crate) addend: i64,
+}
+
+/// The binds of a Mach-O image's chained fixups that name no dylib: weak definitions to coalesce, flat lookups and the
+/// image itself. `None` without chained fixups.
+pub(crate) fn own_binds(parsed: &object::File, image: &[u8]) -> Result<Option<Vec<OwnBind>>, String> {
+    let text = |error: object::Error| error.to_string();
+    let Some((mut commands, endian)) = crate::macho::load_commands(parsed) else { return Ok(None) };
+    let segments: Vec<MachoSegment> = parsed
+        .segments()
+        .map(|segment| MachoSegment {
+            address: segment.address(),
+            size: segment.size(),
+            data: segment.data().unwrap_or_default(),
+        })
+        .collect();
+    let text_address =
+        parsed.segments().find(|segment| segment.name().ok().flatten() == Some("__TEXT")).map_or(0, |s| s.address());
+    let mut found = None;
+    while let Some(command) = commands.next().map_err(text)? {
+        let LoadCommandVariant::LinkeditData(linkedit) = command.variant().map_err(text)? else { continue };
+        if command.cmd() != macho::LC_DYLD_CHAINED_FIXUPS {
+            continue;
+        }
+        let binds = found.get_or_insert_with(Vec::new);
+        let fixups = linkedit.chained_fixups(endian, image).map_err(text)?;
+        let imports = fixups
+            .imports(endian)
+            .map_err(text)?
+            .map(|import| {
+                let import = import?;
+                let own = import.dylib.index().is_none();
+                Ok(own.then(|| (String::from_utf8_lossy(import.name).into_owned(), import.addend)))
+            })
+            .collect::<object::Result<Vec<_>>>()
+            .map_err(text)?;
+        for segment in fixups.segments(endian).map_err(text)? {
+            let segment = segment.map_err(text)?;
+            let Some(target) = segments.get(segment.index() as usize) else { continue };
+            // As for rebases: no valid image has more fixups than slots.
+            let limit = target.data.len() / 4 + 1;
+            for fixup in segment.fixups(endian, text_address, target.data).take(limit) {
+                let (offset, fixup) = fixup.map_err(text)?;
+                if let object::read::macho::Fixup::Bind(bind) = fixup
+                    && let Some(Some((name, addend))) = imports.get(bind.ordinal as usize)
+                    && let Some(address) = target.address_of(offset)
+                {
+                    let addend = addend.wrapping_add(i64::from(bind.addend));
+                    binds.push(OwnBind { address, name: name.clone(), addend });
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The pointers a Mach-O image's chained fixups rebase, as `(location, target)` pairs sorted by location. On disk
 /// such a pointer holds the chain encoding (and, on arm64e, authentication bits), not an address; the target is
 /// what the loader writes there, before sliding. Binds are import slots instead. Empty without chained fixups.

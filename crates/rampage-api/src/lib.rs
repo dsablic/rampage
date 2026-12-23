@@ -24,6 +24,7 @@ mod container_record;
 mod correlation;
 mod cpp_exceptions;
 mod data;
+mod data_pointers;
 mod debug_control;
 mod debug_correlation;
 mod debug_import;
@@ -72,6 +73,7 @@ mod go_strings;
 mod graph;
 mod headerless_triage;
 mod image_export;
+mod import_absence;
 mod import_types;
 mod init_services;
 mod inline_strings;
@@ -98,6 +100,7 @@ mod peripherals;
 mod plugin_triage;
 mod pointer_compare;
 mod pointer_observation;
+mod pointer_view;
 mod privacy_tree;
 mod project;
 mod project_workspace;
@@ -167,6 +170,7 @@ pub use data::{
     DataImport, DataInspection, DataQuery, DataSpan, DataStatus, DataTarget, DataWord, MAX_DATA_BYTES,
     MAX_DATA_RESULT_BYTES, inspect_native_data, resolve_data_address,
 };
+pub use data_pointers::{DataReference, DataReferences, PointerEvidence};
 pub use debug_control::{
     DEFAULT_RUN_WAIT_MS, DebugBreakKind, DebugBreakpoint, DebugBreakpoints, DebugBytes, DebugConnection,
     DebugDisconnected, DebugDump, DebugKill, DebugMemory, DebugModules, DebugRange, DebugRegisters, DebugRegistry,
@@ -238,7 +242,7 @@ pub use fuzzy_signatures::{
     FuzzySuggestion, FuzzySuggestionStatus, FuzzySuggestions, FuzzyTarget, MAX_FUZZY_BUILD_FUNCTIONS,
     MAX_FUZZY_QUERY_FUNCTIONS, fuzzy_code_identity, fuzzy_code_projection,
 };
-pub use graph::{Edge, EdgeKind, FunctionGraph, GraphBlock, ReachOptions, ReachVirtual};
+pub use graph::{Edge, EdgeKind, FunctionGraph, GraphBlock, ImportSummary, ReachOptions, ReachVirtual};
 pub use headerless_triage::headerless_triage;
 pub use image_export::{ExportFormat, ExportImageRequest, ImageExport};
 pub use import_types::{ImportPrototype, PosixContext, import_prototype};
@@ -338,7 +342,7 @@ pub use signatures::{
     MAX_LIBRARY_MEMBERS, SignatureApplication, SignatureMatch, USER_SIGNATURES, build_library_signatures,
     call_graph_names, call_sequences,
 };
-pub use summary::FunctionSummary;
+pub use summary::{BriefPage, FunctionSummary};
 pub use tool_views::{
     DECOMPILE_CODE_PAGE_BYTES, SummaryPages, ToolView, ToolViewKind, project_decompilation, project_function_graph,
     project_function_summary, project_tool_view,

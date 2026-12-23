@@ -173,8 +173,11 @@ envelope.
 Reference-string encodings are `utf8` (the default when `encoding` is omitted), `utf16_le` and `utf16_be`;
 ordinary text encodings are `ascii`,
 `utf16_le` and `utf16_be`. Import selectors use retained names and optional library identity, not arbitrary
-analyst aliases or inferred unnamed forwarding chains. Exact-address references use the same target index as
-the xref API, not an immediate-value search.
+analyst aliases or inferred unnamed forwarding chains. Address, string and import references use the same target index
+as the xref API: only the blocks holding a matching reference are decoded, so the search finishes on a large image
+too. A function that references it from several instructions is one row, whose `code.sites` counts them and lists the
+first eight (an exact address is not an immediate-value search). A `constant` is in no index: that search decodes every block
+in range and can stop at the instruction budget with a `resume_at`.
 
 ## Unicode and regex
 
@@ -230,6 +233,21 @@ in its range but lacked some evidence (instructions without typed operands, as m
 `incomplete_evidence` and `total_is_exact` false, with a limitation counting what was missing; searching again does
 not change it. A budget
 above a maximum is refused with every maximum named.
+
+`functions_referencing` an import takes its name as the import table has it or as rampage prints it: demangled, or as its stub or slot (`foo@plt`, `__imp_foo`). Of a demangled name the return type, template arguments,
+parameter list, ABI tags and trailing qualifiers may be left out, and then every overload or instance counts. The kind
+of a special symbol (`vtable for`, `typeinfo for`, `guard variable for`, `non-virtual thunk to`) must be given, as
+`c++filt` prints it or as rampage does (`{vtable(ns::Q)}`). `import_note` says
+which imports were taken. When others share the qualified name but differ in what you gave (`ns::bar(long)` where
+`ns::bar(int)` is imported) it names them, and the total is a lower bound. A symbol version (`foo@V1`) is not compared;
+the note says so.
+
+A name the image does not import gives `import_note` too. Where the import table is complete it says so, and the total
+of 0 is exact. Where it may not be (a statically linked ELF, static PIE included, or any image whose import table is
+empty, a packed or encrypted image, a Raw image, a snapshot, imports by ordinal, a dynamic symbol table whose length
+the file does not record, a loader warning about imports), the note gives the reason and the total stays a lower bound.
+The note also gives the address when the image defines the name itself, imports spelled like it (a leading underscore, an
+`A` or `W` suffix), and `dlsym` or `GetProcAddress` when the image could look the name up at run time.
 
 An `immediate` search that finds no instruction hit also checks the aligned data words of mapped bytes for the
 value (4 bytes, or 8 for width_bits 64 or a value wider than 32 bits, in the image's byte order; values below 0x100

@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <cstring>
 #include <functional>
@@ -147,6 +148,12 @@ public:
     void adjustVma(long adjust) override {}
 };
 
+struct PointerTable {
+    int4 slots;
+    bool code;
+    std::string name;
+};
+
 // The global scope, naming globals that have no symbol. An address rampage knows a name for (a data symbol or the
 // analyst's name) takes that name, and one inside a named memory region takes the region's prefix and its address
 // (`ram_20000004`), where Ghidra's default spells only the space and a type letter (`iRam20000004`). Names only:
@@ -155,6 +162,7 @@ class NamedGlobalScope : public ScopeInternal {
     std::map<uintb, std::string> labels;
     std::map<uintb, std::pair<uintb, std::string>> regions;  // first byte -> (last byte, prefix)
     std::map<uintb, uintb> strings;
+    std::map<uintb, PointerTable> pointerTables;  // by first byte
     // Global symbols a decompilation discovered (Funcdata::mapGlobals), while `recording`.
     std::vector<Symbol *> discovered;
 
@@ -183,13 +191,39 @@ public:
     // A known string: first byte -> length in bytes, its NUL included.
     void addString(uintb address, uintb length) { strings[address] = length; }
 
+    // A named table of pointers, to code (a vtable's slot 0) or text: a constant that is its address prints by the
+    // name.
+    void addPointerTable(uintb address, PointerTable table) { pointerTables[address] = std::move(table); }
+
+    // Likewise a known table's: a `code *[]` or `char *[]` symbol over it.
+    SymbolEntry *pointerTable(const Address &addr) const {
+        auto table = pointerTables.find(addr.getOffset());
+        if (table == pointerTables.end()) return nullptr;
+        TypeFactory *types = glb->types;
+        int4 width = types->getSizeOfPointer();
+        int4 slots = table->second.slots;
+        if (findOverlap(addr, slots * width) != nullptr) return nullptr;
+        auto *self = const_cast<NamedGlobalScope *>(this);
+        std::vector<Symbol *> named;
+        self->queryByName(table->second.name, named);
+        if (!named.empty()) return nullptr;
+        Datatype *target = types->getTypeCode();
+        if (!table->second.code) target = types->getTypeChar(types->getSizeOfChar());
+        Datatype *slot = types->getTypePointer(width, target, addr.getSpace()->getWordSize());
+        // One slot is a variable (`stderr`) as much as a table: `&name` for its address, `name` for what it holds.
+        Datatype *type = slots == 1 ? slot : types->getTypeArray(slots, slot);
+        return self->addSymbol(table->second.name, type, addr, Address());
+    }
+
     // A known string's first byte, where no symbol holds it, gets a `char[]` symbol over the string, so a constant
     // pointing there prints as the string literal (ActionConstantPtr, RulePtrsubCharConstant), as an untyped or
     // integer call argument, a variadic argument or a store, rather than as an integer. The literal needs the bytes
     // read-only (Ghidra's own check); a string in writable memory (a copied RAM region) prints by its name.
     SymbolEntry *findContainer(const Address &addr, int4 size, const Address &usepoint) const override {
         SymbolEntry *entry = ScopeInternal::findContainer(addr, size, usepoint);
-        if (entry != nullptr || strings.empty() || addr.getSpace() != glb->getDefaultDataSpace()) return entry;
+        if (entry != nullptr || addr.getSpace() != glb->getDefaultDataSpace()) return entry;
+        if (!pointerTables.empty()) entry = pointerTable(addr);
+        if (entry != nullptr || strings.empty()) return entry;
         auto string = strings.upper_bound(addr.getOffset());
         if (string == strings.begin()) return nullptr;
         --string;
@@ -342,6 +376,60 @@ public:
         return !callee.isInvalid() && derivedPrototype && derivedPrototype(callee.getOffset());
     }
 
+    // Registers a callee's own code reads as parameters that calls in the function being decompiled leave out (see
+    // missingArguments), by callee entry; and by call, what it passes with them (callArguments). Empty but for the pass
+    // that adds them, and seen by the function itself only.
+    std::map<uintb, std::vector<ghidra::ConsumedArgument>> consumed;
+    std::map<Address, std::vector<ghidra::ConsumedArgument>> consumedAt;
+    bool consumedWanted = false;
+    const std::vector<ghidra::ConsumedArgument> *consumedArguments(const Address &site) const override {
+        if (!consumedWanted) return nullptr;
+        auto found = consumedAt.find(site);
+        return found == consumedAt.end() ? nullptr : &found->second;
+    }
+
+    std::function<bool(const ghidra::FuncCallSpecs &, const ghidra::ParamTrial &)> passesOnStack;
+    bool allowsStackArgument(const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) const override {
+        return !consumedWanted || !passesOnStack || passesOnStack(call, trial);
+    }
+
+    std::function<void(const ghidra::FuncCallSpecs &, std::vector<std::string> &, std::vector<std::string> &)>
+        commentArguments;
+    void argumentComments(const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
+                          std::vector<std::string> &after) const override {
+        if (consumedWanted && commentArguments) commentArguments(call, before, after);
+    }
+
+    // open's flags with which it takes a mode, where the system the image is for is known, else 0.
+    uintb modeFlags = 0;
+    // Functions with the C library's prototype for their name, not one somebody gave.
+    std::set<Address> runtimePrototypes;
+    int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const override;
+
+    // Where the default convention returns a value one register holds.
+    std::vector<VarnodeData> resultRegisters;
+    bool isResultRegister(const Address &loc, int4 size) const override {
+        return std::any_of(resultRegisters.begin(), resultRegisters.end(), [&](const VarnodeData &result) {
+            return result.space == loc.getSpace()
+                && (result.offset == loc.getOffset()
+                    || (loc.getOffset() > result.offset
+                        && loc.getOffset() + uintb(size) <= result.offset + result.size));
+        });
+    }
+
+    // The register callers read a function's result from after the call, by entry, for the function asked for only:
+    // what an analysis of another function on its behalf finds never depends on which functions were asked for.
+    std::map<uintb, VarnodeData> results;
+    uintb resultEntry = 0;
+    bool resultWanted = false;
+    bool callersReadResult(const Address &entry, const Address &loc, int4 size) const override {
+        if (!resultWanted || entry.getOffset() != resultEntry) return false;
+        auto found = results.find(resultEntry);
+        if (found == results.end() || found->second.space != loc.getSpace()) return false;
+        const VarnodeData &result = found->second;
+        return loc.getOffset() >= result.offset && loc.getOffset() + size <= result.offset + result.size;
+    }
+
     // Until buildLoader hands the image to `loader` (which the base destructor frees), we still own it. This
     // keeps ownership correct when init fails partway, so the error path neither leaks nor double-frees.
     ~MemArchitecture() override {
@@ -362,10 +450,43 @@ struct VirtualTable {
 
 enum class Derivation { Locked, Underivable, Limited };
 
+// Bytes of the calling convention's argument registers, by index in Handle::argumentBytes.
+using ArgumentBytes = std::bitset<512>;
+
 // What one function's raw p-code says, read once from a scratch copy of its flow (flowFacts): whether anything it
 // does is hidden from its own p-code (an indirect call or jump, a supervisor call, a call outside the code space,
 // bad or unimplemented code), whether its flow runs into another function (a tail call or fall-through), the
 // processor registers it writes itself, and its direct call targets in address order.
+// Stands for a call target that is not known.
+constexpr uintb noCallee = ~uintb(0);
+
+// What a call passes as an argument, as far as two decompilations of the same call can be compared by it.
+struct ArgumentValue {
+    enum class Kind : uint8_t { Computed, Constant, Input } kind = Kind::Computed;
+    const AddrSpace *space = nullptr;
+    uintb offset = 0;  // the constant's value, or where the input is
+    bool held = false;  // on the stack since before an earlier call
+
+    bool operator==(const ArgumentValue &other) const {
+        return kind == other.kind && space == other.space && offset == other.offset;
+    }
+};
+
+// One call of a decompiled function: where its arguments are held, those whose value is no parameter or value the
+// function computes but what an earlier call or the entry left there (`extraout_r1`, `in_d0`), and whether its result
+// is used.
+struct CallRecord {
+    uintb target = 0;
+    std::vector<VarnodeData> arguments;
+    std::vector<bool> leftover;
+    std::vector<ArgumentValue> values;
+    bool resultUsed = false;
+};
+
+// `Fail` stands for a second pass that fails after its work is done, `Break` for one that leaves the engine unusable;
+// both are for tests.
+enum class ArgumentSearch : uint8_t { Skipped, On, Fail, Break };
+
 struct FlowFacts {
     bool unknown = false;
     bool foreign = false;
@@ -375,7 +496,44 @@ struct FlowFacts {
     std::vector<uintb> tails;
     // `calls` and `tails` without repeats or calls to itself.
     std::vector<uintb> callees;
+    // Bytes of argument registers (Handle::argumentBytes) an instruction reads on some path from the entry before
+    // anything writes them and before any call, those that may be a variadic function's unnamed ones left out
+    // (argumentFlow); and for each direct call, those no path has written when it is reached.
+    ArgumentBytes reads;
+    std::map<uintb, ArgumentBytes> passed;
+    // Bytes some path never reads: those a direct call is reached with (they are read if its target reads them), and
+    // under `noCallee` those written, or held to the function's end or to a call of unknown target.
+    std::map<uintb, ArgumentBytes> unread;
+    // Bytes a call of unknown target is reached with, untouched.
+    ArgumentBytes offered;
+    // Pairs of float argument registers it reads as one (a double).
+    std::set<std::pair<const AddrSpace *, uintb>> wide;
+    size_t operations = 0;
+    // Undecodable or unimplemented code: `reads` and `passed` say nothing.
+    bool undecoded = true;
 };
+
+int4 MemArchitecture::optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const {
+    // C library functions declared variadic for one argument, by their fixed ones.
+    static const std::map<std::string, int4> known = {{"open", 2},  {"open64", 2},  {"openat", 3}, {"openat64", 3},
+                                                      {"fcntl", 2}, {"fcntl64", 2}, {"ioctl", 2}};
+    // `_open` (Mach-O), `open@plt`.
+    if (call.getFuncdata() == nullptr || runtimePrototypes.count(call.getFuncdata()->getAddress()) == 0) return -1;
+    std::string name = call.getName();
+    name = name.substr(0, name.find('@'));
+    name.erase(0, name.find_first_not_of('_'));
+    auto found = known.find(name);
+    if (found == known.end() || call.numParams() != found->second) return -1;
+    if (modeFlags == 0 || name.compare(0, 4, "open") != 0) return 1;
+    for (int4 i = 0; i < active.getNumTrials(); ++i) {
+        if (active.getTrial(i).getFixedPosition() != found->second - 1) continue;
+        const Varnode *flags = call.getOp()->getIn(active.getTrial(i).getSlot());
+        for (int4 depth = 0; depth < 8 && flags->isWritten() && flags->getDef()->code() == CPUI_COPY; ++depth)
+            flags = flags->getDef()->getIn(0);
+        if (flags->isConstant() && (flags->getOffset() & modeFlags) == 0) return 0;
+    }
+    return 1;
+}
 
 struct Handle {
     MemArchitecture *arch = nullptr;
@@ -399,6 +557,36 @@ struct Handle {
     std::set<uintb> effectsApplied;
     std::map<uintb, std::vector<EffectRecord>> effectOverrides;
     std::map<uintb, FlowFacts> flowFacts;
+    // Every byte of the default convention's argument registers, and the parameters each function was found to read
+    // (consumedParameters).
+    std::map<std::pair<AddrSpace *, uintb>, size_t> argumentBytes;
+    std::map<uintb, std::vector<VarnodeData>> consumedParameters;
+    // The parameters on the stack those functions read, likewise, and whether they do on every path.
+    std::map<uintb, std::vector<std::pair<VarnodeData, bool>>> consumedStack;
+    // Those of them the search under way asked for (consumedThrough): what others left there must not change it.
+    std::set<uintb> consumedAsked;
+    // The convention's argument registers in the order it fills them, integer ones and float ones, and the size a
+    // variadic function saves a float one in.
+    std::vector<ArgumentBytes> argumentOrder[2];
+    // The same registers of both kinds in the order a call lists its arguments; empty where one takes another's place
+    // (Windows x64).
+    std::vector<std::pair<ArgumentBytes, std::string>> argumentList;
+    // The calls of the first decompilation while the second one is under way (addMissingArguments).
+    std::map<uintb, CallRecord> firstCalls;
+    // While arguments are looked for: whether Ghidra restarted the first decompilation. Its second turn knew the globals
+    // the first one found (`&uRam20000000`), so one with the arguments that needs no restart gets a second turn too.
+    bool firstRestarted = false;
+    int4 floatRegisterSize = 16;
+    // Whether a variadic function saves every register after its named parameters, however few it reads.
+    bool savesAllArguments = false;
+    // What the last top-level decompilation's calls show (CallRecord), by call address.
+    std::map<uintb, CallRecord> calls;
+    ArgumentBytes parameters;  // the function's own
+    // Those the arguments the first decompilation did not have are made from.
+    ArgumentBytes addedSources;
+    // How far missing arguments are looked for (rampage_decomp_argument_search), and until when at the latest.
+    ArgumentSearch argumentSearch = ArgumentSearch::On;
+    std::chrono::steady_clock::time_point argumentDeadline = std::chrono::steady_clock::time_point::max();
     // Direct jumps that are calls to another function whose code is not in the image (a relocatable object's
     // externs): each becomes a call followed by a return, rather than flow into the target.
     std::set<uintb> tailCalls;
@@ -962,9 +1150,6 @@ void forgetDiscovered(Handle *handle, bool record) {
     scope.recording = record;
 }
 
-// Readies `function` for an analysis that starts as on a fresh engine where callee inference is kept: no discovered
-// globals, and no memory of a previous analysis reaching Ghidra's type propagation limit (Funcdata::clear keeps it,
-// and a second analysis would then skip the propagation passes the first ran).
 // Where callee inference is kept, unregisters the functions a decompilation registered for an address that was
 // not a function, so no later decompilation sees them as call or branch targets, and forgets every verdict taken
 // while they were registered.
@@ -984,7 +1169,19 @@ void dropTemporaryFunctions(Handle *handle) {
     }
 }
 
+// Readies `function` for an analysis that starts as on a fresh engine where callee inference is kept: no discovered
+// globals, and no memory of a previous analysis reaching Ghidra's type propagation limit (Funcdata::clear keeps it,
+// and a second analysis would then skip the propagation passes the first ran). Nor of one it was restarted in, to remove dead
+// code later: analysed only once, it would miss the globals the first turn finds (`&uRam20000000`).
 void freshAnalysis(Handle *handle, Funcdata *function) {
+    // Both keep them: the override, and the analysis it was applied to (HeritageInfo::reset).
+    Architecture *arch = handle->arch;
+    for (int4 i = 0; i < arch->numSpaces(); ++i) {
+        AddrSpace *space = arch->getSpace(i);
+        if (space != nullptr && function->getOverride().hasDeadcodeDelay(space))
+            function->setDeadCodeDelay(space, space->getDeadcodeDelay());
+    }
+    function->getOverride().clearDeadcodeDelay();
     if (!keepsInference(handle)) return;
     forgetDiscovered(handle, true);
     function->clearTypeRecoveryExceeded();
@@ -1021,6 +1218,334 @@ bool unknownUserOp(Architecture *arch, const PcodeOp *op) {
     return name.find("software") != std::string::npos || name.find("supervisor") != std::string::npos;
 }
 
+// The bytes of `storage` that are argument registers' (Handle::argumentBytes).
+ArgumentBytes argumentBytes(const Handle *handle, const VarnodeData &storage) {
+    ArgumentBytes bytes;
+    for (uint4 at = 0; at < storage.size; ++at) {
+        auto found = handle->argumentBytes.find({storage.space, storage.offset + at});
+        if (found != handle->argumentBytes.end()) bytes.set(found->second);
+    }
+    return bytes;
+}
+
+ArgumentBytes argumentBytes(const Handle *handle, const Varnode *value) {
+    VarnodeData storage;
+    storage.space = value->getSpace();
+    storage.offset = value->getOffset();
+    storage.size = value->getSpace()->getType() == IPTR_PROCESSOR ? uint4(value->getSize()) : 0;
+    return argumentBytes(handle, storage);
+}
+
+void indexArgumentBytes(Handle *handle) {
+    ProtoModel *model = handle->arch->defaultfp;
+    if (model == nullptr || !handle->argumentBytes.empty()) return;
+    std::map<VarnodeData, std::string> registers;
+    handle->arch->translate->getAllRegisters(registers);
+    for (const auto &[storage, name] : registers) {
+        if (storage.size > 16 || !model->possibleInputParam(storage.getAddr(), int4(storage.size))) continue;
+        for (uint4 at = 0; at < storage.size && handle->argumentBytes.size() < ArgumentBytes().size(); ++at)
+            handle->argumentBytes.emplace(std::make_pair(storage.space, storage.offset + at),
+                                          handle->argumentBytes.size());
+    }
+    // The order comes from laying out a prototype of enough parameters of one kind.
+    TypeFactory *types = handle->arch->types;
+    int4 pointer = types->getSizeOfPointer();
+    std::vector<VarnodeData> order[2];
+    Datatype *kinds[2] = {types->getBase(pointer, TYPE_INT), types->getBase(pointer == 4 ? 4 : 8, TYPE_FLOAT)};
+    for (int4 kind = 0; kind < 2; ++kind) {
+        PrototypePieces pieces;
+        pieces.model = model;
+        pieces.outtype = types->getTypeVoid();
+        pieces.firstVarArgSlot = -1;
+        pieces.intypes.assign(16, kinds[kind]);
+        std::vector<ParameterPieces> places;
+        try {
+            model->assignParameterStorage(pieces, places, true);
+        } catch (const LowlevelError &) {
+            continue;
+        }
+        for (size_t i = 1; i < places.size(); ++i) {
+            VarnodeData storage;
+            storage.space = places[i].addr.getSpace();
+            storage.offset = places[i].addr.getOffset();
+            storage.size = uint4(kinds[kind]->getSize());
+            if (storage.space == nullptr || storage.space->getType() != IPTR_PROCESSOR) break;
+            ArgumentBytes bytes = argumentBytes(handle, storage);
+            // Without float registers, or after the last, floats go in the integer ones.
+            const auto &integers = handle->argumentOrder[0];
+            bool integer = kind == 1 && std::any_of(integers.begin(), integers.end(), [&](const ArgumentBytes &other) {
+                return (other & bytes).any();
+            });
+            if (bytes.none() || integer) break;
+            handle->argumentOrder[kind].push_back(bytes);
+            order[kind].push_back(storage);
+        }
+    }
+    ghidra::ParamActive listed(false);
+    for (int4 kind = 0; kind < 2; ++kind)
+        for (const VarnodeData &storage : order[kind]) {
+            listed.registerTrial(storage.getAddr(), int4(storage.size));
+            listed.getTrial(listed.getNumTrials() - 1).markActive();
+        }
+    model->deriveInputMap(&listed);
+    for (int4 i = 0; i < listed.getNumTrials(); ++i) {
+        const ghidra::ParamTrial &trial = listed.getTrial(i);
+        if (!trial.isUsed()) {
+            handle->argumentList.clear();
+            break;
+        }
+        VarnodeData storage;
+        storage.space = trial.getAddress().getSpace();
+        storage.offset = trial.getAddress().getOffset();
+        storage.size = uint4(trial.getSize());
+        handle->argumentList.emplace_back(
+            argumentBytes(handle, storage),
+            handle->arch->translate->getRegisterName(storage.space, storage.offset, int4(storage.size)));
+    }
+    // PowerPC saves f1 to f8. The other conventions with float registers for variadic arguments, AArch64 and x86-64,
+    // have vectors there.
+    if (handle->arch->selectedLanguage().compare(0, 7, "PowerPC") == 0) handle->floatRegisterSize = 8;
+    for (const char *processor : {"ARM:", "MIPS:", "RISCV:"})
+        if (handle->arch->selectedLanguage().compare(0, strlen(processor), processor) == 0)
+            handle->savesAllArguments = true;
+    // Where a value goes that one register returns.
+    for (Datatype *kind : {kinds[0], types->getBase(4, TYPE_FLOAT), types->getBase(8, TYPE_FLOAT)}) {
+        PrototypePieces pieces;
+        pieces.model = model;
+        pieces.outtype = kind;
+        pieces.firstVarArgSlot = -1;
+        std::vector<ParameterPieces> places;
+        try {
+            model->assignParameterStorage(pieces, places, true);
+        } catch (const LowlevelError &) {
+            continue;
+        }
+        if (places.empty() || places[0].addr.isInvalid()
+            || places[0].addr.getSpace()->getType() != IPTR_PROCESSOR)
+            continue;
+        VarnodeData storage;
+        storage.space = places[0].addr.getSpace();
+        storage.offset = places[0].addr.getOffset();
+        storage.size = uint4(kind->getSize());
+        handle->arch->resultRegisters.push_back(storage);
+    }
+}
+
+// Fills FlowFacts::reads, ::passed and ::unread from raw flow: a forward walk of which argument register bytes may
+// still hold what the function was entered with, and which of them some path has not read. A call ends that for all of
+// them (a callee may write any argument register).
+//
+// Storing such a register in the frame is not reading it. A variadic function saves the registers after its named
+// parameters there, reads some back (`va_arg`, also only on some paths, as `open` does), and compilers forward the
+// saved value, so a register that is both saved and used may still be one its callers never set. The registers it does
+// not save tell which are named: a parameter comes before every unnamed one, so a saved register counts as read only
+// where a later one of its kind is read and not saved, or where it is the first (C has no variadic function without a
+// named parameter). Where such a function saves all the registers left (ARM, MIPS, RISC-V), only a run up to the last
+// one is such a save, and any other keeps a parameter. A variadic function saves whole registers, as it does not know
+// what they hold: a narrower store (`mov dword ptr [rbp - 4], esi`, `movss dword ptr [rsp + 4], xmm0`) keeps a named
+// parameter. A `push` of other registers too (`push {r3, lr}`) saves or aligns, and says nothing.
+//
+// A register read where some path has given it a value of the function's own (`int found; if (c) found = 1; ... if (c)
+// use(found);`) may be a local variable not set on the others: it counts only where every path reads what it was
+// entered with, or where that value was itself made from the register's (`p = p->next`).
+void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
+    using Storage = std::pair<const AddrSpace *, uintb>;
+    indexArgumentBytes(handle);
+    const BlockGraph &blocks = scratch.getBasicBlocks();
+    if (blocks.getSize() == 0 || handle->argumentBytes.empty()) return;
+    const VarnodeData &stackPointer = handle->arch->getStackSpace()->getSpacebase(0);
+    auto storageOf = [](const Varnode *value) { return Storage(value->getSpace(), value->getOffset()); };
+    // Pushes: instructions that store and move the stack pointer; and those of them that store another register.
+    std::set<Address> moves, others;
+    for (auto iter = scratch.beginOpAll(); iter != scratch.endOpAll(); ++iter) {
+        const PcodeOp *op = iter->second;
+        const Varnode *out = op->getOut();
+        if (out != nullptr && out->getSpace() == stackPointer.space && out->getOffset() == stackPointer.offset)
+            moves.insert(op->getAddr());
+        if (op->code() == CPUI_STORE && op->getIn(2)->getSpace()->getType() == IPTR_PROCESSOR
+            && argumentBytes(handle, op->getIn(2)).none())
+            others.insert(op->getAddr());
+    }
+    struct State {
+        // What may still be the entry's; what on every path is, or was made from it; what some path has not read.
+        ArgumentBytes held, own, unread;
+        std::set<Storage> frame;  // registers and temporaries holding an address in the frame
+        bool seen = false;
+    };
+    // The blocks of flow just followed have no index of their own yet.
+    std::map<const FlowBlock *, size_t> position;
+    for (int4 i = 0; i < blocks.getSize(); ++i) position[blocks.getBlock(i)] = size_t(i);
+    std::vector<State> states(position.size());
+    states[0].held.set();
+    states[0].own.set();
+    states[0].unread.set();
+    states[0].frame.insert(Storage(stackPointer.space, stackPointer.offset));
+    states[0].seen = true;
+    // Read or stored where they are the entry's on every path, and read where they may be a local variable's.
+    ArgumentBytes read, saved, kept, unsure;
+    auto whole = [&](const Varnode *value) {
+        for (const ArgumentBytes &floats : handle->argumentOrder[1])
+            if ((floats & argumentBytes(handle, value)).any()) return value->getSize() >= handle->floatRegisterSize;
+        return value->getSize() >= handle->arch->types->getSizeOfPointer();
+    };
+    // Takes `now` through a block; `record` once the states no longer change.
+    auto walk = [&](const BlockBasic *block, State &now, bool record) {
+        // Temporaries holding a copy of an argument register, and the register bytes others are made from.
+        std::map<Storage, ArgumentBytes> copies, origins;
+        auto look = [&](const std::map<Storage, ArgumentBytes> &temporaries, const Varnode *value,
+                        const ArgumentBytes &registers) {
+            if (value->getSpace()->getType() != IPTR_INTERNAL) return argumentBytes(handle, value) & registers;
+            auto found = temporaries.find(storageOf(value));
+            return found == temporaries.end() ? ArgumentBytes() : found->second;
+        };
+        auto leave = [&](uintb target) {
+            if (record && now.unread.any()) facts.unread[target] |= now.unread;
+        };
+        // One read of two float registers is of a double.
+        auto noteWide = [&](const Varnode *value, const ArgumentBytes &bytes) {
+            if (!record || value->getSpace()->getType() != IPTR_PROCESSOR || bytes.count() != 8) return;
+            for (const ArgumentBytes &floats : handle->argumentOrder[1])
+                if (floats.count() == 4 && (floats & bytes) == floats) facts.wide.insert(storageOf(value));
+        };
+        auto reads = [&](const Varnode *value, const ArgumentBytes &bytes) {
+            const ArgumentBytes sure = bytes & look(origins, value, now.own);
+            read |= record ? sure : ArgumentBytes();
+            unsure |= record ? bytes & ~sure : ArgumentBytes();
+            now.unread &= ~bytes;
+            noteWide(value, sure);
+        };
+        for (auto iter = block->beginOp(); iter != block->endOp(); ++iter) {
+            const PcodeOp *op = *iter;
+            const Varnode *out = op->getOut();
+            OpCode code = op->code();
+            if (code == CPUI_CALL || code == CPUI_CALLIND) {
+                Address target = code == CPUI_CALL ? callTarget(scratch, op) : Address();
+                // The registers a call through a pointer reads to find its target.
+                if (code == CPUI_CALLIND) reads(op->getIn(0), look(copies, op->getIn(0), now.held));
+                if (!target.isInvalid() && target.getSpace() == handle->arch->getDefaultCodeSpace()) {
+                    if (record) facts.passed[target.getOffset()] |= now.held & now.own;
+                    leave(target.getOffset());
+                } else {
+                    if (record) facts.offered |= now.held & now.own;
+                    leave(noCallee);
+                }
+                now.held.reset();
+                now.own.reset();
+                now.unread.reset();
+                copies.clear();
+                origins.clear();
+                continue;
+            }
+            // Ghidra puts `r0 = r0` at an ARM indirect call.
+            if (code == CPUI_COPY && storageOf(op->getIn(0)) == storageOf(out)) continue;
+            bool frame = false;
+            ArgumentBytes origin;
+            for (int4 slot = 0; slot < op->numInput(); ++slot) {
+                frame |= now.frame.count(storageOf(op->getIn(slot))) != 0;
+                origin |= look(origins, op->getIn(slot), now.own);
+            }
+            // `xor edx, edx` reads nothing.
+            bool cleared = (code == CPUI_INT_XOR || code == CPUI_INT_SUB)
+                && storageOf(op->getIn(0)) == storageOf(op->getIn(1));
+            if (cleared) origin.reset();
+            ArgumentBytes copied;
+            for (int4 slot = 0; slot < op->numInput() && !cleared; ++slot) {
+                ArgumentBytes bytes = look(copies, op->getIn(slot), now.held);
+                if (bytes.none()) continue;
+                if (code == CPUI_STORE && slot == 2 && now.frame.count(storageOf(op->getIn(1))) != 0) {
+                    if (moves.count(op->getAddr()) != 0 && others.count(op->getAddr()) != 0) continue;
+                    const ArgumentBytes sure = bytes & look(origins, op->getIn(2), now.own);
+                    if (whole(op->getIn(2))) {
+                        saved |= record ? sure : ArgumentBytes();
+                    } else {
+                        kept |= record ? sure : ArgumentBytes();
+                        unsure |= record ? bytes & ~sure : ArgumentBytes();
+                        now.unread &= ~bytes;
+                    }
+                    noteWide(op->getIn(2), sure);
+                    continue;
+                }
+                if (out != nullptr && out->getSpace()->getType() == IPTR_INTERNAL
+                    && (code == CPUI_COPY || code == CPUI_INT_ZEXT || code == CPUI_INT_SEXT || code == CPUI_SUBPIECE)) {
+                    copied |= bytes;
+                    continue;
+                }
+                reads(op->getIn(slot), bytes);
+            }
+            if (out == nullptr) continue;
+            if (out->getSpace()->getType() == IPTR_INTERNAL) {
+                copies[storageOf(out)] = copied;
+                origins[storageOf(out)] = origin;
+            }
+            ArgumentBytes written = argumentBytes(handle, out);
+            if (record && (written & now.unread).any()) facts.unread[noCallee] |= written & now.unread;
+            now.held &= ~written;
+            now.unread &= ~written;
+            if ((written & origin).none()) now.own &= ~written;
+            // `or $fp, $sp, $zero`
+            bool address = frame
+                && (code == CPUI_COPY || code == CPUI_INT_ADD || code == CPUI_INT_SUB || code == CPUI_INT_AND
+                    || code == CPUI_INT_OR || code == CPUI_INT_ZEXT || code == CPUI_INT_SEXT || code == CPUI_SUBPIECE);
+            if (address) now.frame.insert(storageOf(out));
+            else now.frame.erase(storageOf(out));
+        }
+        if (block->sizeOut() == 0) leave(noCallee);
+        for (auto iter = now.frame.begin(); iter != now.frame.end();)
+            iter = iter->first->getType() == IPTR_INTERNAL ? now.frame.erase(iter) : std::next(iter);
+    };
+    std::vector<size_t> queue{0};
+    while (!queue.empty()) {
+        size_t index = queue.back();
+        queue.pop_back();
+        State now = states[index];
+        const auto *block = static_cast<const BlockBasic *>(blocks.getBlock(int4(index)));
+        walk(block, now, false);
+        for (int4 edge = 0; edge < block->sizeOut(); ++edge) {
+            size_t next = position.at(block->getOut(edge));
+            State &merged = states[next];
+            State before = merged;
+            if (!merged.seen) {
+                merged = now;
+                merged.seen = true;
+            } else {
+                merged.held |= now.held;
+                merged.own &= now.own;
+                merged.unread |= now.unread;
+                for (auto iter = merged.frame.begin(); iter != merged.frame.end();)
+                    iter = now.frame.count(*iter) == 0 ? merged.frame.erase(iter) : std::next(iter);
+            }
+            if (before.seen && before.held == merged.held && before.own == merged.own
+                && before.unread == merged.unread && before.frame == merged.frame)
+                continue;
+            queue.push_back(next);
+        }
+    }
+    for (size_t index = 0; index < states.size(); ++index) {
+        if (!states[index].seen) continue;
+        State now = states[index];
+        walk(static_cast<const BlockBasic *>(blocks.getBlock(int4(index))), now, true);
+    }
+    for (const auto &[target, bytes] : facts.unread) unsure &= ~bytes;
+    read |= unsure;
+    ArgumentBytes named;
+    for (int4 kind = 0; kind < 2; ++kind) {
+        const std::vector<ArgumentBytes> &order = handle->argumentOrder[kind];
+        size_t last = 0;
+        if (handle->savesAllArguments) {
+            size_t run = order.size();
+            while (run > 0 && (order[run - 1] & saved).any()) --run;
+            for (size_t i = 0; i < run; ++i) named |= order[i];
+        }
+        for (size_t i = 0; i < order.size(); ++i)
+            if ((order[i] & (read | kept)).any() && (order[i] & saved).none()) last = i;
+        for (size_t i = 0; i < order.size() && (i < last || (i == 0 && kind == 0)); ++i) named |= order[i];
+    }
+    ArgumentBytes unnamed = saved & ~named;
+    facts.reads = (read | kept | saved) & ~unnamed;
+    for (auto &[target, bytes] : facts.passed) bytes &= ~unnamed;
+    facts.offered &= ~unnamed;
+}
+
 // The facts of the function at `entry` (FlowFacts), from the raw p-code of every instruction reachable from it in a
 // scratch function, without touching the registered function's own analysis state. They depend only on its code
 // and on which addresses are registered functions, so they are kept until resetCalleeInference.
@@ -1032,10 +1557,21 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
     Scope *global = arch->symboltab->getGlobalScope();
     Address start(code, entry);
     FlowFacts facts;
+    // Warnings about the scratch function are none about the function there, whose C may be printed next.
+    struct Aside {
+        Architecture *arch;
+        ghidra::CommentDatabaseInternal own;
+        ghidra::CommentDatabase *previous = arch->commentdb;
+        explicit Aside(Architecture *arch) : arch(arch) { arch->commentdb = &own; }
+        ~Aside() { arch->commentdb = previous; }
+    } aside(arch);
     try {
         Funcdata scratch("rampage_callee_writes", "rampage_callee_writes", global, start, nullptr);
         scratch.followFlow(Address(code, 0), Address(code, code->getHighest()));
         facts.unknown = scratch.hasUnimplemented() || scratch.hasBadData();
+        facts.operations = size_t(std::distance(scratch.beginOpAll(), scratch.endOpAll()));
+        facts.undecoded = facts.unknown;
+        if (!facts.undecoded) argumentFlow(handle, scratch, facts);
         for (auto iter = scratch.beginOpAll(); !facts.unknown && iter != scratch.endOpAll(); ++iter) {
             const PcodeOp *op = iter->second;
             const Varnode *out = op->getOut();
@@ -1080,7 +1616,7 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
                 facts.foreign = true;
         }
     } catch (const LowlevelError &) {
-        facts.unknown = true;
+        facts.unknown = facts.undecoded = true;
     }
     std::vector<uintb> reached(facts.calls);
     reached.insert(reached.end(), facts.tails.begin(), facts.tails.end());
@@ -1294,6 +1830,46 @@ bool derivableFlow(Handle *handle, Funcdata *function) {
     return true;
 }
 
+// Whether `pointer` is a constant offset from the stack pointer.
+bool stackAddress(const Varnode *pointer) {
+    for (int4 depth = 0; depth < 8; ++depth) {
+        if (pointer->isSpacebase()) return true;
+        if (!pointer->isWritten()) return false;
+        const PcodeOp *def = pointer->getDef();
+        OpCode code = def->code();
+        if (code != CPUI_COPY && code != CPUI_INT_ADD && code != CPUI_INT_SUB && code != CPUI_PTRSUB
+            && code != CPUI_PTRADD)
+            return false;
+        if (code != CPUI_COPY && !def->getIn(1)->isConstant()) return false;
+        pointer = def->getIn(0);
+    }
+    return false;
+}
+
+// Whether `input`'s value is only saved: stored into the stack frame, or copied to a stack slot (directly, or as the
+// value an INDIRECT carries into it across a call that may read the area through `va_list`) that is never read back.
+bool onlySaved(const Varnode *input) {
+    std::function<bool(const Varnode *, int4)> unread = [&](const Varnode *value, int4 depth) {
+        return depth < 16 && std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
+            return op->code() == CPUI_INDIRECT && op->getIn(0) == value && op->getOut() != nullptr
+                && unread(op->getOut(), depth + 1);
+        });
+    };
+    std::function<bool(const Varnode *, int4)> saved = [&](const Varnode *value, int4 depth) {
+        return depth < 4 && std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
+            const Varnode *out = op->getOut();
+            if (op->code() == CPUI_STORE) return op->getIn(2) == value && stackAddress(op->getIn(1));
+            if (op->code() == CPUI_INDIRECT)
+                return op->getIn(0) == value && out != nullptr && out->getSpace()->getType() == IPTR_SPACEBASE
+                    && unread(out, 0);
+            if (op->code() != CPUI_COPY || out == nullptr) return false;
+            if (out->getSpace()->getType() == IPTR_SPACEBASE) return unread(out, 0);
+            return out->getSpace()->getType() == IPTR_INTERNAL && saved(out, depth + 1);
+        });
+    };
+    return saved(input, 0);
+}
+
 // Decompiles `function` (whose callees are all locked), then locks its inputs to the prototype that recovers,
 // keeping the prototype it had before to put back. Returns the locked pieces.
 PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
@@ -1352,41 +1928,7 @@ PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
         // every caller pass registers it never set. An O0 spill differs: its slot is read back.
         const Varnode *input = function->findVarnodeInput(param->getSize(), param->getAddress());
         if (input == nullptr || input->hasNoDescend()) continue;
-        // The value is only saved: stored into the stack frame, or copied to a stack slot (directly, or as the value an
-        // INDIRECT carries into it across a call that may read the area through `va_list`) that is never read back.
-        std::function<bool(const Varnode *, int4)> unread = [&](const Varnode *value, int4 depth) {
-            return depth < 16 && std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
-                return op->code() == CPUI_INDIRECT && op->getIn(0) == value && op->getOut() != nullptr
-                    && unread(op->getOut(), depth + 1);
-            });
-        };
-        auto stackAddress = [](const Varnode *pointer) {
-            for (int4 depth = 0; depth < 8; ++depth) {
-                if (pointer->isSpacebase()) return true;
-                if (!pointer->isWritten()) return false;
-                const PcodeOp *def = pointer->getDef();
-                OpCode code = def->code();
-                if (code != CPUI_COPY && code != CPUI_INT_ADD && code != CPUI_INT_SUB && code != CPUI_PTRSUB
-                    && code != CPUI_PTRADD)
-                    return false;
-                if (code != CPUI_COPY && !def->getIn(1)->isConstant()) return false;
-                pointer = def->getIn(0);
-            }
-            return false;
-        };
-        std::function<bool(const Varnode *, int4)> saved = [&](const Varnode *value, int4 depth) {
-            return depth < 4 && std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
-                const Varnode *out = op->getOut();
-                if (op->code() == CPUI_STORE) return op->getIn(2) == value && stackAddress(op->getIn(1));
-                if (op->code() == CPUI_INDIRECT)
-                    return op->getIn(0) == value && out != nullptr && out->getSpace()->getType() == IPTR_SPACEBASE
-                        && unread(out, 0);
-                if (op->code() != CPUI_COPY || out == nullptr) return false;
-                if (out->getSpace()->getType() == IPTR_SPACEBASE) return unread(out, 0);
-                return out->getSpace()->getType() == IPTR_INTERNAL && saved(out, depth + 1);
-            });
-        };
-        bool stored = saved(input, 0);
+        bool stored = onlySaved(input);
         if (stored) ++savedOnly;
     }
     if (savedOnly >= 2) {
@@ -1694,6 +2236,8 @@ void resetCalleeInference(Handle *handle) {
     handle->unknownWrites.clear();
     handle->limitedWrites.clear();
     handle->flowFacts.clear();
+    handle->consumedParameters.clear();
+    handle->consumedStack.clear();
     handle->underivablePrototypes.clear();
     handle->derivations.clear();
     handle->derivedPieces.clear();
@@ -1723,6 +2267,577 @@ CalleeView deriveCalleePrototypes(Handle *handle, Funcdata *function) {
     return {};
 }
 
+
+// onlySaved, followed also where paths join and through the temporaries merging adds: a variadic function that branches
+// before it reads its register save area.
+bool onlySavedAcrossJoins(const Varnode *input) {
+    std::set<const Varnode *> visited;
+    std::function<bool(const Varnode *)> saved = [&](const Varnode *value) {
+        return !visited.insert(value).second
+            || std::all_of(value->beginDescend(), value->endDescend(), [&](const PcodeOp *op) {
+                   if (op->code() == CPUI_STORE) return op->getIn(2) == value && stackAddress(op->getIn(1));
+                   const Varnode *out = op->getOut();
+                   bool carries = op->code() == CPUI_COPY || op->code() == CPUI_MULTIEQUAL
+                       || (op->code() == CPUI_INDIRECT && op->getIn(0) == value);
+                   return carries && out != nullptr
+                       && (out->getSpace()->getType() == IPTR_INTERNAL || out->getSpace()->getType() == IPTR_SPACEBASE)
+                       && saved(out);
+               });
+    };
+    return saved(input);
+}
+
+// Arguments calls leave out. A call to a function with no locked prototype (one with float parameters, or one that
+// reaches an indirect call, a cycle or too much code to be derived) gets its arguments from the call site alone, and
+// Ghidra takes a register there only when the caller moves a value into it for the call: a parameter the caller passes
+// on in place, or a loaded value it also stores, is dropped. The callee's own code decides instead: a register it reads
+// before writing it or calling anything, and that its own decompilation keeps as a parameter, is an argument. Neither
+// alone is enough: raw code also reads registers it only saves or clears, and a decompilation can show a call's float
+// result as a parameter. This only adds registers to a call; it never removes one or says what else the callee takes.
+
+// Limits on what one decompilation derives for this: functions a parameter is followed through, raw p-code
+// operations of one callee decompiled for it, and of all of them together.
+constexpr size_t passedFunctions = 16;
+constexpr size_t consumedOperations = 8192;
+constexpr size_t consumedBudget = 32768;
+// The raw p-code operations of the largest function its calls' missing arguments are looked for in, and how often it is
+// decompiled again for them.
+constexpr size_t argumentOperations = 16384;
+constexpr int4 argumentRounds = 3;
+
+// Removes the float parameters that are halves of a double the function reads whole: the conventions list the registers
+// of ARM's hard-float ABI one by one, so a double has no place among a call's arguments, and half of one is no value.
+void dropHalves(const Handle *handle, const FlowFacts &facts, std::vector<VarnodeData> &parameters) {
+    for (const auto &[space, offset] : facts.wide) {
+        auto half = [&, space = space, offset = offset](const VarnodeData &storage) {
+            return storage.size == 4 && storage.space == space && storage.offset >= offset
+                && storage.offset < offset + 8;
+        };
+        parameters.erase(std::remove_if(parameters.begin(), parameters.end(), half), parameters.end());
+    }
+}
+
+// Whether `function`, decompiled, uses `input` on every path from its entry to an end.
+bool alwaysUsed(const Funcdata *function, const Varnode *input) {
+    std::set<const BlockBasic *> uses;
+    for (auto op = input->beginDescend(); op != input->endDescend(); ++op)
+        if (!(*op)->isMarker()) uses.insert((*op)->getParent());
+    const BlockGraph &blocks = function->getBasicBlocks();
+    if (blocks.getSize() == 0) return false;
+    std::set<const FlowBlock *> visited;
+    std::vector<const FlowBlock *> pending{blocks.getStartBlock()};
+    while (!pending.empty()) {
+        const FlowBlock *block = pending.back();
+        pending.pop_back();
+        if (!visited.insert(block).second || uses.count(static_cast<const BlockBasic *>(block)) != 0) continue;
+        if (block->sizeOut() == 0) return false;
+        for (int4 i = 0; i < block->sizeOut(); ++i) pending.push_back(block->getOut(i));
+    }
+    return !uses.empty();
+}
+
+// The parameters in registers the function at `entry` reads itself, by the two tests above. A property of its own
+// code: no derived lock on it or its callees is seen while it is decompiled, so it is kept for the engine's life.
+// `relockAside` puts the locks back.
+const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) {
+    auto known = handle->consumedParameters.find(entry);
+    if (known != handle->consumedParameters.end()) return known->second;
+    Architecture *arch = handle->arch;
+    AddrSpace *code = arch->getDefaultCodeSpace();
+    Scope *global = arch->symboltab->getGlobalScope();
+    Funcdata *function = global->queryFunction(Address(code, entry));
+    std::vector<VarnodeData> consumed;
+    std::vector<std::pair<VarnodeData, bool>> stack;
+    const FlowFacts &facts = flowFacts(handle, entry);
+    if (function != nullptr && !facts.undecoded) {
+        setAside(handle, function);
+        for (uintb target : facts.callees) {
+            Funcdata *callee = global->queryFunction(Address(code, target));
+            if (callee != nullptr) setAside(handle, callee);
+        }
+        try {
+            arch->clearAnalysis(function);
+            function->followFlow(Address(code, 0), Address(code, code->getHighest()));
+            if (handle->inferCalleeEffects) inferCalleeEffects(handle, function);
+            freshAnalysis(handle, function);
+            OwnEffectsLifted ownEffects(handle, function);
+            arch->allacts.getCurrent()->reset(*function);
+            arch->allacts.getCurrent()->perform(*function);
+            auto take = [&](const Address &address, int4 size) {
+                VarnodeData storage;
+                storage.space = address.getSpace();
+                storage.offset = address.getOffset();
+                storage.size = uint4(size);
+                const Varnode *input = function->findVarnodeInput(size, address);
+                if (input == nullptr || input->hasNoDescend() || onlySavedAcrossJoins(input)) return;
+                if ((argumentBytes(handle, storage) & facts.reads).any()) consumed.push_back(storage);
+            };
+            const FuncProto &proto = function->getFuncProto();
+            for (int4 i = 0; i < proto.numParams(); ++i) {
+                const ProtoParameter *param = proto.getParam(i);
+                const Address &address = param->getAddress();
+                if (address.getSpace()->getType() == IPTR_PROCESSOR) take(address, param->getSize());
+                if (address.getSpace()->getType() != IPTR_SPACEBASE) continue;
+                const Varnode *input = function->findVarnodeInput(param->getSize(), address);
+                if (input == nullptr || onlySavedAcrossJoins(input)) continue;
+                stack.push_back({{address.getSpace(), address.getOffset(), uint4(param->getSize())},
+                    alwaysUsed(function, input)});
+            }
+            dropHalves(handle, facts, consumed);
+            handle->consumedStack[entry] = std::move(stack);
+        } catch (const ghidra::RampageDeadline &) {
+            arch->clearAnalysis(function);
+            throw;
+        } catch (const LowlevelError &) {
+            consumed.clear();
+        }
+        arch->clearAnalysis(function);
+    }
+    return handle->consumedParameters.emplace(entry, std::move(consumed)).first->second;
+}
+
+// The storage of the parameters in registers of a function whose prototype is given.
+std::vector<VarnodeData> givenParameters(const Funcdata *function) {
+    std::vector<VarnodeData> given;
+    const FuncProto &proto = function->getFuncProto();
+    for (int4 i = 0; i < proto.numParams(); ++i) {
+        VarnodeData storage;
+        storage.space = proto.getParam(i)->getAddress().getSpace();
+        storage.offset = proto.getParam(i)->getAddress().getOffset();
+        storage.size = uint4(proto.getParam(i)->getSize());
+        if (storage.space->getType() == IPTR_PROCESSOR) given.push_back(storage);
+    }
+    return given;
+}
+
+// Whether the function at `entry` uses the argument register bytes `wanted` whichever way it runs: on every path it
+// reads them itself, as a parameter, or is a call away from a function that does.
+bool alwaysConsumes(Handle *handle, uintb entry, const ArgumentBytes &wanted, std::set<uintb> &visited) {
+    if (!visited.insert(entry).second || visited.size() > passedFunctions) return false;
+    MemArchitecture *arch = handle->arch;
+    Funcdata *function = arch->symboltab->getGlobalScope()->queryFunction(Address(arch->getDefaultCodeSpace(), entry));
+    auto within = [&](const std::vector<VarnodeData> &storages) {
+        return std::any_of(storages.begin(), storages.end(), [&](const VarnodeData &storage) {
+            return (wanted & ~argumentBytes(handle, storage)).none();
+        });
+    };
+    if (function == nullptr) return false;
+    if (analystLocked(handle, function)) return within(givenParameters(function));
+    if (!arch->backedCode(entry)) return false;
+    const FlowFacts &facts = flowFacts(handle, entry);
+    if (facts.undecoded) return false;
+    bool used = false;
+    if ((facts.reads & wanted).any()) {
+        auto known = handle->consumedParameters.find(entry);
+        if (handle->consumedAsked.count(entry) == 0 || known == handle->consumedParameters.end()
+            || !within(known->second))
+            return false;
+        used = true;
+    }
+    for (const auto &[target, bytes] : facts.unread) {
+        if ((bytes & wanted).none()) continue;
+        if (target == noCallee || !alwaysConsumes(handle, target, wanted, visited)) return false;
+        used = true;
+    }
+    return used;
+}
+
+// The registers among `missing` that a call to `entry` passes: those it reads itself, and those it leaves alone up to
+// a call to a function that takes them, followed breadth first. `limited` tells that a function reading one of them was
+// too large to be decompiled for it.
+std::vector<ghidra::ConsumedArgument> consumedThrough(Handle *handle, uintb entry, const ArgumentBytes &missing,
+                                                      size_t &budget, bool &limited) {
+    MemArchitecture *arch = handle->arch;
+    Scope *global = arch->symboltab->getGlobalScope();
+    std::map<uintb, ArgumentBytes> reached{{entry, missing}};
+    std::vector<uintb> queue{entry};
+    std::vector<VarnodeData> found;
+    ArgumentBytes taken;
+    auto add = [&](const std::vector<VarnodeData> &storages, const ArgumentBytes &wanted) {
+        for (const VarnodeData &storage : storages) {
+            ArgumentBytes bytes = argumentBytes(handle, storage);
+            if (bytes.none() || (bytes & wanted) != bytes || (bytes & taken).any()) continue;
+            taken |= bytes;
+            found.push_back(storage);
+        }
+    };
+    for (size_t index = 0; index < queue.size() && index < passedFunctions; ++index) {
+        uintb node = queue[index];
+        ArgumentBytes wanted = reached[node];
+        Funcdata *function = global->queryFunction(Address(arch->getDefaultCodeSpace(), node));
+        if (function == nullptr) continue;
+        if (analystLocked(handle, function)) {
+            add(givenParameters(function), wanted);
+            continue;
+        }
+        if (!arch->backedCode(node)) continue;
+        const FlowFacts &facts = flowFacts(handle, node);
+        if ((facts.reads & wanted).any()) {
+            if (facts.operations <= consumedOperations
+                && (facts.operations <= budget || handle->consumedAsked.count(node) != 0)) {
+                if (handle->consumedAsked.insert(node).second) budget -= facts.operations;
+                add(consumedParameters(handle, node), wanted);
+            } else {
+                limited = true;
+            }
+        }
+        for (const auto &[target, held] : facts.passed) {
+            ArgumentBytes through = held & wanted;
+            if (through.none() || target == entry) continue;
+            auto known = reached.emplace(target, ArgumentBytes());
+            if (known.second) queue.push_back(target);
+            known.first->second |= through;
+        }
+    }
+    std::vector<ghidra::ConsumedArgument> consumed;
+    for (const VarnodeData &storage : found) {
+        std::set<uintb> visited;
+        consumed.push_back({storage, true, alwaysConsumes(handle, entry, argumentBytes(handle, storage), visited)});
+    }
+    return consumed;
+}
+
+// Whether `value` is, on some path, no parameter of `function` and nothing it computes, but what a call or the entry
+// left in a register.
+bool leftoverValue(const Funcdata *function, const Varnode *value) {
+    std::set<const Varnode *> visited;
+    std::vector<const Varnode *> pending{value};
+    while (!pending.empty()) {
+        const Varnode *current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current).second) continue;
+        if (current->isInput()) {
+            if (current->getSpace()->getType() != IPTR_PROCESSOR) continue;
+            const FuncProto &proto = function->getFuncProto();
+            bool parameter = false;
+            for (int4 i = 0; i < proto.numParams() && !parameter; ++i) {
+                const ProtoParameter *param = proto.getParam(i);
+                parameter = current->getAddr().containedBy(current->getSize(), param->getAddress(), param->getSize());
+            }
+            if (!parameter) return true;
+            continue;
+        }
+        if (!current->isWritten()) continue;
+        const PcodeOp *def = current->getDef();
+        switch (def->code()) {
+        case CPUI_INDIRECT:
+            if (def->isIndirectCreation()) return true;
+            pending.push_back(def->getIn(0));
+            break;
+        case CPUI_COPY:
+        case CPUI_CAST:
+        case CPUI_SUBPIECE:
+        case CPUI_INT_ZEXT:
+        case CPUI_INT_SEXT:
+            pending.push_back(def->getIn(0));
+            break;
+        case CPUI_MULTIEQUAL:
+        case CPUI_PIECE:
+            for (int4 i = 0; i < def->numInput(); ++i) pending.push_back(def->getIn(i));
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+ArgumentValue argumentValue(const Varnode *value) {
+    for (int4 depth = 0; depth < 16 && value->isWritten(); ++depth) {
+        const PcodeOp *def = value->getDef();
+        if (def->code() != CPUI_COPY && def->code() != CPUI_CAST) break;
+        value = def->getIn(0);
+    }
+    ArgumentValue result;
+    result.held = value->isWritten() && value->getDef()->code() == CPUI_INDIRECT
+        && value->getSpace()->getType() == IPTR_SPACEBASE;
+    if (value->isConstant()) result.kind = ArgumentValue::Kind::Constant;
+    else if (value->isInput()) result.kind = ArgumentValue::Kind::Input;
+    else return result;
+    result.space = value->isConstant() ? nullptr : value->getSpace();
+    result.offset = value->getOffset();
+    return result;
+}
+
+ArgumentBytes givenBytes(const Handle *handle, const CallRecord &call) {
+    ArgumentBytes given;
+    for (const VarnodeData &storage : call.arguments) given |= argumentBytes(handle, storage);
+    return given;
+}
+
+bool onStack(const VarnodeData &storage) { return storage.space->getType() == IPTR_SPACEBASE; }
+
+// Whether `call` passes an argument in `storage`, on the stack, or in a part of it.
+bool givenOnStack(const CallRecord &call, const VarnodeData &storage) {
+    return std::any_of(call.arguments.begin(), call.arguments.end(),
+        [&](const VarnodeData &argument) { return overlaps(argument, storage); });
+}
+
+// Whether the first decompilation's `call` lacks the argument `storage`, or a part of it.
+bool addedArgument(const Handle *handle, const CallRecord &call, const VarnodeData &storage) {
+    if (onStack(storage)) return !givenOnStack(call, storage);
+    return (argumentBytes(handle, storage) & ~givenBytes(handle, call)).any();
+}
+
+// Whether what a call finds at the bottom of the caller's frame was put there for it, as far as the caller's code tells:
+// a constant, a result, or what the caller was given on the stack itself. A register stored as the caller was entered
+// with it may only be saved, and what an earlier call or another path may have changed is a local.
+bool madeForStack(const Varnode *value) {
+    while (value->isWritten() && value->getDef()->code() == CPUI_COPY) value = value->getDef()->getIn(0);
+    if (value->isWritten()) return !value->getDef()->isMarker();
+    return value->isConstant() || (value->isInput() && value->getSpace()->getType() == IPTR_SPACEBASE);
+}
+
+// Whether a call in the second decompilation passes what Ghidra found at `trial` on the stack. Once a call fills every
+// argument register Ghidra takes whatever lies at the bottom of the caller's frame for more: a register pushed to keep
+// the stack aligned, a local. So one the first decompilation did not have needs a callee that reads every word of it as
+// a parameter: whichever way it runs, or on some path a value made for the call (a variadic function may read there
+// what only some calls pass).
+bool passesOnStack(const Handle *handle, const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
+    const Address &address = trial.getAddress();
+    const VarnodeData storage{address.getSpace(), address.getOffset(), uint4(trial.getSize())};
+    auto first = handle->firstCalls.find(call.getOp()->getAddr().getOffset());
+    if (first == handle->firstCalls.end() || givenOnStack(first->second, storage)) return true;
+    auto read = handle->consumedStack.find(first->second.target);
+    if (read == handle->consumedStack.end() || handle->consumedAsked.count(first->second.target) == 0) return false;
+    const bool made = madeForStack(call.getOp()->getIn(trial.getSlot()));
+    const uint4 width = uint4(storage.space->getAddrSize());
+    for (uintb word = storage.offset - storage.offset % width; word < storage.offset + storage.size; word += width) {
+        const VarnodeData slot{storage.space, word, width};
+        if (std::none_of(read->second.begin(), read->second.end(), [&](const std::pair<VarnodeData, bool> &parameter) {
+                return overlaps(parameter.first, slot) && (parameter.second || made);
+            }))
+            return false;
+    }
+    return true;
+}
+
+// The argument registers the function was entered with that the values `pending` are made from.
+ArgumentBytes argumentSources(const Handle *handle, std::vector<const Varnode *> pending) {
+    ArgumentBytes sources;
+    std::set<const Varnode *> visited;
+    while (!pending.empty()) {
+        const Varnode *current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current).second) continue;
+        if (current->isInput()) sources |= argumentBytes(handle, current);
+        if (!current->isWritten()) continue;
+        for (int4 i = 0; i < current->getDef()->numInput(); ++i) pending.push_back(current->getDef()->getIn(i));
+    }
+    return sources;
+}
+
+// Records the direct calls of `function`, just decompiled, that got their arguments from the call site (CallRecord).
+void recordCalls(Handle *handle, const Funcdata *function) {
+    handle->calls.clear();
+    handle->parameters.reset();
+    // The arguments the first decompilation did not have, while the second one is under way.
+    std::vector<const Varnode *> added;
+    indexArgumentBytes(handle);
+    for (const VarnodeData &storage : givenParameters(function)) handle->parameters |= argumentBytes(handle, storage);
+    AddrSpace *code = handle->arch->getDefaultCodeSpace();
+    for (int4 i = 0; i < function->numCalls(); ++i) {
+        const FuncCallSpecs *call = function->getCallSpecs(i);
+        const PcodeOp *op = call->getOp();
+        const Address &target = call->getEntryAddress();
+        if (op == nullptr) continue;
+        CallRecord record;
+        record.target = noCallee;
+        record.resultUsed = op->getOut() != nullptr && !op->getOut()->hasNoDescend();
+        if (op->code() == CPUI_CALL && !target.isInvalid() && target.getSpace() == code
+            && target != function->getAddress() && !call->isInputLocked() && !call->isDotdotdot())
+            record.target = target.getOffset();
+        record.arguments = call->getRecoveredArguments();
+        auto first = handle->firstCalls.find(op->getAddr().getOffset());
+        if (int4(record.arguments.size()) == op->numInput() - 1)
+            for (int4 slot = 1; slot < op->numInput(); ++slot) {
+                record.leftover.push_back(leftoverValue(function, op->getIn(slot)));
+                record.values.push_back(argumentValue(op->getIn(slot)));
+                if (first != handle->firstCalls.end()
+                    && addedArgument(handle, first->second, record.arguments[size_t(slot) - 1]))
+                    added.push_back(op->getIn(slot));
+            }
+        else
+            record.leftover.assign(record.arguments.size(), false);
+        handle->calls[op->getAddr().getOffset()] = std::move(record);
+    }
+    handle->addedSources = argumentSources(handle, std::move(added));
+}
+
+// Comments that name the parameters a call to `target` leaves out before a later argument, which would else read as one
+// of them, by argument; none where there is nothing to say. Which registers the callee reads as parameters is known
+// (MemArchitecture::consumed), what the caller passes in them is not: Ghidra finds no value, or compareCalls refused it.
+std::vector<std::string> leftOutBefore(const Handle *handle, uintb target, const std::vector<VarnodeData> &arguments) {
+    std::vector<std::string> before(arguments.size());
+    auto consumed = handle->arch->consumed.find(target);
+    if (consumed == handle->arch->consumed.end()) return before;
+    ArgumentBytes read, given;
+    for (const auto &argument : consumed->second) read |= argumentBytes(handle, argument.storage);
+    for (const VarnodeData &argument : arguments) given |= argumentBytes(handle, argument);
+    std::vector<std::string> names(arguments.size());
+    for (size_t rank = 0; rank < handle->argumentList.size(); ++rank) {
+        const auto &[bytes, name] = handle->argumentList[rank];
+        if ((bytes & read).none() || (bytes & given).any()) continue;
+        for (size_t i = 0; i < arguments.size(); ++i) {
+            // What is in no register comes last, on the stack.
+            const ArgumentBytes held = argumentBytes(handle, arguments[i]);
+            size_t at = 0;
+            while (at < handle->argumentList.size() && (handle->argumentList[at].first & held).none()) ++at;
+            if (at < rank) continue;
+            names[i] += (names[i].empty() ? "" : ", ") + name;
+            break;
+        }
+    }
+    for (size_t i = 0; i < names.size(); ++i)
+        if (!names[i].empty()) before[i] = "/* " + names[i] + " left out */";
+    return before;
+}
+
+// The comments a direct call of the second decompilation (addMissingArguments) prints: what leftOutBefore says, and
+// `inferred` after each argument the first one did not have, which only the callee's code tells.
+void commentArguments(const Handle *handle, const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
+                      std::vector<std::string> &after) {
+    auto first = handle->firstCalls.find(call.getOp()->getAddr().getOffset());
+    if (first == handle->firstCalls.end() || first->second.target == noCallee || call.isInputLocked()) return;
+    const std::vector<VarnodeData> &arguments = call.getRecoveredArguments();
+    // An argument split or dropped since: not known which is which.
+    if (arguments.size() != after.size()) {
+        for (const VarnodeData &argument : arguments)
+            if (addedArgument(handle, first->second, argument)) after.back() = "/* arguments inferred */";
+        return;
+    }
+    before = leftOutBefore(handle, first->second.target, arguments);
+    for (size_t i = 0; i < arguments.size(); ++i)
+        if (addedArgument(handle, first->second, arguments[i])) after[i] = "/* inferred */";
+}
+
+// The registers calls leave out though their callee may take them, by callee.
+std::map<uintb, ArgumentBytes> leftOut(Handle *handle) {
+    indexArgumentBytes(handle);
+    std::map<uintb, ArgumentBytes> missing;
+    for (const auto &[site, call] : handle->calls)
+        if (call.target != noCallee) missing[call.target] |= ~givenBytes(handle, call);
+    return missing;
+}
+
+// Finds the arguments the calls of the function just decompiled leave out (MemArchitecture::consumed). The function's
+// analysis is gone after, and derived locks may be set aside.
+void missingArguments(Handle *handle, const std::map<uintb, ArgumentBytes> &missing, bool &limited) {
+    size_t budget = consumedBudget;
+    handle->consumedAsked.clear();
+    // Installed only once complete: a callee decompiled here must not see them.
+    std::map<uintb, std::vector<ghidra::ConsumedArgument>> consumed;
+    for (const auto &[target, bytes] : missing) {
+        auto found = consumedThrough(handle, target, bytes, budget, limited);
+        if (!found.empty()) consumed[target] = std::move(found);
+    }
+    handle->arch->consumed = std::move(consumed);
+}
+
+// What a call passes with what it left out: that, and the arguments it had, which Ghidra must be told as well. It looks
+// at registers in the ranges the function uses them in (`d0`) and takes one for no argument where it overlaps another,
+// so `s0` is forgotten once `s1` is known. Empty where nothing was left out.
+std::vector<ghidra::ConsumedArgument> callArguments(const Handle *handle, const CallRecord &call) {
+    std::vector<ghidra::ConsumedArgument> arguments;
+    auto consumed = handle->arch->consumed.find(call.target);
+    if (call.target == noCallee || consumed == handle->arch->consumed.end()) return arguments;
+    const ArgumentBytes given = givenBytes(handle, call);
+    for (const auto &argument : consumed->second) {
+        const ArgumentBytes bytes = argumentBytes(handle, argument.storage);
+        if ((bytes & given).none()) arguments.push_back(argument);
+    }
+    if (arguments.empty()) return arguments;
+    for (const VarnodeData &storage : call.arguments)
+        if (storage.space->getType() == IPTR_PROCESSOR) arguments.push_back({storage, false, false});
+    return arguments;
+}
+
+// Whether the argument `now` holds what the first decompilation's `old` does.
+bool sameArgument(const Handle *handle, const VarnodeData &old, const ArgumentValue &oldValue, const VarnodeData &now,
+                  const ArgumentValue &value) {
+    using Kind = ArgumentValue::Kind;
+    if (oldValue.kind != value.kind) return false;
+    if (value.kind == Kind::Computed) return true;
+    if (value.kind == Kind::Input)
+        return value.space == oldValue.space && value.offset - now.offset == oldValue.offset - old.offset;
+    return old.size == now.size && old.offset == now.offset && oldValue.offset == value.offset;
+}
+
+// Whether the argument on the stack `old` had is an earlier call's, which takes it now and did not before: the caller
+// stores each call's own, and this one still lay there.
+bool anothersArgument(const Handle *handle, const std::map<uintb, CallRecord> &before, const CallRecord &old,
+                      size_t index) {
+    if (index >= old.values.size() || !old.values[index].held) return false;
+    return std::any_of(handle->calls.begin(), handle->calls.end(), [&](const std::pair<const uintb, CallRecord> &call) {
+        auto first = before.find(call.first);
+        return first != before.end() && givenOnStack(call.second, old.arguments[index])
+            && !givenOnStack(first->second, old.arguments[index]);
+    });
+}
+
+// How the pass with added arguments compares with the pass without. `wrong` are the calls (by address) it got wrong:
+// one that lost an argument or passes another value in it; one with an added value no parameter or computation of the
+// caller stands for; one with an added register the callee was not seen to read, which Ghidra fills in to keep the
+// order (an alignment hole, a parameter not used): what the caller last kept there says nothing. `kept` is false where
+// a call is gone or lost its result; `invented` is true where the function got a parameter no added argument is made
+// from; `added` is true where an argument was, or the place of one left out has a comment.
+struct Comparison {
+    std::set<uintb> wrong;
+    bool kept = true, invented = false, added = false;
+};
+
+Comparison compareCalls(Handle *handle, const std::map<uintb, CallRecord> &before, const ArgumentBytes &parameters) {
+    Comparison result;
+    for (const auto &[site, old] : before) {
+        auto found = handle->calls.find(site);
+        if (found == handle->calls.end()) {
+            result.kept = false;
+            return result;
+        }
+        const CallRecord &call = found->second;
+        result.kept &= call.resultUsed || !old.resultUsed;
+        ArgumentBytes had = givenBytes(handle, old);
+        ArgumentBytes evidence;
+        auto consumed = handle->arch->consumed.find(call.target);
+        if (consumed != handle->arch->consumed.end())
+            for (const auto &argument : consumed->second) evidence |= argumentBytes(handle, argument.storage);
+        // The first register is one of a later one's fellow parameters, never an alignment hole (but where a float
+        // took its turn, on MIPS): that the callee leaves it for a call through a pointer is enough.
+        const auto &order = handle->argumentOrder;
+        if (evidence.any() && !order[0].empty()) {
+            const FlowFacts &facts = flowFacts(handle, call.target);
+            bool floats = std::any_of(order[1].begin(), order[1].end(),
+                [&](const ArgumentBytes &bytes) { return (bytes & facts.reads).any(); });
+            if (!floats) evidence |= order[0][0] & facts.offered;
+        }
+        if ((had & ~givenBytes(handle, call)).any()) result.wrong.insert(site);
+        for (size_t i = 0; i < old.arguments.size(); ++i)
+            if (onStack(old.arguments[i]) && !givenOnStack(call, old.arguments[i])
+                && !anothersArgument(handle, before, old, i))
+                result.wrong.insert(site);
+        for (size_t i = 0; i < old.values.size() && !call.values.empty(); ++i) {
+            const VarnodeData &storage = old.arguments[i];
+            for (size_t j = 0; j < call.values.size(); ++j) {
+                const VarnodeData &now = call.arguments[j];
+                if (now.space != storage.space || now.offset >= storage.offset + storage.size
+                    || storage.offset >= now.offset + now.size)
+                    continue;
+                if (!sameArgument(handle, storage, old.values[i], now, call.values[j])) result.wrong.insert(site);
+            }
+        }
+        for (const std::string &comment : leftOutBefore(handle, call.target, call.arguments))
+            result.added |= !comment.empty();
+        for (size_t i = 0; i < call.arguments.size(); ++i) {
+            if (!addedArgument(handle, old, call.arguments[i])) continue;
+            // One on the stack is there because the callee reads it (passesOnStack).
+            ArgumentBytes bytes = argumentBytes(handle, call.arguments[i]);
+            if (call.leftover[i] || (bytes & ~had & ~evidence).any()) result.wrong.insert(site);
+            else result.added = true;
+        }
+    }
+    result.invented = (handle->parameters & ~parameters & ~handle->addedSources).any();
+    return result;
+}
 
 // Virtual calls. An MSVC virtual call loads the vfptr from an object and calls through one of its slots:
 // `(**(code **)(*this + 0x10))(this)`. Where the object's class is known, from the function being a slot of
@@ -2425,6 +3540,13 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         handle->emitter = emitter.release();
         handle->nextExternal = arch->getDefaultCodeSpace()->getHighest();
         Handle *owner = handle.get();
+        arch->commentArguments = [owner](const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
+                                         std::vector<std::string> &after) {
+            commentArguments(owner, call, before, after);
+        };
+        arch->passesOnStack = [owner](const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
+            return passesOnStack(owner, call, trial);
+        };
         arch->derivedPrototype = [owner](uintb entry) { return owner->derivedPieces.count(entry) != 0; };
         handle->arch = arch.release();
     } catch (const LowlevelError &error) {
@@ -2514,7 +3636,8 @@ const char *rampage_decomp_import(void *h, uint64_t slot, uint64_t target, uint8
     });
 }
 
-const char *rampage_decomp_prototype(void *h, uint64_t addr, uint8_t indirect, const char *text) noexcept {
+const char *rampage_decomp_prototype(void *h, uint64_t addr, uint8_t indirect, uint8_t runtime,
+                                     const char *text) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     return mutate(handle, [&](bool &nativeMutation) {
         Address entry(handle->arch->getDefaultCodeSpace(), addr);
@@ -2528,6 +3651,9 @@ const char *rampage_decomp_prototype(void *h, uint64_t addr, uint8_t indirect, c
         parse_protopieces(pieces, input, handle->arch);
         handle->arch->clearAnalysis(function);
         function->getFuncProto().setPieces(pieces);
+        std::set<Address> &runtimes = handle->arch->runtimePrototypes;
+        if (runtime != 0) runtimes.insert(function->getAddress());
+        else runtimes.erase(function->getAddress());
     });
 }
 
@@ -2592,6 +3718,22 @@ const char *rampage_decomp_strings(void *h, const uint64_t *pairs, size_t count,
         for (size_t index = 0; index < count; ++index) scope.addString(pairs[2 * index], pairs[2 * index + 1]);
         handle->arch->stringIntegers = integers != 0;
         handle->arch->stringIntegerFloor = integerFloor;
+    });
+}
+
+// Names the table of `slots` pointers, to code or text, at `addr` (see NamedGlobalScope::addPointerTable).
+const char *rampage_decomp_pointer_table(void *h, uint64_t addr, uint32_t slots, uint8_t code,
+                                         const char *name) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        uintb highest = handle->arch->getDefaultDataSpace()->getHighest();
+        uintb size = uintb(slots) * uintb(handle->arch->types->getSizeOfPointer());
+        if (!identifier(name)) throw LowlevelError("Pointer table name must be a C identifier");
+        if (slots == 0 || slots > 4096 || addr > highest || size - 1 > highest - addr)
+            throw LowlevelError("Pointer table exceeds the data space or 4096 slots");
+        NamedGlobalScope &scope = namedGlobals(handle);
+        nativeMutation = true;
+        scope.addPointerTable(addr, {int4(slots), code != 0, name});
     });
 }
 
@@ -2741,6 +3883,29 @@ const char *rampage_decomp_float_registers(void *h, uint8_t enabled) noexcept {
     return mutate(handle, [&](bool &) {
         for (auto &model : handle->arch->protoModels) model.second->setFloatRegisterTyping(enabled != 0);
     });
+}
+
+// Records that callers of the function at `entry` read `name` after the call before anything writes it: it holds the
+// function's result, also where the function's own code stores the same value (ActionReturnRecovery).
+// Only the function's own decompilation sees it, so what callee inference keeps stays (`mutate` would reset it).
+const char *rampage_decomp_result_register(void *h, uint64_t entry, const char *name) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    if (handle->arch == nullptr || handle->poisoned) return "Decompiler handle is unavailable";
+    try {
+        VarnodeData storage = handle->arch->translate->getRegister(name);
+        handle->arch->results[entry] = storage;
+        return nullptr;
+    } catch (const LowlevelError &error) {
+        return setError(handle, error.explain.c_str());
+    } catch (...) {
+        return setError(handle, "Result register could not be recorded");
+    }
+}
+
+// The flags with which `open` takes a mode on the image's system (O_CREAT and O_TMPFILE); 0 where that is not known.
+void rampage_decomp_mode_flags(void *h, uint32_t flags) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    if (handle->arch != nullptr) handle->arch->modeFlags = flags;
 }
 
 // Types unlocked recovered parameters from their own dereferences (rampage::derivedParameterType).
@@ -3041,7 +4206,7 @@ uint8_t rampage_decomp_usable(void *h) noexcept;
 static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     if (handle->arch == nullptr || handle->poisoned) return nullptr;
-    Architecture *arch = handle->arch;
+    MemArchitecture *arch = handle->arch;
     Funcdata *fd = nullptr;
     std::vector<rampage::SavedLocal> savedLocals;
     rampage::TypeHintContext hintContext{{}, nullptr};
@@ -3054,6 +4219,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
     bool nativeMutation = false;
     handle->tokens.clear();
     handle->results.clear();
+    arch->consumedWanted = false;
     try {
         Address entry(arch->getDefaultCodeSpace(), addr);
         if (const char *variable = alternateIsaVariable(arch)) {
@@ -3061,6 +4227,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             arch->context->setVariable(variable, entry, thumb != 0 ? 1 : 0);
         }
         nativeMutation = true;
+        arch->resultWanted = false;
         handle->arch->resetTranslationCache();
         // With vftables, every derived lock and verdict is put back before each top-level decompilation. Without,
         // each is a property of the function it is about (deriveLocked), kept for the engine's life; only the locks
@@ -3088,6 +4255,10 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         fd->setCallInferenceHint(rampage::nativeCallInferenceHint, &hintContext);
         trackEntryRegisters(handle, entry);
         arch->clearAnalysis(fd);
+        // Clearing keeps the indirect calls an earlier decompilation resolved (FuncCallSpecs::deindirect). Direct from
+        // the start, a call through a saved register would no longer count as a use of it, and what the function only
+        // keeps in an argument register would read as an argument of the calls before.
+        fd->getOverride().clearIndirect();
         // The entry is not a lower flow bound: cold blocks and tail targets can precede it.
         Address low(arch->getDefaultCodeSpace(), 0);
         Address high(arch->getDefaultCodeSpace(), arch->getDefaultCodeSpace()->getHighest());
@@ -3164,7 +4335,17 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         if (keepsInference(handle)) handle->analysed.insert(addr);
         OwnEffectsLifted ownEffects(handle, fd);
         arch->allacts.getCurrent()->reset(*fd);
+        arch->resultEntry = addr;
+        arch->resultWanted = !handle->preparingTypeHintContext;
+        arch->consumedWanted = !handle->preparingTypeHintContext;
         arch->allacts.getCurrent()->perform(*fd);
+        if (handle->firstRestarted && !fd->getOverride().hasDeadcodeDelays()) {
+            arch->clearAnalysis(fd);
+            hintContext.edges = 0;
+            fd->followFlow(low, high);
+            arch->allacts.getCurrent()->reset(*fd);
+            arch->allacts.getCurrent()->perform(*fd);
+        }
         if (!handle->preparingTypeHintContext && !handle->vtables.empty())
             resolveVirtualCalls(handle, fd, low, high, hintContext);
         auto local = handle->localOverrides.find(addr);
@@ -3208,6 +4389,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         rampage::verifyCalleeTypeHints(fd, hintContext);
         fd->setInferenceHint(nullptr, nullptr);
         fd->setCallInferenceHint(nullptr, nullptr);
+        if (!handle->preparingTypeHintContext) recordCalls(handle, fd);
         LimitedOutput buffer;
         std::ostream out(&buffer);
         out.exceptions(std::ios::badbit | std::ios::failbit);
@@ -3291,19 +4473,155 @@ struct DeadlineScope {
             ghidra::rampage_action_deadline =
                 std::min(previous, std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds));
     }
+    explicit DeadlineScope(std::chrono::steady_clock::time_point until) {
+        ghidra::rampage_action_deadline = std::min(previous, until);
+    }
     ~DeadlineScope() { ghidra::rampage_action_deadline = previous; }
     DeadlineScope(const DeadlineScope &) = delete;
     DeadlineScope &operator=(const DeadlineScope &) = delete;
 };
 }
 
+namespace {
+constexpr const char *searchUnfinished = "Looking for arguments calls leave out did not finish";
+
+// A finished decompilation, kept while the function is decompiled again.
+struct Decompiled {
+    char *text;
+    std::vector<rampage::Token> tokens;
+    std::string results;
+};
+
+void putBack(Handle *handle, Decompiled &first) noexcept {
+    handle->tokens = std::move(first.tokens);
+    handle->results = std::move(first.results);
+    handle->error.clear();
+    handle->fallbackError = false;
+}
+
+// Puts a warning before the C, as Ghidra writes its own.
+char *warn(Handle *handle, char *text, const char *message) noexcept {
+    try {
+        const std::string prefix = std::string("/* WARNING: ") + message + " */\n";
+        const size_t length = strlen(text);
+        char *result = static_cast<char *>(malloc(prefix.size() + length + 1));
+        if (result == nullptr) return text;
+        memcpy(result, prefix.data(), prefix.size());
+        memcpy(result + prefix.size(), text, length + 1);
+        free(text);
+        for (rampage::Token &token : handle->tokens) {
+            if (!token.hasSpan) continue;
+            token.start += prefix.size();
+            token.end += prefix.size();
+        }
+        return result;
+    } catch (...) {
+        return text;
+    }
+}
+
+// Decompiles the function again with the arguments its calls left out (missingArguments), and returns that where it
+// holds up (compareCalls), else `text`, the decompilation there already is: nothing that goes wrong here costs it. How
+// much is done depends on the code's size alone; a time limit only ends it.
+char *addMissingArguments(void *h, uint64_t addr, const char *name, uint8_t thumb, char *text) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    MemArchitecture *arch = handle->arch;
+    Decompiled first{text, {}, {}};
+    char *second = nullptr;
+    bool limited = false, failed = false;
+    try {
+        const std::map<uintb, ArgumentBytes> missing = leftOut(handle);
+        if (missing.empty()) return text;
+        if (flowFacts(handle, addr).operations > argumentOperations) {
+            limited = std::any_of(missing.begin(), missing.end(), [&](const auto &callee) {
+                return arch->backedCode(callee.first)
+                    && (flowFacts(handle, callee.first).reads & callee.second).any();
+            });
+            return limited ? warn(handle, text, "Function too large to look for arguments its calls leave out") : text;
+        }
+        const std::map<uintb, CallRecord> before = handle->calls;
+        handle->firstCalls = before;
+        const ArgumentBytes parameters = handle->parameters;
+        first.tokens = handle->tokens;
+        first.results = handle->results;
+        arch->consumed.clear();
+        arch->consumedAt.clear();
+        arch->consumedWanted = arch->resultWanted = false;
+        AddrSpace *code = arch->getDefaultCodeSpace();
+        Funcdata *function = arch->symboltab->getGlobalScope()->queryFunction(Address(code, addr));
+        const bool restarted = function != nullptr && function->getOverride().hasDeadcodeDelays();
+        if (function != nullptr) arch->clearAnalysis(function);
+        missingArguments(handle, missing, limited);
+        for (const auto &[site, call] : before) {
+            auto arguments = callArguments(handle, call);
+            if (!arguments.empty()) arch->consumedAt[Address(code, site)] = std::move(arguments);
+        }
+        handle->firstRestarted = restarted;
+        if (!arch->consumedAt.empty()) {
+            // Calls refused in one round keep what they had in the next, and then nothing else about them changes.
+            for (int4 round = 0; round < argumentRounds && second == nullptr; ++round) {
+                char *next = decompileFunction(h, addr, name, thumb);
+                handle->unsafeCleanup |= handle->argumentSearch == ArgumentSearch::Break;
+                if (next == nullptr || handle->argumentSearch != ArgumentSearch::On) {
+                    free(next);
+                    failed = true;
+                    break;
+                }
+                const Comparison result = compareCalls(handle, before, parameters);
+                if (result.kept && result.added && !result.invented && result.wrong.empty()) {
+                    second = next;
+                    break;
+                }
+                free(next);
+                // Reading a wide register whole for an argument can make Ghidra split it, and a call that returns in
+                // it then has no result: such a function is better left as it was.
+                if (!result.kept || !result.added) break;
+                size_t refused = 0;
+                for (uintb site : result.wrong) refused += arch->consumedAt.erase(Address(code, site));
+                if (refused == 0) break;
+            }
+        }
+    } catch (...) {
+        // Interrupted while decompiling a callee, or out of memory.
+        failed = true;
+        try {
+            Funcdata *function =
+                arch->symboltab->getGlobalScope()->queryFunction(Address(arch->getDefaultCodeSpace(), addr));
+            if (function != nullptr) arch->clearAnalysis(function);
+        } catch (...) {
+            handle->unsafeCleanup = true;
+        }
+    }
+    arch->consumed.clear();
+    arch->consumedAt.clear();
+    arch->consumedWanted = false;
+    handle->firstCalls.clear();
+    handle->firstRestarted = false;
+    if (second != nullptr) {
+        free(text);
+        text = second;
+    } else if (!first.results.empty() || !first.tokens.empty()) {
+        putBack(handle, first);
+    }
+    if (failed) return warn(handle, text, searchUnfinished);
+    if (limited) return warn(handle, text, "Callees too large to look for arguments calls to them leave out");
+    return text;
+}
+}
+
 char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t thumb) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     DeadlineScope deadline(handle->timeLimitMs);
     char *text = decompileFunction(h, addr, name, thumb);
-    if (text != nullptr || !handle->parameterEvidence || handle->preparingTypeHintContext || handle->arch == nullptr
+    if (!handle->parameterEvidence || handle->preparingTypeHintContext || handle->arch == nullptr
         || handle->poisoned || handle->unsafeCleanup)
         return text;
+    if (text != nullptr) {
+        if (!handle->deriveCalleePrototypes || !handle->vtables.empty()) return text;
+        if (handle->argumentSearch == ArgumentSearch::Skipped) return warn(handle, text, searchUnfinished);
+        DeadlineScope sooner(handle->argumentDeadline);
+        return addMissingArguments(h, addr, name, thumb, text);
+    }
     // Derived callee locks carry evidence types and were made under its tail-call rule: the retry derives its own,
     // and later decompilations derive theirs again, so no verdict crosses between the two modes.
     auto reset = [&]() {
@@ -3327,6 +4645,19 @@ char *rampage_decomp_function(void *h, uint64_t addr, const char *name, uint8_t 
         text = nullptr;
     }
     return text;
+}
+
+// Whether calls' missing arguments are looked for (ArgumentSearch), and for how long from now at most (0: no limit).
+// The time limit is for a caller that ends the process when its own runs out; the decompilation found first is kept.
+void rampage_decomp_argument_search(void *h, uint8_t mode, uint64_t milliseconds) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    handle->argumentSearch = mode == 0 ? ArgumentSearch::Skipped
+        : mode == 1                    ? ArgumentSearch::On
+        : mode == 2                    ? ArgumentSearch::Fail
+                                       : ArgumentSearch::Break;
+    handle->argumentDeadline = milliseconds == 0
+        ? std::chrono::steady_clock::time_point::max()
+        : std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
 }
 
 size_t rampage_decomp_token_count(void *h) noexcept { return static_cast<Handle *>(h)->tokens.size(); }

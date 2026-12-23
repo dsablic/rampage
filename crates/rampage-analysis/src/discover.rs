@@ -270,6 +270,13 @@ impl Program {
         Some(&self.field_refs[index])
     }
 
+    /// The references to `first..=last`, by target, then source.
+    pub fn xrefs_within(&self, first: u64, last: u64) -> &[Xref] {
+        let start = self.xrefs.partition_point(|xref| xref.to < first);
+        let end = self.xrefs.partition_point(|xref| xref.to <= last);
+        &self.xrefs[start..end.max(start)]
+    }
+
     pub fn xrefs_to(&self, address: u64) -> &[Xref] {
         let start = self.xrefs.partition_point(|xref| xref.to < address);
         let end = self.xrefs.partition_point(|xref| xref.to <= address);

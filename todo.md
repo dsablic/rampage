@@ -324,6 +324,177 @@ decoded code.
   `file_layout`, `carve`, ...) without annotations, which the MCP spec treats as possibly destructive; give them
   `read_only(true)`.
 
+### Ideas from reading zword's documentation (2026-12-22)
+
+zword (Apache-2.0, a Rust engine with its own decompiler and MCP server) was read, not run. Ideas only, no code. Marking
+inferred arguments and bounding `open`/`fcntl`/`ioctl` go with the fourteenth-run argument fix; these are for the
+next wave:
+
+- [x] **Score argument counts and return types against debug info.** `rampage-eval arguments` (docs/benchmarks.md)
+  scores 18 clang builds for six processors, with a baseline and a test that fails on more invented arguments or any
+  wrong constant. Left, on demand: GCC-built code, values that are not constants, types and widths, parameter order
+  across register banks, calls the C hides behind a followed tail call (259 of 862 unscored), and running recompiled C
+  against the original code, a larger step that by itself misses dropped and invented arguments.
+- [ ] **A float result only passed on to another call** counts as no evidence of a result, so the function stays `void`
+  (`h(f(x))` leaves `s0` untouched between the calls). Count it where the second callee is known to read `s0` as a
+  parameter.
+- [ ] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
+  to it, has no result (exception return restores r0), and takes no arguments either.
+- [ ] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
+  took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the
+  server and workers per call). Find where our time goes (worker start, image load, prototype derivation, Ghidra)
+  before choosing a fix; then a whole-program export or job.
+- [x] **AArch64 calls miss arguments too**: the same comparison shows `die()` for `die(msg, ...)` and `init()` for
+  `init(x0)` where the caller passes them. Done with the fourteenth-run argument fix: `die(msg)` is shown; of 461
+  scored AArch64 calls, 403 were right before and 450 are now.
+- [ ] **GOT calls in a MIPS16e PIC `main` stay `(**(code **)(v + -0x7e5c))` in the C** though `function_summary` and
+  `xrefs` name the same calls: `$gp` kept in a stack slot is not followed in the decompiler.
+
+### Gaps from the fifteenth run: after the argument, import-search and vector waves (2026-12-23)
+
+The fourteenth-run fixes held on the real files (three added arguments checked against the code, all passed). Calls:
+class question 36, app startup 42, router services 24, Cortex-M boot 8, external chip 16; the brief asked for complete
+answers before low counts, so only the Cortex-M drop (11 to 8) compares. No fallback outside rampage was needed. The
+wrong C below was reproduced against the disassembly.
+
+- [ ] **Wrong C: a tail call is shown as the callee's body, or not at all.** A function ending in `pop {r4, lr};
+  b log` shows what `log` does in place of the call; where `log` is an empty stub, a switch whose cases each tail-call
+  it with a message becomes `return "message";`, the function gains a result, and `recovery_status` says no reported
+  issues. A jump to the entry of another function (called elsewhere, named, or a stub) should be a call and a
+  return, with its arguments. The argument scoring leaves 258 calls unscored for this reason (`tail_call_not_shown`),
+  so it can measure the fix.
+- [ ] **Wrong C: a missing out-pointer argument turns a variable into its initial value.** `v = -1; get(&obj, "KEY",
+  &v)` with the address made by a pre-indexed store (`str r3, [r2, #-N]!`) shows `get(&obj, "KEY")`; nothing then
+  seems to write `v`, so the loop that waits for it loses its exit and later code prints -1. The callee is a three
+  instruction shim that ignores r0, moves r1 and r2 down and tail-calls. A missing argument that is the address of a
+  local is worse than any other: check that case first.
+- [ ] **Wrong C: a conditional return shows as `(*UNRECOVERED_JUMPTABLE)()`.** After `push {lr}`, a predicated
+  `pop {pc}` (`popls`, `poplo`) in a loop is read as an indirect jump.
+- [ ] **Float arguments of imported math functions are left out**: `log10f()` and `ceilf()` where `s0` holds the value;
+  `powf(a, b)` is right. Give the C math functions their prototypes.
+- [ ] **A loop is invented after a call that does not return** (`__cxa_end_cleanup`): the code after it, another
+  function or a landing pad, shows as `do { ... } while (true)`.
+- [x] **`xrefs` finds nothing for a function whose address only stands in data** (a factory pointer in `.data`), while a
+  byte search finds the word. Index aligned words of data sections that hold a function entry, as data references.
+  Done: `xrefs` `data_references`, the brief's `data_references`, and a reason in `import_summary`. Relocations decide
+  where the image has them for every pointer; elsewhere aligned words are compared. Not found: relative pointers.
+- [x] **`search` for a function the image does not import** answers `incomplete_evidence` and "a lower bound". Say that
+  the name is not imported. Done: `import_note`; exact where the import table is complete.
+- [x] **The import summary of a virtual method's subtree counts every subclass's override** by default (618 functions,
+  41 imports; restricted to the class, one import and complete). Say how many classes were merged, and point to the
+  class scope when the start is a method of a known class. Done: `classes_merged` and a note; the default is unchanged.
+- [x] Smaller: `subdirectories_not_read.paths` stops at 16 with no page (now `limit: 0` pages it); a MIPS16e function
+  pointer with the ISA bit set shows as unnamed data (now named).
+- [ ] **`search` fails on some object files** with "search mapping extends beyond retained image bytes" (an older bug
+  than this run, seen on a Mach-O `.o`).
+- [ ] **A constant structure in flash** (a pin or bus descriptor passed by address) prints as `code_<address>` in the C
+  rather than its values. `read_data` now names each word's target and shows the first words behind it (`points_to`).
+  Left: fields narrower than a pointer, split by the widths the code loads them with, which needs a result shape of its
+  own; and the C itself.
+
+- [ ] **Functions only reached through a table are not discovered in a stripped ELF**: a Thumb image linked at 0 with a
+  command table, a table of 40 adjacent function pointers and device records, none of whose functions is called
+  directly: 115 of 130 table words are named as not proven, since no discovered function starts there (with symbols
+  125 of 130 are found, none false). A run of adjacent words that all lead to plausible Thumb entries, at an address
+  code refers to, could seed discovery; measure false functions first.
+
+### Gaps from the fourteenth run: after the vector table, boot-order and hard-float waves (2026-12-22)
+
+The thirteenth-run fixes held on the real files, some partly (below). The Cortex-M boot question took about 11 calls
+(was 22). The class question took about 27 (was 8) and app startup about 36 (was 8): the answers go deeper, but part
+of the rise is calls spent checking C that was wrong, so the wrong-output items come first. Counts are one run each
+and hand-tallied. A new question (how the firmware talks to an external chip) took about 17.
+
+- [x] **Wrong C: arguments a caller passes on unchanged are left out of calls** (32-bit ARM hard-float seen): a
+  setter that stores a float parameter through a helper shows `helper(&p->field)` though `s0` holds the value and
+  the callee's own recovered prototype takes it; the same for a core register never written before the call. The
+  reader sees a call that is missing its only interesting argument. Where the callee's derived prototype takes a
+  register that is a live-in of the caller, or a value just loaded for the call, the call must show it.
+  Done: the derived prototype was not taken because none exists for such callees (a float parameter, or an indirect
+  call anywhere below, stops the derivation), so arguments came from the call site alone, where Ghidra refuses an
+  unwritten input, starts no trial for a register the caller never names, and refuses a loaded value also stored.
+  After the first pass, for each register a call leaves out, the callee's own code is asked: read before any write or
+  call, and kept as a parameter by the callee's own decompilation; followed through callees that pass it on. Those
+  registers are put to Ghidra as trials and the function is decompiled again. A pass that would lose a call's result
+  is dropped. Review found invented arguments (an optional variadic one, an alignment hole) and a callee walk that
+  ended with its first block: now whole-register saves count as variadic, a value made for something else needs a
+  callee that reads it on every path, added holes and clobbered values are refused, and the first result always stays.
+  Added arguments are marked `/* inferred */`, a register left out before a later argument is named in its place, and
+  `open`, `openat`, `fcntl` and `ioctl` take one optional argument at most (fixture optional-args.c).
+  A second review found the new trial for `s1` costing `s0` its own (a constant became an invented parameter), `-O0`
+  variadic saves through the frame pointer and locals not set on every path taken for parameters, and evidence from
+  calls of unknown target filling holes: now a call goes in with the arguments it had, one whose value changes keeps
+  the first result, and all of those stay out (fixture unsure-args.c, at `-O2` and `-O0`).
+  A third review found the second pass taking the bottom of the caller's frame for arguments once all registers were
+  filled (`push {r3, lr}`, locals), and the `fcntl` bound reaching a program's own function of that name: now a stack
+  argument the first pass did not show needs a callee that reads it (on every path if it may be a saved register;
+  fixture stack-args.c), and the bound needs an import or an identified library function.
+  Open: where the caller itself sets all argument registers, the first pass already takes the bottom of its frame for
+  an argument: after `push {r3, lr}` Thumb code shows `four(1,2,3,4,in_r3)`. Nothing is missing, so no second pass
+  checks it; a value the frame only saves (`in_r3`) should need the same evidence.
+  Open: a Win64 callee that writes only the low byte of an argument register before a call (`mov dl, 1`) seems to read
+  the rest of it, so its callers show that register as an argument, marked.
+  Fixture passed-args.cpp; float-args.cpp's `setup_mix` now passes all nine. Left: stack arguments the callee only
+  passes on; images with MSVC vtables; registers saved to the frame the way a variadic function does (its optional
+  arguments, a last pointer parameter kept in memory); calls whose callee skips a register; functions over 16,384 raw
+  p-code operations; a `double` in a hard-float ARM register (Ghidra's convention has 4-byte float slots only, so a half
+  shows at most); parameters a callee reads only where another path set the register; about twice the time where one is
+  missing; `extraout_s0`/`in_d0` where a function mixes `s0` and `d0`.
+- [x] **Wrong C: a function returning in `s0` is `void`**: a filter step ends with its result in `s0`, stores it too,
+  and callers use it. Its C returns nothing.
+  Done: evidence from the callers, hard-float ARM ELF only: `s0` read after a direct call before anything writes it
+  makes the stored value the result too. A function using `s0` as scratch stays `void`, and so does one whose
+  caller reads `s1` too.
+  Left: results only passed on, functions called only through pointers, and `double` in `d0` (Ghidra's ARM model
+  recovers its low half only, worse than nothing).
+- [x] **Wrong C: a pointer to a vtable prints as a string**: `obj->field_0x0 = "\x10AB"` where the literal addresses a
+  table of code pointers whose first bytes happen to be printable. Print the symbol or address when the target is a
+  known vtable or holds pointers.
+  Done: a string target is dropped when its words are function entries or pointers to strings or data symbols (two in
+  a row, one that is all of a data symbol, or one entry after an Itanium vtable header); the length of the text is not
+  looked at. Prints a symbol, a given name or `vtable_<class>`, else the
+  address.
+- [x] **`search` `functions_referencing` an import returns 0 hits** on a large binary (the instruction budget ends the
+  scan; `truncated` says so) where `xrefs` on the stub answers in 0.1 s. Answer from the reference index.
+  Done: only blocks holding a retained reference to the import's slot or stub are decoded, as address and string
+  references already did. The large app's import: 0 hits after 1,000,000 instructions -> its one caller, exact, after
+  19 instructions (0.1 s once analysed); an import with thousands of callers finishes too (46,488 instructions). A
+  row whose function references the target more than once lists the instructions in `code.sites`. Every import of the
+  small fixtures (468 in 39 files) gives the same hits as the scan did. Left: `constant` is in no index, so it still
+  scans and can stop at the budget.
+- [x] **Cuts with no way on**: `peripheral_map` `default_handler.vectors` lists 16 of 24 slots with no marker;
+  `function_summary` lists 32 of 39 callees with no page or pointer to the rest.
+  Done: both handler groups list every slot (a table has at most 256). The brief gives `calls_next_offset` and
+  `references_next_offset`, passed as `callee_offset` and `reference_offset` (strings, data, constants and notable
+  together); a later page holds only the lists it pages. Left: a MIPS brief's `data` is mostly the GOT slots of the
+  imports it calls and callee pointers, which `calls` already says.
+- [x] **`fs_list` `read` of a directory does not say subdirectories were skipped**: a `read` of one with `contains`
+  returns `files: []` for a tree of hundreds of files, which reads as "no match".
+  Done: `subdirectories_not_read` (`total`, `files_below`, the first 16 `paths`), leaving out those named in `read`
+  too; binary files, which are not searched, are counted in `files_binary_not_searched`, apart from
+  `files_without_match`. Review: directories only their files' paths name (some tars) are counted and readable;
+  links that lead nowhere (`links_not_resolved`) and special entries are counted, so every entry of a directory is
+  in some count; lookups go through a path map (each child had scanned every entry: 20,000 subdirectories took 49 s
+  in a debug build under load, now under a second). Left: no recursive read.
+- [x] **No transitive imports for a function**: "what does this need from outside" took a walk by hand. Give the reach
+  view a summary of the imports the whole subtree calls.
+  Done: reach already followed the subtree, but as rows by depth on the first page, with nothing saying whether they
+  were all. `import_summary` names each import once (`called`, `only_read`) with `complete` and, when false, why: depth
+  limit, unresolved indirect calls, undecodable code, functions whose address is taken and not entered. Review:
+  imports called only at the depth limit, and code past an undecodable instruction, had left it `complete`; long
+  names cut alike had merged; names past its 16 KB page with `limit: 0` and `offset`. `limit: 0` returns it alone
+  (28 imports of a 44-function subtree in 1.9 KB instead of about 6 KB). Left: indirect calls are named, not
+  resolved, so a C++ or callback-heavy subtree is seldom `complete`.
+- [x] **Boot-order rows are bare `sub_` names**: a distinctive string the callee uses (its log tag) would name most
+  modules; it took a separate string lookup to join.
+  Done: `from` rows have `uses_string`: of the strings the callee itself references, the one the fewest functions
+  reference (at most 8), a name before a phrase, then the shorter; 4 to 64 characters; never a literal-pool word the
+  callee loads (review: one spelling "SPI1" had passed). On the real file 19 of 29 rows
+  have one, 15 of them the module's log tag, the other 4 a message; the time is unchanged (1.9 s). Left: a callee
+  whose tag is used only by functions it calls has none.
+- [ ] Smaller: tail referencers are counted, not listed; short strings built inline from immediates stay hex; a small
+  constant structure of pointers (pin and bus descriptors) is followed one `read_data` at a time.
+
 ### Gaps from the thirteenth run: after the reach, strings, call-argument and worker-check waves (2026-12-12)
 
 Every twelfth-run fix held on the real files. Q1 (run a DSP class outside its app) took about 8 calls, Q2 (what the
@@ -395,7 +566,7 @@ per-callee reach with peripheral accesses by hand.
   hex words (now `1.0`, `3000.0`, `0.3`) and leaves out `r1`, which it passes on unchanged from its own parameter
   (Ghidra's ancestor check refuses a call argument that is an unwritten input). Fixture: float-args.cpp gains
   `pass_on` (a float kept in s16 and passed on) and `setup_mix`/`mix` (seven floats, s4 unused, r0/r1 passed on).
-  Left: that dropped pass-through argument (r0 and r1 in the fixture's `setup_mix`).
+  The dropped pass-through argument (r0 and r1 in the fixture's `setup_mix`) is fixed after the fourteenth run.
 - [x] **String refs count aliased tails**: a string that is the tail of others reports 120 references from 64
   functions. Count references to the string's own start, and report tail references apart.
   Done: `references`/`functions` count references to the first byte; `tail_references`/`tail_functions` the rest.

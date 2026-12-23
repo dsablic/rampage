@@ -90,3 +90,32 @@ fn worker_decompilations_from_the_store_equal_fresh_ones() {
         &raw,
     );
 }
+
+#[test]
+fn a_search_for_arguments_that_did_not_finish_is_not_stored() {
+    let scratch = Scratch::new("unfinished");
+    let copy = scratch.0.join("call-args-x64.elf");
+    std::fs::copy(Path::new(FIXTURES).join("bin/call-args-x64.elf"), &copy).unwrap();
+    let store = Arc::new(AnalysisStore::at(scratch.0.join("store.sqlite"), rampage_api::DEFAULT_MAX_BYTES));
+    let open =
+        || with_worker(Session::default().with_analysis_store(Some(Arc::clone(&store))).open(&copy, None).unwrap());
+    let decompile = |project: &Project| {
+        let caller = project.binary.symbols.iter().find(|symbol| symbol.name == "framed_caller").unwrap().address;
+        project.decompile(caller).unwrap().code
+    };
+    // As the supervisor runs a request again after the worker died.
+    let hurried = open();
+    hurried.set_decompiler_worker(Some(DecompilerWorkerConfig {
+        executable: Some(env!("CARGO_BIN_EXE_rampage-worker").into()),
+        argument_search: false,
+        ..Default::default()
+    }));
+    let code = decompile(&hurried);
+    assert!(code.starts_with("/* WARNING: Looking for arguments calls leave out did not finish */"), "{code}");
+    assert_eq!(hurried.analysis_store_status().decompilations.unwrap_or_default().stored, 0);
+    let later = open();
+    let code = decompile(&later);
+    assert!(code.contains("framed(param_1 /* inferred */,param_2 /* inferred */)"), "{code}");
+    let counts = later.analysis_store_status().decompilations.unwrap();
+    assert_eq!((counts.hits, counts.stored), (0, 1), "{counts:?}");
+}

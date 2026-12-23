@@ -336,11 +336,12 @@ system ABI in the ELF header or an ABI note, or a C library's start routine) and
 an empty map with a note. `peripheral_access` counts the same accesses. Limits: a base passed in an argument or
 loaded from memory is not resolved, and a block of more than 1 KiB reached through bases with no base register in
 common splits into windows. `from` (a function) gives `from` (its own blocks) and `calls`: per direct call or tail
-jump in call-site order, the `callee`, the blocks it and the functions it calls reach (`NAME ACCESS`, by address),
+jump in call-site order, the `callee`, `uses_string` (a distinctive string the callee itself references, such as a
+log tag: evidence of what it is, not its name; left out when none is), the blocks it and the functions it calls reach (`NAME ACCESS`, by address),
 `functions` read, `truncated` past 6 calls deep or 256 functions (4096 for a page), and `not_entered` (imports and
 shared error and reset paths that never return, known by name or called from 4 or more functions, are not entered;
 other non-returning callees such as `main` are). `vectors: true` returns the Cortex-M vector
-table instead: `slots`, `stop`, `default_handler` and `shared_handlers` (handler, function, slot count and names,
+table instead: `slots`, `stop`, `default_handler` and `shared_handlers` (handler, function, slot count and every slot's name,
 `self_loop`), `unique_handlers`, and `rows` (index, name, `irq`, word, handler, function, `default`, `status`) paged
 by `offset`/`limit` (default 100) with `next_offset` ([raw code](raw-code.md#which-code-drives-which-peripheral)).
 
@@ -521,7 +522,9 @@ references (by text) and its other `data` references (address and name); `consta
 that are no address in the image, with their uses); and `notable` instructions (indirect transfers, system calls
 and traps, system-register and interrupt control, barriers), each list at most 32 with a total; and `switches`,
 the switch tables discovery resolved (`dispatch`, the register-indirect jump `inspect_jump_table` takes; `cases`,
-the distinct targets; `entries`; `table`; `encoding` as `inspect_jump_table` names it). The block graph is
+the distinct targets; `entries`; `table`; `encoding` as `inspect_jump_table` names it). When a list is cut,
+`calls_next_offset` (pass it as `callee_offset`) and `references_next_offset` (as `reference_offset`: strings, data,
+constants and notable instructions together) give the next page, which holds only those lists. The block graph is
 `view=full` (as before this change), `summary` or `code`, or `function_graph`.
 `function_summary` with `view=summary` or `view=code` adds `callees` (distinct call targets with names and call
 counts, taken from all of the function's references, not only the 1,000 the native summary keeps) and refuses for
@@ -538,7 +541,7 @@ budget covers a 50 MB image; byte patterns with wildcards charge their length pe
 cancellation stops a byte/text scan, the report gives `resume_at` (search again with `range.start` there),
 the first 32 `unscanned_ranges` with `unscanned_range_count` and `unscanned_bytes`, and the page a `scan_resume`
 hint. A regex stopped by its text-run limit gives no `resume_at`, since resuming would meet the same run. An
-instruction scan (immediate, instruction, field, functions_referencing) stopped by its 1,000,000-instruction
+instruction scan (immediate, instruction, field, functions_referencing a constant) stopped by its 1,000,000-instruction
 maximum or its match-work budget gives `resume_at` too, and `scan_resume` names the `range` to search next; each
 resume gets further and skips no block, but sites near `resume_at` (and with functions_referencing or field whole
 functions) may repeat across calls. `field` mode (`{"kind": "field", "offset": "0x5c0", "access": "write"}`) lists
@@ -559,7 +562,18 @@ only read through its slot (`stdout`, `environ`, or a function loaded into a reg
 marked `read_only`; long names are cut and the lists shortened, the
 deepest entries first, to fit the result. `functions` are ordered by depth, direct calls before virtual ones, then
 address, and paged: `limit` rows (default 100, at most 1000, fewer when the result budget cuts them) from `offset`;
-`functions_next_offset` is the next page's `offset`, and imports are listed on the first page only. `virtual` picks
+`functions_next_offset` is the next page's `offset`, and imports are listed on the first page only. That page also has `import_summary`, what the
+subtree needs from outside: the import names once each, `called` anywhere in it and `only_read`, and `complete`, true
+only when no limit stopped the walk and it found nothing it did not follow. Otherwise `incomplete` gives the reasons:
+the depth limit (a function there calls an import or function not recorded), unresolved indirect calls (with the
+first sites), undecodable instructions and ones with unknown successors, past which no code was read, functions
+whose address the code takes (a callback, a thread entry) but the walk did not enter, and functions whose address
+stands in data the code refers to (a handler table; vtables are left out). `classes_merged` counts the classes with
+implementations of their own whose virtual calls were followed together (one that only inherits is not counted), and a note says so and how to keep to one: when the root is a
+method of a known class it names its vtables. `limit: 0` returns the summary
+without the rows. The summary holds about 16 KB of names; past that `more` counts the rest, a note says so, and
+`limit: 0` with `offset` set to its `next_offset` lists them (rows stop at 300 imports). Use
+`reach_depth: 64` for the whole subtree. `virtual` picks
 which classes a call through `this`'s vtable resolves in: `all` (default, every table holding the calling method),
 `own_class` (the root method's own class: the tables holding it whose classes do not inherit it from a class that
 also holds it, so a base method's reach is not every override in the program; a note names the other vtables
@@ -580,7 +594,12 @@ constant stored when the instructions before it in its block fix it, and a `runt
 data (stored in the file, as `.data` is) adds an `initial_value_note`: the values shown are the file's initial
 values, with the stores the analysis records into them as `runtime_writers` when there are any, or a note that it
 records none (a store through a computed pointer is not seen). `inspect_data` adds the note without the writers.
-In a section the loader fills (`.got`, `.data.rel.ro`, `.init_array`, `__la_symbol_ptr` and the like) the note
+Each pointer word whose target is known has `points_to`: the `function` it starts (a Thumb or MIPS16e pointer's ISA bit
+is read; `bound_by_name` beside the word's `import` when another library's definition may be used at run time), the `name` of an object or register there, and for plain data the first four `words` behind it with their
+names, one level deep, so a constant record of pointers and settings reads in one call. `words_more` counts the rest of a sized
+object, and `points_to_omitted` targets that did not fit. Where the image's relocations list every pointer, only the
+words they name have `points_to`, also below 0x10000; `numbers_equal_to_addresses` counts words that equal a known
+address without being one. A slot bound to a symbol the image defines points to it and has no `import`. In a section the loader fills (`.got`, `.data.rel.ro`, `.init_array`, `__la_symbol_ptr` and the like) the note
 says instead that the file holds link-time values or placeholders, not what the program reads.
 
 `decompile` takes `at` as one address or name, or a list of up to 16: the list returns `functions`, each one's view
@@ -894,10 +913,35 @@ out. The feature guide linked for each tool is the full reference.
 - `xrefs` `to` and `from` take a name as well as an address: an import (`system` resolves to its stub
   `system@plt`), an export or a symbol. `list_imports` rows carry the import's `slot` and, for an ELF PLT, its
   `stub`; `to` an import's slot lists the stub's callers as well as the stub's read of the slot.
+- `xrefs` `to` a function, or another address in code, also lists the data words holding that address as
+  `data_references`: `total` and `items`. They are not calls and not in the outer `total`, but follow the code rows in
+  one `offset` numbering; `next_offset` is the first row, of either kind, not shown. A page is also cut to whole rows
+  that fit the result. `function` is missing when no discovered function starts there. Each row has
+  `at`, `section`, `holder` when known (`vtable of X, slot 3`, a vector table entry, `symbol+0x8`), `code_references`
+  (instructions that reference the word itself) and `evidence`: `relocation` (the image's relocations place a pointer
+  there), `vector_table` (an entry of the recognised vector table) or `word_value` (an aligned word equal to the entry,
+  ISA bit included on Thumb and MIPS16e). Where relocations list every absolute pointer (position-independent ELF, PE
+  with base relocations, chained Mach-O, object files), only they count, in data or code sections; elsewhere every
+  aligned word of the data sections is compared. In code (`in_code_section`: constants merged into it, also where
+  discovery took them for functions) a word counts when discovered code reads it, beside a different function pointer,
+  in an object the symbols name, or in a record: words that are all addresses or small numbers, from one that code
+  refers to onwards. A literal pool word is shown once, as the code reference of the instruction that loads it, never
+  as a data word. A value that is as likely a number (below 0x10000, a multiple of 0x10000 or, in an image linked low,
+  small numbers side by side: most function addresses of firmware at address 0) counts, by its value, only within a few
+  words of another function's pointer, and never below 0x100. Every other word that holds the value (such a number, one
+  alone in code, one inside text or compressed data) is not proven to be a pointer: `not_counted` names the first four with the reason and counts the rest,
+  also when only code references were found; with neither, `notes` does.
+  `total_is_lower_bound` says the search stopped at a limit. Relocations that could not be read (Android's packed
+  tables, damaged chained fixups) are named in `not_read`, or in `notes`. `bound_by_name` marks a word a Mach-O binds
+  by name to a weak definition of its own: at run time another library's may stand there. References through a Thumb
+  or MIPS16e function's odd pointer are listed for its even address too, each once. For an address outside code no data is searched, and the note
+  says so. The index is
+  built once per open file, on first use, not stored. `function_summary` gives the count and the first three.
 - `xrefs` `to` that finds nothing adds `notes`: the start of the string the address lies inside, when that start is
   referenced and NUL-terminated; on M-profile images and the Thumb ranges of other little-endian ARM images, up to
   eight Thumb `bl` encodings outside every discovered function that target it (code discovery did not reach, to
-  seed; at most 64 MiB are read); and that calls through pointers are not resolved.
+  seed; at most 64 MiB are read); and either that data words hold the function's address (`data_references`) or what
+  data was searched for it without finding it.
 - `lock_mechanisms` traces the functions its evidence selects (crypto constants, CRC routines, role registers,
   verify/MAC/random APIs), their callers and callees, not every function: `coverage` gives `functions_analyzed` of
   `functions_discovered`, and a limitation says so when that is under a tenth.
