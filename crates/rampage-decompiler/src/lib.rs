@@ -305,9 +305,11 @@ fn render_prototype(name: &str, sizes: DataOrganization, cdecl: bool, darwin: bo
     // Darwin's off_t is always 64-bit. Elsewhere the exported `lseek`/`pread`/`fseeko` take a `long`:
     // 32-bit glibc and bionic name their 64-bit variants `*64`, and the MSVC CRT's `_lseek` takes `long`.
     let off_t = if darwin { 8 } else { sizes.long };
-    // The stored declaration spells the canonical name; substitute the actual symbol name so it binds to it.
-    let decl = decl
-        .replacen(known, name, 1)
+    // The stored declaration spells the canonical name; the actual symbol name goes there, right before the
+    // parenthesis, so it binds to it. Elsewhere the same letters may be part of a type (`{time_t} time(`).
+    let (head, parameters) = decl.split_once('(')?;
+    let result = head.strip_suffix(known)?;
+    let decl = format!("{result}{name}({parameters}")
         .replace("{size_t}", &format!("uint{}", sizes.pointer))
         .replace("{ssize_t}", &format!("int{}", sizes.pointer))
         .replace("{long}", &format!("int{}", sizes.long))
@@ -1235,6 +1237,46 @@ mod tests {
         assert!(darwin_ftello.contains("int8 ftello(void *stream)"), "{darwin_ftello}");
         let umask = render_prototype("umask", lp64, false, true).expect("umask prototype");
         assert!(umask.contains("uint2 umask(uint2 mask)"), "{umask}");
+    }
+
+    #[test]
+    fn every_bundled_prototype_parses_with_the_underscore_of_mach_o_symbols() {
+        if sleigh_home().is_none() {
+            return;
+        }
+        let code = vec![0u8; C_PROTOTYPES.len() * 8 + 16];
+        let regions = [MemoryRegion {
+            base: 0x1000,
+            bytes: &code,
+            size: code.len() as u64,
+            readable: true,
+            writable: false,
+            executable: true,
+        }];
+        for (arch, platform) in [
+            (Arch::Aarch64, Platform::Darwin),
+            (Arch::X86_64, Platform::Darwin),
+            (Arch::X86, Platform::Darwin),
+            (Arch::Arm, Platform::Darwin),
+            (Arch::X86_64, Platform::Default),
+            (Arch::X86, Platform::Default),
+            (Arch::X86_64, Platform::Windows),
+            (Arch::X86, Platform::Windows),
+        ] {
+            let options = DecompilerOptions { platform, compiler: None, arm_be8: false };
+            let mut decompiler = Decompiler::open_with_options(arch, false, &regions, &options).expect("open");
+            for (index, (name, _)) in C_PROTOTYPES.iter().enumerate() {
+                let symbol = format!("_{name}");
+                let Some(prototype) = decompiler.c_prototype(&symbol) else { continue };
+                assert!(prototype.contains(&format!(" {symbol}(")), "{prototype}");
+                assert!(!prototype.contains(['{', '}']), "{prototype}");
+                let address = 0x1000 + (index as u64) * 8;
+                decompiler.add_symbol(address, &symbol);
+                decompiler
+                    .apply_prototype(address, false, &prototype)
+                    .unwrap_or_else(|error| panic!("{arch}/{platform:?}: {prototype}: {error}"));
+            }
+        }
     }
 
     #[test]

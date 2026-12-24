@@ -4,6 +4,13 @@ All notable changes to rampage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org);
 see the [stability policy](docs/stability.md) for what the version promises.
 
+## 1.22.2 (2026-12-24)
+
+### Fixes
+
+- `decompile` failed for every function of a Mach-O that imports `time` (`Syntax error ... extern {_time_t} time(`), in
+  every version since 1.0.0.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes
