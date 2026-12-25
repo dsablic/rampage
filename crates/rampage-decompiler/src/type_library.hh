@@ -1,7 +1,7 @@
 #ifndef RAMPAGE_TYPE_LIBRARY_HH
 #define RAMPAGE_TYPE_LIBRARY_HH
 
-#include "grammar.hh"
+#include "declarations.hh"
 #include "results.hh"
 #include <algorithm>
 #include <cctype>
@@ -41,9 +41,7 @@ inline void bounded(size_t count) {
 
 inline std::map<std::string, Datatype *> snapshot(TypeFactory *factory) {
     std::map<std::string, Datatype *> result;
-    for (Datatype *type : factory->namedTypes()) {
-        if (!type->getName().empty()) result.emplace(type->getName(), type);
-    }
+    for (Datatype *type : static_cast<DeclaredTypes *>(factory)->named()) result.emplace(type->getName(), type);
     return result;
 }
 
@@ -100,7 +98,7 @@ inline void identity(Json &json, Datatype *type, bool expand, size_t depth, size
         json.append(",\"element\":"); child(array->getBase());
     } else if (type->getMetatype() == TYPE_CODE) {
         auto code = static_cast<TypeCode *>(type);
-        const PrototypePieces *decl = code->getDeclaration();
+        const PrototypePieces *decl = declarationOf(code);
         const FuncProto *lowered = code->getPrototype();
         json.append(",\"signature_known\":"); json.append(decl == nullptr ? "false" : "true");
         json.append(",\"calling_convention\":");
@@ -180,7 +178,7 @@ inline void dependencies(Datatype *type, std::set<std::string> &names,
     for (int4 i = 0; i < type->numDepend(); ++i)
         dependencies(type->getDepend(i), names, seen, byValue, depth + 1);
     if (type->getMetatype() == TYPE_CODE) {
-        const PrototypePieces *decl = static_cast<TypeCode *>(type)->getDeclaration();
+        const PrototypePieces *decl = declarationOf(type);
         if (decl != nullptr) {
             dependencies(decl->outtype, names, seen, byValue, depth + 1);
             bounded(decl->intypes.size());
@@ -288,8 +286,7 @@ inline void emit(Json &json, Datatype *type, const std::map<Datatype *, int4> &p
     json.append(",\"callback\":");
     Datatype *code = type;
     if (code->getMetatype() == TYPE_PTR) code = static_cast<TypePointer *>(code)->getPtrTo();
-    const PrototypePieces *decl = code->getMetatype() == TYPE_CODE
-        ? static_cast<TypeCode *>(code)->getDeclaration() : nullptr;
+    const PrototypePieces *decl = declarationOf(code);
     if (decl == nullptr) json.append("null");
     else {
         bounded(decl->intypes.size());
@@ -331,7 +328,7 @@ inline void assertCompleteGraph(Datatype *type, std::set<Datatype *> &seen, size
         assertCompleteGraph(type->getDepend(i), seen, depth + 1);
     if (type->getTypedef() != nullptr) assertCompleteGraph(type->getTypedef(), seen, depth + 1);
     if (kind == TYPE_CODE) {
-        const PrototypePieces *decl = static_cast<TypeCode *>(type)->getDeclaration();
+        const PrototypePieces *decl = declarationOf(type);
         if (decl == nullptr || decl->model == nullptr)
             throw LowlevelError("Named assertion requires a declared callback and native model");
         bounded(decl->intypes.size());
@@ -427,7 +424,7 @@ inline void validateGraph(Datatype *type, std::set<Datatype *> &seen, size_t dep
     for (int4 i = 0; i < type->numDepend(); ++i) validateGraph(type->getDepend(i), seen, depth + 1);
     if (type->getTypedef() != nullptr) validateGraph(type->getTypedef(), seen, depth + 1);
     if (type->getMetatype() == TYPE_CODE) {
-        const PrototypePieces *decl = static_cast<TypeCode *>(type)->getDeclaration();
+        const PrototypePieces *decl = declarationOf(type);
         if (decl != nullptr) {
             bounded(decl->intypes.size());
             validateGraph(decl->outtype, seen, depth + 1);
@@ -471,27 +468,21 @@ inline std::vector<std::string> parse(Architecture *arch, const std::string &tex
             && declaration[2].text == declaration[declaration.size() - 2].text
             && (declaration[3].text == "{" || declaration.size() == 5);
         if (sameTagAlias) { declaration.erase(declaration.end() - 2); declaration.erase(declaration.begin()); }
-        std::istringstream input(normalize(declaration, arch->types));
-        CParse parser(arch, 65536);
-        parser.setTypeLibrary(packing);
-        if (!parser.parseStream(input, CParse::doc_declaration)) throw ParseError(parser.getError());
+        DeclarationParser parser(arch, normalize(declaration, arch->types), packing);
+        std::vector<Declaration> decls = parser.declaration();
+        const std::vector<Datatype *> &aggregates = parser.definedAggregates();
         if (packing != 0) {
-            for (Datatype *aggregate : parser.getLibraryAggregates()) packedTypes[aggregate] = packing;
+            for (Datatype *aggregate : aggregates) packedTypes[aggregate] = packing;
         }
-        auto decls = parser.getResultDeclarations();
-        if (decls == nullptr || decls->empty()) throw ParseError("Missing named type declaration");
-        bounded(decls->size());
-        for (TypeDeclarator *decl : *decls) {
-            if (!decl->isValid()) throw ParseError("Invalid type declaration");
-            bool alias = decl->hasProperty(CParse::f_typedef);
-            if (decl->hasProperty(CParse::f_extern | CParse::f_static | CParse::f_auto | CParse::f_register)
-                || (!alias && (!decl->getIdentifier().empty() || decl->numModifiers() != 0)))
+        bounded(decls.size());
+        for (const Declaration &decl : decls) {
+            bool alias = decl.storage == Declaration::typedefStorage;
+            if (!alias && (decl.storage != 0 || !decl.name.empty()))
                 throw ParseError("Type libraries reject function and object declarations");
-            Datatype *type = alias ? decl->buildType(arch) : decl->getBaseType();
+            Datatype *type = alias ? parser.build(decl) : decl.base;
             if (type->getSize() > 1048576) throw ParseError("Type library type size limit exceeded (1 MiB)");
-            Datatype *baseType = decl->getBaseType();
-            bool definedBase = std::find(parser.getLibraryAggregates().begin(),
-                parser.getLibraryAggregates().end(), baseType) != parser.getLibraryAggregates().end()
+            Datatype *baseType = decl.base;
+            bool definedBase = std::find(aggregates.begin(), aggregates.end(), baseType) != aggregates.end()
                 || (baseType->isEnumType() && before.find(baseType->getName()) == before.end());
             if (alias && !baseType->getName().empty() && !baseType->isCoreType()
                 && definedBase
@@ -501,7 +492,7 @@ inline std::vector<std::string> parse(Architecture *arch, const std::string &tex
                 requested.push_back(baseType->getName());
                 bounded(requested.size());
             }
-            std::string name = alias ? decl->getIdentifier() : type->getName();
+            std::string name = alias ? decl.name : type->getName();
             if (name.empty()) throw ParseError("Top-level types require a name");
             if (alias) {
                 if (arch->types->findByName(name) != nullptr) throw ParseError("Duplicate type name: " + name);
@@ -545,8 +536,8 @@ inline std::string inventory(Architecture *arch, const std::vector<std::string> 
             write(type);
         }
     } else {
-        for (Datatype *type : arch->types->namedTypes()) {
-            if (!type->isCoreType() && !type->getName().empty()) write(type);
+        for (Datatype *type : DeclaredTypes::of(arch)->named()) {
+            if (!type->isCoreType()) write(type);
         }
     }
     json.append("]");

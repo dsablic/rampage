@@ -41,10 +41,8 @@ inline std::vector<TypeHint> prepareTypeHints(ghidra::Architecture *arch,
             || declaration.find_first_of(";{}=()[]") != std::string::npos)
             throw LowlevelError("Type hint requires a bounded scalar or pointer abstract declaration");
         std::string name;
-        std::istringstream input(localTypeDeclaration(arch, declaration) + " __rampage_type_hint");
-        Datatype *type = parse_type(input, name, arch);
-        input >> std::ws;
-        if (name != "__rampage_type_hint" || !input.eof() || type->getSize() <= 0
+        Datatype *type = declaredType(arch, localTypeDeclaration(arch, declaration) + " __rampage_type_hint", name);
+        if (name != "__rampage_type_hint" || type->getSize() <= 0
             || type->getSize() > 1048576 || type->getMetatype() == TYPE_CODE
             || type->getMetatype() == TYPE_VOID || type->getMetatype() == TYPE_STRUCT
             || type->getMetatype() == TYPE_UNION || type->getMetatype() == TYPE_ARRAY)
@@ -555,7 +553,7 @@ inline ghidra::Datatype *derivedParameterType(const ghidra::Funcdata &function, 
             continue;
         }
         TypeStruct *created = types->getTypeStruct(name);
-        types->assignFixedFields(created, fields, end);
+        DeclaredTypes::of(arch)->defineAggregate(TYPE_STRUCT, name, fields, end, 1);
         return pointerTo(created);
     }
     return nullptr;
@@ -629,7 +627,7 @@ inline ghidra::Datatype *classStructure(ghidra::TypeFactory *types, ghidra::Addr
             if (field->offset != want.offset || field->type != want.type || (field++)->name != want.name) return nullptr;
         return structure;
     }
-    types->assignFixedFields(structure, fields, layout.size);
+    static_cast<DeclaredTypes *>(types)->defineAggregate(TYPE_STRUCT, layout.name, fields, layout.size, 1);
     return structure;
 }
 

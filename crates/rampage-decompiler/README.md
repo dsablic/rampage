@@ -16,8 +16,7 @@ available string bytes; `sleigh.hh` and `sleigh.cc` expose translation-cache inv
 context variables; `funcdata.hh` synchronizes display names and adds `clearTypeRecoveryExceeded` (the shim calls it
 before each analysis on Cortex-M handles, whose output must not depend on an earlier analysis of the same function), and
 `funcdata.cc` resets per-analysis recovery flags;
-`grammar.cc` and `type.cc` bound array layouts; `type.hh` adds `assignFixedFields` (structures synthesized from
-parameter dereferences carry their own field offsets); `prettyprint.hh` allows an address-aware token emitter. Default
+`prettyprint.hh` allows an address-aware token emitter. Default
 loader hooks preserve upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment
 for Darwin.
 `fspec.hh`, `fspec.cc` and `marshal.cc` add an opt-in bounded integer input-extension window; `fspec.hh` also
@@ -66,6 +65,12 @@ method. The translator hands it each instruction's p-code before Ghidra gets it 
 - Calls that do not return (`endsAfterCall`): the path ends at a call, or at the nops behind it, with a literal behind
   it that the function loads or, while the frame is still there, an entry of which `startsSeparateFunction` says that a
   function certainly starts there.
+
+C declarations (types, prototypes, globals) are read by `DeclarationParser` in `src/declarations.hh`, not by Ghidra's
+`grammar.cc`: it takes a type's name as the name of a member or parameter too, packs structures, gives enumerations the
+compiler's `int`, and bounds literals, arrays and sizes. `src/declared_types.hh` has the type factory it fills.
+`DeclaredTypes` places fields at given offsets by having Ghidra decode the structure (`defineAggregate`), and
+`DeclaredFunction` keeps a function type as declared, before the calling convention lowers it.
 
 In `src/extensions.hh`, `ExtendedArchitecture` puts these in the place of Ghidra's when it builds its printer, p-code
 operations and actions, and refuses to start if an action it replaces is not there as often as expected:

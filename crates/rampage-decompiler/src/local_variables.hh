@@ -2,7 +2,7 @@
 
 #include "database.hh"
 #include "funcdata.hh"
-#include "grammar.hh"
+#include "declarations.hh"
 #include "varmap.hh"
 
 #include <set>
@@ -96,7 +96,6 @@ inline std::string localTypeDeclaration(ghidra::Architecture *arch, const std::s
             : word == "union" ? type->getMetatype() == TYPE_UNION : type->isEnumType());
         if (!matches)
             throw LowlevelError("Local aggregate tag does not match an already loaded native type");
-        // Known tags lex as TYPE_NAME, which cannot follow STRUCT/UNION/ENUM in Ghidra's grammar.
         // Use the same checked native type directly; the C body is never rewritten.
         result += tag;
     }
@@ -132,10 +131,8 @@ inline std::vector<LocalOverride> prepareLocals(ghidra::Architecture *arch,
             if (declaration.find_first_of(";{}=()[]") != std::string::npos)
                 throw LowlevelError("Local type requires a scalar or pointer abstract C declaration");
             std::string name;
-            std::istringstream input(localTypeDeclaration(arch, declaration) + " __rampage_local_override");
-            item.type = parse_type(input, name, arch);
-            input >> std::ws;
-            if (name != "__rampage_local_override" || !input.eof() || item.type->getSize() != item.size
+            item.type = declaredType(arch, localTypeDeclaration(arch, declaration) + " __rampage_local_override", name);
+            if (name != "__rampage_local_override" || item.type->getSize() != item.size
                 || item.type->getMetatype() == TYPE_CODE || item.type->getMetatype() == TYPE_VOID)
                 throw LowlevelError("Local override type must have exactly the selected storage size");
         }

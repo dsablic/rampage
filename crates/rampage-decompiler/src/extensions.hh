@@ -4,6 +4,7 @@
 #pragma once
 
 #include "coreaction.hh"
+#include "declared_types.hh"
 #include "flow_walk.hh"
 #include "funcdata.hh"
 #include "printc.hh"
@@ -54,6 +55,7 @@ public:
 class ExtendedArchitecture : public ghidra::SleighArchitecture, public FunctionEntries {
     void buildInstructions(ghidra::DocumentStorage &store) override;
     void buildAction(ghidra::DocumentStorage &store) override;
+    void buildTypegrp(ghidra::DocumentStorage &) override { types = new DeclaredTypes(this); }
 
 public:
     ExtendedArchitecture(const std::string &filename, const std::string &target, std::ostream *estream)

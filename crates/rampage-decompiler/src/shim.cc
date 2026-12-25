@@ -6,7 +6,6 @@
 #include "loadimage.hh"
 #include "funcdata.hh"
 #include "printc.hh"
-#include "grammar.hh"
 #include "sleigh.hh"
 #include "extensions.hh"
 #include "tokens.hh"
@@ -4086,10 +4085,8 @@ const char *rampage_decomp_prototype(void *h, uint64_t addr, uint8_t indirect, u
         nativeMutation = indirect != 0;
         Funcdata *function = indirect != 0 ? global->queryExternalRefFunction(entry) : global->queryFunction(entry);
         if (function == nullptr) throw LowlevelError("Prototype target is not registered");
-        PrototypePieces pieces;
-        std::istringstream input(text);
         nativeMutation = true;
-        parse_protopieces(pieces, input, handle->arch);
+        PrototypePieces pieces = rampage::declaredPrototype(handle->arch, text);
         handle->arch->clearAnalysis(function);
         function->getFuncProto().setPieces(pieces);
         std::set<Address> &runtimes = handle->arch->runtimePrototypes;
@@ -4475,9 +4472,8 @@ const char *rampage_decomp_global(void *h, uint64_t addr, const char *text) noex
         }
         size_t last = declaration.find_last_not_of(" \t\r\n");
         if (last != std::string::npos && declaration[last] == ';') declaration.erase(last);
-        std::istringstream input(declaration);
         nativeMutation = true;
-        Datatype *type = parse_type(input, name, handle->arch);
+        Datatype *type = rampage::declaredType(handle->arch, declaration, name);
         if (name.empty() || type->getMetatype() == TYPE_CODE || type->getSize() <= 0 || type->getSize() > 1048576)
             throw LowlevelError("Global requires a named, sized data declaration");
         Address address(handle->arch->getDefaultDataSpace(), addr);
@@ -4507,9 +4503,8 @@ const char *rampage_decomp_parse_c(void *h, const char *text) noexcept {
     if (handle->poisoned) return "Decompiler handle is unavailable";
     if (handle->arch == nullptr || text == nullptr) return nullptr;
     return mutate(handle, [&](bool &nativeMutation) {
-        std::istringstream in(text);
         nativeMutation = true;
-        parse_C(handle->arch, in);
+        rampage::declare(handle->arch, text);
     });
 }
 

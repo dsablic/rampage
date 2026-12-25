@@ -481,6 +481,52 @@ fn native_prototypes_globals_and_member_names_accept_existing_aggregate_and_type
     assert_eq!(engine.get_type("StatePointer").unwrap().size, Some(8));
 }
 
+/// Bitfields go another way into Ghidra's types than other fields. Without names, one structure is not another.
+#[test]
+fn declarations_outside_a_library_take_bitfields_also_without_a_tag() {
+    let mut engine = engine(Arch::X86_64, Platform::Default);
+    engine.parse_type_library("struct Later; typedef struct Later LaterAlias;", None).unwrap();
+    for declaration in [
+        "struct Later { int4 low:3; int4 high:5; int8 rest; };",
+        "typedef struct { uint4 ready:1; uint4 count:31; } Status;",
+        "typedef struct { int4 value; } First;",
+        "typedef struct { int4 value; } Second;",
+        "typedef struct { uint4 ready:1; uint4 count:31; } Other;",
+        // Refused if the typedef were still incomplete.
+        "struct Holder { LaterAlias later; struct { int4 value; } inner; Status status; };",
+    ] {
+        engine.parse_c(declaration).unwrap_or_else(|error| panic!("{declaration}: {error}"));
+    }
+    assert_eq!(engine.get_type("First").unwrap().size, Some(4));
+    assert_eq!(engine.get_type("Second").unwrap().size, Some(4));
+    assert!(engine.parse_c("struct Wide { int4 value:33; };").is_err());
+}
+
+#[test]
+fn comments_literals_and_scoped_names_are_read_as_c_has_them() {
+    let mut engine = engine(Arch::X86_64, Platform::Default);
+    engine.parse_c("struct Sizes { /* one */ int4 a[0x10]; // two\n int4 b['\\t']; int4 c[010]; };").unwrap();
+    let sizes: Vec<_> = engine.get_type("Sizes").unwrap().fields.iter().map(|field| field.size.unwrap()).collect();
+    assert_eq!(sizes, [64, 36, 32]);
+    engine.set_symbol(0x1000, "subject").unwrap();
+    engine.apply_prototype(0x1000, false, "void Space::Class::subject(int4 value);").unwrap();
+    for (declaration, reason) in [
+        ("struct Bad { int4 a[4u]; };", "4u"),
+        ("struct Bad { int4 a[0]; };", "1..65536"),
+        ("struct Bad { Unknown a; };", "`Unknown`"),
+        ("struct Bad { int4 a; }", "at the end"),
+        ("struct Bad { int4 a; }; int4 b;", "after the declaration"),
+        ("/* open", "comment"),
+    ] {
+        let mut engine = self::engine(Arch::X86_64, Platform::Default);
+        let error = engine.parse_c(declaration).unwrap_err().to_string();
+        assert!(error.contains(reason), "{declaration}: {error}");
+    }
+    let mut engine = self::engine(Arch::X86_64, Platform::Default);
+    let nested = format!("typedef int4 {}x{};", "(".repeat(5000), ")".repeat(5000));
+    assert!(engine.parse_c(&nested).unwrap_err().to_string().contains("nesting"));
+}
+
 const ASSERTION_LIBRARY: &str = "
     enum Mode { Idle = -3, Busy = 7 };
     struct Inner { long count; int code; };
