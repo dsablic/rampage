@@ -1,5 +1,5 @@
 //! Hard-float ARM functions that store their result and also leave it in `s0`, whose callers only pass it on to another
-//! call. tests/fixtures/src/float-results.cpp says what each function is.
+//! call, and ones that return or store a call's result. tests/fixtures/src/float-results.cpp says what each is.
 
 use rampage_api::Project;
 
@@ -43,6 +43,37 @@ fn a_register_no_call_takes_a_float_from_is_no_result() {
         for name in ["settle", "reset", "pair_result", "double_result"] {
             let function = code(&project, name);
             assert!(function.contains(&format!("void {name}(")), "{set}: {function}");
+        }
+    }
+}
+
+#[test]
+fn a_call_result_returned_in_a_float_register_is_a_float() {
+    for set in ["arm", "thumb"] {
+        let project = open(set);
+        let function = code(&project, "converted");
+        assert!(function.contains("float4 converted(") && function.contains("scale("), "{set}: {function}");
+        // Half a double is none.
+        for name in ["widen", "widened"] {
+            let function = code(&project, name);
+            assert!(!function.contains(&format!("float4 {name}(")), "{set}: {function}");
+        }
+    }
+}
+
+#[test]
+fn a_stored_call_result_no_caller_reads_is_not_returned() {
+    for set in ["arm", "thumb"] {
+        let project = open(set);
+        // Followed by a call that takes no float, and last in a function whose own caller goes on with such a call.
+        for name in ["imported", "stored", "last"] {
+            let function = code(&project, name);
+            assert!(function.contains(&format!("void {name}(")), "{set}: {function}");
+        }
+        // Read by the caller of the function that tail-calls it; possibly read by a caller that is not known.
+        for name in ["rounded", "forwarded", "pointed"] {
+            let function = code(&project, name);
+            assert!(function.contains(&format!("float4 {name}(")), "{set}: {function}");
         }
     }
 }

@@ -1279,6 +1279,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::ResultRegister { address, register } => engine
                 .set_result_register(address, &register)
                 .map_err(|error| failure(address, "record the result register", error))?,
+            WorkerOperation::IgnoredResult { address, register } => engine
+                .set_ignored_result(address, &register)
+                .map_err(|error| failure(address, "record the ignored result", error))?,
             WorkerOperation::FloatRegisters { enabled } => engine
                 .set_float_register_typing(enabled)
                 .map_err(|error| ApiError::Unavailable(format!("float registers: {error}")))?,

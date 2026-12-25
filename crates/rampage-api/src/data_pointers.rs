@@ -127,6 +127,16 @@ pub(crate) struct DataPointers {
     relocated_only: bool,
 }
 
+impl DataPointers {
+    /// Whether certainly no data word holds `function`'s entry: none was found or refused, and all were read.
+    pub(crate) fn never_held(&self, function: u64) -> bool {
+        self.to(function).is_empty()
+            && !self.refused.contains_key(&function)
+            && !self.truncated
+            && self.unread.is_none()
+    }
+}
+
 /// One data word holding a function's address.
 #[derive(Debug, Clone, Serialize)]
 pub struct DataReference {

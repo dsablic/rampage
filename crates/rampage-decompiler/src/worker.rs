@@ -36,7 +36,7 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -561,6 +561,11 @@ pub enum WorkerOperation {
     },
     /// The register a function's callers read its result from (see `Decompiler::set_result_register`).
     ResultRegister {
+        address: u64,
+        register: String,
+    },
+    /// The register no caller of a function reads its result from (see `Decompiler::set_ignored_result`).
+    IgnoredResult {
         address: u64,
         register: String,
     },
@@ -1614,6 +1619,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
                 Ok(())
             }
             WorkerOperation::ResultRegister { address, register } => engine.set_result_register(address, &register),
+            WorkerOperation::IgnoredResult { address, register } => engine.set_ignored_result(address, &register),
             WorkerOperation::EntryRegisters { registers } => engine.set_entry_registers(&registers),
             WorkerOperation::DefaultPrototype { model } => engine.set_default_prototype(&model),
             WorkerOperation::VirtualTables { tables, names } => engine.add_virtual_tables(&tables, &names),

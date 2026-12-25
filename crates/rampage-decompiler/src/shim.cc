@@ -504,6 +504,23 @@ public:
         return loc.getOffset() >= result.offset && loc.getOffset() + size <= result.offset + result.size;
     }
 
+    // The registers every known caller leaves unread after the call, by entry; likewise for that function only.
+    std::map<uintb, VarnodeData> ignored;
+    bool callersIgnoreResult(const Address &entry, const Address &loc, int4 size) const override {
+        if (!resultWanted || entry.getOffset() != resultEntry) return false;
+        auto found = ignored.find(resultEntry);
+        if (found == ignored.end() || found->second.space != loc.getSpace()) return false;
+        const VarnodeData &result = found->second;
+        return loc.getOffset() >= result.offset && loc.getOffset() + size <= result.offset + result.size;
+    }
+
+    // The functions that leave no wider value than its own in their first float register, among the one asked for and
+    // those it calls (oneFloatResults).
+    std::set<uintb> oneFloatResult;
+    bool returnsOneFloatRegister(const Address &entry) const override {
+        return resultWanted && oneFloatResult.count(entry.getOffset()) != 0;
+    }
+
     // Entries of functions a jump from another function calls (rampage_decomp_called_functions), in order.
     std::vector<uintb> calledFunctions;
     bool jumpCallsFunction(const Address &entry) const override {
@@ -622,6 +639,8 @@ struct FlowFacts {
     ArgumentBytes offered;
     // Pairs of float argument registers it reads as one (a double).
     std::set<std::pair<const AddrSpace *, uintb>> wide;
+    // An instruction writes the first two float argument registers, where a double is returned.
+    bool writesPair = false;
     size_t operations = 0;
     // Undecodable or unimplemented code: `reads` and `passed` say nothing.
     bool undecoded = true;
@@ -1695,6 +1714,15 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
         facts.operations = size_t(std::distance(scratch.beginOpAll(), scratch.endOpAll()));
         facts.undecoded = facts.unknown;
         if (!facts.undecoded) argumentFlow(handle, scratch, facts);
+        const std::vector<ArgumentBytes> &floats = handle->argumentOrder[1];
+        std::map<Address, ArgumentBytes> written;
+        for (auto iter = scratch.beginOpAll(); floats.size() > 1 && iter != scratch.endOpAll(); ++iter) {
+            const Varnode *out = iter->second->getOut();
+            if (out == nullptr || out->getSpace()->getType() != IPTR_PROCESSOR) continue;
+            ArgumentBytes &bytes = written[iter->second->getAddr()];
+            bytes |= argumentBytes(handle, out);
+            if ((bytes & floats[0]).any() && (bytes & floats[1]).any()) facts.writesPair = true;
+        }
         for (auto iter = scratch.beginOpAll(); !facts.unknown && iter != scratch.endOpAll(); ++iter) {
             const PcodeOp *op = iter->second;
             const Varnode *out = op->getOut();
@@ -1751,6 +1779,44 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
         if (target != entry && std::find(facts.callees.begin(), facts.callees.end(), target) == facts.callees.end())
             facts.callees.push_back(target);
     return handle->flowFacts.emplace(entry, std::move(facts)).first->second;
+}
+
+// How many functions, one calling the next, are searched for a double by oneFloatResult.
+constexpr size_t floatResultCalls = 4;
+
+// Whether neither the function at `entry` nor any it calls, so none whose result it may return, writes the first two
+// float registers as one. False where that is not known.
+bool oneFloatResult(Handle *handle, uintb entry, size_t depth, std::map<uintb, bool> &known) {
+    auto found = known.find(entry);
+    if (found != known.end()) return found->second;
+    const Funcdata *function = handle->arch->symboltab->getGlobalScope()->queryFunction(
+        Address(handle->arch->getDefaultCodeSpace(), entry));
+    if (function != nullptr && function->getFuncProto().isOutputLocked()
+        && !handle->arch->derivedCalleePrototype(function->getAddress()))
+        return known[entry] = function->getFuncProto().getOutputType()->getSize() <= 4;
+    if (depth > floatResultCalls || !handle->arch->backedCode(entry)) return false;
+    const FlowFacts &facts = flowFacts(handle, entry);
+    if (facts.undecoded || facts.writesPair) return known[entry] = false;
+    known[entry] = false;  // One that calls itself is not followed
+    const std::vector<uintb> callees = facts.callees;
+    return known[entry] = std::all_of(callees.begin(), callees.end(), [&](uintb callee) {
+        return oneFloatResult(handle, callee, depth + 1, known);
+    });
+}
+
+// Those of the function at `entry` and the ones it calls that leave no wider value in their first float register. For
+// `entry` its own code alone counts: what it returns of a call's is looked at by itself.
+std::set<uintb> oneFloatResults(Handle *handle, uintb entry) {
+    std::set<uintb> results;
+    const FlowFacts &facts = flowFacts(handle, entry);
+    const std::vector<ArgumentBytes> &floats = handle->argumentOrder[1];
+    if (facts.undecoded || facts.writesPair || floats.empty() || floats[0].count() != 4) return results;
+    results.insert(entry);
+    std::map<uintb, bool> known;
+    const std::vector<uintb> callees = facts.callees;
+    for (uintb callee : callees)
+        if (oneFloatResult(handle, callee, 1, known)) results.insert(callee);
+    return results;
 }
 
 // The registers the function at `entry` may write, itself or through its direct callees. Unknown when anything it
@@ -4180,6 +4246,23 @@ const char *rampage_decomp_result_register(void *h, uint64_t entry, const char *
     }
 }
 
+// Records that every caller of the function at `entry` is known and none reads what it leaves in `name`: a call's
+// result that is still there at its end is not its own result (RecoverResult). Seen as rampage_decomp_result_register
+// is.
+const char *rampage_decomp_ignored_result(void *h, uint64_t entry, const char *name) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    if (handle->arch == nullptr || handle->poisoned) return "Decompiler handle is unavailable";
+    try {
+        VarnodeData storage = handle->arch->translate->getRegister(name);
+        handle->arch->ignored[entry] = storage;
+        return nullptr;
+    } catch (const LowlevelError &error) {
+        return setError(handle, error.explain.c_str());
+    } catch (...) {
+        return setError(handle, "Ignored result could not be recorded");
+    }
+}
+
 // The flags with which `open` takes a mode on the image's system (O_CREAT and O_TMPFILE); 0 where that is not known.
 void rampage_decomp_mode_flags(void *h, uint32_t flags) noexcept {
     Handle *handle = static_cast<Handle *>(h);
@@ -4544,6 +4627,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         for (uintb site : handle->tailCalls)
             fd->getOverride().insertFlowOverride(Address(arch->getDefaultCodeSpace(), site), Override::CALL_RETURN);
         const std::map<uintb, VarnodeData> results = jumpResults(handle, addr);
+        if (!handle->preparingTypeHintContext) arch->oneFloatResult = oneFloatResults(handle, addr);
         relockAside(handle);
         JumpResultsScope jumps(arch, addr, results);
         arch->clearAnalysis(fd);

@@ -7,6 +7,9 @@
 //! result is two floats, which one register does not hold, and nothing is said. Only straight-line code after a direct
 //! call is read; a result that is only returned again, one passed on to a call through a pointer, and one of a function
 //! called through a pointer only, are not found.
+//!
+//! The other way round, a function whose last call returns a float ends with that in `s0`, as if it returned it. Where
+//! every caller is known (no pointer to the function, no export) and none can read `s0` after the call, it does not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -25,8 +28,11 @@ const MAX_INSTRUCTIONS: usize = 16;
 const MAX_LATER: usize = 256;
 /// Functions a value is followed through, each passing it on in place to the next.
 const MAX_PASSED: usize = 4;
+/// Callers looked at in turn, where each ends with `s0` as the one before left it.
+const MAX_CALLERS: usize = 4;
 
-/// `ResultRegister` operations for those of `functions` whose callers read `s0` as their result.
+/// `ResultRegister` operations for those of `functions` whose callers read `s0` as their result, and `IgnoredResult`
+/// ones for those whose callers are known not to.
 pub(super) fn plan(project: &Project, functions: &[u64]) -> Vec<WorkerOperation> {
     let binary = &project.binary;
     if binary.arch != Arch::Arm || !crate::evaluate::elf_arm_hard_float(binary) {
@@ -37,17 +43,19 @@ pub(super) fn plan(project: &Project, functions: &[u64]) -> Vec<WorkerOperation>
     let mut reader = None;
     let mut operations = Vec::new();
     for &address in functions {
-        let sites = program.xrefs_to(address);
-        let mut sites = sites.iter().filter(|xref| xref.kind == XrefKind::Call).map(|xref| xref.from).peekable();
-        if sites.peek().is_none() {
+        let references = program.xrefs_to(address);
+        if references.iter().all(|xref| xref.kind == XrefKind::Data) {
             continue;
         }
+        let sites = references.iter().filter(|xref| xref.kind == XrefKind::Call).map(|xref| xref.from);
         if reader.is_none() {
             let Ok((decoder, evaluator)) = crate::peripherals::emulation_setup(binary, "float result") else { break };
             let (Some(space), Some(s0)) = (evaluator.register_space(), decoder.register("s0")) else { break };
             let s0 = s0.offset;
             let imports = rampage_analysis::functions::stub_names(binary).into_iter().collect();
-            reader = Some(Reader { project, program, decoder, space, s0, imports, taken: HashMap::new() });
+            let handlers = super::handlers::vector_handlers(binary, program);
+            let (taken, ignored) = (HashMap::new(), HashMap::new());
+            reader = Some(Reader { project, program, decoder, space, s0, imports, handlers, taken, ignored });
         }
         let Some(reader) = reader.as_mut() else { break };
         // One caller that takes two floats outweighs any number that use the first only.
@@ -59,6 +67,9 @@ pub(super) fn plan(project: &Project, functions: &[u64]) -> Vec<WorkerOperation>
         });
         if single && !wide {
             operations.push(WorkerOperation::ResultRegister { address, register: "s0".to_owned() });
+        } else if !single && !wide && reader.is_ignored(address, 0) {
+            // `d0` is `s0` and `s1`.
+            operations.push(WorkerOperation::IgnoredResult { address, register: "d0".to_owned() });
         }
     }
     operations
@@ -107,8 +118,12 @@ struct Reader<'a> {
     space: u32,
     s0: u64,
     imports: BTreeMap<u64, String>,
+    /// The functions only the processor calls, which takes no result.
+    handlers: BTreeSet<u64>,
     /// What functions do with a register, by entry and register offset.
     taken: HashMap<(u64, u64), Taken>,
+    /// Whether no caller reads what functions leave in `s0` and `s1`, by entry.
+    ignored: HashMap<u64, bool>,
 }
 
 impl Reader<'_> {
@@ -274,6 +289,82 @@ impl Reader<'_> {
         if known == Walk::Known { Taken::Unread } else { Taken::Unknown }
     }
 
+    /// Whether every caller of `function` is known and none reads what it leaves in `s0` or `s1`.
+    fn is_ignored(&mut self, function: u64, depth: usize) -> bool {
+        if self.handlers.contains(&function) {
+            return true;
+        }
+        if let Some(&ignored) = self.ignored.get(&function) {
+            return ignored;
+        }
+        // A cycle of callers adds none; a later no takes back what rested on this.
+        self.ignored.insert(function, true);
+        let ignored = depth <= MAX_CALLERS && self.callers_ignore(function, depth);
+        if !ignored {
+            self.ignored.retain(|_, ignored| !*ignored);
+            self.ignored.insert(function, false);
+        }
+        ignored
+    }
+
+    fn callers_ignore(&mut self, function: u64, depth: usize) -> bool {
+        let binary = &self.project.binary;
+        let named = |address: u64| address & !1 == function;
+        let (project, program) = (self.project, self.program);
+        let references = project.references_to(program, function);
+        if references.is_empty()
+            || references.len() > MAX_SITES
+            || references.iter().any(|xref| xref.kind == XrefKind::Data)
+            || binary.entry.is_some_and(named)
+            || binary.exports.iter().any(|export| named(export.address))
+            || !project.data_pointers().is_ok_and(|pointers| pointers.never_held(function))
+        {
+            return false;
+        }
+        references.iter().all(|xref| {
+            let Ok(Some(caller)) = project.function_containing(xref.from) else { return false };
+            match xref.kind {
+                XrefKind::Call => self.site_ignores(xref.from, caller, depth),
+                // A loop back to its own start, or a tail call, whose result is the caller's.
+                _ => caller == function || self.is_ignored(caller, depth + 1),
+            }
+        })
+    }
+
+    /// Whether no path after the call at `site`, in `caller`, reads what it leaves in `s0` or `s1`.
+    fn site_ignores(&mut self, site: u64, caller: u64, depth: usize) -> bool {
+        self.set_mode(mode_start(self.project, site));
+        let Some(call) = self.decode(site) else { return false };
+        // Nothing runs after a call that does not return.
+        if self.program.is_noreturn_call(site) {
+            return true;
+        }
+        let (s0, s1) = (self.s0, self.s0 + 4);
+        let mut passed = BTreeSet::new();
+        let mut returns = false;
+        let walk = self.walk(site + u64::from(call.length), &mut |reader, instruction, op| {
+            if op.inputs.iter().any(|input| reader.touches(input, s0) || reader.touches(input, s1)) {
+                return Step::Stop;
+            }
+            match op.name.as_str() {
+                "CALLIND" => return Step::Stop,
+                "RETURN" => returns = true,
+                "CALL" | "BRANCH" => {
+                    if let Some(callee) = reader.callee(instruction, op) {
+                        passed.insert(callee);
+                        // A tail call: what the one called leaves is returned, not what this call left.
+                        return Step::End;
+                    }
+                }
+                _ => {}
+            }
+            reader.passes(op, s0)
+        });
+        walk == Walk::Known
+            && passed.into_iter().all(|callee| [s0, s1].iter().all(|&at| self.takes(callee, at, 0) == Taken::Unread))
+            && (!returns || self.is_ignored(caller, depth + 1))
+    }
+
     /// Whether some path from after the instruction at `start` reads `register` before writing it, calling or
     /// returning; not known (`None`) where none was found but there is more code than is read, or a path leaves for an
     /// unknown place.
@@ -411,7 +502,8 @@ mod tests {
         let planned = |name: &str, function: u64| {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin").join(name);
             let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
-            plan(&project, &[function]).len()
+            let operations = plan(&project, &[function]);
+            operations.iter().filter(|operation| matches!(operation, WorkerOperation::ResultRegister { .. })).count()
         };
         // `step`, whose caller uses s0; `settle`, whose caller writes it first.
         assert_eq!(planned("passed-args-arm.elf", 0x414518), 1);

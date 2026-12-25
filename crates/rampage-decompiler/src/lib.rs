@@ -582,6 +582,7 @@ unsafe extern "C" {
     fn rampage_decomp_core_register_floats(handle: *mut Opaque) -> *const c_char;
     fn rampage_decomp_mode_flags(handle: *mut Opaque, flags: u32);
     fn rampage_decomp_result_register(handle: *mut Opaque, entry: u64, name: *const c_char) -> *const c_char;
+    fn rampage_decomp_ignored_result(handle: *mut Opaque, entry: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_class_parameter(
         handle: *mut Opaque,
         entry: u64,
@@ -1088,6 +1089,16 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle and NUL-terminated name; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_result_register(self.handle, entry, register.as_ptr()) })
+    }
+
+    /// Records that every caller of the function at `entry` is known and none reads what it leaves in `register`
+    /// (`s0`, `d0`). Where a call's result is still there at the end, the function then does not return it. Seen by the
+    /// function's own decompilation only.
+    pub fn set_ignored_result(&mut self, entry: u64, register: &str) -> Result<(), Error> {
+        let register = CString::new(register).map_err(|_| Error::Ghidra("register name contains NUL".to_owned()))?;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle and NUL-terminated name; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_ignored_result(self.handle, entry, register.as_ptr()) })
     }
 
     /// The flags with which `open` and `openat` take a mode on the image's system: `O_CREAT`, and `O_TMPFILE` where there

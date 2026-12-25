@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -116,6 +117,15 @@ public:
     // Whether callers of the function at `entry` read all of the given storage as its result.
     virtual bool callersReadResult(const ghidra::Address &entry, const ghidra::Address &loc,
                                    ghidra::int4 size) const = 0;
+    // Whether every caller of the function at `entry` is known and none reads what it leaves in the given storage.
+    virtual bool callersIgnoreResult(const ghidra::Address &entry, const ghidra::Address &loc,
+                                     ghidra::int4 size) const = 0;
+
+    // Whether what the function at `entry` leaves in its first float register is known to be no half of a wider value.
+    virtual bool returnsOneFloatRegister(const ghidra::Address &entry) const = 0;
+
+    // The functions found to return a value in a float register that nothing locks, by entry (RecoverResult).
+    std::set<ghidra::Address> floatResults;
 
 private:
     CallHint callHint{nullptr, nullptr, nullptr};
@@ -424,7 +434,25 @@ public:
     }
 };
 
-// Keeps results that Ghidra's own reading of the function would not take for one.
+// Types what a hard-float function returns in a float register and nothing else types as a float of its size, as
+// CallOperation does for what a call passes in one.
+class ReturnOperation : public ghidra::TypeOpReturn {
+public:
+    explicit ReturnOperation(ghidra::TypeFactory *types) : TypeOpReturn(types) {}
+
+    ghidra::Datatype *getInputLocal(const ghidra::PcodeOp *op, ghidra::int4 slot) const override {
+        using namespace ghidra;
+        Datatype *type = TypeOpReturn::getInputLocal(op, slot);
+        if (slot != 1 || type->getMetatype() != TYPE_UNKNOWN || op->getParent() == nullptr) return type;
+        const Funcdata *function = op->getParent()->getFuncdata();
+        const int4 size = op->getIn(slot)->getSize();
+        if (function->getFuncProto().isOutputLocked() || (size != 4 && size != 8)
+            || extended(tlst->getArch()).floatResults.count(function->getAddress()) == 0) return type;
+        return tlst->getBase(size, TYPE_FLOAT);
+    }
+};
+
+// Keeps results that Ghidra's own reading of the function would not take for one, and drops those no caller takes.
 class RecoverResult : public ghidra::ActionReturnRecovery {
     // A scalar in one processor register, as far as a call's specification says.
     static bool isScalar(const ghidra::Datatype *type) {
@@ -567,10 +595,53 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         return false;
     }
 
+    // Whether `vn`, what the function returns in a float register, is all of a value: Ghidra recovers the low half only
+    // of a double. That of a call is what the function called returns.
+    static bool isWhole(const ghidra::Funcdata &data, const ghidra::Varnode *vn) {
+        using namespace ghidra;
+        std::set<const Varnode *> visited{vn};
+        std::vector<const Varnode *> pending{vn};
+        while (!pending.empty()) {
+            const Varnode *value = pending.back();
+            pending.pop_back();
+            if (visited.size() > 256) return false;
+            if (!value->isWritten()) continue;
+            const PcodeOp *def = value->getDef();
+            // What a call leaves in the register, before it is known to be its result
+            if (def->code() == CPUI_INDIRECT && def->isIndirectCreation()
+                && def->getIn(1)->getSpace()->getType() == IPTR_IOP)
+                def = PcodeOp::getOpFromConst(def->getIn(1)->getAddr());
+            switch (def->code()) {
+            case CPUI_COPY:
+            case CPUI_CAST:
+            case CPUI_MULTIEQUAL:
+                for (int4 i = 0; i < def->numInput(); ++i)
+                    if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+                break;
+            case CPUI_CALL: {
+                const FuncCallSpecs *call = data.getCallSpecs(def);
+                if (call == nullptr) return false;
+                if (!extended(data.getArch()).returnsOneFloatRegister(call->getEntryAddress())
+                    && !(call->isOutputLocked() && call->getOutputType()->getMetatype() == TYPE_FLOAT
+                         && call->getOutputType()->getSize() == value->getSize())) return false;
+                break;
+            }
+            case CPUI_CALLIND:
+            case CPUI_INDIRECT:
+            case CPUI_SUBPIECE: return false;
+            default: break;
+            }
+        }
+        return extended(data.getArch()).returnsOneFloatRegister(data.getAddress());
+    }
+
     static bool isResult(ghidra::Funcdata &data, ghidra::ParamActive *active, ghidra::PcodeOp *ret,
                          ghidra::ParamTrial &trial, ghidra::AncestorRealistic &ancestors) {
         if (returnedElsewhere(active, ret, trial)) return false;
-        if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial)) return true;
+        // `s->w = sinf(x);` and `sinf(x);` leave the result where `return sinf(x);` does: the callers tell them apart.
+        if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial))
+            return !extended(data.getArch())
+                        .callersIgnoreResult(data.getAddress(), trial.getAddress(), trial.getSize());
         if (!ancestors.execute(ret, trial.getSlot(), &trial, false)) return false;
         // A value callers read after the call is the result, also where the function stores it as well.
         return extended(data.getArch()).callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
@@ -612,7 +683,17 @@ public:
             undecided.push_back(trial);
             if (!trial.isChecked()) trial.markInactive();
         }
+        std::set<Address> &floats = static_cast<ExtendedArchitecture *>(data.getArch())->floatResults;
+        floats.erase(data.getAddress());
+        const auto isActive = [](const ParamTrial &trial) { return trial.isActive(); };
+        const auto only = std::find_if(undecided.begin(), undecided.end(), isActive);
+        bool isFloat = std::count_if(undecided.begin(), undecided.end(), isActive) == 1
+            && data.getFuncProto().isFloatRegisterInput(only->getAddress(), only->getSize());
+        for (auto iter = data.beginOp(CPUI_RETURN); isFloat && iter != data.endOp(CPUI_RETURN); ++iter)
+            if (!(*iter)->isDead() && (*iter)->getHaltType() == 0)
+                isFloat = only->getSlot() < (*iter)->numInput() && isWhole(data, (*iter)->getIn(only->getSlot()));
         int4 result = ActionReturnRecovery::apply(data);
+        if (isFloat && data.getActiveOutput() == nullptr) floats.insert(data.getAddress());
         if (data.getActiveOutput() != nullptr)
             for (int4 i = 0; i < active->getNumTrials(); ++i) active->getTrial(i) = undecided[i];
         return result;
@@ -716,6 +797,7 @@ inline void ExtendedArchitecture::buildInstructions(ghidra::DocumentStorage &sto
     replace(CPUI_CALL, new CallOperation(types));
     replace(CPUI_LOAD, new LoadOperation(types));
     replace(CPUI_STORE, new StoreOperation(types));
+    replace(CPUI_RETURN, new ReturnOperation(types));
 }
 
 inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {

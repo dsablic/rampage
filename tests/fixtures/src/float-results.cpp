@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Functions that store their result and also leave it in s0, whose callers only pass it on to another call: hard-float
-// ARM. Built by build-float-results.sh; tests/float_results.rs of rampage-api says what each shows. Never run.
+// Functions that store their result and also leave it in s0, whose callers only pass it on to another call, and ones
+// that return or store the result of a call: hard-float ARM. Built by build-float-results.sh; tests/float_results.rs of
+// rampage-api says what each shows. Never run.
 #define NOINLINE __attribute__((noinline))
 #ifdef MATH_LIBRARY
 extern "C" __attribute__((visibility("default"))) void ceilf() {}
@@ -87,6 +88,34 @@ NOINLINE void doubled(Unit *unit) {
     unit->state = 0;
 }
 
+// Returns a call's result as it is.
+NOINLINE float scale(float value) { return value * 0.5f; }
+NOINLINE float converted(Unit *unit) { return scale(unit->level); }
+NOINLINE void convert(Unit *unit) { consume(converted(unit)); }
+// Returns a double, or half of one as far as s0 shows: its own, and a call's.
+NOINLINE double widen(Unit *unit) { return unit->wide * 0.5; }
+NOINLINE double widened(Unit *unit) { return widen(unit + 1); }
+// Stores a call's result, which its caller reads too, by a tail call.
+NOINLINE float rounded(Unit *unit) {
+    float value = ceilf(unit->level);
+    unit->state = value;
+    return value;
+}
+NOINLINE float forwarded(Unit *unit) {
+    unit->gain = 0;
+    return rounded(unit);
+}
+NOINLINE void forward(Unit *unit) { consume(forwarded(unit)); }
+// Stores a call's result, and may be called by code that is not seen.
+NOINLINE void pointed(Unit *unit) { unit->state = ceilf(unit->gain); }
+void (*volatile hook)(Unit *) = pointed;
+// Stores a call's result, and is last in a function that is called itself.
+NOINLINE void stored(Unit *unit) { unit->state = ceilf(unit->wide > 0 ? unit->gain : unit->level); }
+NOINLINE void last(Unit *unit) {
+    unit->gain = 0;
+    stored(unit);
+}
+
 void _start() {
     nested(units);
     tail(units);
@@ -96,6 +125,13 @@ void _start() {
     restarted(units + 2);
     paired(units + 3);
     doubled(units + 3);
+    convert(units);
+    dsink = widened(units);
+    forward(units);
+    pointed(units);
+    hook(units);
+    last(units);
+    restarted(units);
     for (;;) {
     }
 }

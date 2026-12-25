@@ -35,12 +35,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
   callers only pass the result on, as in `set_pwm(0, pid_step(&pid, error))`; it read as `void`. The function called next,
   by a call or a tail call, has to take a float in `s0`: its own code reads the register first or passes it on to one
   that does, or it is an import whose C library prototype says so.
+- Hard-float ARM ELF: a function that returns another call's float result as it is (`return to_radians(x)`) returns
+  `float4` instead of `xunknown4`, unless it or a function it calls may leave a double there. One whose last call
+  returns a float, stored or not (`s->w = sinf(x);`), returns nothing where every caller is known and none can read
+  `s0` after the call; it seemed to return that float. A function that an export or a pointer names keeps the result.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took
   the lookup's index for the switch value and followed table entries that the bounds check excludes: such a function
   was refused with "Unavailable instruction".
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 23 and the worker
-  protocol 27, so stored results are redone.
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 24 and the worker
+  protocol 28, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional
