@@ -18,6 +18,7 @@ mod capture_session;
 mod claims;
 mod code_integrity;
 mod compiled_arm64;
+mod constant_structures;
 mod correlation;
 mod data_references;
 mod debug_control;

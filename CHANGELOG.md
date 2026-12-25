@@ -37,6 +37,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Decompiled calls keep the address of a local the caller has just stored through (`str r3, [r2, #-4]!`, or a word
   stored at `[r2]`), whatever is known of the callee. Without it `v = -1; get(&v)` lost its argument, nothing seemed to
   write `v`, and a loop waiting for it became `while( true )`.
+- `decompile` shows what a constant structure holds where its address is passed to a function (a pin or bus descriptor
+  in flash): `bus_open(0x80001f8,5); /* sensor_bus: {0x0: 0x40005400, 0x4: 0x61a80, 0x8: scl_pin {...}} */`, split into
+  the fields the called function reads, with functions, symbols and strings by name.
 - Decompiled ARM (A32) functions that pop one register into `pc` (`pop {pc}`, `popls {pc}`) return there; that was
   shown as `(*UNRECOVERED_JUMPTABLE)()`.
 - `xrefs` `to` a function lists the data words holding its address as `data_references`, apart from the code

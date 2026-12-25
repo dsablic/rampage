@@ -418,10 +418,10 @@ wrong C below was reproduced against the disassembly.
   than this run, seen on a Mach-O `.o`).
   Done: it was every object with an external symbol. `evaluate_function` had the same cause (unrelocated data) and took
   externs for zeros; `functions_referencing` now finds an extern's users.
-- [ ] **A constant structure in flash** (a pin or bus descriptor passed by address) prints as `code_<address>` in the C
+- [x] **A constant structure in flash** (a pin or bus descriptor passed by address) prints as `code_<address>` in the C
   rather than its values. `read_data` now names each word's target and shows the first words behind it (`points_to`).
-  Left: fields narrower than a pointer, split by the widths the code loads them with, which needs a result shape of its
-  own; and the C itself.
+  Done: the C has the values as a comment after the call, split by the widths the called function reads them with
+  (`constant_data.rs`). `read_data` alone still shows pointer-sized words, since it does not know the reader.
 
 - [ ] **Functions only reached through a table are not discovered in a stripped ELF**: a Thumb image linked at 0 with a
   command table, a table of 40 adjacent function pointers and device records, none of whose functions is called

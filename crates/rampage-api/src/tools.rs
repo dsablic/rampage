@@ -2662,6 +2662,7 @@ fn decompile_list_result(
 
 fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Result<Value, ApiError> {
     let (address, thumb_note) = project.thumb_code_address(project.resolve(at)?);
+    let mut structure = None;
     let value = if args.exact_entry {
         serde_json::to_value(project.decompile_entry(&crate::DecompileEntryRequest {
             address,
@@ -2670,12 +2671,19 @@ fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Resul
     } else if args.explore_encrypted {
         serde_json::to_value(project.decompile_encrypted(address)?)
     } else {
-        serde_json::to_value(project.decompile(address)?)
+        let result = project.decompile(address)?;
+        let value = serde_json::to_value(&result);
+        structure = Some(result.structure);
+        value
     };
     let mut value = value.map_err(|error| ApiError::Invalid(format!("decompilation serialization: {error}")))?;
     // In the tool's view only: the cached decompilation keeps Ghidra's C as it came.
     crate::unreachable_blocks::collapse(&mut value);
     crate::inline_strings::annotate(&mut value, project.binary.target().data_big_endian);
+    // An exact entry's C stays within its bounded context, which other functions are outside of.
+    if let Some(structure) = &structure {
+        crate::constant_data::annotate(project, structure, &mut value)?;
+    }
     if args.declarations == Some(false) {
         drop_declarations(&mut value);
     }

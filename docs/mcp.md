@@ -622,6 +622,14 @@ A run of two or more consecutive constant stores into adjacent stack variables (
 fields of one base) whose bytes, in the image's byte order, spell at least five printable characters gets them as
 a comment after the run: `local_10 = 0x7070612f; /* "/var/log/app" */` (a `std::string` built inline). The text
 ends at a stored zero byte or at the run's end. String search does not see these strings.
+A call given the address of a constant structure (read-only data, or data only the loader writes, such as
+`.data.rel.ro`) gets the structure's values as a comment, each field at its offset and in the width the callee reads it
+with: `uart_open(0x80001f8); /* uart2: {0x0: 0x40004400, 0x4: 0x1c200, 0x8: tx_pin {0x0: 0x40020000, 0x4: 0x4}, 0xc:
+uart2_irq} */`. A field that points at a function, a symbol or a string shows as that, and one the callee passes to
+another function shows the structure it points at, one level deep. Only fields the callee reads are listed, so a gap
+means unread bytes; a pointer read as an array gets no comment. At most eight callees are looked at per function;
+`constant_data_note` says when some were left out. `exact_entry` results and the CLI's text output have no such
+comments.
 
 `decompile` `view=summary` (no C) and `view=code` (C without tokens or structure rows) fit large functions
 instead of refusing. When the evidence does not fit the 60,000-byte budget, `variables`,

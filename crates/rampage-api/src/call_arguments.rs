@@ -107,7 +107,7 @@ impl BlockState {
 }
 
 /// The float a register's `size`-byte value is, for 4- and 8-byte writes.
-fn float_text(value: u64, size: u32) -> Option<String> {
+pub(crate) fn float_text(value: u64, size: u32) -> Option<String> {
     match size {
         4 => Some(format!("{:?}", f32::from_bits(value as u32))),
         8 => Some(format!("{:?}", f64::from_bits(value))),

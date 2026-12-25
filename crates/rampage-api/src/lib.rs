@@ -20,6 +20,7 @@ pub mod claims;
 mod class_recovery;
 mod class_roles;
 mod compression_probe;
+mod constant_data;
 mod container_record;
 mod correlation;
 mod cpp_exceptions;

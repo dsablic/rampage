@@ -132,7 +132,7 @@ fn text_of(bytes: &BTreeMap<i64, u8>, start: i64, end: i64, zeros: &BTreeMap<i64
 
 /// `text` as a C string literal inside a block comment: quotes, backslashes and control characters escaped, and
 /// `*/` written `*\/` so the comment does not end early.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     let mut previous = None;
@@ -283,18 +283,24 @@ fn insertions(code: &str, big_endian: bool) -> Vec<(usize, String)> {
     found
 }
 
-/// Adds a string comment after each run of constant stores in `value["code"]` that spells text, moving
-/// `value["tokens"]` spans with the text and adding a comment token for each.
+/// Adds a string comment after each run of constant stores in `value["code"]` that spells text.
 pub(crate) fn annotate(value: &mut Value, big_endian: bool) {
     let Some(code) = value.get("code").and_then(Value::as_str) else { return };
     let inserted = insertions(code, big_endian);
+    insert_comments(value, &inserted);
+}
+
+/// Puts each comment (with the space before it) at its place in `value["code"]`, in order, moving `value["tokens"]`
+/// spans with the text and adding a comment token for each.
+pub(crate) fn insert_comments(value: &mut Value, inserted: &[(usize, String)]) {
     if inserted.is_empty() {
         return;
     }
+    let Some(code) = value.get("code").and_then(Value::as_str) else { return };
     let mut annotated = String::with_capacity(code.len() + inserted.iter().map(|(_, text)| text.len()).sum::<usize>());
     let mut last = 0;
     let mut comments = Vec::with_capacity(inserted.len());
-    for (at, text) in &inserted {
+    for (at, text) in inserted {
         annotated.push_str(&code[last..*at]);
         let start = annotated.len() + 1;
         annotated.push_str(text);

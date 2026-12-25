@@ -11,7 +11,7 @@ const FOLLOWED_WORDS: u64 = 4;
 /// JSON bytes the targets of one window take at most; the rest are counted.
 const MAX_BYTES: usize = 8_000;
 /// Values below this are numbers, unless a relocation, a vector table or neighbouring pointers say otherwise.
-const SMALL_VALUE: u64 = 0x1_0000;
+pub(crate) const SMALL_VALUE: u64 = 0x1_0000;
 
 impl Project {
     /// The names a word can stand for: the function a code pointer starts, or the symbol, user name or peripheral
@@ -27,6 +27,13 @@ impl Project {
             return Ok(Some(json!({"address": format!("{function:#x}"), "function": self.function_name(function)})));
         }
         Ok(self.name_at(value).map(|name| json!({"address": format!("{value:#x}"), "name": name})))
+    }
+
+    /// The name alone of what [`Self::pointer_name`] finds for `value`.
+    pub(crate) fn pointer_label(&self, value: u64, proven: bool) -> Result<Option<String>, ApiError> {
+        let found = self.pointer_name(value, proven)?;
+        let name = found.as_ref().and_then(|found| found.get("function").or(found.get("name")));
+        Ok(name.and_then(Value::as_str).map(|name| name.replace("*/", "* /")))
     }
 
     /// What `value`, stored in a data word, points at; `None` when nothing is known there.
