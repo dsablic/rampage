@@ -69,6 +69,8 @@ code. `architecture.hh` (`jumpResult`) names where the callee leaves its result,
 Calls that do not return: `flow.hh`/`flow.cc` (`endsAfterCall`) end the path at a call, or at the nops behind it, with a
 literal behind it that the function loads or, while the frame is still there, an entry of which `architecture.hh`
 (`startsSeparateFunction`) says that a function certainly starts there.
+Far jumps: `architecture.hh` (`callIsJump`) tells `flow.cc` (`processInstruction`) which call instructions only jump,
+Thumb-1's `bl` to a label out of `b`'s reach; the CALL becomes a BRANCH.
 Returns through a jump: `architecture.hh` (`plainReturnJumps`) lets the shim, which names `lr` as the return address
 of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a return without a warning.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can

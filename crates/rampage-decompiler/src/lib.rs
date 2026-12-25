@@ -555,6 +555,7 @@ unsafe extern "C" {
     fn rampage_decomp_tail_call(handle: *mut Opaque, site: u64) -> *const c_char;
     fn rampage_decomp_called_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_separate_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
+    fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
         handle: *mut Opaque,
@@ -952,6 +953,15 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: as in `set_called_functions`.
         ffi_result(unsafe { rampage_decomp_separate_functions(self.handle, entries.as_ptr(), entries.len()) })
+    }
+
+    /// Says which call instructions only jump, by address in ascending order (see
+    /// [`rampage_arch::Target::far_jumps`]): each is followed as a jump, and nothing after it is taken to return.
+    /// Replaces the addresses given before.
+    pub fn set_far_jumps(&mut self, sites: &[u64]) -> Result<(), Error> {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: as in `set_called_functions`.
+        ffi_result(unsafe { rampage_decomp_far_jumps(self.handle, sites.as_ptr(), sites.len()) })
     }
 
     /// Names the global at a data address that has no typed symbol, so its uses print `name` rather than Ghidra's

@@ -301,7 +301,7 @@ fn cortex_m_elf_decompilation_does_not_depend_on_history() {
         .map(|(&function, _)| function)
         .collect();
     assert!(on_cycle.len() >= 2 && over_budget.len() >= 2, "{on_cycle:x?} {over_budget:x?}");
-    let mut sample = vec![on_cycle[0], on_cycle[on_cycle.len() - 1], over_budget[0], over_budget[1], 0x80092ca];
+    let mut sample = vec![on_cycle[0], on_cycle[on_cycle.len() - 1], over_budget[0], over_budget[1], 0x80081a0];
     // A leaf and a caller of a sampled function, so some are decompiled after being derived as a callee.
     let (leaf, derived) = graph
         .iter()
@@ -426,20 +426,53 @@ fn cortex_m_return_contexts_do_not_depend_on_history() {
 
 /// A callee without a symbol, discovered or not, is named `sub_<hex>` in decompiled C, as listings, xrefs and the
 /// other tools name it, never Ghidra's `func_0x…`; the name read off the C resolves back to the callee's address.
-/// In the library-heavy image some calls land in code discovery did not reach as a function start.
 #[test]
 fn decompiled_callees_use_the_default_names_other_tools_resolve() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m0.elf");
-    let project = Project::new(Binary::open(path).unwrap());
+    let (named, _) = default_named_callees(&Project::new(Binary::open(path).unwrap()));
+    assert!(named > 0);
+
+    // A switch Ghidra resolves and discovery does not, for the nop between the compare and its branch; only its cases
+    // call the function at 0x34.
+    let code: [u16; 28] = [
+        0xB510, 0x2802, 0x46C0, 0xD80D, // push {r4, lr}; cmp r0, #2; nop; bhi 0x24
+        0x0080, 0x4907, 0x5808, 0x4687, // lsls r0, r0, #2; ldr r1, =0x28; ldr r0, [r1, r0]; mov pc, r0
+        0x2001, 0xF000, 0xF80F, 0xBD10, // 0x10: movs r0, #1; bl 0x34; pop {r4, pc}
+        0x2002, 0xF000, 0xF80B, 0xBD10, // 0x18: movs r0, #2; bl 0x34; pop {r4, pc}
+        0x46C0, 0x46C0, 0xBD10, 0x46C0, // 0x20: nop; nop; 0x24: pop {r4, pc}; nop
+        0x0010, 0x0000, 0x0018, 0x0000, // 0x28: the table
+        0x0024, 0x0000, 0x0040, 0x4770, // 0x34: lsls r0, r0, #1; bx lr
+    ];
+    let mut image: Vec<u8> = code.iter().flat_map(|half| half.to_le_bytes()).collect();
+    // The literal `ldr r1` at 0xa reads: (0xa + 4 & !3) + 7 * 4 = 0x28 is the table, so it loads from past the code.
+    let literal = image.len();
+    image.extend(0x28u32.to_le_bytes());
+    image[0xa..0xc].copy_from_slice(&(0x4900 | ((literal - 0xc) / 4) as u16).to_le_bytes());
+    let options = RawCodeOptions {
+        profile: RawProfile::CortexM,
+        base: 0,
+        entry: Some(0),
+        seeds: vec![],
+        vector_table: None,
+        pointer_tables: false,
+        vector_table_search: false,
+    };
+    let (_, undiscovered) = default_named_callees(&Project::new(Binary::from_raw_code(image, options).unwrap()));
+    assert!(undiscovered > 0);
+}
+
+/// Checks the names of the callees without a symbol in the C of `project`'s largest functions; returns how many there
+/// are, and how many of them discovery did not find.
+fn default_named_callees(project: &Project) -> (usize, usize) {
     let query = FunctionsQuery { limit: Some(usize::MAX), ..Default::default() };
     let mut rows = project.functions(&query).unwrap().items;
     let known: BTreeSet<u64> = rows.iter().map(|row| row.address).collect();
-    // Largest first: they make the most calls, those into undiscovered code among them. A few dozen are enough.
+    // Largest first: they make the most calls. A few dozen are enough.
     rows.sort_by_key(|row| std::cmp::Reverse(row.size));
     let call = regex::Regex::new(r"\bsub_([0-9a-f]+)\(").unwrap();
     let (mut checked, mut named, mut undiscovered) = (0, 0, 0);
     for function in rows.iter().map(|row| row.address) {
-        if checked >= 24 && named > 0 && undiscovered > 0 {
+        if checked >= 24 && named > 0 {
             break;
         }
         let Ok(decompilation) = project.decompile(function) else { continue };
@@ -465,7 +498,7 @@ fn decompiled_callees_use_the_default_names_other_tools_resolve() {
             }
         }
     }
-    assert!(named > 0 && undiscovered > 0, "{named} named calls, {undiscovered} to undiscovered code");
+    (named, undiscovered)
 }
 
 /// Haiku v4 1.11.0: decompile refused six large Cortex-M0 functions of the held-out library build over the byte
@@ -476,18 +509,18 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
     use rampage_api::tools;
     use serde_json::{Value, json};
 
-    const M0: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m0.elf");
-    let project = Project::new(Binary::open(M0).unwrap());
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/");
+    let open = |file: &str| Project::new(Binary::open(format!("{FIXTURES}{file}")).unwrap());
     let registry = tools::tools();
-    let call = |arguments: Value| {
-        let (text, failed) = tools::call(&registry, &project, "decompile", arguments);
+    let call_in = |project: &Project, arguments: Value| {
+        let (text, failed) = tools::call(&registry, project, "decompile", arguments);
         assert!(text.len() <= 60_000, "{} bytes", text.len());
         (serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)), failed)
     };
-    // The largest: about 46 KB of C, more with its JSON escapes and evidence.
-    let large = "0x8009aec";
-    let full = project.decompile(0x8009aec).unwrap();
-    let (summary, failed) = call(json!({ "at": large, "view": "summary" }));
+    // musl's `printf_core`, whose 168 variables do not fit beside the rest.
+    let musl = open("bin/eval-ref-aarch64.elf");
+    let full = musl.decompile(0x1017f38).unwrap();
+    let (summary, failed) = call_in(&musl, json!({ "at": "0x1017f38", "view": "summary" }));
     assert!(!failed, "{summary}");
     let kept = summary["variables"].as_array().unwrap().len();
     assert_eq!(kept + summary["variables_omitted"].as_u64().unwrap() as usize, full.variables.len(), "{summary}");
@@ -496,10 +529,15 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
     assert!(omissions.iter().any(|receipt| receipt["path"] == "/variables" && receipt["kept"] == kept), "{summary}");
     assert!(summary.get("code").is_none());
 
+    // The firmware's largest, `_svfprintf_r`: about 77 KB of C.
+    let project = open("firmware/embedded-libs-m0.elf");
+    let call = |arguments: Value| call_in(&project, arguments);
+    let large = "0x80081a0";
+    let full = project.decompile(0x80081a0).unwrap();
     let (refusal, failed) = call(json!({ "at": large, "view": "code" }));
     let refusal = refusal.as_str().unwrap().to_owned();
     assert!(
-        failed && refusal.contains("page 0 through 1 (the `page` argument") && refusal.contains("in 2 pages"),
+        failed && refusal.contains("page 0 through 2 (the `page` argument") && refusal.contains("in 3 pages"),
         "{refusal}"
     );
     // The tool collapses runs of unreachable-block warnings; the rest of the C is the decompilation's.
@@ -513,7 +551,7 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
         let (value, failed) = call(json!({ "at": large, "view": "code", "page": index }));
         assert!(!failed, "{value}");
         assert_eq!(value["code_page"]["page"], index);
-        assert_eq!(value["code_page"]["pages"], 2);
+        assert_eq!(value["code_page"]["pages"], 3);
         total_lines = value["code_page"]["total_lines"].as_u64().unwrap() as usize;
         assert_eq!(value["code_page"]["first_line"], code.lines().count() + 1);
         code.push_str(value["code"].as_str().unwrap());
@@ -521,16 +559,39 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
     }
     assert_eq!(total_lines, code.lines().count());
     assert_eq!(without_warnings(&code), without_warnings(&full.code));
-    assert!(code.contains("unreachable blocks (ram,") && code.lines().count() < full.code.lines().count());
-    let (past, failed) = call(json!({ "at": large, "view": "code", "page": 2 }));
-    assert!(failed && past.as_str().unwrap().contains("2 pages, 0 through 1"), "{past}");
+    let (past, failed) = call(json!({ "at": large, "view": "code", "page": 3 }));
+    assert!(failed && past.as_str().unwrap().contains("3 pages, 0 through 2"), "{past}");
     let (wrong, failed) = call(json!({ "at": large, "view": "summary", "page": 0 }));
     assert!(failed && wrong.as_str().unwrap().contains("view=\"code\""), "{wrong}");
 
-    // About 26 KB of C: one page, so the code view keeps all of it and trims the variable rows instead.
-    let (value, failed) = call(json!({ "at": "0x800e412", "view": "code" }));
+    // `_dtoa_r`, about 32 KB of C: one page, so the code view keeps all of it and trims the variable rows instead.
+    let (value, failed) = call(json!({ "at": "0x800b344", "view": "code" }));
     assert!(!failed, "{value}");
-    let whole = project.decompile(0x800e412).unwrap().code;
+    let whole = project.decompile(0x800b344).unwrap().code;
     assert_eq!(without_warnings(value["code"].as_str().unwrap()), without_warnings(&whole));
     assert!(value.get("code_page").is_none() && value["variables_omitted"].as_u64() > Some(0), "{value}");
+
+    // libgcc's `__aeabi_ddiv`: a run of warnings becomes one.
+    let (value, failed) = call(json!({ "at": "0x8005f44", "view": "code" }));
+    let code = value["code"].as_str().unwrap();
+    assert!(!failed && code.contains("unreachable blocks (ram,"), "{value}");
+    assert!(code.lines().count() < project.decompile(0x8005f44).unwrap().code.lines().count());
+}
+
+/// Thumb-1's `b` reaches 2 KiB, so GCC jumps further with `bl`. Newlib's printf and `_dtoa_r` are full of such jumps:
+/// none of them reads as a call to a piece of the function itself.
+#[test]
+fn a_far_jump_in_thumb1_code_is_no_call() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m0.elf");
+    let project = Project::new(Binary::open(path).unwrap());
+    let call = regex::Regex::new(r"\bsub_([0-9a-f]+)\(").unwrap();
+    for (start, end) in [(0x80081a0, 0x800a570), (0x800b344, 0x800c44c)] {
+        let code = project.decompile(start).unwrap().code;
+        let own: Vec<&str> = call
+            .captures_iter(&code)
+            .filter(|found| (start + 1..end).contains(&u64::from_str_radix(&found[1], 16).unwrap()))
+            .map(|found| found.get(0).unwrap().as_str())
+            .collect();
+        assert!(own.is_empty(), "{start:#x}: {own:?}");
+    }
 }

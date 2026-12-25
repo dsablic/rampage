@@ -352,6 +352,7 @@ mod tests {
             global_pointer: None,
             got: None,
             m_profile: false,
+            far_jumps: std::sync::Arc::new([]),
             mips16: false,
         };
         let image = rampage_signatures::MaskContext::default();
@@ -401,6 +402,7 @@ mod tests {
             global_pointer: None,
             got: None,
             m_profile: false,
+            far_jumps: std::sync::Arc::new([]),
             mips16: false,
         }
     }

@@ -6,6 +6,7 @@ mod details;
 pub mod dfu;
 mod dynsym;
 mod entropy;
+mod far_jumps;
 mod initializers;
 pub use initializers::{Initializer, Initializers};
 pub mod esp;
@@ -33,6 +34,7 @@ mod starts;
 pub use starts::{ARM_EHABI_WARNING_PREFIX, ExidxRange, exidx_allows};
 pub mod sysex;
 mod text;
+pub mod thumb_frame;
 mod warnings;
 
 pub use details::{

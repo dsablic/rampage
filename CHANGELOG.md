@@ -14,9 +14,15 @@ see the [stability policy](docs/stability.md) for what the version promises.
   lost them all with everything only they call. A word in data counts when what it points at can begin a function: a
   `push {…, lr}` after the end of other code, or, for a leaf, code that saves what it uses, in a table of such pointers
   or at an address no small constant reaches. Case labels, strings and constants that reach into code do not.
+- Large Thumb-1 functions (Cortex-M0 and M0+, older ARM cores) stay whole. Their `b` reaches 2 KiB, so compilers jump
+  further with `bl`, which discovery and the decompiler took for a call: newlib's printf fell into over a hundred
+  invented functions that called one another in the C. A `bl` out of `b`'s reach is now a jump where the code it leads
+  to uses registers or stack that only its caller can have saved. Switches that load a word from a table and move it to
+  `pc` are followed too, also past a default out of reach (`bls` over a jump) and with the table's address kept on the
+  stack, so the functions only their cases call are found.
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions, mostly in Thumb-1 code. `ANALYSIS_VERSION` is 24, so stored analyses
-  are redone.
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 25, `DECOMPILE_CACHE_VERSION` 19 and the worker
+  protocol 26, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional

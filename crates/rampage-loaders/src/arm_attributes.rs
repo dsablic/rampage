@@ -25,6 +25,9 @@ const TAG_GNU_ABI_FP: u64 = 4;
 /// v8.1-M.mainline. ARMv7-M shares value 10 (v7) with A and R and is told apart only by the profile tag.
 const M_PROFILE_ARCHES: [u64; 6] = [11, 12, 13, 16, 17, 21];
 
+/// `Tag_CPU_arch` values whose Thumb code is Thumb-1: v4T, v5T, v5TE, v5TEJ, v6, v6KZ, v6K, v6-M and v6S-M.
+const THUMB1_ARCHES: [u64; 9] = [2, 3, 4, 5, 6, 7, 9, 11, 12];
+
 /// The file-scope CPU attributes of the public `aeabi` subsection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuAttributes {
@@ -43,6 +46,12 @@ impl CpuAttributes {
             None | Some(0) => self.arch.is_some_and(|arch| M_PROFILE_ARCHES.contains(&arch)),
             Some(_) => false,
         }
+    }
+
+    /// Whether Thumb code has no 32-bit instructions but `bl` and a few system ones; `None` when no architecture is
+    /// named.
+    pub fn thumb1(&self) -> Option<bool> {
+        self.arch.map(|arch| THUMB1_ARCHES.contains(&arch))
     }
 }
 

@@ -1,5 +1,5 @@
 {
-  "version": 24,
+  "version": 25,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
@@ -137,7 +137,7 @@
     "firmware/cortex-m3.elf": "178082a4a6706f3971662fcd83338c0fcfff00b2bd8792faa00e973764bff27a",
     "firmware/elf-cortex-m-crc16.elf": "c4e7232697f35cebef6e3012b1ddc6ac6ff123a8115e2d941d53606f3a8f8b89",
     "firmware/elf-cortex-m-crc32.elf": "ab9e0f4d36f43232b0edebd91d78ffbcd4a6d48501217308e86848848f0af3c6",
-    "firmware/embedded-libs-m0.elf": "e6698cc0a04d3ad4f18990ac9995f91e046e83d3c5210127b21a196e7e81702d",
+    "firmware/embedded-libs-m0.elf": "86ac5670e83a66a29180aace82e5b68a0eaeaa1140780a2a8ce372a6412a76a5",
     "firmware/embedded-libs-m4f.elf": "00cbd229b7d39b9e53a6d49669d8e2565632b4a140e408bad9edd94b9dcdde67",
     "firmware/locks-negative-x64-sym.elf": "a374bf4e6bcae3665fa0a3165383e40cbd13e95fb857dedc28df39525fa69acd",
     "firmware/locks-negative-x64.elf": "184d3125191e648626ee7d345cdc7e785bd6569fcc6f5a1e249caa73758b1657",

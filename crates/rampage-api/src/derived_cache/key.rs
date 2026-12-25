@@ -36,6 +36,7 @@ struct Context<'a> {
     data_big_endian: bool,
     thumb: &'a [Range<u64>],
     m_profile: bool,
+    far_jumps: &'a [u64],
     mips16: bool,
     global_pointer: Option<u64>,
     got_address: Option<u64>,
@@ -120,10 +121,11 @@ pub(super) fn dependency_key(
     for (_, name) in project.inventory_loader_names() {
         budget.text(name)?;
     }
-    let Target { arch: _, big_endian, data_big_endian, thumb, global_pointer, got, m_profile, mips16 } =
+    let Target { arch: _, big_endian, data_big_endian, thumb, global_pointer, got, m_profile, far_jumps, mips16 } =
         binary.target();
     let got_entries = got.as_ref().map_or(&[][..], |got| got.entries.as_ref());
     budget.items(got_entries.len())?;
+    budget.items(far_jumps.len())?;
     if binary.file_bytes().len() > INPUT_BYTES || binary.image_bytes().len() > INPUT_BYTES {
         return Err(invalid("inventory source byte budget exceeded"));
     }
@@ -161,6 +163,7 @@ pub(super) fn dependency_key(
         data_big_endian,
         thumb: &thumb,
         m_profile,
+        far_jumps: &far_jumps,
         mips16,
         global_pointer,
         got_address: got.as_ref().map(|got| got.address),

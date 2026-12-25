@@ -158,6 +158,10 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.push(WorkerOperation::CalledFunctions { packed: rampage_decompiler::worker::pack_addresses(&called) });
     operations
         .push(WorkerOperation::SeparateFunctions { packed: rampage_decompiler::worker::pack_addresses(&separate) });
+    let far_jumps = binary.target().far_jumps;
+    if !far_jumps.is_empty() {
+        operations.push(WorkerOperation::FarJumps { packed: rampage_decompiler::worker::pack_addresses(&far_jumps) });
+    }
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
         // A function with no loader name takes the prototype of the library function identification matched it to,
@@ -1218,6 +1222,10 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::SeparateFunctions { packed } => {
                 let entries = rampage_decompiler::worker::unpack_addresses(&packed);
                 engine.set_separate_functions(&entries).map_err(|error| failure(0, "set separate functions", error))?
+            }
+            WorkerOperation::FarJumps { packed } => {
+                let sites = rampage_decompiler::worker::unpack_addresses(&packed);
+                engine.set_far_jumps(&sites).map_err(|error| failure(0, "set far jumps", error))?
             }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?

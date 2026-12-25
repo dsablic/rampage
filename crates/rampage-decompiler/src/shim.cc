@@ -444,6 +444,13 @@ public:
             && std::binary_search(separateFunctions.begin(), separateFunctions.end(), entry.getOffset());
     }
 
+    // Call instructions that only jump (rampage_decomp_far_jumps), in order.
+    std::vector<uintb> farJumps;
+    bool callIsJump(const Address &site) const override {
+        return site.getSpace() == getDefaultCodeSpace()
+            && std::binary_search(farJumps.begin(), farJumps.end(), site.getOffset());
+    }
+
     bool jumpsCallFunctions() const override {
         const AddrSpace *stack = getStackSpace();
         return !calledFunctions.empty() && stack != nullptr && stack->numSpacebase() == 1;
@@ -3840,6 +3847,16 @@ const char *rampage_decomp_separate_functions(void *h, const uint64_t *entries, 
         checkEntries(handle, entries, count);
         nativeMutation = true;
         handle->arch->separateFunctions.assign(entries, entries + count);
+    });
+}
+
+// Says which call instructions, `count` addresses in ascending order, only jump. Replaces those given before.
+const char *rampage_decomp_far_jumps(void *h, const uint64_t *sites, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        checkEntries(handle, sites, count);
+        nativeMutation = true;
+        handle->arch->farJumps.assign(sites, sites + count);
     });
 }
 

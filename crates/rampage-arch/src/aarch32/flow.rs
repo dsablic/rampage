@@ -170,6 +170,10 @@ pub fn flow(decoded: &Decoded, address: u64) -> (Flow, bool) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Registers {
     values: [Option<Value>; 16],
+    /// What they hold on the way to a Thumb-1 switch dispatch.
+    switch: super::switch::WordSwitch,
+    /// The registers the instruction being decoded writes, as bits; none between instructions.
+    written: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +209,7 @@ impl Registers {
                 _ => None,
             };
         }
-        Registers { values }
+        Registers { values, switch: self.switch.meet(&other.switch), written: 0 }
     }
 
     /// Whether any register holds a base: a whole address with the site that set it.
@@ -220,6 +224,7 @@ impl Registers {
     /// Records `register`'s new value. SP is never known: a stack address is no structure at a fixed address.
     fn set(&mut self, register: u64, value: Option<Value>) {
         if register < 15 {
+            self.written |= 1 << register;
             let value = value.filter(|_| register != SP);
             self.values[register as usize] = value.map(|value| Value { value: value.value & 0xffff_ffff, ..value });
         }
@@ -678,7 +683,26 @@ impl Disassembler for Aarch32Disassembler {
         };
         let in_it = decoded.it.condition().is_some();
         self.table = self.guard.step(bytes, address, decoded.set != Set::A32, self.target.big_endian, in_it);
+        // A switch reads the registers as they were before the instruction changed them.
+        let before = (thumb && decoded.set == Set::T16 && !in_it).then_some(self.registers.values);
         let found = self.track(&decoded, address, bytes, read);
+        let written = std::mem::take(&mut self.registers.written);
+        match (before, self.halfword(bytes, 0)) {
+            (Some(before), Some(op)) => {
+                let value = |register: u8| before[usize::from(register)].map(|value| value.value);
+                let table = self.registers.switch.step(op, address, written, value);
+                self.table = self.table.or(table);
+            }
+            // The base register of a 32-bit load or store, or the operand of an `add.w`, is in its low bits, where a
+            // branch has part of its offset. SP is 13.
+            (None, Some(first)) if thumb => {
+                let branch =
+                    first & 0xF800 == 0xF000 && self.halfword(bytes, 2).is_some_and(|second| second >> 15 == 1);
+                let stack = decoded.set == Set::T16 || !branch && u64::from(first & 15) == SP;
+                self.registers.switch.other(written, stack);
+            }
+            _ => self.registers.switch = Default::default(),
+        }
         let (mut flow, mut conditional_transfer) = flow(&decoded, address);
         if decoded.mnemonic() == "LDR"
             && register(&decoded, "Rt") == Some(PC)
@@ -693,6 +717,13 @@ impl Disassembler for Aarch32Disassembler {
             flow = Flow::Next;
         }
         let thumb = decoded.set != Set::A32;
+        if let Flow::Call(target) = flow
+            && thumb
+            && decoded.mnemonic() == "BL"
+            && self.target.far_jumps.binary_search(&address).is_ok()
+        {
+            flow = Flow::Jump(target);
+        }
         if let Flow::Call(target) | Flow::Jump(target) | Flow::ConditionalJump(target) = flow {
             let mode = if decoded.mnemonic() == "BLX" { !thumb } else { thumb };
             if !(decoded.mnemonic() == "LDR" && found.immediate.is_some()) {
@@ -749,11 +780,14 @@ impl Disassembler for Aarch32Disassembler {
 
     fn facts(&self) -> Option<crate::RegisterFacts> {
         let registers = self.exit_registers.as_ref().unwrap_or(&self.registers);
-        Some(crate::RegisterFacts::aarch32(registers.clone()))
+        let switch = registers.switch.fall_through();
+        Some(crate::RegisterFacts::aarch32(Registers { switch, ..registers.clone() }))
     }
 
     fn taken_facts(&self) -> Option<crate::RegisterFacts> {
-        self.facts()
+        let registers = self.exit_registers.as_ref().unwrap_or(&self.registers);
+        let switch = registers.switch.where_taken();
+        Some(crate::RegisterFacts::aarch32(Registers { switch, ..registers.clone() }))
     }
 
     fn assume(&mut self, facts: &crate::RegisterFacts) {

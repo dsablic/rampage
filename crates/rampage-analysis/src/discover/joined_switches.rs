@@ -50,7 +50,7 @@ where
     if pending.is_empty() {
         return Ok(Assumed::new());
     }
-    if !new_decoder()?.facts().is_some_and(|facts| facts.resolves_switches()) {
+    if new_decoder()?.facts().is_none() {
         return Ok(Assumed::new());
     }
     let modes = std::sync::Arc::new(modes.clone());

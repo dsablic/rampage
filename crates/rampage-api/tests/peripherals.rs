@@ -2,6 +2,8 @@
 //! timers of tests/fixtures/svd/ARM_Example.svd through raw MMIO addresses (movw/movt), and
 //! raw-cortex-m-decompile.c reaches tests/fixtures/svd/edge-cases.svd's CTRL block through literal pools.
 
+use std::collections::BTreeSet;
+
 use rampage_api::{ImportSvdRequest, PeripheralAccessQuery, PeripheralMapQuery, Project, XrefQuery};
 use rampage_loaders::{Binary, RawCodeOptions, RawProfile};
 
@@ -618,9 +620,10 @@ fn peripheral_map_from_enters_main_and_notes_the_callees_it_leaves_out() {
     // many functions) is inferred never to return; a walk that reaches it leaves it out, says so in the row and a
     // note, while the row whose callee it is still lists it.
     let project = Project::new(Binary::open(format!("{FIRMWARE}embedded-libs-m0.elf")).unwrap());
-    let report = map(&project, PeripheralMapQuery { from: Some(0x800_927e), ..Default::default() });
-    let left_out: Vec<&str> = report.calls.iter().flat_map(|row| row.not_entered.iter().map(String::as_str)).collect();
-    assert_eq!(left_out, ["sub_800d27c"], "{report:#?}");
+    let report = map(&project, PeripheralMapQuery { from: Some(0x800_81a0), ..Default::default() });
+    let left_out: BTreeSet<&str> =
+        report.calls.iter().flat_map(|row| row.not_entered.iter().map(String::as_str)).collect();
+    assert_eq!(left_out, BTreeSet::from(["sub_800d27c"]), "{report:#?}");
     let note = report.notes.iter().find(|note| note.contains("not entered")).expect("a note");
     assert!(note.starts_with("1 callee not entered") && note.contains("functions): sub_800d27c;"), "{note}");
     let report = map(&project, PeripheralMapQuery { from: Some(0x800_c99c), ..Default::default() });

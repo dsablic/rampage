@@ -165,6 +165,9 @@ pub struct Binary {
     /// An ARM ELF whose build attributes name an M-profile CPU ([`Binary::m_profile`]).
     #[serde(skip)]
     elf_m_profile: bool,
+    /// ARM only: the `bl` instructions that are jumps ([`rampage_arch::Target::far_jumps`]).
+    #[serde(skip)]
+    far_jumps: std::sync::Arc<[u64]>,
     /// An Xtensa image built for the call0 ABI ([`Binary::xtensa_call0`]).
     #[serde(skip)]
     xtensa_call0: bool,
@@ -348,6 +351,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             elf_m_profile: false,
+            far_jumps: std::sync::Arc::new([]),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -361,6 +365,7 @@ impl Binary {
         if arch == Arch::Xtensa && binary.raw.as_ref().is_some_and(|raw| raw.esp().is_none()) {
             binary.xtensa_call0 = xtensa_prologue_vote(&binary);
         }
+        binary.far_jumps = crate::far_jumps::find(&binary, None).into();
         Ok(binary)
     }
 
@@ -395,6 +400,7 @@ impl Binary {
         binary.image = 0..data.len();
         binary.raw = Some(raw.with_bytes(&data));
         binary.data = Bytes::Owned(data);
+        binary.far_jumps = crate::far_jumps::find(&binary, None).into();
         Ok(binary)
     }
 
@@ -593,7 +599,7 @@ impl Binary {
     ) -> Result<Self, LoadError> {
         let code_ranges = code_ranges(&sections, &segments);
         let len = data.len();
-        Ok(Self {
+        let mut binary = Self {
             format: Format::Snapshot,
             arch,
             entry,
@@ -634,6 +640,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             elf_m_profile: false,
+            far_jumps: std::sync::Arc::new([]),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -641,7 +648,9 @@ impl Binary {
             raw: None,
             relocated: None,
             archive_member: None,
-        })
+        };
+        binary.far_jumps = crate::far_jumps::find(&binary, None).into();
+        Ok(binary)
     }
 
     /// Opens a binary. For a universal Mach-O this picks the x86_64, aarch64 or x86 slice, in that order of
@@ -1033,8 +1042,10 @@ impl Binary {
         // A relocatable object is laid out at synthetic addresses with its relocations applied.
         // Windows on ARM is Thumb-2 only, as an M-profile processor is.
         let coff_thumb = parsed.format() == object::BinaryFormat::Coff && arch == Arch::Arm;
-        let thumb_externs =
-            coff_thumb || (format == Format::Elf && arch == Arch::Arm && elf_m_profile(&parsed, &mut Vec::new()));
+        let thumb_externs = coff_thumb
+            || (format == Format::Elf
+                && arch == Arch::Arm
+                && elf_cpu(&parsed, &mut Vec::new()).is_some_and(|cpu| cpu.m_profile()));
         let relocated = crate::relocatable::load(&parsed, image_bytes, arch, !parsed.is_little_endian(), thumb_externs);
         // Where a symbol of the file lies: its value, or for a relocatable object its placed address (`None` for one
         // in a section that is not loaded).
@@ -1342,7 +1353,8 @@ impl Binary {
         }
         let rebases = crate::slots::chained_rebases(&parsed, image_bytes, &mut warnings);
         let details = crate::details::collect(&parsed);
-        let elf_m_profile = format == Format::Elf && arch == Arch::Arm && elf_m_profile(&parsed, &mut warnings);
+        let cpu = (format == Format::Elf && arch == Arch::Arm).then(|| elf_cpu(&parsed, &mut warnings)).flatten();
+        let elf_m_profile = cpu.is_some_and(|cpu| cpu.m_profile());
         let mut got_functions = crate::slots::mips_got_functions(&parsed, dynamic.as_ref());
         if let Some(relocated) = &relocated {
             got_functions.extend(relocated.got_functions.iter().cloned());
@@ -1407,6 +1419,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             elf_m_profile,
+            far_jumps: std::sync::Arc::new([]),
             xtensa_call0,
             undecoded_isa,
             mips16,
@@ -1485,6 +1498,9 @@ impl Binary {
         function_starts.sort_unstable();
         function_starts.dedup();
         binary.function_starts = function_starts;
+        if format == Format::Elf {
+            binary.far_jumps = crate::far_jumps::find(&binary, cpu.and_then(|cpu| cpu.thumb1())).into();
+        }
         // Stripped Go binaries keep their function names only in the pclntab; recover them as symbols.
         if recover {
             let go = binary.recover_go_symbols();
@@ -1507,6 +1523,7 @@ impl Binary {
             global_pointer: self.global_pointer,
             got: self.got.clone(),
             m_profile: self.m_profile(),
+            far_jumps: self.far_jumps.clone(),
             mips16: self.mips16,
         }
     }
@@ -2485,17 +2502,17 @@ fn undecoded_isa_note(isa: &str) -> String {
 }
 
 /// Whether an ARM ELF's build attributes name an M-profile CPU; an unreadable section is a warning and not M.
-fn elf_m_profile(parsed: &object::File, warnings: &mut Vec<String>) -> bool {
-    let Some(section) = parsed.section_by_name(".ARM.attributes") else { return false };
+fn elf_cpu(parsed: &object::File, warnings: &mut Vec<String>) -> Option<crate::arm_attributes::CpuAttributes> {
+    let section = parsed.section_by_name(".ARM.attributes")?;
     let parsed_attributes = section
         .data()
         .map_err(|_| crate::arm_attributes::AttributesError("section bytes are outside the file"))
         .and_then(|bytes| crate::arm_attributes::parse(bytes, !parsed.is_little_endian()));
     match parsed_attributes {
-        Ok(attributes) => attributes.m_profile(),
+        Ok(attributes) => Some(attributes),
         Err(error) => {
             warnings.push(format!(".ARM.attributes unreadable, so the image is not treated as M-profile: {error}"));
-            false
+            None
         }
     }
 }

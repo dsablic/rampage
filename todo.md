@@ -369,9 +369,21 @@ wrong C below was reproduced against the disassembly.
   constant wrong. Left: functions only ever jumped to in stripped images; a stack pointer restored from memory; 8 more
   calls miss an argument, all newly scored (a `double` in `d0` on hard-float ARM). A callee that only saves `r0` to its
   frame reads as variadic, so its calls lose their arguments (`dead_store()`); older than this.
-- [ ] **Pieces of one large Thumb-1 function are taken for functions** where GCC reaches them with `bl` before their code
+- [x] **Pieces of one large Thumb-1 function are taken for functions** where GCC reaches them with `bl` before their code
   is explored; jumps between them now show as calls (`sub_800b572()` in `embedded-libs-m0.elf`), before as repeated
   bodies. Decide it in discovery: such a piece uses the frame and registers of its caller.
+  Done: such a `bl` is a far jump (`b` reaches 2 KiB). The loader finds them (`far_jumps.rs`) by the code at the
+  target, which reads a callee-saved register or pops words that nobody saved; discovery and the decompiler follow
+  them as jumps. Against the symbols of five Thumb-1 programs: 1,441 of 1,442 far targets found, no function mistaken.
+  Invented functions: 304 to 17 in `embedded-libs-m0.elf` (14 of them its own start-up code, which the truth leaves
+  out), 315 to 0 and 479 to 4 in two larger programs. The pieces had hidden that Thumb-1 switches (`ldr rT, [rB, rI];
+  mov pc, rT`) were not followed; they now are: 11, 12 and 55 more real functions in three programs, none fewer in
+  `embedded-libs-m0.elf`, two fewer in a keyboard's firmware (next item). `_svfprintf_r` decompiles with 26 callees
+  and 1 warning in place of 120 and 23.
+- [ ] **Two other Thumb-1 switch forms are not followed**: GCC `-Os` calls `__gnu_thumb1_case_uqi` (`sqi`, `uhi`, `shi`,
+  `si`) with the index in `r0` and the table right after the `bl`, whose bytes are then decoded as code; Clang adds a
+  byte or halfword from a table to `pc` (`add r0, pc; ldrb r0, [r0, #4]; lsls r0, r0, #1; add pc, r0`). Functions only
+  their cases call are missed (two in a keyboard's firmware).
 - [x] **Wrong C: a missing out-pointer argument turns a variable into its initial value.** `v = -1; get(&obj, "KEY",
   &v)` with the address made by a pre-indexed store (`str r3, [r2, #-N]!`) shows `get(&obj, "KEY")`; nothing then
   seems to write `v`, so the loop that waits for it loses its exit and later code prints -1. The callee is a three

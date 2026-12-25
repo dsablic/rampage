@@ -5,6 +5,9 @@
 //! Within a straight-line run, [`Guard`] bounds the index from the compare right before the dispatch: GCC's
 //! `cmp Rm, #N` then `ldrls pc, [pc, Rm, lsl #2]` (or `addls pc, ...`), and `cmp Rm, #N; bhi default; tbb [pc, Rm]`.
 //! Anything else between them, or a dispatch on another register, leaves the table unbounded.
+//!
+//! Thumb-1 code has none of these: it scales the index, loads a word from a table of addresses and moves it to PC, with
+//! other instructions between. [`WordSwitch`] follows that.
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
 
@@ -175,6 +178,223 @@ impl Guard {
     }
 }
 
+/// What a register holds on the way to a Thumb-1 dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// An index below `entries`, by the compare at `guard`.
+    Index { entries: u64, guard: u64 },
+    /// Such an index times four.
+    Offset { entries: u64, guard: u64 },
+    /// The address of the table's word such an index selects.
+    Slot { table: u64, entries: u64, guard: u64 },
+    /// That word.
+    Target { table: u64, entries: u64, guard: u64 },
+    /// An address the function had put aside on the stack.
+    Address(u64),
+}
+
+/// Stack slots remembered at a time.
+const MAX_SLOTS: usize = 32;
+
+/// Thumb-1 switch dispatches, which every compiler builds from `cmp rI, #N`, a branch to the default, `lsls rO, rI, #2`,
+/// `ldr rT, [rB, rO]` and `mov pc, rT`. The table's address `rB` is a literal, often loaded long before in a loop's
+/// preheader and kept in a register or on the stack; and where the default is out of a conditional branch's reach, the
+/// compare is followed by `bls` over a jump to it, so the bound holds where that branch is taken.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WordSwitch {
+    steps: [Option<Step>; 8],
+    /// Known addresses in stack slots, by offset from SP, sorted.
+    slots: Vec<(u16, u64)>,
+    /// The compare just decoded: register, immediate, address.
+    compare: Option<(u8, u64, u64)>,
+    /// The bound that holds where the conditional branch just decoded is taken.
+    taken: Option<(u8, Step)>,
+    /// The compare whose bound the conditional branch just decoded proved for its fall-through path only.
+    branched: Option<u64>,
+}
+
+impl WordSwitch {
+    /// Steps the 16-bit Thumb instruction `op` at `at`, outside an IT block. `value` gives the addresses registers hold
+    /// before it and `written` the registers it writes. Returns the table when it dispatches through one.
+    pub(crate) fn step(
+        &mut self,
+        op: u16,
+        at: u64,
+        written: u16,
+        value: impl Fn(u8) -> Option<u64>,
+    ) -> Option<JumpTable> {
+        let compare = self.compare.take();
+        self.taken = None;
+        self.branched = None;
+        let field = |shift: u16| (op >> shift & 7) as u8;
+        let step = |register: u8| self.steps[usize::from(register)];
+        let address = |register: u8| match step(register) {
+            Some(Step::Address(address)) => Some(address),
+            _ => value(register),
+        };
+        // The table and bound of a base plus an offset, in either order.
+        let slot = || {
+            [(field(3), field(6)), (field(6), field(3))].into_iter().find_map(|(base, offset)| match step(offset) {
+                Some(Step::Offset { entries, guard }) => Some((address(base)?, entries, guard)),
+                _ => None,
+            })
+        };
+        let mut table = None;
+        let mut result = None;
+        match op {
+            // movs rD, rM and mov rD, rM
+            _ if op & 0xFFC0 == 0 || op & 0xFFC0 == 0x4600 => result = step(field(3)).map(|step| (field(0), step)),
+            // lsls rD, rM, #2
+            _ if op & 0xFFC0 == 0x0080 => {
+                if let Some(Step::Index { entries, guard }) = step(field(3)) {
+                    result = Some((field(0), Step::Offset { entries, guard }));
+                }
+            }
+            // adds rD, rN, rM
+            _ if op & 0xFE00 == 0x1800 => {
+                result = slot().map(|(table, entries, guard)| (field(0), Step::Slot { table, entries, guard }));
+            }
+            // ldr rT, [rN, rM]
+            _ if op & 0xFE00 == 0x5800 => {
+                result = slot().map(|(table, entries, guard)| (field(0), Step::Target { table, entries, guard }));
+            }
+            // ldr rT, [rN]
+            _ if op & 0xFFC0 == 0x6800 => {
+                if let Some(Step::Slot { table, entries, guard }) = step(field(3)) {
+                    result = Some((field(0), Step::Target { table, entries, guard }));
+                }
+            }
+            // cmp rN, #imm
+            _ if op & 0xF800 == 0x2800 => self.compare = Some((field(8), u64::from(op & 0xFF), at)),
+            // b.cond
+            _ if op & 0xF000 == 0xD000 => {
+                if let Some((register, imm, guard)) = compare {
+                    let (entries, taken) = match (op >> 8 & 15) as u8 {
+                        HI => (imm + 1, false),
+                        HS => (imm, false),
+                        LS => (imm + 1, true),
+                        LO => (imm, true),
+                        _ => (0, false),
+                    };
+                    let bound = (register, Step::Index { entries, guard });
+                    match taken {
+                        _ if entries == 0 => {}
+                        true => self.taken = Some(bound),
+                        false => {
+                            self.branched = Some(guard);
+                            result = Some(bound);
+                        }
+                    }
+                }
+            }
+            // str rT, [sp, #imm]
+            _ if op & 0xF800 == 0x9000 => {
+                let offset = op & 0xFF;
+                let stored = address(field(8));
+                let found = self.slots.binary_search_by_key(&offset, |&(offset, _)| offset);
+                match (found, stored) {
+                    (Ok(index), Some(stored)) => self.slots[index].1 = stored,
+                    (Ok(index), None) => {
+                        self.slots.remove(index);
+                    }
+                    (Err(index), Some(stored)) if self.slots.len() < MAX_SLOTS => {
+                        self.slots.insert(index, (offset, stored));
+                    }
+                    (Err(_), _) => {}
+                }
+            }
+            // ldr rT, [sp, #imm]
+            _ if op & 0xF800 == 0x9800 => {
+                let found = self.slots.binary_search_by_key(&(op & 0xFF), |&(offset, _)| offset);
+                result = found.ok().map(|index| (field(8), Step::Address(self.slots[index].1)));
+            }
+            // add and sub sp, push and pop move the slots.
+            _ if op & 0xFF00 == 0xB000 || op & 0xF600 == 0xB400 => self.slots.clear(),
+            // mov sp, rM
+            _ if op & 0xFF87 == 0x4685 => self.slots.clear(),
+            // mov pc, rM
+            _ if op & 0xFF87 == 0x4687 && op & 0x40 == 0 => {
+                if let Some(Step::Target { table: words, entries, guard }) = step(field(3)) {
+                    table = (entries <= MAX_JUMP_TABLE_ENTRIES).then_some(JumpTable {
+                        guard,
+                        table: words,
+                        entry_size: 4,
+                        entries,
+                        signed: false,
+                        base: None,
+                        shift: 0,
+                        alignment: 2,
+                        target_width: TargetWidth::Bits32,
+                        isa_bit: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.forget(written);
+        if let Some((register, step)) = result {
+            self.steps[usize::from(register)] = Some(step);
+        }
+        table
+    }
+
+    /// Steps any other instruction, which writes the registers `written` and, when `stack`, may move SP or store to the
+    /// stack.
+    pub(crate) fn other(&mut self, written: u16, stack: bool) {
+        self.compare = None;
+        self.taken = None;
+        self.branched = None;
+        self.forget(written);
+        if stack {
+            self.slots.clear();
+        }
+    }
+
+    fn forget(&mut self, written: u16) {
+        for (register, step) in self.steps.iter_mut().enumerate() {
+            if written >> register & 1 != 0 {
+                *step = None;
+            }
+        }
+    }
+
+    /// What holds where the instruction just decoded falls through.
+    pub(crate) fn fall_through(&self) -> Self {
+        Self { compare: None, taken: None, branched: None, ..self.clone() }
+    }
+
+    /// What holds where the conditional branch just decoded is taken.
+    pub(crate) fn where_taken(&self) -> Self {
+        // A bound the fall-through path proved (`bhi`) is of the same compare, and does not hold here.
+        let guard_of = |step: &Step| match *step {
+            Step::Index { guard, .. } => Some(guard),
+            _ => None,
+        };
+        let mut facts = self.fall_through();
+        if let Some(at) = self.branched {
+            for step in &mut facts.steps {
+                if step.as_ref().and_then(guard_of) == Some(at) {
+                    *step = None;
+                }
+            }
+        }
+        if let Some((register, step)) = self.taken {
+            facts.steps[usize::from(register)] = Some(step);
+        }
+        facts
+    }
+
+    /// What holds on both of two paths that join.
+    pub(crate) fn meet(&self, other: &Self) -> Self {
+        let mut steps = self.steps;
+        for (step, other) in steps.iter_mut().zip(other.steps) {
+            *step = step.filter(|&step| Some(step) == other);
+        }
+        let slots = self.slots.iter().filter(|slot| other.slots.contains(slot)).copied().collect();
+        Self { steps, slots, compare: None, taken: None, branched: None }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +470,63 @@ mod tests {
         assert_eq!(run_in_it(&code, true, &[2]), None);
         // A compare inside the block bounds nothing either.
         assert_eq!(run_in_it(&code, true, &[0]), None);
+    }
+
+    /// Steps Thumb-1 code with `r5` holding 0x2000 throughout; the table its last instruction dispatches through, if
+    /// any, and the state after it.
+    fn run_words(switch: &mut WordSwitch, code: &[(u16, u16)], from: u64) -> Option<JumpTable> {
+        let mut table = None;
+        for (index, &(op, written)) in code.iter().enumerate() {
+            let value = |register| (register == 5).then_some(0x2000);
+            table = switch.step(op, from + 2 * index as u64, written, value);
+        }
+        table
+    }
+
+    #[test]
+    fn a_thumb1_word_table_is_bounded_past_other_instructions() {
+        // cmp r3, #9; bhi default; movs r0, #1; lsls r3, r3, #2; ldr r3, [r5, r3]; mov pc, r3
+        let code = [(0x2B09, 0), (0xD810, 0), (0x2001, 1), (0x009B, 8), (0x58EB, 8), (0x469F, 0)];
+        let table = run_words(&mut WordSwitch::default(), &code, 0x1000).unwrap();
+        assert_eq!((table.table, table.entries, table.entry_size, table.guard), (0x2000, 10, 4, 0x1000));
+        // The index is overwritten after the compare: movs r3, #1 in place of movs r0, #1.
+        let mut changed = code;
+        changed[2] = (0x2301, 8);
+        assert_eq!(run_words(&mut WordSwitch::default(), &changed, 0x1000), None);
+        // `bls` falls through for an index above the bound.
+        let mut above = code;
+        above[1] = (0xD910, 0);
+        assert_eq!(run_words(&mut WordSwitch::default(), &above, 0x1000), None);
+    }
+
+    /// The default out of a conditional branch's reach: `cmp r3, #9; bls over; bl default; over:`, with the table's
+    /// address put aside on the stack before.
+    #[test]
+    fn a_thumb1_word_table_is_bounded_where_bls_is_taken() {
+        let mut switch = WordSwitch::default();
+        // str r5, [sp, #84]; cmp r3, #9; bls over
+        run_words(&mut switch, &[(0x9515, 0), (0x2B09, 0), (0xD901, 0)], 0x1000);
+        // ldr r2, [sp, #84]; lsls r3, r3, #2; ldr r3, [r2, r3]; mov pc, r3
+        let over = [(0x9A15, 4), (0x009B, 8), (0x58D3, 8), (0x469F, 0)];
+        let table = run_words(&mut switch.where_taken(), &over, 0x1008).unwrap();
+        assert_eq!((table.table, table.entries, table.guard), (0x2000, 10, 0x1002));
+        assert_eq!(run_words(&mut switch.fall_through(), &over, 0x1008), None);
+        // A path that joins with another address in the slot, or with none, leaves the table unknown.
+        assert_eq!(run_words(&mut switch.where_taken().meet(&WordSwitch::default()), &over, 0x1008), None);
+        // So does moving SP: sub sp, #12.
+        let mut moved = switch.where_taken();
+        run_words(&mut moved, &[(0xB083, 0)], 0x1006);
+        assert_eq!(run_words(&mut moved, &over, 0x1008), None);
+    }
+
+    #[test]
+    fn a_thumb1_bound_on_the_fall_through_does_not_hold_where_the_branch_is_taken() {
+        let mut switch = WordSwitch::default();
+        // cmp r3, #9; bhi default
+        run_words(&mut switch, &[(0x2B09, 0), (0xD810, 0)], 0x1000);
+        // lsls r3, r3, #2; ldr r3, [r5, r3]; mov pc, r3
+        let dispatch = [(0x009B, 8), (0x58EB, 8), (0x469F, 0)];
+        assert!(run_words(&mut switch.fall_through(), &dispatch, 0x1004).is_some());
+        assert_eq!(run_words(&mut switch.where_taken(), &dispatch, 0x1004), None);
     }
 }

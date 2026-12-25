@@ -230,6 +230,9 @@ pub struct Target {
     /// ARM only: an ARMv6-M/ARMv7-M(E) processor. All its code is Thumb, there is no A32 state to switch to, and
     /// A-profile-only instructions are UNDEFINED while the M-profile system-register moves decode.
     pub m_profile: bool,
+    /// ARM only: the sorted addresses of `bl` instructions that are jumps. Thumb-1 code has no other jump that reaches
+    /// further than 2 KiB; it overwrites `lr`, which the function has saved, and nothing returns.
+    pub far_jumps: std::sync::Arc<[u64]>,
     /// MIPS only: the image may hold MIPS16e code, which odd code addresses, `jalx` and [`Target::thumb`] select.
     /// Without it, `jalx` targets are not followed (a microMIPS image, a Raw MIPS image).
     pub mips16: bool,
@@ -285,6 +288,7 @@ impl Target {
             global_pointer: None,
             got: None,
             m_profile: false,
+            far_jumps: std::sync::Arc::new([]),
             mips16: false,
         }
     }
@@ -514,11 +518,6 @@ impl RegisterFacts {
     /// ([`Disassembler::base_access`]), so following them across joins can find more.
     pub fn carries_bases(&self) -> bool {
         matches!(self.0, Facts::Aarch32(_))
-    }
-
-    /// Whether these facts carry switch bounds, indices and table bases ([`Disassembler::jump_table`]).
-    pub fn resolves_switches(&self) -> bool {
-        matches!(self.0, Facts::X86(_) | Facts::A64(_) | Facts::Xtensa(_) | Facts::Mips(_))
     }
 
     /// Whether any register holds a base that loads and stores can reach fields through.

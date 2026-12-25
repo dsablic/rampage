@@ -51,12 +51,26 @@ fn symbols_and_tables_agree() {
     }
 }
 
-/// A jump target two functions share is a function of its own, but not once only one jumps to it: here a block of
-/// newlib's `_svfprintf_r`. The function a data table names there is found.
+/// Thumb-1 code jumps further than 2 KiB with `bl`, and dispatches its switches through words it moves to PC, often
+/// past a default out of a branch's reach. Newlib's printf, `_dtoa_r` and libgcc's floating point fell into 290 pieces,
+/// each listed as a function.
 #[test]
-fn a_tail_with_one_jumper_left_is_no_function() {
+fn large_thumb1_functions_stay_whole() {
+    let truth = std::fs::read_to_string(format!("{DIR}data/eval-truth-embedded-m0.json")).unwrap();
+    let truth: BTreeMap<String, String> = serde_json::from_str(&truth).unwrap();
+    let truth: BTreeMap<u64, String> = truth
+        .into_iter()
+        .map(|(address, name)| (u64::from_str_radix(address.trim_start_matches("0x"), 16).unwrap(), name))
+        .collect();
     let found = discovered("firmware/embedded-libs-m0");
-    assert!(found.contains(&0x0800_81a0), "_svfprintf_r");
-    assert!(!found.contains(&(0x0800_81a0 + 0x13a)), "a block of _svfprintf_r");
-    assert!(found.contains(&0x0800_c44c), "__ascii_mbtowc");
+    let known = found.iter().filter(|address| truth.contains_key(address)).count();
+    assert!(known >= 222, "{known} of {}", truth.len());
+    // The image's own code comes first and is not in the truth.
+    let first = *truth.keys().next().unwrap();
+    let invented: Vec<String> = found
+        .iter()
+        .filter(|&&address| address > first && !truth.contains_key(&address))
+        .map(|address| format!("{address:#x}"))
+        .collect();
+    assert!(invented.len() <= 3, "{invented:?}");
 }
