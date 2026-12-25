@@ -1,5 +1,5 @@
 {
-  "version": 25,
+  "version": 26,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
@@ -52,8 +52,8 @@
     "bin/gotypes-go1.20-x64.elf": "ba7a596726e61e335ccebdb724c74b53044ffa9bdf219cb054e6d8f0e70d4e93",
     "bin/gotypes-go1.26-x86.elf": "7b9b7bbe68b4760b8c9aa5abbccc4f829469ee8096dadafb1fc08f1d89f76ed8",
     "bin/gotypes-go1.27-s390x.elf": "5f28cd34a1440bca2eb0683dcaf449011175e26d052d77088a0785d219482b8e",
-    "bin/handler-tables-m0-symbols.elf": "49c462713da9c0e949dfbc5557e6fffb2769a6a9b508c516280ee0a959edcaec",
-    "bin/handler-tables-m0.elf": "49c462713da9c0e949dfbc5557e6fffb2769a6a9b508c516280ee0a959edcaec",
+    "bin/handler-tables-m0-symbols.elf": "4194329df478ba65268888dbbf44721f8b7403c84a1c03267c6f31e7b473c785",
+    "bin/handler-tables-m0.elf": "4194329df478ba65268888dbbf44721f8b7403c84a1c03267c6f31e7b473c785",
     "bin/handler-tables-m4-symbols.elf": "ce5a4ef27f3125b9318320ce967ac23d745ab054ba9802a9f1525ff1515f7c0c",
     "bin/handler-tables-m4.elf": "ce5a4ef27f3125b9318320ce967ac23d745ab054ba9802a9f1525ff1515f7c0c",
     "bin/hello-arm.elf": "62924d61cd5b2a9c9816b50ba542a54aea7652e0702bd298906ad41f2157122e",
@@ -124,6 +124,10 @@
     "bin/tail-calls-thumb.elf": "c0293b7a03c432d6560afb2593aa2c8c9e91bf211026e3649e99a344502ecc90",
     "bin/tail-calls-x64.elf": "cef02c72b10c4453e51950a6ac2607c2c5444fcf03c45e59594b34579fb3efd4",
     "bin/thumb-classes-arm.so": "0fc9f0892612e66dbce7f28602b72847cbe99de25c02d567add946cb322b8702",
+    "bin/thumb1-switches-clang-symbols.elf": "3fd5e1abdf10b22bb075e24733f09811d30096c9ef9a46cb751576c8ce864786",
+    "bin/thumb1-switches-clang.elf": "3fd5e1abdf10b22bb075e24733f09811d30096c9ef9a46cb751576c8ce864786",
+    "bin/thumb1-switches-gcc-symbols.elf": "a429369f0c4053ceab8a5776f90b163cd134a5bef2880405dc3720cc6f447fe4",
+    "bin/thumb1-switches-gcc.elf": "a429369f0c4053ceab8a5776f90b163cd134a5bef2880405dc3720cc6f447fe4",
     "bin/tls-x64.exe": "efd5fb070ca6849c36525c4a87541d304cc69db750c217e070d7f0771ce7d42c",
     "bin/unsure-args-arm.elf": "65d9fccc9facdafcdb29806d55b51e06f272ae60f9ff90ecf3537b4288e2cddb",
     "bin/unsure-args-arm64.elf": "e3d7df30b022f3a02b1979127d628be021989f41e44c7da800dc5eb1dcd1c398",
@@ -162,7 +166,7 @@
     "firmware/raw-cortex-m-strings.elf": "8bbf76aa6cb02c7bba4f882f4d6f10e771207a08e847638e47a8b25a16cb5cf4",
     "firmware/raw-cortex-m-svd-volatile.elf": "9e4226bf4673e551d036d93ef546da4f01ff054704e661d583f7c75a811c68f8",
     "firmware/raw-cortex-m-svd.elf": "5e223e0292434f222e3499c10505b874384f07bbed20217e0fbf1d670b8759e2",
-    "firmware/raw-cortex-m-tables.elf": "7a9e2060dec6f6bdb46bb20392804b732ee51f8d89f3beb74c3fac0e2a7ff030",
+    "firmware/raw-cortex-m-tables.elf": "9131d64b4956f5c1f546cb99dec0162ed50d3cde800a9414c5ab8cb733693318",
     "firmware/raw-cortex-m-update-v1.elf": "6e5b4a1ee5a94d6b28ac9b55299a703d36e758b4725a8cc6fc84cd9908a0b7dd",
     "firmware/raw-cortex-m-update-v2.elf": "49747f0e05d97e779bfbb02c7d2219da2ab2e7ec870c75ab15a74027ae082c81",
     "firmware/raw-cortex-m.elf": "8b00a7ffdb01e59578b0fe2a051a4f083efbe503ad1bb12e7892a9c7c7112f89",
@@ -173,6 +177,6 @@
     "raw:raw-cortex-m": "ae1b24dcd5acfa25cc5fb51ca8ebbefb3644d4117b2238f7bd948fce14fa9664",
     "raw:raw-cortex-m-records": "a9ff1b770276cb3fb38b5d8443b397e3fb97ff439710f31af3d56406c9f156b4",
     "raw:raw-cortex-m-stages-srec": "408e627bc50453aad14fb6148c327c77db9adf5397763f9a504cfcc6c4c89160",
-    "raw:raw-cortex-m-tables": "7694ca1b25a5f2a90f986d435188b9e3cd75913396a604cff50e10ceb3ff6b3a"
+    "raw:raw-cortex-m-tables": "f397cedb02f1864a7059dc0cfbd21421896982e3873302386ab9b553908b8fdf"
   }
 }

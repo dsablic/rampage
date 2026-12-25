@@ -1178,6 +1178,10 @@ fn explore(
             }
             jump_bases.extend(decoder.indirect_jump_base());
             let jump_table = decoder.jump_table();
+            if let Some(helper) = decoder.switch_helper() {
+                xrefs.push(Xref { to: helper, from: address, kind: XrefKind::Call });
+                new_seeds.push(helper);
+            }
             mode_hints.extend(decoder.code_modes().into_iter().map(|(at, thumb)| (address, at, thumb)));
             if insn.flow == Flow::Invalid {
                 exits.returns = true;

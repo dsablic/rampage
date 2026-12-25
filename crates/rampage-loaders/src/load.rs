@@ -165,9 +165,9 @@ pub struct Binary {
     /// An ARM ELF whose build attributes name an M-profile CPU ([`Binary::m_profile`]).
     #[serde(skip)]
     elf_m_profile: bool,
-    /// ARM only: the `bl` instructions that are jumps ([`rampage_arch::Target::far_jumps`]).
+    /// ARM only: the far jumps and switch helpers of Thumb-1 code.
     #[serde(skip)]
-    far_jumps: std::sync::Arc<[u64]>,
+    thumb1: crate::thumb1::Thumb1,
     /// An Xtensa image built for the call0 ABI ([`Binary::xtensa_call0`]).
     #[serde(skip)]
     xtensa_call0: bool,
@@ -351,7 +351,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             elf_m_profile: false,
-            far_jumps: std::sync::Arc::new([]),
+            thumb1: Default::default(),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -365,7 +365,7 @@ impl Binary {
         if arch == Arch::Xtensa && binary.raw.as_ref().is_some_and(|raw| raw.esp().is_none()) {
             binary.xtensa_call0 = xtensa_prologue_vote(&binary);
         }
-        binary.far_jumps = crate::far_jumps::find(&binary, None).into();
+        binary.thumb1 = crate::thumb1::find(&binary, None);
         Ok(binary)
     }
 
@@ -400,7 +400,7 @@ impl Binary {
         binary.image = 0..data.len();
         binary.raw = Some(raw.with_bytes(&data));
         binary.data = Bytes::Owned(data);
-        binary.far_jumps = crate::far_jumps::find(&binary, None).into();
+        binary.thumb1 = crate::thumb1::find(&binary, None);
         Ok(binary)
     }
 
@@ -640,7 +640,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             elf_m_profile: false,
-            far_jumps: std::sync::Arc::new([]),
+            thumb1: Default::default(),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -649,7 +649,7 @@ impl Binary {
             relocated: None,
             archive_member: None,
         };
-        binary.far_jumps = crate::far_jumps::find(&binary, None).into();
+        binary.thumb1 = crate::thumb1::find(&binary, None);
         Ok(binary)
     }
 
@@ -1419,7 +1419,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             elf_m_profile,
-            far_jumps: std::sync::Arc::new([]),
+            thumb1: Default::default(),
             xtensa_call0,
             undecoded_isa,
             mips16,
@@ -1499,7 +1499,7 @@ impl Binary {
         function_starts.dedup();
         binary.function_starts = function_starts;
         if format == Format::Elf {
-            binary.far_jumps = crate::far_jumps::find(&binary, cpu.and_then(|cpu| cpu.thumb1())).into();
+            binary.thumb1 = crate::thumb1::find(&binary, cpu.and_then(|cpu| cpu.thumb1()));
         }
         // Stripped Go binaries keep their function names only in the pclntab; recover them as symbols.
         if recover {
@@ -1523,7 +1523,8 @@ impl Binary {
             global_pointer: self.global_pointer,
             got: self.got.clone(),
             m_profile: self.m_profile(),
-            far_jumps: self.far_jumps.clone(),
+            far_jumps: self.thumb1.far_jumps.clone(),
+            switch_helpers: self.thumb1.switch_helpers.clone(),
             mips16: self.mips16,
         }
     }

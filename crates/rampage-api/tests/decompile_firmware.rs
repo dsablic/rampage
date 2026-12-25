@@ -595,3 +595,118 @@ fn a_far_jump_in_thumb1_code_is_no_call() {
         assert!(own.is_empty(), "{start:#x}: {own:?}");
     }
 }
+
+/// Each case of tests/fixtures/src/thumb1-switches.c calls the function named after it, so the C shows whether every
+/// table entry went to its own case: through libgcc's `__gnu_thumb1_case_*` (GCC) and offsets added to PC (Clang).
+#[test]
+fn thumb1_switches_show_their_cases() {
+    let label = regex::Regex::new(r"(?m)^ *(?:case (\w+)|default):").unwrap();
+    for build in ["gcc", "clang"] {
+        let project = fixture(&format!("thumb1-switches-{build}-symbols.elf"));
+        for (function, cases, first) in [("near", 6, 0), ("far", 7, 0), ("loop", 6, 1), ("wide", 7, 1)] {
+            let address = project.resolve(function).unwrap();
+            let code = project.decompile(address).unwrap().code;
+            assert!(!code.contains("WARNING") && !code.contains("thumb1_case"), "{build} {function}: {code}");
+            let labels: Vec<_> = label.captures_iter(&code).collect();
+            for case in 0..cases {
+                let value = |text: &str| match text.strip_prefix("0x") {
+                    Some(digits) => u32::from_str_radix(digits, 16).unwrap(),
+                    None => text.parse().unwrap(),
+                };
+                let at = labels
+                    .iter()
+                    .position(|label| label.get(1).is_some_and(|text| value(text.as_str()) == case + first))
+                    .unwrap_or_else(|| panic!("{build} {function}: no case {}: {code}", case + first));
+                let end = labels.get(at + 1).map_or(code.len(), |next| next.get(0).unwrap().start());
+                let body = &code[labels[at].get(0).unwrap().end()..end];
+                assert!(body.contains(&format!("{function}_{case}();")), "{build} {function} {case}: {code}");
+            }
+        }
+    }
+}
+
+/// The forms no compiled fixture has: cases before a signed table, and word offsets. The image ends with the table of
+/// a last switch, whose entries Ghidra read eight bytes at a time and so not at all.
+#[test]
+fn thumb1_switch_helpers_of_every_kind_decompile() {
+    // push {r1} or {r0, r1}; mov r1, lr; ...: `__gnu_thumb1_case_sqi`, `shi` and `si`.
+    let helpers: [(&[u16], i32); 3] = [
+        (&[0xB402, 0x4671, 0x0849, 0x0049, 0x5609, 0x0049, 0x448E, 0xBC02, 0x4770], 1),
+        (&[0xB403, 0x4671, 0x0849, 0x0040, 0x0049, 0x5E09, 0x0049, 0x448E, 0xBC03, 0x4770], 2),
+        (&[0xB403, 0x4671, 0x3102, 0x0889, 0x0080, 0x0089, 0x5808, 0x1840, 0x4686, 0xBC03, 0x46F7], 4),
+    ];
+    for (helper, size) in helpers {
+        let mut code: Vec<u16> = vec![
+            0xB510, 0xE001, // 0: push {r4, lr}; b 8
+            0x2015, 0xBD10, // 4: movs r0, #21; pop {r4, pc}
+            0x2802, 0xD8FD, // 8: cmp r0, #2; bhi 8 (replaced below)
+            0xF000, 0xF838, // c: bl 0x80
+        ];
+        let table = 0x10;
+        // The table's own size, then two cases after it.
+        let first = table + (3 * size + 1) / 2 * 2;
+        let entries = [4 - table, first - table, first + 4 - table];
+        let mut bytes = Vec::new();
+        for entry in entries {
+            let entry = if size == 4 { entry } else { entry / 2 };
+            bytes.extend_from_slice(&entry.to_le_bytes()[..size as usize]);
+        }
+        bytes.resize((first - table) as usize, 0);
+        code.extend(bytes.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])));
+        // movs r0, #32; pop {r4, pc}; movs r0, #43; pop {r4, pc}; default: movs r0, #54; pop {r4, pc}
+        let default = first + 8;
+        code[5] = 0xD800 | ((default - (0xA + 4)) / 2) as u16;
+        code.extend([0x2020, 0xBD10, 0x202B, 0xBD10, 0x2036, 0xBD10]);
+        code.resize(0x40, 0x46C0);
+        code.extend(helper);
+        let project = raw_thumb1(&code);
+        let shown = project.decompile(0).unwrap().code;
+        assert_cases(&shown, &[(0, 21), (1, 32), (2, 43)], 54);
+        let functions = project.functions(&FunctionsQuery::default()).unwrap().items;
+        assert_eq!(functions.iter().map(|row| row.address).collect::<Vec<_>>(), [0, 0x80], "{size}");
+    }
+    let last: [u16; 24] = [
+        0xB510, 0x2802, 0xD80A, 0x0080, // push {r4, lr}; cmp r0, #2; bhi 0x1c; lsls r0, r0, #2
+        0x4905, 0x5808, 0x4687, 0x46C0, // 8: ldr r1, =0x24; ldr r0, [r1, r0]; mov pc, r0; nop
+        0x2015, 0xBD10, 0x2020, 0xBD10, // 0x10: movs r0, #21; pop {r4, pc}; movs r0, #32; pop {r4, pc}
+        0x202B, 0xBD10, 0x2036, 0xBD10, // 0x18: movs r0, #43; pop {r4, pc}; movs r0, #54; pop {r4, pc}
+        0x0024, 0x0000, 0x0010, 0x0000, // 0x20: the table's address
+        0x0014, 0x0000, 0x0018, 0x0000,
+    ];
+    let shown = raw_thumb1(&last).decompile(0).unwrap().code;
+    assert_cases(&shown, &[(0, 21), (1, 32), (2, 43)], 54);
+}
+
+/// Raw Cortex-M code at 0 with its entry there.
+fn raw_thumb1(code: &[u16]) -> Project {
+    let options = RawCodeOptions {
+        profile: RawProfile::CortexM,
+        base: 0,
+        entry: Some(0),
+        seeds: vec![],
+        vector_table: None,
+        pointer_tables: false,
+        vector_table_search: false,
+    };
+    let image = code.iter().flat_map(|half| half.to_le_bytes()).collect();
+    Project::new(Binary::from_raw_code(image, options).unwrap())
+}
+
+/// Checks that `code` is a switch whose cases return, or set the result to, the values given.
+fn assert_cases(code: &str, cases: &[(u32, u32)], default: u32) {
+    assert!(!code.contains("WARNING"), "{code}");
+    let squeezed: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (label, value) in
+        cases.iter().map(|&(case, value)| (format!("case {case}:"), value)).chain([("default:".to_owned(), default)])
+    {
+        let body = squeezed.split_once(&label).unwrap_or_else(|| panic!("no {label} {code}")).1;
+        let shown = [
+            format!("return {value};"),
+            format!("return {value:#x};"),
+            format!("= {value};"),
+            format!("= {value:#x};"),
+        ];
+        let first = body.split_inclusive(';').next().unwrap();
+        assert!(shown.iter().any(|shown| first.ends_with(shown)), "{label} {value}: {code}");
+    }
+}

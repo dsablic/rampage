@@ -71,6 +71,9 @@ literal behind it that the function loads or, while the frame is still there, an
 (`startsSeparateFunction`) says that a function certainly starts there.
 Far jumps: `architecture.hh` (`callIsJump`) tells `flow.cc` (`processInstruction`) which call instructions only jump,
 Thumb-1's `bl` to a label out of `b`'s reach; the CALL becomes a BRANCH.
+Switch helpers: calls to libgcc's `__gnu_thumb1_case_*` get a call fixup of the shim's own (`architecture.hh`,
+`plainInjection`), which `flow.cc` (`injectPcode`) puts in place of the call without a warning or a halt after it.
+Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.
 Returns through a jump: `architecture.hh` (`plainReturnJumps`) lets the shim, which names `lr` as the return address
 of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a return without a warning.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can

@@ -555,6 +555,7 @@ unsafe extern "C" {
     fn rampage_decomp_tail_call(handle: *mut Opaque, site: u64) -> *const c_char;
     fn rampage_decomp_called_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_separate_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
+    fn rampage_decomp_switch_helper(handle: *mut Opaque, addr: u64, kind: u32) -> *const c_char;
     fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
@@ -962,6 +963,22 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: as in `set_called_functions`.
         ffi_result(unsafe { rampage_decomp_far_jumps(self.handle, sites.as_ptr(), sites.len()) })
+    }
+
+    /// Says that the registered function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as
+    /// the switch it dispatches.
+    pub fn set_switch_helper(&mut self, address: u64, helper: rampage_arch::SwitchHelper) -> Result<(), Error> {
+        use rampage_arch::SwitchHelper;
+        let kind = match helper {
+            SwitchHelper::SignedBytes => 0,
+            SwitchHelper::Bytes => 1,
+            SwitchHelper::SignedHalves => 2,
+            SwitchHelper::Halves => 3,
+            SwitchHelper::Words => 4,
+        };
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: the handle is live and locked; the shim checks the arguments and the returned error belongs to it.
+        ffi_result(unsafe { rampage_decomp_switch_helper(self.handle, address, kind) })
     }
 
     /// Names the global at a data address that has no typed symbol, so its uses print `name` rather than Ghidra's

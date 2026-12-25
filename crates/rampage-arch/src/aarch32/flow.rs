@@ -250,6 +250,8 @@ pub struct Aarch32Disassembler {
     guard: super::switch::Guard,
     /// The table of the switch dispatch last decoded.
     table: Option<crate::JumpTable>,
+    /// The switch helper the instruction last decoded calls.
+    helper: Option<u64>,
 }
 
 impl Aarch32Disassembler {
@@ -266,6 +268,7 @@ impl Aarch32Disassembler {
             sequential_mode: None,
             guard: super::switch::Guard::default(),
             table: None,
+            helper: None,
         }
     }
 
@@ -685,6 +688,7 @@ impl Disassembler for Aarch32Disassembler {
         self.table = self.guard.step(bytes, address, decoded.set != Set::A32, self.target.big_endian, in_it);
         // A switch reads the registers as they were before the instruction changed them.
         let before = (thumb && decoded.set == Set::T16 && !in_it).then_some(self.registers.values);
+        let switch = (thumb && !self.target.switch_helpers.is_empty()).then(|| self.registers.switch.clone());
         let found = self.track(&decoded, address, bytes, read);
         let written = std::mem::take(&mut self.registers.written);
         match (before, self.halfword(bytes, 0)) {
@@ -723,6 +727,16 @@ impl Disassembler for Aarch32Disassembler {
             && self.target.far_jumps.binary_search(&address).is_ok()
         {
             flow = Flow::Jump(target);
+        }
+        self.helper = None;
+        if let Flow::Call(target) = flow
+            && let Some(switch) = switch
+            && decoded.mnemonic() == "BL"
+            && let Ok(index) = self.target.switch_helpers.binary_search_by_key(&target, |&(at, _)| at)
+        {
+            flow = Flow::IndirectJump;
+            self.helper = Some(target);
+            self.table = switch.helper_table(self.target.switch_helpers[index].1, next);
         }
         if let Flow::Call(target) | Flow::Jump(target) | Flow::ConditionalJump(target) = flow {
             let mode = if decoded.mnemonic() == "BLX" { !thumb } else { thumb };
@@ -807,6 +821,10 @@ impl Disassembler for Aarch32Disassembler {
     fn join(&mut self) {
         self.registers = Registers::default();
         self.guard = Default::default();
+    }
+
+    fn switch_helper(&self) -> Option<u64> {
+        self.helper
     }
 
     fn jump_table(&self) -> Option<crate::JumpTable> {

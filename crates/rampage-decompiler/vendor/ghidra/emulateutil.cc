@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "architecture.hh"
+// Modified for rampage: getLoadImageValue reads no more bytes than the value has.
 #include "emulateutil.hh"
 
 namespace ghidra {
@@ -31,9 +32,10 @@ uintb EmulatePcodeOp::getLoadImageValue(AddrSpace *spc,uintb off,int4 sz) const
 
 {
   LoadImage *loadimage = glb->loader;
-  uintb res;
+  uintb res = 0;
 
-  loadimage->loadFill((uint1 *)&res,sizeof(uintb),Address(spc,off));
+  // rampage: only the bytes asked for; more may lie past the end of the image
+  loadimage->loadFill((uint1 *)&res,min(sz,(int4)sizeof(uintb)),Address(spc,off));
 
   if ((HOST_ENDIAN==1) != spc->isBigEndian())
     res = byte_swap(res,sizeof(uintb));
@@ -151,9 +153,10 @@ uintb EmulateSnippet::getLoadImageValue(AddrSpace *spc,uintb off,int4 sz) const
 
 {
   LoadImage *loadimage = glb->loader;
-  uintb res;
+  uintb res = 0;
 
-  loadimage->loadFill((uint1 *)&res,sizeof(uintb),Address(spc,off));
+  // rampage: only the bytes asked for; more may lie past the end of the image
+  loadimage->loadFill((uint1 *)&res,min(sz,(int4)sizeof(uintb)),Address(spc,off));
 
   if ((HOST_ENDIAN==1) != spc->isBigEndian())
     res = byte_swap(res,sizeof(uintb));

@@ -278,12 +278,13 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   is still missed, as are the functions without a `push` of a table that holds one pointer failing the test. Even
   words (pointers without the Thumb bit), other 32-bit ARM ELF files and functions only assembly or a computed address
   reaches are not covered.
-- Thumb-1 far jumps (`bl` used as a jump, which reaches further than `b`'s 2 KiB) are told from calls by the code at the
-  target, in ELF files whose build attributes name a Thumb-1 architecture and in Raw images without 32-bit pushes. A
-  target that touches nothing its function saved (a trap block) still reads as a call to a function. An assembly
-  routine that takes arguments in `r4` to `r11` without saving them, called from more than 1,900 bytes away, reads as a
-  jump target. Of Thumb-1 switches only tables of code addresses moved to `pc` are followed: not GCC's
-  `__gnu_thumb1_case_*` helpers, nor Clang's offsets added to `pc`.
+- Thumb-1 far jumps (`bl` used as a jump, which reaches further than `b`'s 2 KiB) are told from calls by the code at
+  the target, in ELF files whose build attributes name a Thumb-1 architecture and in Raw images without 32-bit pushes.
+  A target that touches nothing its function saved (a trap block) still reads as a call to a function. An assembly
+  routine that takes arguments in `r4` to `r11` without saving them, called from more than 1,900 bytes away, reads as
+  a jump target. A Thumb-1 switch is followed where a compare bounds its index; of helpers that dispatch one, only
+  libgcc's `__gnu_thumb1_case_*` are known, by their exact code, not those of other compilers
+  (`__ARM_common_switch8`).
 - 32-bit ARM ELF `.ARM.exidx`: every range with an `.ARM.extab` entry of its own starts a function, whatever its
   personality (the loader's `function_starts` still admit only the compact ones), and a constant or formed address
   pointing strictly inside such a range is not taken for a function start (it is a number, or a label inside the

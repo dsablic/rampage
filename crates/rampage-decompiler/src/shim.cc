@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cctype>
 #include <cstring>
@@ -449,6 +450,12 @@ public:
     bool callIsJump(const Address &site) const override {
         return site.getSpace() == getDefaultCodeSpace()
             && std::binary_search(farJumps.begin(), farJumps.end(), site.getOffset());
+    }
+
+    // The call fixups of rampage_decomp_switch_helper, by kind; -1 until needed.
+    std::array<int4, 5> switchFixups{-1, -1, -1, -1, -1};
+    bool plainInjection(int4 id) const override {
+        return std::find(switchFixups.begin(), switchFixups.end(), id) != switchFixups.end();
     }
 
     bool jumpsCallFunctions() const override {
@@ -3857,6 +3864,42 @@ const char *rampage_decomp_far_jumps(void *h, const uint64_t *sites, size_t coun
         checkEntries(handle, sites, count);
         nativeMutation = true;
         handle->arch->farJumps.assign(sites, sites + count);
+    });
+}
+
+// Says that the function at `addr` dispatches a Thumb-1 switch: called with the index in r0 and the table of case offsets
+// at its return address, it returns to the case. `kind` is the table's entry: 0 int8, 1 uint8, 2 int16, 3 uint16 (each in
+// halfwords from the table), 4 int32 (bytes from the table, which starts at the next word). A call then reads as the
+// indirect jump. ARM.cspec has fixups for these by name, but its int32 one does not do what libgcc's code does.
+const char *rampage_decomp_switch_helper(void *h, uint64_t addr, uint32_t kind) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        static const char *const names[] = {"switch_int8", "switch_uint8", "switch_int16", "switch_uint16", "switch_int32"};
+        static const char *const bodies[] = {
+            "table = lr & 0xfffffffe; entry:1 = *:1 (table + r0); pc = table + 2 * sext(entry); goto [pc];",
+            "table = lr & 0xfffffffe; entry:1 = *:1 (table + r0); pc = table + 2 * zext(entry); goto [pc];",
+            "table = lr & 0xfffffffe; entry:2 = *:2 (table + r0 * 2); pc = table + 2 * sext(entry); goto [pc];",
+            "table = lr & 0xfffffffe; entry:2 = *:2 (table + r0 * 2); pc = table + 2 * zext(entry); goto [pc];",
+            "table = (lr + 2) & 0xfffffffc; entry:4 = *:4 (table + r0 * 4); pc = table + entry; goto [pc];",
+        };
+        if (kind >= sizeof(names) / sizeof(names[0])) throw LowlevelError("Unknown kind of switch helper");
+        Address entry(handle->arch->getDefaultCodeSpace(), addr);
+        Funcdata *function = handle->arch->symboltab->getGlobalScope()->queryFunction(entry);
+        if (function == nullptr) throw LowlevelError("Switch helper is not registered");
+        nativeMutation = true;
+        int4 &fixup = handle->arch->switchFixups[kind];
+        if (fixup < 0) {
+            // manualCallFixup() leaves the name "unknown", and so takes only one.
+            std::string text = std::string("<callfixup name=\"") + names[kind] + "\"><pcode><body><![CDATA[" + bodies[kind]
+                + "]]></body></pcode></callfixup>";
+            std::istringstream input(text);
+            DocumentStorage store;
+            XmlDecode decoder(handle->arch, store.parseDocument(input)->getRoot());
+            fixup = handle->arch->pcodeinjectlib->decodeInject("rampage", "", InjectPayload::CALLFIXUP_TYPE, decoder);
+        }
+        handle->arch->clearAnalysis(function);
+        function->getFuncProto().setInjectId(fixup);
+        function->getFuncProto().setNoReturn(true);
     });
 }
 

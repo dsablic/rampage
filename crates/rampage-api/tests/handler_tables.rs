@@ -1,4 +1,5 @@
-//! Functions that only a Cortex-M ELF's data names are found without symbols: tests/fixtures/src/handler-tables.c.
+//! Functions that only a Cortex-M ELF's data names are found without symbols: tests/fixtures/src/handler-tables.c, and
+//! those only the cases of a switch call: tests/fixtures/src/thumb1-switches.c.
 
 use std::collections::BTreeMap;
 
@@ -25,20 +26,33 @@ fn discovered(name: &str) -> Vec<u64> {
     program.functions.iter().map(|function| function.address).collect()
 }
 
+/// Fails unless the stripped `name` has exactly the `count` functions its build with symbols names.
+fn assert_same_functions(name: &str, count: usize) {
+    let truth = truth(&format!("{name}-symbols"));
+    assert_eq!(truth.len(), count, "{name}");
+    let found = discovered(name);
+    let missed: Vec<&String> =
+        truth.iter().filter(|(address, _)| !found.contains(address)).map(|(_, name)| name).collect();
+    let invented: Vec<String> =
+        found.iter().filter(|&address| !truth.contains_key(address)).map(|at| format!("{at:#x}")).collect();
+    assert!(missed.is_empty() && invented.is_empty(), "{name}: missed {missed:?}, invented {invented:?}");
+}
+
+/// Each case of the switches calls a function of its own. GCC's dispatch is a call to a libgcc helper with the table
+/// after it, once decoded as code; Clang adds an offset to PC. The helpers are functions too.
+#[test]
+fn functions_only_thumb1_switch_cases_call_are_found() {
+    assert_same_functions("bin/thumb1-switches-gcc", 33);
+    assert_same_functions("bin/thumb1-switches-clang", 31);
+}
+
 /// Every command, handler, device operation and initializer, and nothing else: not a label of the computed goto, a
 /// case of the switch or an address one of the odd constants happens to equal. The M0 build keeps its read-only data
 /// in the code section.
 #[test]
 fn a_stripped_image_has_exactly_the_functions_its_symbols_name() {
     for build in ["m0", "m4"] {
-        let truth = truth(&format!("bin/handler-tables-{build}-symbols"));
-        assert_eq!(truth.len(), 34, "{build}");
-        let found = discovered(&format!("bin/handler-tables-{build}"));
-        let missed: Vec<&String> =
-            truth.iter().filter(|(address, _)| !found.contains(address)).map(|(_, name)| name).collect();
-        let invented: Vec<String> =
-            found.iter().filter(|&address| !truth.contains_key(address)).map(|at| format!("{at:#x}")).collect();
-        assert!(missed.is_empty() && invented.is_empty(), "{build}: missed {missed:?}, invented {invented:?}");
+        assert_same_functions(&format!("bin/handler-tables-{build}"), 34);
     }
 }
 

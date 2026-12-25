@@ -6,10 +6,10 @@
 //! `cmp Rm, #N` then `ldrls pc, [pc, Rm, lsl #2]` (or `addls pc, ...`), and `cmp Rm, #N; bhi default; tbb [pc, Rm]`.
 //! Anything else between them, or a dispatch on another register, leaves the table unbounded.
 //!
-//! Thumb-1 code has none of these: it scales the index, loads a word from a table of addresses and moves it to PC, with
-//! other instructions between. [`WordSwitch`] follows that.
+//! Thumb-1 code has none of these: it scales the index, loads an entry and moves it, or adds it, to PC, with other
+//! instructions between; or it calls a helper that does so. [`WordSwitch`] follows that.
 
-use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
+use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, SwitchHelper, TargetWidth};
 
 use super::spec_types::{a32_expand_imm, t32_expand_imm};
 
@@ -178,28 +178,70 @@ impl Guard {
     }
 }
 
+/// An index below `entries`, by the compare at `guard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bound {
+    entries: u64,
+    guard: u64,
+}
+
 /// What a register holds on the way to a Thumb-1 dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// An index below `entries`, by the compare at `guard`.
-    Index { entries: u64, guard: u64 },
-    /// Such an index times four.
-    Offset { entries: u64, guard: u64 },
-    /// The address of the table's word such an index selects.
-    Slot { table: u64, entries: u64, guard: u64 },
-    /// That word.
-    Target { table: u64, entries: u64, guard: u64 },
+    /// A bounded index, shifted left by `scale`.
+    Index { bound: Bound, scale: u8 },
+    /// An address plus such an index.
+    Slot { address: u64, bound: Bound, scale: u8 },
+    /// The entry of a table it selects, shifted left by the table's `shift` and with its `base` added.
+    Entry(JumpTable),
     /// An address the function had put aside on the stack.
     Address(u64),
+}
+
+/// A table with entries of `1 << scale` bytes, not yet shifted or added to a base.
+fn table(address: u64, bound: Bound, scale: u8, signed: bool) -> JumpTable {
+    JumpTable {
+        guard: bound.guard,
+        table: address,
+        entry_size: 1 << scale,
+        entries: bound.entries,
+        signed,
+        base: None,
+        shift: 0,
+        alignment: 2,
+        target_width: TargetWidth::Bits32,
+        isa_bit: false,
+    }
+}
+
+impl SwitchHelper {
+    /// The table after a call to the helper that returns to `next`.
+    fn table(self, next: u64, bound: Bound) -> JumpTable {
+        match self {
+            // Its words are offsets from the table, which starts at the next word.
+            SwitchHelper::Words => {
+                let start = next.next_multiple_of(4);
+                JumpTable { base: Some(start), ..table(start, bound, 2, true) }
+            }
+            _ => {
+                let halves = matches!(self, SwitchHelper::Halves | SwitchHelper::SignedHalves);
+                let signed = matches!(self, SwitchHelper::SignedBytes | SwitchHelper::SignedHalves);
+                JumpTable { base: Some(next), shift: 1, ..table(next, bound, u8::from(halves), signed) }
+            }
+        }
+    }
 }
 
 /// Stack slots remembered at a time.
 const MAX_SLOTS: usize = 32;
 
-/// Thumb-1 switch dispatches, which every compiler builds from `cmp rI, #N`, a branch to the default, `lsls rO, rI, #2`,
-/// `ldr rT, [rB, rO]` and `mov pc, rT`. The table's address `rB` is a literal, often loaded long before in a loop's
-/// preheader and kept in a register or on the stack; and where the default is out of a conditional branch's reach, the
-/// compare is followed by `bls` over a jump to it, so the bound holds where that branch is taken.
+/// Thumb-1 switch dispatches. All start from `cmp rI, #N` and a branch to the default. GCC then loads an address and
+/// moves it to PC (`lsls rO, rI, #2; ldr rT, [rB, rO]; mov pc, rT`) or, for size, calls a helper with the index in `r0`
+/// ([`SwitchHelper`]). Clang adds a byte or halfword from the table after the dispatch to PC (`add rI, pc;
+/// ldrb rI, [rI, #4]; lsls rI, rI, #1; add pc, rI`) or a word to the table's address. A table's address `rB` is a
+/// literal, often loaded long before in a loop's preheader and kept in a register or on the stack; and where the
+/// default is out of a conditional branch's reach, the compare is followed by `bls` over a jump to it, so the bound
+/// holds where that branch is taken.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WordSwitch {
     steps: [Option<Step>; 8],
@@ -232,38 +274,67 @@ impl WordSwitch {
             Some(Step::Address(address)) => Some(address),
             _ => value(register),
         };
-        // The table and bound of a base plus an offset, in either order.
-        let slot = || {
-            [(field(3), field(6)), (field(6), field(3))].into_iter().find_map(|(base, offset)| match step(offset) {
-                Some(Step::Offset { entries, guard }) => Some((address(base)?, entries, guard)),
-                _ => None,
-            })
+        // A known address plus a step, in either order.
+        let sum = || {
+            [(field(3), field(6)), (field(6), field(3))]
+                .into_iter()
+                .find_map(|(base, other)| Some((address(base)?, step(other)?)))
         };
-        let mut table = None;
+        // The entry of `1 << size` bytes that `slot`, `offset` past an address, selects.
+        let entry = |slot: Option<Step>, offset: u64, size: u8, signed: bool| match slot {
+            Some(Step::Slot { address, bound, scale }) if scale == size => {
+                Some((field(0), Step::Entry(table(address + offset, bound, size, signed))))
+            }
+            _ => None,
+        };
+        let summed = || match sum() {
+            Some((address, Step::Index { bound, scale })) => Some(Step::Slot { address, bound, scale }),
+            _ => None,
+        };
+        let offset = u64::from(op >> 6 & 31);
+        let mut dispatched = None;
         let mut result = None;
         match op {
             // movs rD, rM and mov rD, rM
             _ if op & 0xFFC0 == 0 || op & 0xFFC0 == 0x4600 => result = step(field(3)).map(|step| (field(0), step)),
-            // lsls rD, rM, #2
-            _ if op & 0xFFC0 == 0x0080 => {
-                if let Some(Step::Index { entries, guard }) = step(field(3)) {
-                    result = Some((field(0), Step::Offset { entries, guard }));
+            // lsls rD, rM, #1 or #2
+            _ if op & 0xFF80 == 0x0080 || op & 0xFFC0 == 0x0040 => {
+                let by = (op >> 6 & 3) as u8;
+                result = match step(field(3)) {
+                    Some(Step::Index { bound, scale: 0 }) if by < 3 => Some(Step::Index { bound, scale: by }),
+                    Some(Step::Entry(table)) if by == 1 && table.shift == 0 && table.base.is_none() => {
+                        Some(Step::Entry(JumpTable { shift: 1, ..table }))
+                    }
+                    _ => None,
                 }
+                .map(|step| (field(0), step));
             }
             // adds rD, rN, rM
             _ if op & 0xFE00 == 0x1800 => {
-                result = slot().map(|(table, entries, guard)| (field(0), Step::Slot { table, entries, guard }));
+                result = match sum() {
+                    Some((base, Step::Entry(table))) if table.entry_size == 4 && table.base.is_none() => {
+                        Some(Step::Entry(JumpTable { base: Some(base), signed: true, ..table }))
+                    }
+                    _ => summed(),
+                }
+                .map(|step| (field(0), step));
             }
-            // ldr rT, [rN, rM]
-            _ if op & 0xFE00 == 0x5800 => {
-                result = slot().map(|(table, entries, guard)| (field(0), Step::Target { table, entries, guard }));
-            }
-            // ldr rT, [rN]
-            _ if op & 0xFFC0 == 0x6800 => {
-                if let Some(Step::Slot { table, entries, guard }) = step(field(3)) {
-                    result = Some((field(0), Step::Target { table, entries, guard }));
+            // add rD, pc
+            _ if op & 0xFFF8 == 0x4478 => {
+                if let Some(Step::Index { bound, scale }) = step(field(0)) {
+                    result = Some((field(0), Step::Slot { address: at + 4, bound, scale }));
                 }
             }
+            // ldr, ldrh, ldrb, ldrsh and ldrsb rT, [rN, rM]
+            _ if op & 0xFE00 == 0x5800 => result = entry(summed(), 0, 2, false),
+            _ if op & 0xFE00 == 0x5A00 => result = entry(summed(), 0, 1, false),
+            _ if op & 0xFE00 == 0x5C00 => result = entry(summed(), 0, 0, false),
+            _ if op & 0xFE00 == 0x5E00 => result = entry(summed(), 0, 1, true),
+            _ if op & 0xFE00 == 0x5600 => result = entry(summed(), 0, 0, true),
+            // ldr, ldrb and ldrh rT, [rN, #imm]
+            _ if op & 0xF800 == 0x6800 => result = entry(step(field(3)), 4 * offset, 2, false),
+            _ if op & 0xF800 == 0x7800 => result = entry(step(field(3)), offset, 0, false),
+            _ if op & 0xF800 == 0x8800 => result = entry(step(field(3)), 2 * offset, 1, false),
             // cmp rN, #imm
             _ if op & 0xF800 == 0x2800 => self.compare = Some((field(8), u64::from(op & 0xFF), at)),
             // b.cond
@@ -276,7 +347,7 @@ impl WordSwitch {
                         LO => (imm, true),
                         _ => (0, false),
                     };
-                    let bound = (register, Step::Index { entries, guard });
+                    let bound = (register, Step::Index { bound: Bound { entries, guard }, scale: 0 });
                     match taken {
                         _ if entries == 0 => {}
                         true => self.taken = Some(bound),
@@ -313,29 +384,34 @@ impl WordSwitch {
             // mov sp, rM
             _ if op & 0xFF87 == 0x4685 => self.slots.clear(),
             // mov pc, rM
-            _ if op & 0xFF87 == 0x4687 && op & 0x40 == 0 => {
-                if let Some(Step::Target { table: words, entries, guard }) = step(field(3)) {
-                    table = (entries <= MAX_JUMP_TABLE_ENTRIES).then_some(JumpTable {
-                        guard,
-                        table: words,
-                        entry_size: 4,
-                        entries,
-                        signed: false,
-                        base: None,
-                        shift: 0,
-                        alignment: 2,
-                        target_width: TargetWidth::Bits32,
-                        isa_bit: false,
-                    });
+            _ if op & 0xFFC7 == 0x4687 => match step(field(3)) {
+                Some(Step::Entry(table)) if table.entry_size == 4 && table.shift == 0 => dispatched = Some(table),
+                _ => {}
+            },
+            // add pc, rM
+            _ if op & 0xFFC7 == 0x4487 => match step(field(3)) {
+                Some(Step::Entry(table)) if table.shift == 1 => {
+                    dispatched = Some(JumpTable { base: Some(at + 4), ..table });
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         self.forget(written);
         if let Some((register, step)) = result {
             self.steps[usize::from(register)] = Some(step);
         }
-        table
+        dispatched.filter(|table| table.entries <= MAX_JUMP_TABLE_ENTRIES)
+    }
+
+    /// The table a call to `helper` that would return to `next` dispatches through, when `r0` holds a bounded index.
+    pub(crate) fn helper_table(&self, helper: SwitchHelper, next: u64) -> Option<JumpTable> {
+        match self.steps[0] {
+            Some(Step::Index { bound, scale: 0 }) if bound.entries <= MAX_JUMP_TABLE_ENTRIES => {
+                Some(helper.table(next, bound))
+            }
+            _ => None,
+        }
     }
 
     /// Steps any other instruction, which writes the registers `written` and, when `stack`, may move SP or store to the
@@ -367,7 +443,7 @@ impl WordSwitch {
     pub(crate) fn where_taken(&self) -> Self {
         // A bound the fall-through path proved (`bhi`) is of the same compare, and does not hold here.
         let guard_of = |step: &Step| match *step {
-            Step::Index { guard, .. } => Some(guard),
+            Step::Index { bound, .. } => Some(bound.guard),
             _ => None,
         };
         let mut facts = self.fall_through();
@@ -528,5 +604,59 @@ mod tests {
         let dispatch = [(0x009B, 8), (0x58EB, 8), (0x469F, 0)];
         assert!(run_words(&mut switch.fall_through(), &dispatch, 0x1004).is_some());
         assert_eq!(run_words(&mut switch.where_taken(), &dispatch, 0x1004), None);
+    }
+
+    /// Clang: `lsls r0, r0, #1; add r0, pc; ldrh r0, [r0, #4]; lsls r0, r0, #1; add pc, r0`, the table after it.
+    #[test]
+    fn thumb1_offsets_are_added_to_pc() {
+        // cmp r0, #29; bhi default
+        let bound = [(0x281D, 0), (0xD810, 0)];
+        let halves = [(0x0040, 1), (0x4478, 1), (0x8880, 1), (0x0040, 1), (0x4487, 0)];
+        let bytes = [(0x4478, 1), (0x7900, 1), (0x0040, 1), (0x4487, 0)];
+        let run = |code: &[(u16, u16)]| run_words(&mut WordSwitch::default(), &[&bound, code].concat(), 0x1000);
+        let table = run(&halves).unwrap();
+        // `add r0, pc` at 0x1006 reads 0x100A and `add pc, r0` at 0x100C reads 0x1010.
+        assert_eq!((table.table, table.entry_size, table.entries, table.signed), (0x100E, 2, 30, false));
+        assert_eq!((table.base, table.shift, table.target(0x1D)), (Some(0x1010), 1, Some(0x104A)));
+        let table = run(&bytes).unwrap();
+        assert_eq!((table.table, table.entry_size, table.base), (0x100C, 1, Some(0x100E)));
+        // An offset that is not doubled is not one of these.
+        assert_eq!(run(&[(0x4478, 1), (0x7900, 1), (0x4487, 0)]), None);
+        // ldrb with an index scaled for halfwords reads some other table.
+        assert_eq!(run(&[(0x0040, 1), (0x4478, 1), (0x7900, 1), (0x0040, 1), (0x4487, 0)]), None);
+    }
+
+    /// Clang, far cases: `lsls r0, r0, #2; adr r1, table; ldr r0, [r1, r0]; adds r0, r1, r0; mov pc, r0`.
+    #[test]
+    fn thumb1_words_are_offsets_from_the_table() {
+        // cmp r3, #9; bhi default; lsls r3, r3, #2; ldr r3, [r5, r3]; adds r3, r5, r3; mov pc, r3
+        let code = [(0x2B09, 0), (0xD810, 0), (0x009B, 8), (0x58EB, 8), (0x18EB, 8), (0x469F, 0)];
+        let table = run_words(&mut WordSwitch::default(), &code, 0x1000).unwrap();
+        assert_eq!((table.table, table.base, table.signed, table.shift), (0x2000, Some(0x2000), true, 0));
+        assert_eq!(table.target(0xFFFF_FFF0), Some(0x1FF0));
+    }
+
+    #[test]
+    fn a_switch_helper_reads_the_table_after_its_call() {
+        // cmp r0, #5; bhi default
+        let mut switch = WordSwitch::default();
+        run_words(&mut switch, &[(0x2805, 0), (0xD810, 0)], 0x1000);
+        let table = |helper, next| switch.helper_table(helper, next).unwrap();
+        let bytes = table(SwitchHelper::Bytes, 0x100A);
+        assert_eq!((bytes.table, bytes.entry_size, bytes.entries, bytes.guard), (0x100A, 1, 6, 0x1000));
+        assert_eq!(
+            (bytes.target(0xFF), table(SwitchHelper::SignedBytes, 0x100A).target(0xFF)),
+            (Some(0x1208), Some(0x1008))
+        );
+        let halves = table(SwitchHelper::Halves, 0x100A);
+        assert_eq!((halves.entry_size, halves.target(0xFFFF)), (2, Some(0x2_1008)));
+        assert_eq!(table(SwitchHelper::SignedHalves, 0x100A).target(0xFFFF), Some(0x1008));
+        // Words are aligned, and count from the table in bytes.
+        let words = table(SwitchHelper::Words, 0x100A);
+        assert_eq!((words.table, words.entry_size, words.target(0x20)), (0x100C, 4, Some(0x102C)));
+        // Without a bound on r0 the table's length is unknown.
+        assert_eq!(WordSwitch::default().helper_table(SwitchHelper::Bytes, 0x100A), None);
+        run_words(&mut switch, &[(0x2001, 1)], 0x1004);
+        assert_eq!(switch.helper_table(SwitchHelper::Bytes, 0x100A), None);
     }
 }

@@ -1,4 +1,6 @@
-//! Far jumps in Thumb-1 code. Its `b` reaches 2 KiB, so in a larger function compilers write `bl label` for a jump
+//! What a decoder must know of Thumb-1 code beyond its instructions: far jumps and switch helpers.
+//!
+//! Far jumps: its `b` reaches 2 KiB, so in a larger function compilers write `bl label` for a jump
 //! further away: the function has saved `lr`, and nothing returns. Taken for a call, each such label becomes a function
 //! and its function falls apart.
 //!
@@ -6,12 +8,14 @@
 //! path from the target does what no function's own code does before saving anything (see [`ThumbFrame`]): it reads a
 //! callee-saved register or pops words nobody pushed, or leads to another far jump's target. Code that saves `lr`, or
 //! moves to another stack, starts a function whatever follows.
+//!
+//! Switch helpers ([`SwitchHelper`]) are few instructions that every libgcc has had since 2007: they are known by them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::thumb_frame::ThumbFrame;
 use crate::{Binary, SymbolKind};
-use rampage_arch::Arch;
+use rampage_arch::{Arch, SwitchHelper};
 
 /// Least distance of a far jump. `b` reaches 2,046 bytes ahead; compilers add up their estimate of the code between,
 /// so a jump somewhat nearer is already far (1,972 bytes is the nearest seen).
@@ -21,12 +25,31 @@ const MAX_WALK: usize = 400;
 /// Targets judged; an image with more is not Thumb-1 firmware.
 const MAX_TARGETS: usize = 1 << 17;
 
-/// The addresses of `binary`'s far jumps, sorted. Empty unless its code is Thumb-1: as the build attributes say, or,
+/// The code of libgcc's `__gnu_thumb1_case_*`.
+const HELPERS: [(SwitchHelper, &[u16]); 5] = [
+    (SwitchHelper::SignedBytes, &[0xB402, 0x4671, 0x0849, 0x0049, 0x5609, 0x0049, 0x448E, 0xBC02, 0x4770]),
+    (SwitchHelper::Bytes, &[0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770]),
+    (SwitchHelper::SignedHalves, &[0xB403, 0x4671, 0x0849, 0x0040, 0x0049, 0x5E09, 0x0049, 0x448E, 0xBC03, 0x4770]),
+    (SwitchHelper::Halves, &[0xB403, 0x4671, 0x0849, 0x0040, 0x0049, 0x5A09, 0x0049, 0x448E, 0xBC03, 0x4770]),
+    (SwitchHelper::Words, &[0xB403, 0x4671, 0x3102, 0x0889, 0x0080, 0x0089, 0x5808, 0x1840, 0x4686, 0xBC03, 0x46F7]),
+];
+
+/// What [`find`] found, each sorted by address.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Thumb1 {
+    /// See [`rampage_arch::Target::far_jumps`].
+    pub(crate) far_jumps: std::sync::Arc<[u64]>,
+    /// See [`rampage_arch::Target::switch_helpers`].
+    pub(crate) switch_helpers: std::sync::Arc<[(u64, SwitchHelper)]>,
+}
+
+/// The far jumps and switch helpers of `binary`. None unless its code is Thumb-1: as the build attributes say, or,
 /// without them, when hardly any of it saves registers with a 32-bit instruction.
-pub(crate) fn find(binary: &Binary, thumb1: Option<bool>) -> Vec<u64> {
+pub(crate) fn find(binary: &Binary, thumb1: Option<bool>) -> Thumb1 {
     if binary.arch != Arch::Arm || thumb1 == Some(false) || binary.thumb.is_empty() {
-        return Vec::new();
+        return Thumb1::default();
     }
+    let mut helpers: BTreeMap<u64, SwitchHelper> = BTreeMap::new();
     let code = Code { binary, big_endian: binary.target().big_endian };
     let mut sites: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let (mut narrow, mut wide) = (0usize, 0usize);
@@ -45,6 +68,13 @@ pub(crate) fn find(binary: &Binary, thumb1: Option<bool>) -> Vec<u64> {
                 narrow += usize::from(first & 0xFF00 == 0xB500);
                 wide += usize::from(first == 0xE92D && second & 0xE000 == 0x4000);
                 let site = start + 2 * index as u64;
+                if first & 0xFFFE == 0xB402 && second == 0x4671 {
+                    let is = |code_of: &[u16]| {
+                        halves[index..].len() >= code_of.len()
+                            && code_of.iter().zip(&halves[index..]).all(|(&op, &bytes)| op == code.half(bytes))
+                    };
+                    helpers.extend(HELPERS.iter().find(|(_, code)| is(code)).map(|&(helper, _)| (site, helper)));
+                }
                 if let Some(target) = call_target(site, first, second)
                     && target.abs_diff(site + 4) >= LEAST_DISTANCE
                 {
@@ -54,7 +84,7 @@ pub(crate) fn find(binary: &Binary, thumb1: Option<bool>) -> Vec<u64> {
         }
     }
     if thumb1.is_none() && wide * 64 > narrow || sites.len() > MAX_TARGETS {
-        return Vec::new();
+        return Thumb1::default();
     }
     let functions: BTreeSet<u64> = binary
         .symbols
@@ -71,7 +101,7 @@ pub(crate) fn find(binary: &Binary, thumb1: Option<bool>) -> Vec<u64> {
     loop {
         let before = labels.len();
         open.retain(|&target| {
-            let label = code.is_label(target, &labels);
+            let label = code.is_label(target, &labels, &helpers);
             if label {
                 labels.insert(target);
             }
@@ -83,7 +113,7 @@ pub(crate) fn find(binary: &Binary, thumb1: Option<bool>) -> Vec<u64> {
     }
     let mut found: Vec<u64> = labels.iter().flat_map(|label| &sites[label]).copied().collect();
     found.sort_unstable();
-    found
+    Thumb1 { far_jumps: found.into(), switch_helpers: helpers.into_iter().collect() }
 }
 
 /// Where the `bl` of these halfwords at `address` leads.
@@ -117,7 +147,8 @@ impl Code<'_> {
     }
 
     /// Whether the code at `target` belongs to a function that began elsewhere, where `labels` are known to.
-    fn is_label(&self, target: u64, labels: &BTreeSet<u64>) -> bool {
+    /// A call to one of `helpers` ends a path: a table follows it.
+    fn is_label(&self, target: u64, labels: &BTreeSet<u64>, helpers: &BTreeMap<u64, SwitchHelper>) -> bool {
         let mut seen: BTreeMap<u64, ThumbFrame> = BTreeMap::new();
         // Each with the frame there, and whether a call lies before it: the code after one that does not return is
         // another function's or data, so what it does there says nothing against `target`.
@@ -149,6 +180,9 @@ impl Code<'_> {
                     if let Some(to) = call_target(at, op, second) {
                         if labels.contains(&to) {
                             return true;
+                        }
+                        if helpers.contains_key(&to) {
+                            break;
                         }
                         called = true;
                     } else if op & 0xFF80 != 0xF380 {
@@ -233,6 +267,10 @@ mod tests {
 
     /// The far jumps of an image whose function at 0 saves r4 and lr and does `bl` at 2 to `code`, placed at `target`.
     fn far(target: u64, code: &[u16]) -> Vec<u64> {
+        thumb1(target, code).far_jumps.to_vec()
+    }
+
+    fn thumb1(target: u64, code: &[u16]) -> rampage_arch::Target {
         let mut image = vec![0x46C0u16; 0x1000];
         image[0] = 0xB510;
         image[1..3].copy_from_slice(&bl(2, target));
@@ -247,7 +285,7 @@ mod tests {
             pointer_tables: false,
             vector_table_search: false,
         };
-        Binary::from_raw_code(bytes, options).unwrap().target().far_jumps.to_vec()
+        Binary::from_raw_code(bytes, options).unwrap().target()
     }
 
     #[test]
@@ -265,6 +303,14 @@ mod tests {
         assert_eq!(far(0x900, &[0x2800, 0xD001, first, second, 0x0028, 0xBD10]), [2]);
         // Within reach of `b` it is a call, whatever the code there does.
         assert_eq!(far(0x700, &[0x0020, 0xBD10]), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn switch_helpers_are_known_by_their_code() {
+        for (helper, code) in HELPERS {
+            assert_eq!(*thumb1(0x900, code).switch_helpers, [(0x900, helper)]);
+            assert_eq!(thumb1(0x900, &code[..code.len() - 1]).switch_helpers.len(), 0);
+        }
     }
 
     #[test]

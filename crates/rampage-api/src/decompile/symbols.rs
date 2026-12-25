@@ -219,6 +219,11 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
             operations.push(WorkerOperation::NoReturn { address, indirect });
         }
     }
+    for &(address, helper) in binary.target().switch_helpers.iter() {
+        if identities.contains_key(&address) {
+            operations.push(WorkerOperation::SwitchHelper { address, helper });
+        }
+    }
     let got_functions = mips_got_functions(project, annotations, &identities, &slots);
     // A GOT entry bound to a function is named as that function only, never also as data.
     let named_slots: std::collections::BTreeSet<u64> = slots
@@ -1227,6 +1232,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
                 let sites = rampage_decompiler::worker::unpack_addresses(&packed);
                 engine.set_far_jumps(&sites).map_err(|error| failure(0, "set far jumps", error))?
             }
+            WorkerOperation::SwitchHelper { address, helper } => engine
+                .set_switch_helper(address, helper)
+                .map_err(|error| failure(address, "mark a switch helper", error))?,
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?
             }

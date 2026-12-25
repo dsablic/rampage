@@ -380,10 +380,16 @@ wrong C below was reproduced against the disassembly.
   mov pc, rT`) were not followed; they now are: 11, 12 and 55 more real functions in three programs, none fewer in
   `embedded-libs-m0.elf`, two fewer in a keyboard's firmware (next item). `_svfprintf_r` decompiles with 26 callees
   and 1 warning in place of 120 and 23.
-- [ ] **Two other Thumb-1 switch forms are not followed**: GCC `-Os` calls `__gnu_thumb1_case_uqi` (`sqi`, `uhi`, `shi`,
+- [x] **Two other Thumb-1 switch forms are not followed**: GCC `-Os` calls `__gnu_thumb1_case_uqi` (`sqi`, `uhi`, `shi`,
   `si`) with the index in `r0` and the table right after the `bl`, whose bytes are then decoded as code; Clang adds a
   byte or halfword from a table to `pc` (`add r0, pc; ldrb r0, [r0, #4]; lsls r0, r0, #1; add pc, r0`). Functions only
   their cases call are missed (two in a keyboard's firmware).
+  Done: the loader finds the helpers by their code (`thumb1.rs`), the ARM decoder makes a call to one an indirect jump
+  with its table, and the decompiler replaces it by a call fixup of ours (`rampage_decomp_switch_helper`; Ghidra's own
+  for `si` scales the offsets, which libgcc does not). Clang's forms, byte, halfword and word, are followed too.
+  Keyboard firmware: 267 to 290 of 306 real functions, none newly invented; one more in the C++ example, no change in
+  the other programs. Fixture: `thumb1-switches`, where each case calls a function of its own. Also fixed: a table at
+  the very end of the image was not followed in the C.
 - [x] **Wrong C: a missing out-pointer argument turns a variable into its initial value.** `v = -1; get(&obj, "KEY",
   &v)` with the address made by a pre-indexed store (`str r3, [r2, #-N]!`) shows `get(&obj, "KEY")`; nothing then
   seems to write `v`, so the loop that waits for it loses its exit and later code prints -1. The callee is a three

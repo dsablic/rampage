@@ -17,7 +17,7 @@ mod track;
 mod x86;
 mod xtensa;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub use operand::{MemoryOperand, OperandEvidence, OperandKind};
 pub use xtensa::XtensaDisassembler;
@@ -233,9 +233,28 @@ pub struct Target {
     /// ARM only: the sorted addresses of `bl` instructions that are jumps. Thumb-1 code has no other jump that reaches
     /// further than 2 KiB; it overwrites `lr`, which the function has saved, and nothing returns.
     pub far_jumps: std::sync::Arc<[u64]>,
+    /// ARM only: the routines of the compiler's library that dispatch a Thumb-1 switch, sorted by address.
+    pub switch_helpers: std::sync::Arc<[(u64, SwitchHelper)]>,
     /// MIPS only: the image may hold MIPS16e code, which odd code addresses, `jalx` and [`Target::thumb`] select.
     /// Without it, `jalx` targets are not followed (a microMIPS image, a Raw MIPS image).
     pub mips16: bool,
+}
+
+/// A libgcc routine (`__gnu_thumb1_case_*`) that Thumb-1 code built for size calls with a switch's index in `r0` and the
+/// table of case offsets right after the `bl`. It returns to the case, so the call is an indirect jump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchHelper {
+    /// `__gnu_thumb1_case_sqi`
+    SignedBytes,
+    /// `__gnu_thumb1_case_uqi`
+    Bytes,
+    /// `__gnu_thumb1_case_shi`
+    SignedHalves,
+    /// `__gnu_thumb1_case_uhi`
+    Halves,
+    /// `__gnu_thumb1_case_si`
+    Words,
 }
 
 /// Pointer-sized entries starting at `address`, as stored in the file (before dynamic relocation).
@@ -289,6 +308,7 @@ impl Target {
             got: None,
             m_profile: false,
             far_jumps: std::sync::Arc::new([]),
+            switch_helpers: std::sync::Arc::new([]),
             mips16: false,
         }
     }
@@ -653,6 +673,10 @@ pub trait Disassembler {
     /// For the register-indirect jump just decoded, the code address its register was formed from: the target
     /// itself, or the base a switch adds its jump-table offset to.
     fn indirect_jump_base(&self) -> Option<u64> {
+        None
+    }
+    /// For the instruction just decoded, the [`SwitchHelper`] it calls, which returns to a case of the switch.
+    fn switch_helper(&self) -> Option<u64> {
         None
     }
     /// For the register-indirect jump just decoded, the bounded switch table its register was loaded from. Its

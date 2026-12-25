@@ -36,7 +36,7 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -498,6 +498,11 @@ pub enum WorkerOperation {
     /// protocol 26.
     FarJumps {
         packed: Vec<u64>,
+    },
+    /// A registered function that dispatches a switch (see `Decompiler::set_switch_helper`); since protocol 27.
+    SwitchHelper {
+        address: u64,
+        helper: rampage_arch::SwitchHelper,
     },
     /// Name the untyped global at a data address (see `Decompiler::set_data_name`).
     DataName {
@@ -1586,6 +1591,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::CalledFunctions { packed } => engine.set_called_functions(&unpack_addresses(&packed)),
             WorkerOperation::SeparateFunctions { packed } => engine.set_separate_functions(&unpack_addresses(&packed)),
             WorkerOperation::FarJumps { packed } => engine.set_far_jumps(&unpack_addresses(&packed)),
+            WorkerOperation::SwitchHelper { address, helper } => engine.set_switch_helper(address, helper),
             WorkerOperation::DataName { address, name } => engine.set_data_name(address, &name),
             WorkerOperation::DataRegion { first, last, prefix } => engine.add_data_region(first, last, &prefix),
             WorkerOperation::Strings { packed, integer_floor } => {

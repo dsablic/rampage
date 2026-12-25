@@ -20,9 +20,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
   to uses registers or stack that only its caller can have saved. Switches that load a word from a table and move it to
   `pc` are followed too, also past a default out of reach (`bls` over a jump) and with the table's address kept on the
   stack, so the functions only their cases call are found.
+- The other `switch` forms of Thumb-1 code are followed, in discovery and in the C: GCC's calls to libgcc's
+  `__gnu_thumb1_case_*` helpers (built for size or position-independent), recognised by the helpers' code, whose table
+  after the call was decoded as instructions, and Clang's, which add a byte or halfword from a table to `pc`, or a word
+  to the table's address. A helper's call shows as the `switch`, not as a function that does nothing. Functions that
+  only such cases call are found.
+- Decompiled C shows a `switch` whose table ends where the image's readable memory does. Ghidra read eight bytes for
+  each entry, failed on the last one and left an indirect call with a warning.
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 25, `DECOMPILE_CACHE_VERSION` 19 and the worker
-  protocol 26, so stored results are redone.
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 20 and the worker
+  protocol 27, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional
