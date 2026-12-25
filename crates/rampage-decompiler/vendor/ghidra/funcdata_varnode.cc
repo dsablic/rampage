@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a store through an argument register that made or needed no address of its own does not keep
+// the address from being a call's argument.
 #include "funcdata.hh"
 
 namespace ghidra {
@@ -1824,6 +1826,52 @@ bool Funcdata::checkCallDoubleUse(const PcodeOp *opmatch,const PcodeOp *op,const
   return false;
 }
 
+/// \brief rampage: whether a STORE through a value in a call's argument register leaves the value an argument
+///
+/// Mostly an address the caller stores through was made for that. Not so where
+///   - the instruction that stores also makes the address (`str r3,[r2,#-4]!`): it need not, unless something reads the
+///     register after, and only the call does
+///   - a word goes to exactly the address of a local, made in the register: a store relative to the stack pointer does
+///     without (one of a byte, or several words, may not)
+///
+/// Without the argument nothing seems to write the local after the store: `v = -1; get(&v)` reads as -1 from there on.
+/// \param vn is the value in the register
+/// \param pointer is the value, or what was made from it, that reaches the STORE
+/// \param store is the STORE
+/// \param stack is the stack space, null if there is none
+/// \return \b true if the STORE says nothing against the value being an argument
+static bool storeKeepsArgument(const Varnode *vn,const Varnode *pointer,const PcodeOp *store,const AddrSpace *stack)
+
+{
+  if (store->getIn(1) != pointer || store->getIn(2) == pointer || !vn->isWritten()) return false;
+  while(pointer != vn) {		// The address itself, not one next to it
+    if (!pointer->isWritten()) return false;
+    const PcodeOp *copy = pointer->getDef();
+    if (copy->code() != CPUI_COPY &&
+	(copy->code() != CPUI_INT_ADD || !copy->getIn(1)->constantMatch(0))) return false;
+    pointer = copy->getIn(0);
+  }
+  const PcodeOp *def = vn->getDef();
+  if (def->getAddr() == store->getAddr()) {
+    list<PcodeOp *>::const_iterator iter;
+    for(iter=vn->beginDescend();iter!=vn->endDescend();++iter)
+      if ((*iter)->code() == CPUI_MULTIEQUAL) return false;	// The pointer of a loop that stores
+    return true;
+  }
+  int4 size = store->getIn(2)->getSize();
+  if (size < 4 || size > vn->getSize() || stack == (const AddrSpace *)0 || stack->numSpacebase() == 0) return false;
+  const VarnodeData &sp(stack->getSpacebase(0));
+  for(int4 i=0;i<16;++i) {		// What the stack pointer holds here, through copies and constant offsets
+    if (def->code() != CPUI_COPY &&
+	((def->code() != CPUI_INT_ADD && def->code() != CPUI_INT_SUB) || !def->getIn(1)->isConstant())) return false;
+    vn = def->getIn(0);
+    if (vn->getAddr() == sp.getAddr() && vn->getSize() == sp.size) return true;
+    if (!vn->isWritten()) return false;
+    def = vn->getDef();
+  }
+  return false;
+}
+
 /// \brief Test if the given Varnode seems to only be used by a CALL
 ///
 /// Part of testing whether a Varnode makes sense as parameter passing storage is looking for
@@ -1861,7 +1909,10 @@ bool Funcdata::onlyOpUse(const Varnode *invn,const PcodeOp *opmatch,const ParamT
       case CPUI_CBRANCH:
       case CPUI_BRANCHIND:
       case CPUI_LOAD:
+	res = false;
+	break;
       case CPUI_STORE:
+	if (opmatch->isCall() && storeKeepsArgument(invn,vn,op,glb->getStackSpace())) continue;	// rampage
 	res = false;
 	break;
       case CPUI_CALL:

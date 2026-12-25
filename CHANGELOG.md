@@ -13,7 +13,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional
   jumps are included. What counts as another function: one that something calls, or that has a name other than a split
   part's (`parse.cold`). A jump made while the caller's frame is still in place stays inside the function. Worker
-  protocol 23; `DECOMPILE_CACHE_VERSION` is 15, so stored decompilations are redone.
+  protocol 23; `DECOMPILE_CACHE_VERSION` is 16, so stored decompilations are redone.
+- Decompiled calls keep the address of a local the caller has just stored through (`str r3, [r2, #-4]!`, or a word
+  stored at `[r2]`), whatever is known of the callee. Without it `v = -1; get(&v)` lost its argument, nothing seemed to
+  write `v`, and a loop waiting for it became `while( true )`.
 - Decompiled ARM (A32) functions that pop one register into `pc` (`pop {pc}`, `popls {pc}`) return there; that was
   shown as `(*UNRECOVERED_JUMPTABLE)()`.
 - `xrefs` `to` a function lists the data words holding its address as `data_references`, apart from the code

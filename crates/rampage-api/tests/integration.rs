@@ -65,6 +65,7 @@ mod mips;
 mod mips16;
 mod module_references;
 mod objects;
+mod out_args;
 mod packs;
 mod passed_args;
 mod patch_frontends;

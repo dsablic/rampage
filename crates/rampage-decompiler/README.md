@@ -56,6 +56,9 @@ from the first one refused on. The shim refuses, in the second pass, one the fir
 read (`passesOnStack`).
 A result callers read: `architecture.hh` (`callersReadResult`) lets `coreaction.cc` (`ActionReturnRecovery`) keep a
 return value the function also stores. Without answers from the shim, all of these behave as upstream.
+Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `onlyOpUse`) no longer takes a STORE through
+an argument register for a use other than the call where the storing instruction also makes the address, or where it
+stores a word at exactly the address of a local.
 Tail calls: `architecture.hh` (`jumpCallsFunction`) tells `flow.cc` (`callJumpedFunctions`) which entries a direct jump
 calls: the jump becomes a CALL and a RETURN, a conditional one a branch over them. `flow.hh`/`flow.cc` follow the stack
 pointer from the entry (`frames`), and a jump made while the frame may still be there stays flow into the function's own

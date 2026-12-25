@@ -372,11 +372,16 @@ wrong C below was reproduced against the disassembly.
 - [ ] **Pieces of one large Thumb-1 function are taken for functions** where GCC reaches them with `bl` before their code
   is explored; jumps between them now show as calls (`sub_800b572()` in `embedded-libs-m0.elf`), before as repeated
   bodies. Decide it in discovery: such a piece uses the frame and registers of its caller.
-- [ ] **Wrong C: a missing out-pointer argument turns a variable into its initial value.** `v = -1; get(&obj, "KEY",
+- [x] **Wrong C: a missing out-pointer argument turns a variable into its initial value.** `v = -1; get(&obj, "KEY",
   &v)` with the address made by a pre-indexed store (`str r3, [r2, #-N]!`) shows `get(&obj, "KEY")`; nothing then
   seems to write `v`, so the loop that waits for it loses its exit and later code prints -1. The callee is a three
   instruction shim that ignores r0, moves r1 and r2 down and tail-calls. A missing argument that is the address of a
   local is worse than any other: check that case first.
+  Done: Ghidra took the store for a use of the register other than the call. A store that makes the address itself, or
+  stores a word at exactly a local's address, no longer counts. Checked on a fixture, with calls through a pointer; the
+  real file was not at hand, and shims whose code can be read were already right, so check it there. Left: a local set
+  through its address several words at a time, or by the byte, still depends on what is known of the callee, since
+  compilers also use argument registers as scratch for those.
 - [x] **Wrong C: a conditional return shows as `(*UNRECOVERED_JUMPTABLE)()`.** After `push {lr}`, a predicated
   `pop {pc}` (`popls`, `poplo`) in a loop is read as an indirect jump.
   Done: every A32 pop of one register into `pc` was, conditional or not, as Ghidra's ARM specifications name no return
