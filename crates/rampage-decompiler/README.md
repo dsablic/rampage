@@ -16,6 +16,9 @@ partial-string-read hooks, whose defaults preserve upstream behavior; `sleigh.cc
 invalidation without re-registering context variables; `funcdata.cc` resets per-analysis recovery flags.
 Type evidence: `coreaction.cc` (`buildLocaltypes`) asks the architecture which type inference starts a value with
 (`startingType`, a virtual in `architecture.hh`).
+Recovery hooks: `coreaction.hh` and `coreaction.cc` let a derived action check a call's arguments (`checkArguments`),
+derive them, parameters and results from their trials (`deriveArguments`, `deriveParameters`, `deriveResult`) and settle
+a result trial itself (`settleResult`). By default each does what Ghidra's line there did.
 Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `onlyOpUse`) no longer takes a STORE through
 an argument register for a use other than the call where the storing instruction also makes the address, or where it
 stores a word at exactly the address of a local.

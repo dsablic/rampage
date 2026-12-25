@@ -379,16 +379,15 @@ next wave:
   in nine programs three had a result (all in `embedded-libs-m4f.elf`), and one passed leftover registers to a
   callback. `decompile_entry`, which reads no whole program, does not know that nothing calls a handler. Also fixed:
   the reset handler of `raw-cortex-m-tables.elf` was refused, for the wrong `switch` value (`jumptable.cc`).
-- [ ] **Move older Ghidra patches out of the vendored sources** where nothing in Ghidra has to change, to make updates
-  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 18 files differ from 12.1.4, by
-  249 lines added and 36 removed. Done, in our own code: far jumps, switch helpers, default names, what the printer, the
-  p-code operations and several actions do differently, tail calls and calls that do not return (`src/flow_walk.hh`), C
-  declarations (`src/declarations.hh`), the parameter order and floats of hard-float ARM, effect overrides, Darwin's
-  narrow arguments and stack slots (`src/stack_slots.hh`), and what only needed a private member (`src/reach.hh`).
-  Left: actions of ours that repeat a step of Ghidra's to change something inside it, whose later fixes would not
-  arrive (`RecoverArguments::recover`, `RecoverParameters` for doubles, `RecoverResult`): see whether a small hook in
-  Ghidra does. Patches that fix a Ghidra bug stay, and could be offered upstream (`emulateutil.cc`, `jumptable.cc`,
-  `varmap.cc`).
+- [x] **Move older Ghidra patches out of the vendored sources** where that is cheap, to make updates from upstream
+  easier (rule and commands in `crates/rampage-decompiler/README.md`). 19 files differ from 12.1.4, by 272 lines added
+  and 40 removed. In our own code: far jumps, switch helpers, default names, what the printer, the p-code operations and
+  several actions do differently, tail calls and calls that do not return (`src/flow_walk.hh`), C declarations
+  (`src/declarations.hh`), the parameter order and floats of hard-float ARM, effect overrides, Darwin's narrow arguments
+  and stack slots (`src/stack_slots.hh`), and what only needed a private member (`src/reach.hh`). The actions that find
+  arguments, parameters and results run Ghidra's own steps, with small hooks in `coreaction.cc`. `Printer::opCall`
+  still repeats Ghidra's for calls with comments between their arguments: compare it on an update. Patches that fix a
+  Ghidra bug stay, and could be offered upstream (`emulateutil.cc`, `jumptable.cc`, `varmap.cc`).
 - [ ] **C that differed once**: in one comparison of two builds under load, three functions of `hello-x64.exe`
   (`0x140025250`, `0x140025f10`, `0x1400260b0`) had other C; which build's was not kept. Some 220 more runs of that
   program, also under load, gave the same C each time. Keep the outputs if it happens again.

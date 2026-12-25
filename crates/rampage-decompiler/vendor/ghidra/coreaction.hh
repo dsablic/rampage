@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: derived classes may change how arguments, parameters and results follow from their trials
+// (checkArguments, deriveArguments, deriveParameters, settleResult, deriveResult).
 /// \file coreaction.hh
 /// \brief Core decompilation actions which are indepedent of any particular architecture
 ///
@@ -746,6 +748,12 @@ public:
 /// This needs to be called \b after ActionHeritage and \b after ActionDirectWrite
 /// but \b before any simplification or copy propagation has been performed.
 class ActionActiveParam : public Action {
+protected:
+  /// rampage: check the trials of a call that are not checked yet
+  virtual void checkArguments(Funcdata &data,FuncCallSpecs *fc,AliasChecker &aliascheck) {
+    fc->checkInputTrialUse(data,aliascheck); }
+  /// rampage: decide which trials are arguments of the call
+  virtual void deriveArguments(Funcdata &data,FuncCallSpecs *fc) { fc->deriveInputMap(fc->getActiveInput()); }
 public:
   ActionActiveParam(const string &g) : Action( 0, "activeparam",g) {}	///< Constructor
   virtual Action *clone(const ActionGroupList &grouplist) const {
@@ -795,6 +803,11 @@ public:
 /// \brief Determine data-flow holding the \e return \e value of the function.
 class ActionReturnRecovery : public Action {
   static void buildReturnOutput(ParamActive *active,PcodeOp *retop,Funcdata &data);
+protected:
+  /// rampage: decide about a trial without Ghidra's own checks, returning \b true if it is settled
+  virtual bool settleResult(Funcdata &data,PcodeOp *retop,ParamTrial &trial) { return false; }
+  /// rampage: decide which trials are the result
+  virtual void deriveResult(Funcdata &data,ParamActive *active) { data.getFuncProto().deriveOutputMap(active); }
 public:
   ActionReturnRecovery(const string &g) : Action( 0, "returnrecovery",g) {}	///< Constructor
   virtual Action *clone(const ActionGroupList &grouplist) const {
@@ -890,6 +903,10 @@ public:
 /// If the prototype wasn't originally known, the discovered input Varnodes are analyzed
 /// to determine a prototype based on the prototype model.
 class ActionInputPrototype : public Action {
+protected:
+  /// rampage: decide which trials are parameters. A trial's slot, less one, is the index of its Varnode in \b triallist
+  virtual void deriveParameters(Funcdata &data,ParamActive *active,vector<Varnode *> &triallist) {
+    data.getFuncProto().deriveInputMap(active); }
 public:
   ActionInputPrototype(const string &g) : Action(rule_onceperfunc,"inputprototype",g) {}	///< Constructor
   virtual Action *clone(const ActionGroupList &grouplist) const {

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 // Modified for rampage: the architecture may choose the data-type that inference starts a Varnode with (startingType).
+// Derived actions may change how arguments, parameters and results follow from their trials.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -1770,7 +1771,7 @@ int4 ActionActiveParam::apply(Funcdata &data)
 	ParamActive *activeinput = fc->getActiveInput();
 	bool trimmable = ((activeinput->getNumPasses()>0)||(fc->getOp()->code() != CPUI_CALLIND));
 	if (!activeinput->isFullyChecked())
-	  fc->checkInputTrialUse(data,aliascheck);
+	  checkArguments(data,fc,aliascheck);	// rampage
 	activeinput->finishPass();
 	if (activeinput->getNumPasses() > activeinput->getMaxPass())
 	  activeinput->markFullyChecked();
@@ -1780,7 +1781,7 @@ int4 ActionActiveParam::apply(Funcdata &data)
 	  if (activeinput->needsFinalCheck())
 	    fc->finalInputCheck();
 	  fc->resolveModel(activeinput);
-	  fc->deriveInputMap(activeinput);
+	  deriveArguments(data,fc);	// rampage
 	  fc->buildInputFromTrials(data);
 	  fc->clearActiveInput();
 	  count += 1;
@@ -1955,6 +1956,7 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
       for(i=0;i<active->getNumTrials();++i) {
 	ParamTrial &trial(active->getTrial(i));
 	if (trial.isChecked()) continue; // Already checked
+	if (settleResult(data,op,trial)) { count += 1; continue; }	// rampage
 	int4 slot = trial.getSlot();
 	vn = op->getIn(slot);
 	if (ancestorReal.execute(op,slot,&trial,false))
@@ -1969,7 +1971,7 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
       active->markFullyChecked();
 
     if (active->isFullyChecked()) {
-      data.getFuncProto().deriveOutputMap(active);
+      deriveResult(data,active);	// rampage
       iterend = data.endOp(CPUI_RETURN);
       for(iter=data.beginOp(CPUI_RETURN);iter!=iterend;++iter) {
 	op = *iter;
@@ -4781,7 +4783,7 @@ int4 ActionInputPrototype::apply(Funcdata &data)
       }
     }
     data.getFuncProto().resolveModel(&active);
-    data.getFuncProto().deriveInputMap(&active); // Derive the correct prototype from trials
+    deriveParameters(data,&active,triallist); // rampage: Derive the correct prototype from trials
     // Create any unreferenced input varnodes
     for(int4 i=0;i<active.getNumTrials();++i) {
       ParamTrial &paramtrial(active.getTrial(i));

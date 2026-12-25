@@ -733,32 +733,20 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         }
     }
 
-    // One call's step of ActionActiveParam::apply, with the two above in it.
-    void recover(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call, ghidra::AliasChecker &aliases) {
-        using namespace ghidra;
-        ParamActive *active = call->getActiveInput();
-        // An indirect call is not trimmable until a simplification pass had the chance to make it a direct one.
-        bool trimmable = active->getNumPasses() > 0 || call->getOp()->code() != CPUI_CALLIND;
-        if (!active->isFullyChecked()) {
-            traceMoves(data, call);
-            joinDoubles(data, call);
-            checkConsumed(data, call);
-            call->checkInputTrialUse(data, aliases);
-        }
-        active->finishPass();
-        if (active->getNumPasses() > active->getMaxPass()) active->markFullyChecked();
-        else count += 1;  // There is still work to do
-        if (!trimmable || !active->isFullyChecked()) return;
-        if (active->needsFinalCheck()) call->finalInputCheck();
-        call->resolveModel(active);
+protected:
+    void checkArguments(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call, ghidra::AliasChecker &aliases) override {
+        traceMoves(data, call);
+        joinDoubles(data, call);
+        checkConsumed(data, call);
+        ActionActiveParam::checkArguments(data, call, aliases);
+    }
+    void deriveArguments(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) override {
+        ghidra::ParamActive *active = call->getActiveInput();
         joinHalves(data, call);
-        const std::vector<Address> doubles = splitDoubles(call, active);
-        const std::vector<Address> seen = activeTrials(active);
+        const std::vector<ghidra::Address> doubles = splitDoubles(call, active);
+        const std::vector<ghidra::Address> seen = activeTrials(active);
         deriveInputs(extended(data.getArch()), call, active);
         mergeDoubles(data, call, doubles, seen, active);
-        call->buildInputFromTrials(data);
-        call->clearActiveInput();
-        count += 1;
     }
 
 public:
@@ -766,29 +754,11 @@ public:
     ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
         return groups.contains(getGroup()) ? new RecoverArguments(getGroup()) : nullptr;
     }
-    ghidra::int4 apply(ghidra::Funcdata &data) override {
-        using namespace ghidra;
-        AliasChecker aliases;
-        aliases.gather(&data, data.getArch()->getStackSpace(), true);
-        for (int4 i = 0; i < data.numCalls(); ++i) {
-            FuncCallSpecs *call = data.getCallSpecs(i);
-            try {
-                if (call->isInputActive()) recover(data, call, aliases);
-            } catch (LowlevelError &err) {
-                std::ostringstream text;
-                text << "Error processing " << call->getName();
-                if (call->getOp() != nullptr) text << " called at " << call->getOp()->getSeqNum();
-                text << ": " << err.explain;
-                throw LowlevelError(text.str());
-            }
-        }
-        return 0;
-    }
 };
 
-// Finds the function's parameters as ActionInputPrototype does, in rampage's order, with those in float registers as
-// floats, and doubles in float registers as well: each is an input that Ghidra finds no place for in the hard-float ARM
-// conventions, which list the registers of its halves.
+// Has Ghidra find the function's parameters in rampage's order, those in float registers as floats, and doubles in
+// float registers as well: each is an input that it finds no place for in the hard-float ARM conventions, which list
+// the registers of its halves.
 class RecoverParameters : public ghidra::ActionInputPrototype {
     // Whether `op` reads half of a double; `reads` gets the operations that do, with the half they read.
     static bool readsHalf(ghidra::PcodeOp *op, std::vector<std::pair<ghidra::PcodeOp *, ghidra::int4>> &reads) {
@@ -844,16 +814,15 @@ class RecoverParameters : public ghidra::ActionInputPrototype {
         }
     }
 
-    // Puts what Ghidra found in rampage's order, and types what is in float registers and has no type as floats, read
-    // or not: one that the function ignores keeps the later ones in place.
-    static void arrange(ghidra::Funcdata &data) {
+    static bool isDouble(const ghidra::FuncProto &proto, const ghidra::Varnode *input) {
+        return input->getSize() == 8 && passesDouble(proto, input->getAddr()) && !input->hasNoDescend();
+    }
+
+    // Types what is in float registers and has no type as floats, read or not: one that the function ignores keeps the
+    // later ones in place.
+    static void typeFloats(ghidra::Funcdata &data) {
         using namespace ghidra;
         FuncProto &proto = data.getFuncProto();
-        const auto rank = [&](const ParameterPieces &piece) {
-            if (piece.addr.getSpace()->getType() == IPTR_SPACEBASE) return 2;
-            const int4 size = piece.type->getSize();
-            return hasFloatRegister(proto, piece.addr, size) || (size == 8 && passesDouble(proto, piece.addr)) ? 1 : 0;
-        };
         std::vector<ParameterPieces> pieces;
         bool isMethod = false, changed = false;
         for (int4 i = 0; i < proto.numParams(); ++i) {
@@ -863,7 +832,7 @@ class RecoverParameters : public ghidra::ActionInputPrototype {
             piece.type = parameter->getType();
             piece.flags = 0;
             const int4 size = parameter->getSize();
-            if (data.isHighOn() && piece.type->getMetatype() == TYPE_UNKNOWN
+            if (piece.type->getMetatype() == TYPE_UNKNOWN
                 && (isFloatRegisterInput(proto, piece.addr, size) || (size == 8 && passesDouble(proto, piece.addr)))) {
                 piece.type = data.getArch()->types->getBase(size, TYPE_FLOAT);
                 changed = true;
@@ -871,15 +840,34 @@ class RecoverParameters : public ghidra::ActionInputPrototype {
             isMethod = isMethod || parameter->isThisPointer();
             pieces.push_back(piece);
         }
-        const auto before = [&](const ParameterPieces &a, const ParameterPieces &b) { return rank(a) < rank(b); };
-        if (extended(data.getArch()).coreRegistersFirst && !std::is_sorted(pieces.begin(), pieces.end(), before)) {
-            std::stable_sort(pieces.begin(), pieces.end(), before);
-            changed = true;
-        }
         if (!changed) return;
         proto.clearUnlockedInput();
         for (size_t i = 0; i < pieces.size(); ++i) proto.setParam(int4(i), "", pieces[i]);
         if (isMethod) proto.getParam(0)->setThisPointer(true);
+    }
+
+protected:
+    // Each double is two trials with the same input here, one for each half, as the convention has it.
+    void deriveParameters(ghidra::Funcdata &data, ghidra::ParamActive *active,
+                          std::vector<ghidra::Varnode *> &inputs) override {
+        using namespace ghidra;
+        const FuncProto &proto = data.getFuncProto();
+        std::vector<Address> doubles;
+        for (auto iter = data.beginDef(Varnode::input); iter != data.endDef(Varnode::input); ++iter) {
+            if (!isDouble(proto, *iter)) continue;
+            const Address low = (*iter)->getAddr();
+            const int4 known = active->whichTrial(low, 8);
+            if (known >= 0) active->getTrial(known).markNoUse();
+            for (int4 offset : {0, 4}) {
+                active->registerTrial(low + offset, 4);
+                active->getTrial(active->getNumTrials() - 1).markActive();
+                inputs.push_back(*iter);
+            }
+            doubles.push_back(low);
+        }
+        const std::vector<Address> seen = activeTrials(active);
+        deriveInputMap(proto, *active);
+        dropGaps(doubles, seen, active);
     }
 
 public:
@@ -888,59 +876,11 @@ public:
         return groups.contains(getGroup()) ? new RecoverParameters(getGroup()) : nullptr;
     }
     ghidra::int4 apply(ghidra::Funcdata &data) override {
-        using namespace ghidra;
-        FuncProto &proto = data.getFuncProto();
-        const auto isDouble = [&](const Varnode *input) {
-            return input->getSize() == 8 && passesDouble(proto, input->getAddr()) && !input->hasNoDescend();
-        };
-        if (proto.isInputLocked()) return ActionInputPrototype::apply(data);
-        if (std::none_of(data.beginDef(Varnode::input), data.endDef(Varnode::input), isDouble)) {
-            const int4 result = ActionInputPrototype::apply(data);
-            arrange(data);
-            return result;
-        }
-        data.getScopeLocal()->clearCategory(Symbol::fake_input);
-        proto.clearUnlockedInput();
-        ParamActive active(false);
+        if (data.getFuncProto().isInputLocked()) return ActionInputPrototype::apply(data);
         splitHalves(data);
-        std::vector<Varnode *> inputs;  // By trial: the halves of a double have the same
-        const auto add = [&](Varnode *input, const Address &address, int4 size) {
-            active.registerTrial(address, size);
-            if (!input->hasNoDescend()) active.getTrial(active.getNumTrials() - 1).markActive();
-            inputs.push_back(input);
-        };
-        for (auto iter = data.beginDef(Varnode::input); iter != data.endDef(Varnode::input); ++iter) {
-            Varnode *input = *iter;
-            if (isDouble(input)) {
-                add(input, input->getAddr(), 4);
-                add(input, input->getAddr() + 4, 4);
-            } else if (proto.possibleInputParam(input->getAddr(), input->getSize())) {
-                add(input, input->getAddr(), input->getSize());
-            }
-        }
-        proto.resolveModel(&active);
-        const std::vector<Address> seen = activeTrials(&active);
-        deriveInputMap(proto, active);
-        std::vector<Address> doubles;
-        for (const Varnode *input : inputs)
-            if (isDouble(input)) doubles.push_back(input->getAddr());
-        dropGaps(doubles, seen, &active);
-        // One in between that the function does not read
-        for (int4 i = 0; i < active.getNumTrials(); ++i) {
-            ParamTrial &trial = active.getTrial(i);
-            if (!trial.isUnref() || !trial.isUsed()) continue;
-            if (data.hasInputIntersection(trial.getSize(), trial.getAddress())) {
-                trial.markNoUse();
-                continue;
-            }
-            inputs.push_back(data.setInputVarnode(data.newVarnode(trial.getSize(), trial.getAddress())));
-            trial.setSlot(int4(inputs.size()));
-        }
-        if (data.isHighOn()) proto.updateInputTypes(data, inputs, &active);
-        else proto.updateInputNoTypes(data, inputs, &active);
-        arrange(data);
-        data.clearDeadVarnodes();
-        return 0;
+        const ghidra::int4 result = ActionInputPrototype::apply(data);
+        if (data.isHighOn()) typeFloats(data);
+        return result;
     }
 };
 
@@ -1401,26 +1341,48 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         }
     }
 
-    static bool isResult(ghidra::Funcdata &data, ghidra::ParamActive *active, ghidra::PcodeOp *ret,
-                         ghidra::ParamTrial &trial, ghidra::AncestorRealistic &ancestors) {
+protected:
+    bool settleResult(ghidra::Funcdata &data, ghidra::PcodeOp *ret, ghidra::ParamTrial &trial) override {
+        using namespace ghidra;
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        ParamActive *active = data.getActiveOutput();
         // Callers that read a double settle it, also where a path returns the function's own first parameter.
-        const auto isRead = [&](const ghidra::ParamTrial &result) {
-            return result.getSize() == 8
-                && extended(data.getArch()).callersReadResult(data.getAddress(), result.getAddress(), 8);
+        const auto isRead = [&](const ParamTrial &result) {
+            return result.getSize() == 8 && arch.callersReadResult(data.getAddress(), result.getAddress(), 8);
         };
-        if (isRead(trial)) return true;
-        for (ghidra::int4 i = 0; i < active->getNumTrials(); ++i)
-            if (isRead(active->getTrial(i))) return false;
-        if (returnedElsewhere(active, ret, trial)) return false;
+        if (isRead(trial)) {
+            trial.markActive();
+            return true;
+        }
+        for (int4 i = 0; i < active->getNumTrials(); ++i)
+            if (isRead(active->getTrial(i))) return true;
+        if (returnedElsewhere(active, ret, trial)) return true;
         // `s->w = sinf(x);` and `sinf(x);` leave the result where `return sinf(x);` does: the callers tell them apart.
-        if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial))
-            return !extended(data.getArch())
-                        .callersIgnoreResult(data.getAddress(), trial.getAddress(), trial.getSize());
-        if (!ancestors.execute(ret, trial.getSlot(), &trial, false)) return false;
+        if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial)) {
+            if (!arch.callersIgnoreResult(data.getAddress(), trial.getAddress(), trial.getSize())) trial.markActive();
+            return true;
+        }
         // A value callers read after the call is the result, also where the function stores it as well.
-        return extended(data.getArch()).callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
-            || movedToReturn(active, ret, trial)
-            || data.ancestorOpUse(data.getArch()->trim_recurse_max, ret->getIn(trial.getSlot()), ret, trial, 0, 0);
+        if (!arch.callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
+            && !movedToReturn(active, ret, trial)) return false;
+        AncestorRealistic ancestors;
+        if (ancestors.execute(ret, trial.getSlot(), &trial, false)) trial.markActive();
+        return true;
+    }
+    void deriveResult(ghidra::Funcdata &data, ghidra::ParamActive *active) override {
+        using namespace ghidra;
+        std::vector<ParamTrial> results;
+        for (int4 i = 0; i < active->getNumTrials(); ++i)
+            if (active->getTrial(i).isActive()) results.push_back(active->getTrial(i));
+        // A double (joinDouble) is whole already
+        bool isFloat = results.size() == 1 && isFloatRegisterInput(data.getFuncProto(), results[0].getAddress(), 4);
+        for (auto iter = data.beginOp(CPUI_RETURN); isFloat && iter != data.endOp(CPUI_RETURN); ++iter)
+            if (results[0].getSize() != 8 && !(*iter)->isDead() && (*iter)->getHaltType() == 0)
+                isFloat = results[0].getSlot() < (*iter)->numInput()
+                    && isWhole(data, (*iter)->getIn(results[0].getSlot()));
+        if (isFloat) static_cast<ExtendedArchitecture *>(data.getArch())->floatResults.insert(data.getAddress());
+        splitDouble(data, active);
+        ActionReturnRecovery::deriveResult(data, active);
     }
 
 public:
@@ -1439,45 +1401,8 @@ public:
             count += 1;
             return 0;
         }
-        AncestorRealistic ancestors;
-        for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
-            PcodeOp *ret = *iter;
-            if (ret->isDead() || ret->getHaltType() != 0) continue;
-            for (int4 i = 0; i < active->getNumTrials(); ++i) {
-                ParamTrial &trial = active->getTrial(i);
-                if (trial.isChecked()) continue;
-                if (isResult(data, active, ret, trial, ancestors)) trial.markActive();
-                count += 1;
-            }
-        }
-        const auto isActive = [](const ParamTrial &trial) { return trial.isActive(); };
-        const auto actives = [&]() {
-            std::vector<ParamTrial> found;
-            for (int4 i = 0; i < active->getNumTrials(); ++i)
-                if (isActive(active->getTrial(i))) found.push_back(active->getTrial(i));
-            return found;
-        }();
-        if (active->getNumPasses() >= active->getMaxPass()) splitDouble(data, active);
-        // Ghidra's own then finds nothing left to check and does the rest. Where this was not the last pass, what is
-        // undecided stays so.
-        std::vector<ParamTrial> undecided;
-        for (int4 i = 0; i < active->getNumTrials(); ++i) {
-            ParamTrial &trial = active->getTrial(i);
-            undecided.push_back(trial);
-            if (!trial.isChecked()) trial.markInactive();
-        }
-        std::set<Address> &floats = static_cast<ExtendedArchitecture *>(data.getArch())->floatResults;
-        floats.erase(data.getAddress());
-        bool isFloat = actives.size() == 1 && isFloatRegisterInput(data.getFuncProto(), actives[0].getAddress(), 4);
-        for (auto iter = data.beginOp(CPUI_RETURN); isFloat && iter != data.endOp(CPUI_RETURN); ++iter)
-            if (actives[0].getSize() != 8 && !(*iter)->isDead() && (*iter)->getHaltType() == 0)
-                isFloat = actives[0].getSlot() < (*iter)->numInput()
-                    && isWhole(data, (*iter)->getIn(actives[0].getSlot()));
-        int4 result = ActionReturnRecovery::apply(data);
-        if (isFloat && data.getActiveOutput() == nullptr) floats.insert(data.getAddress());
-        if (data.getActiveOutput() != nullptr)
-            for (int4 i = 0; i < active->getNumTrials(); ++i) active->getTrial(i) = undecided[i];
-        return result;
+        static_cast<ExtendedArchitecture *>(data.getArch())->floatResults.erase(data.getAddress());
+        return ActionReturnRecovery::apply(data);
     }
 };
 
