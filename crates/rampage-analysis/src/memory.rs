@@ -214,7 +214,7 @@ fn a_profile_thumb(binary: &Binary) -> bool {
 }
 
 /// Whether `address` holds at least one printable ASCII byte followed, within the run, by a NUL.
-fn starts_text(binary: &Binary, address: u64) -> bool {
+pub(crate) fn starts_text(binary: &Binary, address: u64) -> bool {
     const LIMIT: usize = 256;
     let Some(bytes) = binary.read_to_segment_end(address) else { return false };
     let printable = |byte: u8| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t' | b'\n' | b'\r');

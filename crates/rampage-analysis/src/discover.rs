@@ -448,6 +448,8 @@ struct Round {
     hint_modes: BTreeMap<u64, bool>,
     /// Jump targets promoted to functions because two functions jump to them (shared tails).
     tails: BTreeSet<u64>,
+    /// Shared tails phase 2 dropped and promoted again, which stay whatever jumps to them.
+    kept: BTreeSet<u64>,
     /// Phase 1's starts whose first instruction does not decode: known starts until phase 1 settles.
     empty: BTreeSet<u64>,
     /// Switch tables proven across joins, by function and jump.
@@ -638,6 +640,8 @@ where
     let mut assumed = Assumed::new();
     let mut rejected = BTreeSet::new();
     let mut false_starts = BTreeSet::new();
+    let mut dropped: BTreeSet<u64> = BTreeSet::new();
+    let mut kept: BTreeSet<u64> = BTreeSet::new();
     let (mut results, modes) = loop {
         let starts: Vec<u64> = known.iter().copied().collect();
         let mut results = BTreeMap::new();
@@ -694,8 +698,17 @@ where
             code_modes.remove(start);
         }
         let data = |start: &u64| in_ranges(&tables, *start) || false_starts.contains(start);
-        known.retain(|start| !undecodable.contains(start) && !data(start));
+        // As in phase 1: a tail this phase promoted together with the code that jumps to it may be left with one
+        // jumper once every function stops at both.
+        let judged =
+            tails.iter().filter(|tail| known.contains(tail) && !initial_seeds.contains(tail) && !kept.contains(tail));
+        let stale = stale_tails(&tail_jumpers(judged, results.values()));
+        known.retain(|start| !undecodable.contains(start) && !data(start) && !stale.contains(start));
         added.retain(|start| !data(start));
+        // One dropped before that two functions share without it stays this time, so this settles.
+        kept.extend(added.intersection(&dropped));
+        tails.retain(|tail| !stale.contains(tail));
+        dropped.extend(stale);
         if added.is_empty() && targets == branch_targets && known.len() == explored && proven == assumed {
             break (results, modes);
         }
@@ -723,8 +736,19 @@ where
 
     // The phase 2 loop leaves `branch_targets` sorted and distinct.
     let seeds = initial_seeds;
-    let round =
-        Round { results, known, undecodable, branch_targets, code_modes, hint_modes, assumed, tails, empty, seeds };
+    let round = Round {
+        results,
+        known,
+        undecodable,
+        branch_targets,
+        code_modes,
+        hint_modes,
+        assumed,
+        tails,
+        kept,
+        empty,
+        seeds,
+    };
     Ok((round, noreturn))
 }
 
@@ -761,6 +785,40 @@ where
             },
         )
         .collect()
+}
+
+/// The functions among `results` that jump to each of `targets`, except the targets one of them names as a start by
+/// other means (a call or a code pointer).
+fn tail_jumpers<'a>(
+    targets: impl Iterator<Item = &'a u64>,
+    results: impl Iterator<Item = &'a Explored>,
+) -> BTreeMap<u64, BTreeSet<u64>> {
+    let mut jumpers: BTreeMap<u64, BTreeSet<u64>> = targets.map(|&target| (target, BTreeSet::new())).collect();
+    for result in results {
+        for target in &result.new_seeds {
+            jumpers.remove(target);
+        }
+        for target in &result.jumps {
+            if let Some(from) = jumpers.get_mut(target) {
+                from.insert(result.function.address);
+            }
+        }
+    }
+    jumpers
+}
+
+/// The shared tails that are none any more, of which `jumpers` gives the functions that still jump to each: fewer than
+/// two. One that another such tail jumps to waits, since the code of a dropped tail goes back to every function that
+/// reaches it, which may then share this one; of tails that only jump to each other, the first goes.
+fn stale_tails(jumpers: &BTreeMap<u64, BTreeSet<u64>>) -> BTreeSet<u64> {
+    let lone = |tail: &u64| jumpers.get(tail).is_some_and(|from| from.len() < 2);
+    let stale: BTreeSet<u64> = jumpers.keys().copied().filter(lone).collect();
+    let settled: BTreeSet<u64> = stale
+        .iter()
+        .copied()
+        .filter(|tail| !jumpers[tail].iter().any(|from| from != tail && stale.contains(from)))
+        .collect();
+    if settled.is_empty() { stale.into_iter().take(1).collect() } else { settled }
 }
 
 /// Phase 1's known starts, the latest exploration of each, and the shared tails among them.

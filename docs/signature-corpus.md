@@ -236,12 +236,12 @@ fixture's own objects), so any name on the fixture's own code counts as spurious
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `embedded-libs-m4f` (ELF) | 158 | 91 | 101 | 0 | 100% | 63.9% (was 60.1%) |
 | `embedded-libs-m4f` (Raw, vector table) | 158 | 91 | 101 | 0 | 100% | 63.9% (was 60.1%) |
-| `embedded-libs-m0` (ELF) | 227 | 73 | 105 | 0 | 100% | 46.3% (was 45.4%) |
+| `embedded-libs-m0` (ELF) | 227 | 75 | 107 | 0 | 100% | 47.1% (was 45.4%) |
 | `embedded-libs-m0` (Raw, vector table) | 227 | 73 | 105 | 0 | 100% | 46.3% (was 45.4%) |
 
 The operand tier and the hooks call graph were measured on these fixtures once, after both were chosen and
 gated on dev (final read 1 of this split; rebuilding the tier with the split negatives and wide stack
-adjustments later changed no fixture count). Of the signature names, 10 (M4F) and 2 (M0) carry the tier's source. The tier names `xQueueGenericReset`, `xQueueGenericCreate`, the
+adjustments later changed no fixture count; discovery later found two more functions of the M0 ELF through its data, both named). Of the signature names, 10 (M4F) and 2 (M0) carry the tier's source. The tier names `xQueueGenericReset`, `xQueueGenericCreate`, the
 ARMv7-M port's three exception handlers and `pvPortMalloc` on M4F, `vRestoreContextOfFirstTask` and
 `SVC_Handler` on M0, and takes over four names the call graph gave before; the call graph change alone changes
 neither fixture. The gain is far below dev's: the fixtures' misses are mostly code GCC 14.3 laid out differently
@@ -249,7 +249,7 @@ neither fixture. The gain is far below dev's: the fixtures' misses are mostly co
 51.3% and 31.3%.
 
 The `libid-embedded-m4f` and `libid-embedded-m0` slices of `tests/fixtures/data/eval-manifest.json` gate the
-scheme-3 database alone on the ELF rows (81 and 71); `crates/rampage-api/tests/bundled_signatures.rs` gates
+scheme-3 database alone on the ELF rows (81 and 73); `crates/rampage-api/tests/bundled_signatures.rs` gates
 identification as the product runs it (signatures, the operand tier, then the call graph) on the ELFs, and the MCP Raw-project tests
 (`crates/rampage-mcp/tests/raw_project.rs`) on the Raw rows, each requiring exactly those counts with every name
 matching the truth. The fixtures also join the toolid truth as `arm-none-eabi-gcc`

@@ -18,6 +18,7 @@ pub mod rtti;
 pub mod ssa;
 pub mod strings;
 pub mod structure;
+mod table_pointers;
 pub mod triage;
 pub mod type_evidence;
 pub mod vtable_writers;

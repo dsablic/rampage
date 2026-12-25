@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::code_integrity;
 use crate::discover::{Program, try_discover_extensible, try_discover_with_noreturn, try_extend};
 use crate::noreturn::return_facts_with_stub_names;
-use crate::record_pointers;
+use crate::{record_pointers, table_pointers};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Function {
@@ -118,8 +118,9 @@ where
             try_discover_with_noreturn(&memory, &new_decoder, seeds, facts)
         }
     };
-    // Only 32-bit ARM with vtables can seed constructors later; keep what extending the discovery needs.
-    let extensible = binary.arch == Arch::Arm && !address_points.is_empty();
+    // 32-bit ARM with vtables can seed constructors later, and an M-profile ELF the functions its data names; keep
+    // what extending the discovery needs.
+    let extensible = binary.arch == Arch::Arm && (!address_points.is_empty() || table_pointers::applies(binary));
     let (mut program, base) = if !extensible {
         (discover_with(&seeds, &facts)?, None)
     } else if excluded.is_empty() {
@@ -136,6 +137,24 @@ where
         crate::vtable_writers::gap_seeds(binary, &program, &address_points, decoder.as_mut())
     };
     let pools_truncated = writers.pools_truncated;
+    // Discovery again with `seeds`, of which `added` came after the first one: only those and what they touch are
+    // explored, and everything when that cannot match a full discovery.
+    let extend_or_discover = |seeds: &[u64], added: &[u64], facts: &crate::discover::ReturnFacts| {
+        let extended = match &base {
+            #[cfg(test)]
+            Some(_) if tests_support::FULL_REDISCOVERY.get() => None,
+            Some(base) if excluded.is_empty() => try_extend(binary, &new_decoder, base, added, facts)?,
+            Some(base) => try_extend(&memory, &new_decoder, base, added, facts)?,
+            None => None,
+        };
+        #[cfg(test)]
+        tests_support::EXTENDED.set(extended.is_some());
+        match extended {
+            Some(program) => Ok(program),
+            None => discover_with(seeds, facts),
+        }
+    };
+    let mut added: Vec<u64> = Vec::new();
     let writers: Vec<(u64, bool)> =
         writers.seeds.into_iter().filter(|(start, _)| excluded.iter().all(|range| !range.contains(start))).collect();
     #[cfg(test)]
@@ -147,21 +166,8 @@ where
                 facts.seed_modes.insert(start, true);
             }
         }
-        let new: Vec<u64> = writers.iter().map(|&(start, _)| start).collect();
-        // Only the new starts and what they touch are explored; a full discovery when that cannot match one.
-        let extended = match &base {
-            #[cfg(test)]
-            Some(_) if tests_support::FULL_REDISCOVERY.get() => None,
-            Some(base) if excluded.is_empty() => try_extend(binary, &new_decoder, base, &new, &facts)?,
-            Some(base) => try_extend(&memory, &new_decoder, base, &new, &facts)?,
-            None => None,
-        };
-        #[cfg(test)]
-        tests_support::EXTENDED.set(extended.is_some());
-        program = match extended {
-            Some(program) => program,
-            None => discover_with(&seeds, &facts)?,
-        };
+        added.extend(writers.iter().map(|&(start, _)| start));
+        program = extend_or_discover(&seeds, &added, &facts)?;
     }
     let discover = |seeds: &[u64]| discover_with(seeds, &facts);
     // Xtensa: prologue matches seed further passes, less those inside a block another function holds (instruction
@@ -214,6 +220,21 @@ where
             program = discover(&seeds)?;
         }
         program.record_seeds = pass.report();
+    }
+    // An M-profile ELF: functions only the image's data names, a few rounds while each finds more.
+    if table_pointers::applies(binary) {
+        let mut decoder = new_decoder()?;
+        let pass = table_pointers::TablePass::new(binary);
+        for _ in 0..table_pointers::MAX_ROUNDS {
+            let mut found = pass.round(binary, &program, decoder.as_mut());
+            found.retain(|target| excluded.iter().all(|range| !range.contains(target)));
+            if found.is_empty() {
+                break;
+            }
+            seeds.extend(&found);
+            added.extend(found);
+            program = extend_or_discover(&seeds, &added, &facts)?;
+        }
     }
     program.vtable_writer_pools_truncated = pools_truncated;
     Ok(program)
@@ -620,6 +641,22 @@ mod exidx_tests {
         super::tests_support::FULL_REDISCOVERY.set(true);
         let full = analyze(&binary).unwrap();
         assert!(extended == full, "extending by constructor seeds differs from a full discovery");
+    }
+
+    /// So does seeding, over several rounds, the functions only an image's data names.
+    #[test]
+    fn extending_by_functions_data_names_matches_a_full_rediscovery() {
+        for name in ["handler-tables-m0", "handler-tables-m4"] {
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/bin/{name}.elf"));
+            let binary = Binary::open(path).unwrap();
+            super::tests_support::EXTENDED.set(false);
+            super::tests_support::FULL_REDISCOVERY.set(false);
+            let extended = analyze(&binary).unwrap();
+            assert!(super::tests_support::EXTENDED.get(), "{name}: the discovery was extended, not redone");
+            super::tests_support::FULL_REDISCOVERY.set(true);
+            assert!(extended == analyze(&binary).unwrap(), "{name}: extending differs from a full discovery");
+        }
     }
 
     /// A Thumb leaf (`movs r0, #1; bx lr`) at 0x10000 in an image whose loader knows no Thumb ranges: the range's

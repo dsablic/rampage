@@ -8,6 +8,15 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- Functions that only a Cortex-M ELF's data names are found without symbols: the handlers of command tables, arrays of
+  function pointers, device records, callbacks in literal pools and the `.init_array` and `.fini_array` entries. Nothing
+  calls them directly, and in an image linked at 0 a table's address was not taken for a reference, so a stripped image
+  lost them all with everything only they call. A word in data counts when what it points at can begin a function: a
+  `push {…, lr}` after the end of other code, or, for a leaf, code that saves what it uses, in a table of such pointers
+  or at an address no small constant reaches. Case labels, strings and constants that reach into code do not.
+- A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
+  pieces of a function were listed as functions, mostly in Thumb-1 code. `ANALYSIS_VERSION` is 24, so stored analyses
+  are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional

@@ -423,11 +423,18 @@ wrong C below was reproduced against the disassembly.
   Done: the C has the values as a comment after the call, split by the widths the called function reads them with
   (`constant_data.rs`). `read_data` alone still shows pointer-sized words, since it does not know the reader.
 
-- [ ] **Functions only reached through a table are not discovered in a stripped ELF**: a Thumb image linked at 0 with a
+- [x] **Functions only reached through a table are not discovered in a stripped ELF**: a Thumb image linked at 0 with a
   command table, a table of 40 adjacent function pointers and device records, none of whose functions is called
   directly: 115 of 130 table words are named as not proven, since no discovered function starts there (with symbols
   125 of 130 are found, none false). A run of adjacent words that all lead to plausible Thumb entries, at an address
   code refers to, could seed discovery; measure false functions first.
+  Done for ELF files marked M-profile (`table_pointers.rs`), on what a word points at rather than on whether code refers
+  to it, which says little in an image at 0. False functions measured first, against the symbols of 18 programs (C and
+  C++ with newlib and libstdc++, Cortex-M0 to M4, GCC and Clang, a keyboard's firmware, own fixtures): none of the starts
+  it seeds is false. The programs like the one above go from 140 to 240 functions of about 345 (the rest is mostly
+  unused library code no word names), a keyboard firmware from 237 to 269 of 306; the real file was not at hand, so check it
+  there. Along the way: shared tails left with one jumper are dropped (`embedded-libs-m0.elf` loses 23 invented
+  functions, two larger Thumb-1 programs 73 and 91). Left: a lone leaf below 0x10000, other 32-bit ARM ELF files.
 
 ### Gaps from the fourteenth run: after the vector table, boot-order and hard-float waves (2026-12-22)
 

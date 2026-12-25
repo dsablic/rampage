@@ -39,7 +39,7 @@ pub struct GapSeeds {
 }
 
 /// Discovered code as disjoint, sorted `[start, end)` intervals.
-struct Covered(Vec<(u64, u64)>);
+pub(crate) struct Covered(Vec<(u64, u64)>);
 
 impl Covered {
     fn of(program: &Program) -> Self {
@@ -59,7 +59,7 @@ impl Covered {
         Self(merged)
     }
 
-    fn contains(&self, address: u64) -> bool {
+    pub(crate) fn contains(&self, address: u64) -> bool {
         let index = self.0.partition_point(|&(start, _)| start <= address);
         index > 0 && address < self.0[index - 1].1
     }
@@ -71,7 +71,7 @@ impl Covered {
     }
 }
 
-struct Code<'a> {
+pub(crate) struct Code<'a> {
     binary: &'a Binary,
     instructions_big_endian: bool,
     data_big_endian: bool,
@@ -88,7 +88,7 @@ impl Code<'_> {
         Some(if self.instructions_big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
     }
 
-    fn halfword(&self, address: u64) -> Option<u16> {
+    pub(crate) fn halfword(&self, address: u64) -> Option<u16> {
         let bytes: [u8; 2] = self.binary.code_from(address)?.get(..2)?.try_into().ok()?;
         Some(if self.instructions_big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
     }
@@ -119,7 +119,7 @@ fn t32_literal(code: &Code, at: u64) -> Option<u64> {
 }
 
 /// A `push {…, lr}`: A32 `stmdb sp!` or `str lr, [sp, #-4]!`, T16 `push` with LR, T32 `push.w` with LR.
-fn is_push(code: &Code, at: u64, thumb: bool) -> bool {
+pub(crate) fn is_push(code: &Code, at: u64, thumb: bool) -> bool {
     if thumb {
         let Some(first) = code.halfword(at) else { return false };
         first & 0xFF00 == 0xB500
@@ -139,23 +139,29 @@ fn is_padding(code: &Code, at: u64, thumb: bool) -> bool {
     }
 }
 
-struct Finder<'a> {
-    code: Code<'a>,
+pub(crate) struct Finder<'a> {
+    pub(crate) code: Code<'a>,
     program: &'a Program,
-    covered: Covered,
+    pub(crate) covered: Covered,
     decoder: &'a mut dyn Disassembler,
     /// [`Binary::arm_exidx_ranges`].
     exidx: &'a [ExidxRange],
 }
 
 /// Whether a flow ends straight-line execution: nothing after it is reached by falling through.
-fn ends_flow(flow: Flow, conditional: bool) -> bool {
+pub(crate) fn ends_flow(flow: Flow, conditional: bool) -> bool {
     !conditional && matches!(flow, Flow::Jump(_) | Flow::Return | Flow::IndirectJump | Flow::Halt)
 }
 
-impl Finder<'_> {
+impl<'a> Finder<'a> {
+    pub(crate) fn new(binary: &'a Binary, program: &'a Program, decoder: &'a mut dyn Disassembler) -> Self {
+        let target = binary.target();
+        let code = Code { binary, instructions_big_endian: target.big_endian, data_big_endian: target.data_big_endian };
+        Self { code, program, covered: Covered::of(program), decoder, exidx: &binary.arm_exidx_ranges }
+    }
+
     /// One instruction decoded in `thumb` mode, with its length.
-    fn decode(&mut self, at: u64, thumb: bool) -> Option<(Flow, bool, u64, Option<u64>)> {
+    pub(crate) fn decode(&mut self, at: u64, thumb: bool) -> Option<(Flow, bool, u64, Option<u64>)> {
         let bytes = self.code.binary.code_from(at)?;
         let bytes = &bytes[..bytes.len().min(4)];
         self.decoder.set_code_modes(&[(at, thumb)]);
@@ -271,6 +277,21 @@ impl Finder<'_> {
         at == load
     }
 
+    /// Whether the halfword at `at` is the second half of a T32 instruction: a halfword from 0xE800 up opens one unless
+    /// it is itself a second half, and any lower one ends an instruction, so the length of the run of high halfwords
+    /// just before `at` says which.
+    fn second_half(&self, at: u64) -> bool {
+        let mut second = false;
+        let mut before = at;
+        while let Some(previous) = before.checked_sub(2)
+            && self.code.halfword(previous).is_some_and(|half| half >= 0xE800)
+        {
+            second = !second;
+            before = previous;
+        }
+        second
+    }
+
     /// Whether a branch in the undiscovered code just before `start` (the same gap) targets `[start, load]`:
     /// then `start` is a block of an earlier function, not a function's entry.
     fn branched_into(&mut self, start: u64, load: u64, thumb: bool) -> bool {
@@ -282,6 +303,9 @@ impl Finder<'_> {
                 break;
             }
             at = previous;
+            if thumb && self.second_half(at) {
+                continue;
+            }
             if let Some((Flow::Jump(target) | Flow::ConditionalJump(target), ..)) = self.decode(at, thumb)
                 && (start..=load).contains(&target)
             {
@@ -292,7 +316,7 @@ impl Finder<'_> {
     }
 
     /// Whether a function may start at `start`, the beginning of straight-line code reaching `load`.
-    fn admits(&mut self, start: u64, load: u64, thumb: bool) -> bool {
+    pub(crate) fn admits(&mut self, start: u64, load: u64, thumb: bool) -> bool {
         exidx_allows(self.exidx, start)
             && self.follows_boundary(start, thumb)
             && !self.branched_into(start, load, thumb)
@@ -638,5 +662,21 @@ mod tests {
         let judged: Vec<bool> =
             [0x1004, 0x1010, 0x1018, 0x1020, 0x1028, 0x1030].map(|at| finder.follows_boundary(at, false)).into();
         assert_eq!(judged, [true, false, true, true, true, false]);
+    }
+
+    /// The second half of a `b.w` can spell a `cbnz` to the code after its literal pool; it is no branch there.
+    #[test]
+    fn a_second_half_that_spells_a_branch_is_none() {
+        // 0x1002 holds 0xB91E, `cbnz r6, 0x100c` on its own; two pool words; 0x100c push {r4, lr}.
+        let branched = |first: u16| {
+            let code = [first, 0xB91E, 0x16F8, 0x0001, 0xF1BC, 0x0000, 0xB510, 0xBD10];
+            let bytes: Vec<u8> = code.iter().flat_map(|half| half.to_le_bytes()).collect();
+            let binary = snapshot(&bytes);
+            let program = Program::default();
+            let mut decoder = binary.decoder().unwrap();
+            Finder::new(&binary, &program, decoder.as_mut()).branched_into(0x100c, 0x100c, true)
+        };
+        assert!(branched(0xBF00), "after a nop it is a branch");
+        assert!(!branched(0xF003), "after the first half of b.w it is not");
     }
 }

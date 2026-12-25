@@ -60,6 +60,7 @@ mod findings;
 mod firmware_diff;
 mod firmware_integrity;
 mod go_types;
+mod handler_tables;
 mod jumptable;
 mod lock_mechanisms;
 mod math_args;

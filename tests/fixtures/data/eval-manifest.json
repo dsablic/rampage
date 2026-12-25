@@ -34,7 +34,7 @@
       "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
       "target": "../firmware/embedded-libs-m0.elf",
       "truth": "eval-truth-embedded-m0.json",
-      "min_recall": 0.3127
+      "min_recall": 0.3215
     },
     "discovery-x86_64": {
       "family": "discovery",

@@ -19,7 +19,7 @@ use rampage_arch::Disassembler;
 
 use super::{
     Assumed, Discovery, Exits, Explored, Program, ReturnFacts, Round, assemble, explore_batch, field_flow, in_ranges,
-    joined_switches, mode_conflicting_starts, never_returning, settle_starts, table_ranges,
+    joined_switches, mode_conflicting_starts, never_returning, settle_starts, stale_tails, table_ranges, tail_jumpers,
 };
 use crate::memory::Memory;
 
@@ -403,7 +403,12 @@ where
     let changed = results.iter().any(|(start, result)| {
         base.inferred.contains(start) && finished.results.get(start).is_some_and(|old| old.exits != result.exits)
     });
-    if changed || drops_a_tail(finished, &results, starts) {
+    // A full round would drop a shared tail left with fewer than two jumpers.
+    let frozen_results = finished.results.iter().filter(|(start, _)| !results.contains_key(start));
+    let everything = frozen_results.map(|(_, result)| result).chain(results.values());
+    let judged =
+        tails.iter().filter(|tail| known.contains(tail) && !seeds.contains(tail) && !finished.kept.contains(tail));
+    if changed || !stale_tails(&tail_jumpers(judged, everything)).is_empty() {
         return Ok(None);
     }
 
@@ -418,28 +423,9 @@ where
         hint_modes,
         assumed: all_assumed,
         tails,
+        kept: finished.kept.clone(),
         empty,
         seeds,
     };
     Ok(Some((round, noreturn)))
-}
-
-/// Whether a shared tail of the finished discovery that a function explored again in `results` no longer jumps to
-/// is left with fewer than two jumpers and no new start naming it: a full round would drop it as stale.
-fn drops_a_tail(finished: &Round, results: &BTreeMap<u64, Explored>, starts: &BTreeSet<u64>) -> bool {
-    let lost: BTreeSet<u64> = results
-        .iter()
-        .filter_map(|(start, result)| finished.results.get(start).map(|old| (old, result)))
-        .flat_map(|(old, result)| old.jumps.iter().filter(|target| !result.jumps.contains(target)))
-        .filter(|target| finished.tails.contains(target) && !starts.contains(target))
-        .copied()
-        .collect();
-    lost.into_iter().any(|tail| {
-        let frozen =
-            finished.results.iter().filter(|(start, _)| !results.contains_key(start)).map(|(_, result)| result);
-        let jumpers = frozen
-            .chain(results.values())
-            .filter(|result| result.function.address != tail && result.jumps.contains(&tail));
-        jumpers.take(2).count() < 2
-    })
 }

@@ -73,5 +73,5 @@ fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m4f() {
 
 #[test]
 fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m0() {
-    assert_embedded_firmware_names("m0", (71, 2), 32, &["memset", "memmove"]);
+    assert_embedded_firmware_names("m0", (73, 2), 32, &["memset", "memmove"]);
 }

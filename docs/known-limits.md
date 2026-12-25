@@ -247,11 +247,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `DT_HASH` or `DT_GNU_HASH`; a file with none of them lists no dynamic symbols (the count is not guessed), and on
   64-bit MIPS import slots come only from the GOT, not from relocations. Without sections, `.MIPS.stubs` lazy-binding
   stubs stay unnamed and symbols of the static symbol table are gone. Functions reached only through function
-  pointers in relocated data are not seeded on any architecture (except MIPS16e pointer tables, above, and the
-  slots of C++ vtables RTTI names, on every ELF and Mach-O image, a slot with the Thumb bit as Thumb code unless a
-  function symbol outside the Thumb ranges covers it; past one or two zero words (pure virtual or imported methods,
-  not yet relocated) a table's slots are read only up to the next vtable header or typeinfo reference, for
-  seeding: their slot numbers are not kept and `class_evidence` lists only the slots before the zero word; on
+  pointers in relocated data are not seeded on any architecture (except MIPS16e pointer tables, above, the data of
+  Cortex-M ELF files, below, and the slots of C++ vtables RTTI names, on every ELF and Mach-O image, a slot with the
+  Thumb bit as Thumb code unless a function symbol outside the Thumb ranges covers it; past one or two zero words
+  (pure virtual or imported methods, not yet relocated) a table's slots are read only up to the next vtable header or
+  typeinfo reference, for seeding: their slot numbers are not kept and `class_evidence` lists only the slots before the zero word; on
   32-bit ARM, code in an undiscovered gap that loads such a vtable's address point from a literal pool is seeded
   at the `push {…, lr}` it follows, when that push follows a branch, return, padding, pool or discovered code,
   straight-line code runs from it to the load, no earlier branch in the gap targets it and no `.ARM.exidx` range
@@ -267,6 +267,17 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   NUL-terminated runs that overlap no instruction discovery decoded (a run of 16 or more characters is kept
   anyway). ELF records the libraries it needs (`DT_NEEDED`), not which one defines each import, so reports name an
   import's library as "one of" them unless only one is needed.
+- Cortex-M ELF files (marked M-profile by their build attributes): functions that only data names are seeded. An aligned
+  odd word that leads into code counts when it lies in an init or fini array; or when its target opens with
+  `push {…, lr}`, follows a boundary (the end of other code, a literal pool, padding) and no branch just before it leads
+  there; or, for a function that opens otherwise, when the target follows a boundary, runs to a return, a tail call or a
+  loop on itself, reads no callee-saved register it has not saved and pops nothing it did not push. A function of that
+  last kind named by one lone word is seeded only from 0x10000 up, where no small constant reaches; below, and for data
+  in the same stretch of code as its target (a switch's table), it needs a table: three or more such targets at one
+  stride of up to 16 words, all of them passing. So in an image linked at 0 a leaf that a single record or literal names
+  is still missed, as are the functions without a `push` of a table that holds one pointer failing the test. Even
+  words (pointers without the Thumb bit), other 32-bit ARM ELF files and functions only assembly or a computed address
+  reaches are not covered.
 - 32-bit ARM ELF `.ARM.exidx`: every range with an `.ARM.extab` entry of its own starts a function, whatever its
   personality (the loader's `function_starts` still admit only the compact ones), and a constant or formed address
   pointing strictly inside such a range is not taken for a function start (it is a number, or a label inside the

@@ -1,5 +1,5 @@
 {
-  "version": 23,
+  "version": 24,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
@@ -52,6 +52,10 @@
     "bin/gotypes-go1.20-x64.elf": "ba7a596726e61e335ccebdb724c74b53044ffa9bdf219cb054e6d8f0e70d4e93",
     "bin/gotypes-go1.26-x86.elf": "7b9b7bbe68b4760b8c9aa5abbccc4f829469ee8096dadafb1fc08f1d89f76ed8",
     "bin/gotypes-go1.27-s390x.elf": "5f28cd34a1440bca2eb0683dcaf449011175e26d052d77088a0785d219482b8e",
+    "bin/handler-tables-m0-symbols.elf": "49c462713da9c0e949dfbc5557e6fffb2769a6a9b508c516280ee0a959edcaec",
+    "bin/handler-tables-m0.elf": "49c462713da9c0e949dfbc5557e6fffb2769a6a9b508c516280ee0a959edcaec",
+    "bin/handler-tables-m4-symbols.elf": "ce5a4ef27f3125b9318320ce967ac23d745ab054ba9802a9f1525ff1515f7c0c",
+    "bin/handler-tables-m4.elf": "ce5a4ef27f3125b9318320ce967ac23d745ab054ba9802a9f1525ff1515f7c0c",
     "bin/hello-arm.elf": "62924d61cd5b2a9c9816b50ba542a54aea7652e0702bd298906ad41f2157122e",
     "bin/hello-arm64.elf": "e05fdcdf378ddfde92d0fc886a229b872c8714b27df725f2835f2c049767ae52",
     "bin/hello-arm64.macho": "f63c095db1503ab0a3092be3f381d1c5400846ec444b1a15fd2ac56c5a1b8edb",
@@ -133,7 +137,7 @@
     "firmware/cortex-m3.elf": "178082a4a6706f3971662fcd83338c0fcfff00b2bd8792faa00e973764bff27a",
     "firmware/elf-cortex-m-crc16.elf": "c4e7232697f35cebef6e3012b1ddc6ac6ff123a8115e2d941d53606f3a8f8b89",
     "firmware/elf-cortex-m-crc32.elf": "ab9e0f4d36f43232b0edebd91d78ffbcd4a6d48501217308e86848848f0af3c6",
-    "firmware/embedded-libs-m0.elf": "1f73d97a698d118e7bade614d345223edaa32a47739a0719bced55842c81259b",
+    "firmware/embedded-libs-m0.elf": "e6698cc0a04d3ad4f18990ac9995f91e046e83d3c5210127b21a196e7e81702d",
     "firmware/embedded-libs-m4f.elf": "00cbd229b7d39b9e53a6d49669d8e2565632b4a140e408bad9edd94b9dcdde67",
     "firmware/locks-negative-x64-sym.elf": "a374bf4e6bcae3665fa0a3165383e40cbd13e95fb857dedc28df39525fa69acd",
     "firmware/locks-negative-x64.elf": "184d3125191e648626ee7d345cdc7e785bd6569fcc6f5a1e249caa73758b1657",
