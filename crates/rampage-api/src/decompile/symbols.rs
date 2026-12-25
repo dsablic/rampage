@@ -162,6 +162,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     if !far_jumps.is_empty() {
         operations.push(WorkerOperation::FarJumps { packed: rampage_decompiler::worker::pack_addresses(&far_jumps) });
     }
+    let handlers = super::handlers::vector_handlers(binary, &analysis.program);
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
         // A function with no loader name takes the prototype of the library function identification matched it to,
@@ -176,6 +177,11 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         };
         let prototype = prototype.map(str::to_owned);
         operations.push(WorkerOperation::Symbol { address, name: display });
+        // Before a prototype that a library, debug information or the analyst gives, any of which replaces it.
+        if handlers.contains(&address) {
+            let declaration = super::handlers::PROTOTYPE.to_owned();
+            operations.push(WorkerOperation::Prototype { address, indirect: false, declaration });
+        }
         if let Some(name) = prototype {
             let library = stubs.contains_key(&address)
                 || binary.relocated().is_some_and(|object| object.externs.iter().any(|item| item.address == address))

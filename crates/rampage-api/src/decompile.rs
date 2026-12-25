@@ -7,6 +7,7 @@ mod entry_plan;
 pub(crate) mod float_abi;
 mod float_results;
 mod go_abi;
+mod handlers;
 mod image;
 mod isolated;
 

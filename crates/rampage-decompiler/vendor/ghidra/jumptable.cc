@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: findSmallestNormal takes no index of a table the guarded switch value was loaded from.
 #include "jumptable.hh"
 #include "emulate.hh"
 #include "flow.hh"
@@ -1170,6 +1171,22 @@ void JumpBasic::calcRange(Varnode *vn,CircleRange &rng) const
   }
 }
 
+/// \brief rampage: whether a guard bounds the given Varnode
+bool JumpBasic::isGuarded(Varnode *vn) const
+
+{
+  int4 bitsPreserved;
+  Varnode *baseVn = GuardRecord::quasiCopy(vn, bitsPreserved);
+  vector<GuardRecord>::const_iterator iter;
+  for(iter=selectguards.begin();iter!=selectguards.end();++iter) {
+    CircleRange rng(0,0,vn->getSize(),1);	// Every value
+    if ((*iter).valueMatch(vn,baseVn,bitsPreserved) != 0 && rng.intersect((*iter).getRange()) == 0
+	&& rng.getSize() <= 0x10000)
+      return true;
+  }
+  return false;
+}
+
 /// \brief Find the putative switch variable with the smallest range of values reaching the switch
 ///
 /// The Varnode with the smallest range and closest to the BRANCHIND is assumed to be the normalized
@@ -1189,9 +1206,15 @@ void JumpBasic::findSmallestNormal(uint4 matchsize)
   jrange->setStartVn(pathMeld.getVarnode(0));
   jrange->setStartOp(pathMeld.getOp(0));
   maxsize = rng.getSize();
+  bool guarded = isGuarded(pathMeld.getVarnode(0));	// rampage
   for(uint4 i=1;i<pathMeld.numCommonVarnode();++i) {
     if (maxsize == matchsize)	// Found variable that gives (already recovered) size
       return;
+    // rampage: what a guarded value was loaded with is no better than it: some of what is loaded the guard may turn away
+    PcodeOp *def = pathMeld.getVarnode(i-1)->getDef();
+    if (guarded && def != (PcodeOp *)0 && def->code() == CPUI_LOAD)
+      return;
+    guarded = guarded || isGuarded(pathMeld.getVarnode(i));
     calcRange(pathMeld.getVarnode(i),rng);
     sz = rng.getSize();
     if (sz < maxsize) {

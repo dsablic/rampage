@@ -338,8 +338,12 @@ next wave:
 - [ ] **A float result only passed on to another call** counts as no evidence of a result, so the function stays `void`
   (`h(f(x))` leaves `s0` untouched between the calls). Count it where the second callee is known to read `s0` as a
   parameter.
-- [ ] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
+- [x] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
   to it, has no result (exception return restores r0), and takes no arguments either.
+  Done: `decompile/handlers.rs` gives each `void (void)` before any library, debug or analyst signature. Of 43 handlers
+  in nine programs three had a result (all in `embedded-libs-m4f.elf`), and one passed leftover registers to a
+  callback. `decompile_entry`, which reads no whole program, does not know that nothing calls a handler. Also fixed:
+  the reset handler of `raw-cortex-m-tables.elf` was refused, for the wrong `switch` value (`jumptable.cc`).
 - [ ] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
   took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the
   server and workers per call). Find where our time goes (worker start, image load, prototype derivation, Ghidra)

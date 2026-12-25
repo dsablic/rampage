@@ -73,6 +73,8 @@ Far jumps: `architecture.hh` (`callIsJump`) tells `flow.cc` (`processInstruction
 Thumb-1's `bl` to a label out of `b`'s reach; the CALL becomes a BRANCH.
 Switch helpers: calls to libgcc's `__gnu_thumb1_case_*` get a call fixup of the shim's own (`architecture.hh`,
 `plainInjection`), which `flow.cc` (`injectPcode`) puts in place of the call without a warning or a halt after it.
+Switch values: `jumptable.cc` (`findSmallestNormal`) keeps a value a guard bounds, not the index of what it was loaded
+from, though that has fewer values: the guard may turn some of what is loaded away.
 Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.
 Returns through a jump: `architecture.hh` (`plainReturnJumps`) lets the shim, which names `lr` as the return address
 of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a return without a warning.

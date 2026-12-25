@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 21,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
@@ -40,7 +40,7 @@
       "firmware/raw-cortex-m.bin@0x80000b0": "1093b113a251b6ed3cad6cc15cae11ea1711a31ffbdd9858249a54a3ed68f37d",
       "firmware/raw-cortex-m.bin@0x80001a0": "4c5e3a5f8c2f1c5ac3e632d07724b5c6fecc27dd22f5add15d797aa260dbf910",
       "firmware/raw-cortex-m.bin@0x80001e4": "b493e658f2cb8b8e86eb348b625e7a399dafaedbc74733253ac4bab519048431",
-      "firmware/raw-cortex-m.bin@0x800020c": "6959792cadb93e006d1fb317ebcdac09cf510068a62788e81900b2eb3358796a",
+      "firmware/raw-cortex-m.bin@0x800020c": "35fb18ab914b9b485fe490b79950343c31a7398ceb1fb0493d0dad326ee60fac",
       "firmware/raw-cortex-m.bin@0x8000240": "c39d597a81b3076c35b0ad2dbd167de1c963e4aefeefe788b4b6370c71d786d7"
     }
   }

@@ -710,3 +710,30 @@ fn assert_cases(code: &str, cases: &[(u32, u32)], default: u32) {
         assert!(shown.iter().any(|shown| first.ends_with(shown)), "{label} {value}: {code}");
     }
 }
+
+/// The processor calls these through the vector table and takes nothing back; `r0` held a scratch value at the end of
+/// each: TIM3's, PendSV's (a context switch in assembly) and SVCall's. A signature someone gives still counts.
+#[test]
+fn functions_only_the_vector_table_names_return_nothing() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m4f.elf");
+    let project = Project::new(Binary::open(path).unwrap());
+    for handler in [0x800_048c, 0x800_1fe0, 0x800_1f90] {
+        let code = project.decompile(handler).unwrap().code;
+        assert!(code.contains(&format!("void sub_{handler:x}(void)")), "{code}");
+        assert!(!code.lines().any(|line| line.trim_start().starts_with("return ")), "{code}");
+    }
+    project.set_signature(0x800_1f90, Some("int4 svc(int4 number);")).unwrap();
+    let code = project.decompile(0x800_1f90).unwrap().code;
+    assert!(code.contains("int4 sub_8001f90(int4 number)"), "{code}");
+}
+
+/// `switch (*NAMES[ticks & 7])` with the letter bounded by a compare. Ghidra took `ticks & 7`, whose range is smaller,
+/// for the switch value and led the names' first letters through the table, "a" too, which the compare turns away: the
+/// word before the table for it is code, and the function was refused.
+#[test]
+fn a_bounded_switch_value_loaded_from_a_table_is_the_switch_value() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/raw-cortex-m-tables.elf");
+    let code = Project::new(Binary::open(path).unwrap()).decompile(0x800_023c).unwrap().code;
+    assert!(code.contains("switch(**(") && code.contains("case 0x72:") && code.contains("case 0x76:"), "{code}");
+    assert!(!code.contains("WARNING"), "{code}");
+}

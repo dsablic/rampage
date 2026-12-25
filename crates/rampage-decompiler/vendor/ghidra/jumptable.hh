@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: JumpBasic::isGuarded.
 /// \file jumptable.hh
 /// \brief Classes to support jump-tables and their recovery
 
@@ -388,6 +389,7 @@ protected:
   void findDeterminingVarnodes(PcodeOp *op,int4 slot);
   void analyzeGuards(BlockBasic *bl,int4 pathout);
   void calcRange(Varnode *vn,CircleRange &rng) const;
+  bool isGuarded(Varnode *vn) const;	///< rampage: whether a guard bounds the given Varnode
   void findSmallestNormal(uint4 matchsize);
   void findNormalized(Funcdata *fd,BlockBasic *rootbl,int4 pathout,uint4 matchsize,uint4 maxtablesize);
   void markFoldableGuards();
