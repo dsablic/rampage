@@ -348,9 +348,11 @@ next wave:
   Done: `ReturnOperation` (`extensions.hh`) types such a result where no instruction writes `s0` and `s1` as one, in the
   function or in those whose result it may be; `float_results.rs` tells the decompiler of functions whose callers are all
   known and leave `s0` unread. 74 of the 75 return types in that program are right; the last one is the next item.
-- [ ] **`ldr pc, [sp], #4` as a return** (A32, GCC 8 after `add sp, sp, #12; vpop {d8}`) reads as an indirect jump:
+- [x] **`ldr pc, [sp], #4` as a return** (A32, GCC 8 after `add sp, sp, #12; vpop {d8}`) reads as an indirect jump:
   "Could not recover jumptable", and the function returns the "call"'s result. `normalize` in that program, built with
   `-marm -O2`.
+  Done: the frame had no part in it, but a call on one path only: Ghidra does not look for the return address behind
+  a join of paths. `FollowReturnAddress` (`extensions.hh`) does. All 75 return types in that program are right.
 - [ ] **A double result shows as its low half** (`xunknown4 widen(…) { return SUB84(x * 0.5, 0); }`): Ghidra's ARM model
   recovers `d0` as `s0` only. `widen` and `widened` in `float-results-arm.elf`.
 - [x] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump

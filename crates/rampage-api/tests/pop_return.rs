@@ -18,7 +18,7 @@ fn code(project: &Project, function: &str) -> String {
 fn a_popped_return_address_is_a_return() {
     for target in ["arm", "thumb"] {
         let project = open(target);
-        for function in ["count_down", "copy_words", "find_zero"] {
+        for function in ["count_down", "copy_words", "find_zero", "call_on_one_path"] {
             let code = code(&project, function);
             assert!(code.contains("return;"), "{target}: {code}");
             for wrong in ["UNRECOVERED_JUMPTABLE", "(*", "WARNING"] {
@@ -37,4 +37,11 @@ fn a_popped_word_that_is_not_the_return_address_is_not_a_return() {
         let code = code(&project, function);
         assert_eq!(code.matches("(*UNRECOVERED_JUMPTABLE)()").count(), 1, "{code}");
     }
+}
+
+/// The same where only one path puts another word in the return address's place.
+#[test]
+fn a_return_address_replaced_on_one_path_is_not_a_return() {
+    let code = code(&open("arm"), "jump_on_one_path");
+    assert_eq!(code.matches("(*UNRECOVERED_JUMPTABLE)(").count(), 1, "{code}");
 }

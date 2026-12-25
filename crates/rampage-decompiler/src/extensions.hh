@@ -765,16 +765,20 @@ public:
     }
 };
 
-// Puts a `Replacement` in the place of every `Original` in a tree of actions and returns how many there were.
-template <typename Original, typename Replacement> int replaceAction(ghidra::Action *action) {
+inline std::vector<ghidra::Action *> &actionsOf(ghidra::ActionGroup *group) {
     // Only a group's own class may name its list, but it may name it for any group.
     struct Members : public ghidra::ActionGroup {
         static std::vector<ghidra::Action *> &of(ghidra::ActionGroup *group) { return group->*(&Members::list); }
     };
+    return Members::of(group);
+}
+
+// Puts a `Replacement` in the place of every `Original` in a tree of actions and returns how many there were.
+template <typename Original, typename Replacement> int replaceAction(ghidra::Action *action) {
     auto *group = dynamic_cast<ghidra::ActionGroup *>(action);
     if (group == nullptr) return 0;
     int replaced = 0;
-    for (ghidra::Action *&member : Members::of(group)) {
+    for (ghidra::Action *&member : actionsOf(group)) {
         if (dynamic_cast<Original *>(member) == nullptr) {
             replaced += replaceAction<Original, Replacement>(member);
             continue;
@@ -785,6 +789,76 @@ template <typename Original, typename Replacement> int replaceAction(ghidra::Act
         replaced += 1;
     }
     return replaced;
+}
+
+// Finds the return address behind a jump where paths join: a call on one of them may have changed the stack slot it was
+// saved in, as far as Ghidra knows, so the jump's target is one of two values. Ghidra takes each of them for the return
+// address (Funcdata::testForReturnAddress) but not their join. Only for the copy of a function it makes to find where a
+// jump goes: the function itself then has a return there.
+class FollowReturnAddress : public ghidra::Rule {
+    // The return address as the function was entered with it, if that is what `vn` is on every path; otherwise null.
+    static ghidra::Varnode *returnAddress(const ghidra::Funcdata &data, ghidra::Varnode *vn) {
+        using namespace ghidra;
+        const VarnodeData &storage = data.getArch()->defaultReturnAddr;
+        if (storage.space == nullptr) return nullptr;
+        Varnode *found = nullptr;
+        std::set<const Varnode *> visited{vn};
+        std::vector<Varnode *> pending{vn};
+        while (!pending.empty()) {
+            Varnode *value = pending.back();
+            pending.pop_back();
+            if (visited.size() > 256) return nullptr;
+            if (!value->isWritten()) {
+                if (!value->isInput() || value->getSpace() != storage.space || value->getOffset() != storage.offset
+                    || value->getSize() != int4(storage.size)) return nullptr;
+                found = value;
+                continue;
+            }
+            PcodeOp *def = value->getDef();
+            int4 count = 1;
+            switch (def->code()) {
+            case CPUI_COPY:
+            case CPUI_INDIRECT: break;
+            case CPUI_INT_AND:  // The instruction set bit masked off
+                if (!def->getIn(1)->isConstant()) return nullptr;
+                break;
+            case CPUI_MULTIEQUAL: count = def->numInput(); break;
+            default: return nullptr;
+            }
+            for (int4 i = 0; i < count; ++i)
+                if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+        }
+        return found;
+    }
+
+public:
+    explicit FollowReturnAddress(const std::string &group) : Rule(group, 0, "followreturnaddress") {}
+    ghidra::Rule *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new FollowReturnAddress(getGroup()) : nullptr;
+    }
+    void getOpList(std::vector<ghidra::uint4> &operations) const override {
+        operations.push_back(ghidra::CPUI_BRANCHIND);
+    }
+    ghidra::int4 applyOp(ghidra::PcodeOp *op, ghidra::Funcdata &data) override {
+        if (!data.isJumptableRecoveryOn()) return 0;
+        ghidra::Varnode *address = returnAddress(data, op->getIn(0));
+        if (address == nullptr || address == op->getIn(0)) return 0;
+        data.opSetInput(op, address, 0);
+        return 1;
+    }
+};
+
+// Adds a rule to each pool of `action` called `name`; returns how many there are.
+template <typename Added> int addRule(ghidra::Action *action, const std::string &name, const std::string &group) {
+    if (auto *pool = dynamic_cast<ghidra::ActionPool *>(action)) {
+        if (pool->getName() != name) return 0;
+        pool->addRule(new Added(group));
+        return 1;
+    }
+    int added = 0;
+    if (auto *members = dynamic_cast<ghidra::ActionGroup *>(action))
+        for (ghidra::Action *member : actionsOf(members)) added += addRule<Added>(member, name, group);
+    return added;
 }
 
 inline void ExtendedArchitecture::buildInstructions(ghidra::DocumentStorage &store) {
@@ -808,7 +882,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     if (replaceAction<ActionFuncLink, LinkCalls>(all) != 1
         || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1
         || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
-        || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1)
+        || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
+        || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
     allacts.resetDefaults();
 }
