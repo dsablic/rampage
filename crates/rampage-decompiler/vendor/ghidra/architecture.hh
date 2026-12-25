@@ -16,8 +16,7 @@
 // Modified for rampage: integerPointerArgument, which ActionConstantPtr asks about constants passed as integers;
 // derivedCalleePrototype, which call-argument float typing asks about undefined parameter types; jumpCallsFunction,
 // jumpsCallFunctions and jumpResult, which FlowInfo asks about jumps to other functions; startsSeparateFunction, which it
-// asks about what follows a call; callIsJump, for calls that only jump; plainInjection, for call fixups that need no
-// warning; plainReturnJumps, for jumps to the return address.
+// asks about what follows a call; plainReturnJumps, for jumps to the return address.
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -287,12 +286,6 @@ public:
   /// \brief rampage: whether \b entry is certain to start a function of its own, which no code before it runs into on its
   /// frame: a call right before it did not return. Never by default.
   virtual bool startsSeparateFunction(const Address &entry) const { return false; }
-  /// \brief rampage: whether the call instruction at \b site only jumps (Thumb-1's `bl` to a label out of `b`'s reach):
-  /// nothing returns after it. Never by default.
-  virtual bool callIsJump(const Address &site) const { return false; }
-  /// \brief rampage: whether the call fixup \b injectid is all its call does, so using it is not warned about. Never by
-  /// default.
-  virtual bool plainInjection(int4 injectid) const { return false; }
   /// \brief rampage: where the function at \b entry, which the one at \b caller calls by such a jump, returns its
   /// value, which is then the caller's too; null where it returns none or that is not known. Null by default.
   virtual const VarnodeData *jumpResult(const Address &caller,const Address &entry) const { return (const VarnodeData *)0; }

@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: bounded integer extension (extension_size); arguments the callee is known to read
+// (ConsumedArgument); core registers before float ones, and float-register arguments, of hard-float ARM; effect
+// overrides; the recovered arguments of a call.
 /// \file fspec.hh
 /// \brief Definitions for specifying functions prototypes
 

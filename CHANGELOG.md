@@ -35,7 +35,7 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the lookup's index for the switch value and followed table entries that the bounds check excludes: such a function
   was refused with "Unavailable instruction".
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 21 and the worker
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 22 and the worker
   protocol 27, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing

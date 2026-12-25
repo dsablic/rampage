@@ -16,7 +16,6 @@
 
 #include <cstdlib>
 #include <algorithm>
-#include <array>
 #include <bitset>
 #include <cctype>
 #include <cstring>
@@ -302,6 +301,79 @@ public:
     }
 };
 
+// The translator, with calls that are jumps in truth emitted as the jump. The decompiler's own code then needs to know
+// nothing of them.
+class JumpSleigh : public Sleigh {
+    // Passes on one instruction's p-code with its CALL replaced.
+    class JumpEmit : public PcodeEmit {
+        const JumpSleigh &sleigh;
+        PcodeEmit &next;
+
+    public:
+        JumpEmit(const JumpSleigh &translator, PcodeEmit &emit) : sleigh(translator), next(emit) {}
+        void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+            if (opc == CPUI_CALL && isize == 1) {
+                if (std::binary_search(sleigh.farJumps.begin(), sleigh.farJumps.end(), addr.getOffset())) {
+                    next.dump(addr, CPUI_BRANCH, outvar, vars, isize);
+                    return;
+                }
+                auto helper = sleigh.switchHelpers.find(vars[0].offset);
+                if (helper != sleigh.switchHelpers.end()) {
+                    sleigh.dispatch(addr, helper->second, next);
+                    return;
+                }
+            }
+            next.dump(addr, opc, outvar, vars, isize);
+        }
+    };
+
+    // What a call at `site` to a switch helper does (see rampage_decomp_switch_helper): the table lies behind the `bl`,
+    // four bytes long.
+    void dispatch(const Address &site, uint32_t kind, PcodeEmit &emit) const {
+        AddrSpace *constants = getConstantSpace();
+        AddrSpace *memory = getDefaultDataSpace();
+        const bool words = kind == 4;
+        const int4 size = words ? 4 : kind < 2 ? 1 : 2;
+        const bool isSigned = words || kind % 2 == 0;
+        uintb table = site.getOffset() + 4;
+        if (words) table = (table + 3) & ~uintb(3);
+        uintb temporary = getUniqueStart(Translate::INJECT);
+        auto constant = [&](uintb value) { return VarnodeData{constants, value, 4}; };
+        auto operation = [&](OpCode code, std::vector<VarnodeData> inputs, int4 width) {
+            VarnodeData output{getUniqueSpace(), temporary, uint4(width)};
+            temporary += 0x10;
+            emit.dump(site, code, &output, inputs.data(), int4(inputs.size()));
+            return output;
+        };
+        VarnodeData index = getRegister("r0");
+        if (size != 1) index = operation(CPUI_INT_MULT, {index, constant(uintb(size))}, 4);
+        VarnodeData slot = operation(CPUI_INT_ADD, {index, constant(table)}, 4);
+        VarnodeData space{constants, uintb(uintp(memory)), sizeof(memory)};
+        VarnodeData offset = operation(CPUI_LOAD, {space, slot}, size);
+        if (!words) {
+            offset = operation(isSigned ? CPUI_INT_SEXT : CPUI_INT_ZEXT, {offset}, 4);
+            offset = operation(CPUI_INT_MULT, {offset, constant(2)}, 4);
+        }
+        VarnodeData target = operation(CPUI_INT_ADD, {offset, constant(table)}, 4);
+        emit.dump(site, CPUI_BRANCHIND, nullptr, &target, 1);
+    }
+
+public:
+    // Call instructions that only jump (rampage_decomp_far_jumps), in order.
+    std::vector<uintb> farJumps;
+    // Functions that dispatch a switch, with their kind (rampage_decomp_switch_helper).
+    std::map<uintb, uint32_t> switchHelpers;
+
+    JumpSleigh(LoadImage *image, ContextDatabase *database) : Sleigh(image, database) {}
+
+    int4 oneInstruction(PcodeEmit &emit, const Address &address) const override {
+        if ((farJumps.empty() && switchHelpers.empty()) || address.getSpace() != getDefaultCodeSpace())
+            return Sleigh::oneInstruction(emit, address);
+        JumpEmit jumps(*this, emit);
+        return Sleigh::oneInstruction(jumps, address);
+    }
+};
+
 // Mirrors RawBinaryArchitecture, but takes its bytes from a MemImage we own until init hands it over.
 class MemArchitecture : public SleighArchitecture {
     MemImage *image;
@@ -315,8 +387,9 @@ class MemArchitecture : public SleighArchitecture {
 
     Translate *buildTranslator(DocumentStorage &store) override {
         // restoreFromSpec owns this pointer until initialization assigns Architecture::translate.
-        return new Sleigh(loader, context);
+        return new JumpSleigh(loader, context);
     }
+
 
     void buildLoader(DocumentStorage &store) override {
         collectSpecFiles(*errorstream);
@@ -445,17 +518,13 @@ public:
             && std::binary_search(separateFunctions.begin(), separateFunctions.end(), entry.getOffset());
     }
 
-    // Call instructions that only jump (rampage_decomp_far_jumps), in order.
-    std::vector<uintb> farJumps;
-    bool callIsJump(const Address &site) const override {
-        return site.getSpace() == getDefaultCodeSpace()
-            && std::binary_search(farJumps.begin(), farJumps.end(), site.getOffset());
-    }
+    JumpSleigh &jumpSleigh() { return *const_cast<JumpSleigh *>(static_cast<const JumpSleigh *>(translate)); }
 
-    // The call fixups of rampage_decomp_switch_helper, by kind; -1 until needed.
-    std::array<int4, 5> switchFixups{-1, -1, -1, -1, -1};
-    bool plainInjection(int4 id) const override {
-        return std::find(switchFixups.begin(), switchFixups.end(), id) != switchFixups.end();
+    // As rampage names a function without a name everywhere.
+    void nameFunction(const Address &addr, string &name) const override {
+        std::ostringstream text;
+        text << "sub_" << std::hex << addr.getOffset();
+        name = text.str();
     }
 
     bool jumpsCallFunctions() const override {
@@ -3863,7 +3932,7 @@ const char *rampage_decomp_far_jumps(void *h, const uint64_t *sites, size_t coun
     return mutate(handle, [&](bool &nativeMutation) {
         checkEntries(handle, sites, count);
         nativeMutation = true;
-        handle->arch->farJumps.assign(sites, sites + count);
+        handle->arch->jumpSleigh().farJumps.assign(sites, sites + count);
     });
 }
 
@@ -3874,32 +3943,11 @@ const char *rampage_decomp_far_jumps(void *h, const uint64_t *sites, size_t coun
 const char *rampage_decomp_switch_helper(void *h, uint64_t addr, uint32_t kind) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     return mutate(handle, [&](bool &nativeMutation) {
-        static const char *const names[] = {"switch_int8", "switch_uint8", "switch_int16", "switch_uint16", "switch_int32"};
-        static const char *const bodies[] = {
-            "table = lr & 0xfffffffe; entry:1 = *:1 (table + r0); pc = table + 2 * sext(entry); goto [pc];",
-            "table = lr & 0xfffffffe; entry:1 = *:1 (table + r0); pc = table + 2 * zext(entry); goto [pc];",
-            "table = lr & 0xfffffffe; entry:2 = *:2 (table + r0 * 2); pc = table + 2 * sext(entry); goto [pc];",
-            "table = lr & 0xfffffffe; entry:2 = *:2 (table + r0 * 2); pc = table + 2 * zext(entry); goto [pc];",
-            "table = (lr + 2) & 0xfffffffc; entry:4 = *:4 (table + r0 * 4); pc = table + entry; goto [pc];",
-        };
-        if (kind >= sizeof(names) / sizeof(names[0])) throw LowlevelError("Unknown kind of switch helper");
-        Address entry(handle->arch->getDefaultCodeSpace(), addr);
-        Funcdata *function = handle->arch->symboltab->getGlobalScope()->queryFunction(entry);
-        if (function == nullptr) throw LowlevelError("Switch helper is not registered");
+        if (kind > 4) throw LowlevelError("Unknown kind of switch helper");
+        if (addr > handle->arch->getDefaultCodeSpace()->getHighest())
+            throw LowlevelError("Switch helper exceeds the code space");
         nativeMutation = true;
-        int4 &fixup = handle->arch->switchFixups[kind];
-        if (fixup < 0) {
-            // manualCallFixup() leaves the name "unknown", and so takes only one.
-            std::string text = std::string("<callfixup name=\"") + names[kind] + "\"><pcode><body><![CDATA[" + bodies[kind]
-                + "]]></body></pcode></callfixup>";
-            std::istringstream input(text);
-            DocumentStorage store;
-            XmlDecode decoder(handle->arch, store.parseDocument(input)->getRoot());
-            fixup = handle->arch->pcodeinjectlib->decodeInject("rampage", "", InjectPayload::CALLFIXUP_TYPE, decoder);
-        }
-        handle->arch->clearAnalysis(function);
-        function->getFuncProto().setInjectId(fixup);
-        function->getFuncProto().setNoReturn(true);
+        handle->arch->jumpSleigh().switchHelpers[addr] = kind;
     });
 }
 

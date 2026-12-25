@@ -15,8 +15,6 @@
  */
 // Modified for rampage: a jump to another function is a call and a return where the architecture says so.
 // Modified for rampage: a call that would return into a literal or, on the caller's frame, into another function does not.
-// Modified for rampage: a call the architecture says only jumps is a branch.
-// Modified for rampage: a call fixup is not warned about where the architecture says it is all the call does.
 // Modified for rampage: a jump to the return address is not warned about where the architecture calls it ordinary.
 #include "flow.hh"
 
@@ -692,13 +690,9 @@ bool FlowInfo::processInstruction(const Address &curaddr,bool &startbasic)
     bool ends = false;
     if (flowoverride != Override::NONE)
       data.overrideFlow(curaddr,flowoverride);
-    else {
-      if (glb->callIsJump(curaddr))	// rampage
-	data.overrideFlow(curaddr,Override::BRANCH);
-      if (glb->jumpsCallFunctions()) {
-	callJumpedFunctions(oiter,curaddr,curaddr+step);
-	ends = endsAfterCall(oiter,curaddr,curaddr+step);
-      }
+    else if (glb->jumpsCallFunctions()) {
+      callJumpedFunctions(oiter,curaddr,curaddr+step);
+      ends = endsAfterCall(oiter,curaddr,curaddr+step);
     }
     xrefControlFlow(oiter,startbasic,isfallthru,(FuncCallSpecs *)0);
     if (ends && isfallthru) {	// Not where the callee is known not to return
@@ -1567,21 +1561,9 @@ void FlowInfo::injectPcode(void)
       FuncCallSpecs *fc = FuncCallSpecs::getFspecFromConst(op->getIn(0)->getAddr());
       if (fc->isInline()) {
 	if (fc->getInjectId() >= 0) {
-	  // rampage: a plain injection ends the flow itself, so the halt after a call that does not return goes
-	  bool plain = glb->plainInjection(fc->getInjectId());
-	  PcodeOp *haltop = (PcodeOp *)0;
-	  if (plain && fc->isNoReturn()) {
-	    list<PcodeOp *>::const_iterator iter = op->getInsertIter();
-	    ++iter;
-	    if (iter != obank.endDead() && (*iter)->code() == CPUI_RETURN && (*iter)->getHaltType() == PcodeOp::noreturn)
-	      haltop = *iter;
-	  }
 	  if (injectSubFunction(fc)) {
-	    if (haltop != (PcodeOp *)0)
-	      data.opDestroyRaw(haltop);
-	    if (!plain)
-	      data.warningHeader("Function: "+fc->getName()+" replaced with injection: "+
-				 glb->pcodeinjectlib->getCallFixupName(fc->getInjectId()));
+	    data.warningHeader("Function: "+fc->getName()+" replaced with injection: "+
+			       glb->pcodeinjectlib->getCallFixupName(fc->getInjectId()));
 	    deleteCallSpec(fc);
 	  }
 	}

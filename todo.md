@@ -344,6 +344,11 @@ next wave:
   in nine programs three had a result (all in `embedded-libs-m4f.elf`), and one passed leftover registers to a
   callback. `decompile_entry`, which reads no whole program, does not know that nothing calls a handler. Also fixed:
   the reset handler of `raw-cortex-m-tables.elf` was refused, for the wrong `switch` value (`jumptable.cc`).
+- [ ] **Move older Ghidra patches out of the vendored sources** where nothing in Ghidra has to change, to make updates
+  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 37 files differ from 12.1.4, by
+  1,275 lines added and 87 removed. Done: far jumps, switch helpers and default function names, now in `shim.cc`. Look
+  first at the largest: `flow.cc` (tail calls, calls that do not return), `fspec.cc`/`fspec.hh`, `coreaction.cc`,
+  `grammar.cc`. Patches that fix a Ghidra bug stay, and could be offered upstream (`emulateutil.cc`, `jumptable.cc`).
 - [ ] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
   took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the
   server and workers per call). Find where our time goes (worker start, image load, prototype derivation, Ghidra)
@@ -389,8 +394,8 @@ wrong C below was reproduced against the disassembly.
   byte or halfword from a table to `pc` (`add r0, pc; ldrb r0, [r0, #4]; lsls r0, r0, #1; add pc, r0`). Functions only
   their cases call are missed (two in a keyboard's firmware).
   Done: the loader finds the helpers by their code (`thumb1.rs`), the ARM decoder makes a call to one an indirect jump
-  with its table, and the decompiler replaces it by a call fixup of ours (`rampage_decomp_switch_helper`; Ghidra's own
-  for `si` scales the offsets, which libgcc does not). Clang's forms, byte, halfword and word, are followed too.
+  with its table, and the shim's translator emits the lookup and the jump in place of the call (`JumpSleigh`;
+  Ghidra's own call fixup for `si` scales the offsets, which libgcc does not). Clang's forms, byte, halfword and word, are followed too.
   Keyboard firmware: 267 to 290 of 306 real functions, none newly invented; one more in the C++ example, no change in
   the other programs. Fixture: `thumb1-switches`, where each case calls a function of its own. Also fixed: a table at
   the very end of the image was not followed in the C.

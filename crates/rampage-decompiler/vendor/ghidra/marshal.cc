@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: ATTRIB_UNKNOWN takes the next open number, 160.
 #include "marshal.hh"
 #include "translate.hh"
 

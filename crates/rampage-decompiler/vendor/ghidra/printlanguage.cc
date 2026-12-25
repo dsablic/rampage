@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: comment tokens in expressions.
 #include <ctype.h>
 #include "printlanguage.hh"
 #include "funcdata.hh"

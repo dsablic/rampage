@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: an earlier analysis's resolved indirect calls and dead code delays can be asked about and forgotten.
 /// \file override.hh
 /// \brief A system for sending override commands to the decompiler
 

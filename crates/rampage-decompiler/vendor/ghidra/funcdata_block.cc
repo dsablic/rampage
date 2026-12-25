@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: jump tables of a function without a symbol are recovered only while it is small.
 #include "funcdata.hh"
 #include "flow.hh"
 

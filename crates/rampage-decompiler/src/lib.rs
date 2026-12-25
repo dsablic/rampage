@@ -965,7 +965,7 @@ impl Decompiler {
         ffi_result(unsafe { rampage_decomp_far_jumps(self.handle, sites.as_ptr(), sites.len()) })
     }
 
-    /// Says that the registered function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as
+    /// Says that the function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as
     /// the switch it dispatches.
     pub fn set_switch_helper(&mut self, address: u64, helper: rampage_arch::SwitchHelper) -> Result<(), Error> {
         use rampage_arch::SwitchHelper;

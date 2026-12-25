@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: comment_space, for a comment on an argument.
 /// \file printc.hh
 /// \brief Classes to support the c-language back-end of the decompiler
 

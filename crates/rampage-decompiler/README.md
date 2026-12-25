@@ -69,10 +69,6 @@ code. `architecture.hh` (`jumpResult`) names where the callee leaves its result,
 Calls that do not return: `flow.hh`/`flow.cc` (`endsAfterCall`) end the path at a call, or at the nops behind it, with a
 literal behind it that the function loads or, while the frame is still there, an entry of which `architecture.hh`
 (`startsSeparateFunction`) says that a function certainly starts there.
-Far jumps: `architecture.hh` (`callIsJump`) tells `flow.cc` (`processInstruction`) which call instructions only jump,
-Thumb-1's `bl` to a label out of `b`'s reach; the CALL becomes a BRANCH.
-Switch helpers: calls to libgcc's `__gnu_thumb1_case_*` get a call fixup of the shim's own (`architecture.hh`,
-`plainInjection`), which `flow.cc` (`injectPcode`) puts in place of the call without a warning or a halt after it.
 Switch values: `jumptable.cc` (`findSmallestNormal`) keeps a value a guard bounds, not the index of what it was loaded
 from, though that has fewer values: the guard may turn some of what is loaded away.
 Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.
@@ -80,7 +76,29 @@ Returns through a jump: `architecture.hh` (`plainReturnJumps`) lets the shim, wh
 of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a return without a warning.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can
 be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.
-Other vendored sources are unchanged.
+Other vendored sources are unchanged but for small additions that their notices describe.
+
+What needs no patch is done in `src/shim.cc`, by overriding Ghidra's virtual methods. `JumpSleigh` emits the p-code of
+two kinds of Thumb-1 `bl` as the jump each is: one to a label of its own function out of `b`'s reach (`far_jumps`), and
+one to a switch helper of libgcc, `__gnu_thumb1_case_*` (`switch_helper`), as the table lookup and an indirect jump.
+`MemArchitecture::nameFunction` names functions `sub_<address>`.
+
+### Changing and updating the vendored sources
+
+Patch them only for a defect that nothing outside can work around; put everything else in the shim or the Rust side.
+Each modified file says so in a line that starts with `// Modified for rampage:`, below its license header. Commit
+`8c91a333` holds the sources exactly as in Ghidra's tag `Ghidra_12.1.4_build` (from
+`Ghidra/Features/Decompiler/src/decompile/cpp`), so all patches to carry over to a new release are:
+
+```
+git diff 8c91a333 -- crates/rampage-decompiler/vendor/ghidra
+```
+
+and this lists any modified file whose notice is missing:
+
+```
+git diff --name-only 8c91a333 -- crates/rampage-decompiler/vendor/ghidra | xargs grep -L "^// Modified for rampage:"
+```
 
 Ghidra is Copyright the National Security Agency, licensed under the Apache License 2.0; `vendor/ghidra/LICENSE`
 is that license. rampage's own code uses the workspace's Apache-2.0 license. The root `NOTICE` retains attribution
