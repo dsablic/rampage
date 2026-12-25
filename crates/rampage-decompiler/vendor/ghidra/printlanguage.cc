@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: comment tokens in expressions.
 #include <ctype.h>
 #include "printlanguage.hh"
 #include "funcdata.hh"
@@ -401,9 +400,6 @@ void PrintLanguage::emitAtom(const Atom &atom)
     break;
   case casetoken:
     emit->tagCaseLabel(atom.name, atom.highlight, atom.op, atom.ptr_second.intValue);
-    break;
-  case commenttoken:
-    emit->tagComment(atom.name,atom.highlight,atom.op->getAddr().getSpace(),atom.op->getAddr().getOffset());
     break;
   case blanktoken:
     break;			// Print nothing

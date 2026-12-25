@@ -13,59 +13,34 @@ SLEIGH compiler. `src/shim.cc` is rampage's own C ABI over that library.
 Vendored integration changes: `loadimage.hh` adds instruction-lookahead, instruction-range
 validation and partial-string-read hooks; `sleigh.cc` validates decoded lengths; `stringmanage.cc` consumes only
 available string bytes; `sleigh.hh` and `sleigh.cc` expose translation-cache invalidation without re-registering
-context variables; `funcdata.hh` synchronizes display names and adds `clearTypeRecoveryExceeded` (the shim calls it before each
-analysis on Cortex-M handles, whose output must not depend on an earlier analysis of the same function), and
+context variables; `funcdata.hh` synchronizes display names and adds `clearTypeRecoveryExceeded` (the shim calls it
+before each analysis on Cortex-M handles, whose output must not depend on an earlier analysis of the same function), and
 `funcdata.cc` resets per-analysis recovery flags;
-`grammar.cc` and `type.cc` bound array layouts; `type.hh` adds `assignFixedFields` (structures synthesized from parameter
-dereferences carry their own field offsets); `typeop.cc` (`propagateToPointer`) types a pointer read by a
-vector-width copy as pointing at its first unknown byte, not at a register-wide `xunknown1 [16]`;
-`prettyprint.hh` and `printlanguage.hh` allow an address-aware token emitter. Default loader hooks preserve
-upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment for Darwin.
+`grammar.cc` and `type.cc` bound array layouts; `type.hh` adds `assignFixedFields` (structures synthesized from
+parameter dereferences carry their own field offsets); `prettyprint.hh` allows an address-aware token emitter. Default
+loader hooks preserve upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment
+for Darwin.
 `fspec.hh`, `fspec.cc` and `marshal.cc` add an opt-in bounded integer input-extension window; `fspec.hh` also
 lets a prototype take and drop per-function effect overrides without a decode round trip, and `fspec.hh`/`fspec.cc`
 add an opt-in reorder of recovered inputs (core registers, then float registers, then stack) that the shim sets for
 every 32-bit ARM model, since Ghidra's sections list s0-s15 before r0-r3.
-`coreaction.cc` keeps unlocked type-hint inference without analyst locks, and (`ActionConstantPtr`) lets a constant
-passed as a locked pointer-sized integer parameter of a derived prototype still be a known string's address, which
-`architecture.hh` (`integerPointerArgument`) asks the shim about; `typeop.cc` keeps unlocked call-result type hints
-during cast inference.
+`coreaction.cc` (`buildLocaltypes`) and `funcdata.hh` (`getInferenceHint`) keep unlocked type-hint inference without
+analyst locks.
 Hard-float float typing, opt-in per model (`setFloatRegisterTyping`, which the shim sets only when the ELF header
 declares the hard-float ABI): `fspec.hh`/`fspec.cc` (`isFloatRegisterInput`) say whether storage is exactly a
 float-class argument register; `buildInputFromTrials` types such a recovered input that nothing else types as a
 float and keeps each call's recovered argument storage (`recoveredArgs`, used while the call's inputs are still
-those); `coreaction.cc` (`buildLocaltypes`) types such a function input as a float; `typeop.cc`
-(`TypeOpCall::getInputLocal`) types such a call argument as a float, through an undefined parameter type only when
-the callee's prototype was derived (`architecture.hh`, `derivedCalleePrototype`).
-Arguments a call leaves out: `architecture.hh` (`consumedArguments`) asks the shim which argument registers a call
-passes where it left out some its callee is known to read as parameters; `coreaction.cc`
-(`ActionFuncLink::funcLinkInput`) starts a trial for each at the call; `fspec.hh` marks those left out before
-(`callee_consumes`, and `callee_always` where the callee reads the register on every path) and exposes a call's
-`recoveredArgs`, and `fspec.cc` (`checkInputTrialUse`) accepts for them the caller's own unwritten input and, with
-`callee_always`, a value the caller also uses elsewhere, but not what an earlier call clobbered unless it is that call's
-result (`isResultRegister`). The shim fills the list after a first pass, from the callees' own code, decompiles the
-function again, and checks the calls of the two against each other (`compareCalls` in `shim.cc`); `override.hh` adds
-`clearIndirect` and `clearDeadcodeDelay`, so that a second analysis starts from neither the indirect calls the first one
-resolved nor the delays it was restarted for, and `hasDeadcodeDelays`, so that one gets the second turn the first one
-had.
-Comments on arguments: `architecture.hh` (`argumentComments`) lets `printc.cc` (`opCall`) print one before or after an
-argument, through a new atom in `printlanguage.hh`/`printlanguage.cc` (`commenttoken`).
-Optional arguments: `architecture.hh` (`optionalArguments`) bounds how many a variadic call keeps after the fixed ones
-(`fspec.cc`, `deriveCallInputMap`, which `coreaction.cc`'s `ActionActiveParam` calls).
-Arguments on the stack: `architecture.hh` (`allowsStackArgument`) lets the same function drop those of an unlocked call
-from the first one refused on. The shim refuses, in the second pass, one the first did not have and the callee does not
-read (`passesOnStack`).
-A result callers read: `architecture.hh` (`callersReadResult`) lets `coreaction.cc` (`ActionReturnRecovery`) keep a
-return value the function also stores. Without answers from the shim, all of these behave as upstream.
-A result moved between registers: `coreaction.cc` (`movedToReturn`, `returnedElsewhere`, in `ActionReturnRecovery`)
-takes, of two return registers that hold one value (`vmov r0,s0` at the end), the one it was moved to.
+those); `coreaction.cc` (`buildLocaltypes`) types such a function input as a float.
+A second analysis: `override.hh` adds `clearIndirect` and `clearDeadcodeDelay`, so that one starts from neither the
+indirect calls the first one resolved nor the delays it was restarted for, and `hasDeadcodeDelays`, so that one gets the
+second turn the first one had.
 Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `onlyOpUse`) no longer takes a STORE through
 an argument register for a use other than the call where the storing instruction also makes the address, or where it
 stores a word at exactly the address of a local.
 Tail calls: `architecture.hh` (`jumpCallsFunction`) tells `flow.cc` (`callJumpedFunctions`) which entries a direct jump
 calls: the jump becomes a CALL and a RETURN, a conditional one a branch over them. `flow.hh`/`flow.cc` follow the stack
 pointer from the entry (`frames`), and a jump made while the frame may still be there stays flow into the function's own
-code. `architecture.hh` (`jumpResult`) names where the callee leaves its result, which `coreaction.cc`
-(`returnsJumpResult`, in `ActionReturnRecovery`) then keeps as the function's own.
+code. `architecture.hh` (`jumpResult`) names where the callee leaves its result.
 Calls that do not return: `flow.hh`/`flow.cc` (`endsAfterCall`) end the path at a call, or at the nops behind it, with a
 literal behind it that the function loads or, while the frame is still there, an entry of which `architecture.hh`
 (`startsSeparateFunction`) says that a function certainly starts there.
@@ -78,14 +53,40 @@ of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a 
 be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.
 Other vendored sources are unchanged but for small additions that their notices describe.
 
-What needs no patch is done in `src/shim.cc`, by overriding Ghidra's virtual methods. `JumpSleigh` emits the p-code of
-two kinds of Thumb-1 `bl` as the jump each is: one to a label of its own function out of `b`'s reach (`far_jumps`), and
-one to a switch helper of libgcc, `__gnu_thumb1_case_*` (`switch_helper`), as the table lookup and an indirect jump.
-`MemArchitecture::nameFunction` names functions `sub_<address>`.
+What needs no patch is done in our own code, by classes that derive from Ghidra's and override its virtual methods.
+
+In `src/shim.cc`, `JumpSleigh` emits the p-code of two kinds of Thumb-1 `bl` as the jump each is: one to a label of its
+own function out of `b`'s reach (`far_jumps`), and one to a switch helper of libgcc, `__gnu_thumb1_case_*`
+(`switch_helper`), as the table lookup and an indirect jump. `MemArchitecture` names functions `sub_<address>`
+(`nameFunction`) and answers what the classes below ask.
+
+In `src/extensions.hh`, `ExtendedArchitecture` puts these in the place of Ghidra's when it builds its printer, p-code
+operations and actions, and refuses to start if an action it replaces is not there exactly once:
+
+- `Printer` prints comments before and after arguments (`argumentComments`), and names volatile accesses without a
+  symbol as the global scope does.
+- `CallOperation` types what a call passes in hard-float argument registers as floats, through an undefined parameter
+  type only when the callee's prototype was derived (`derivedCalleePrototype`), and keeps unlocked call-result type
+  hints during cast inference. `LoadOperation` and `StoreOperation` type the pointer of a vector-width copy as pointing
+  at its first unknown byte, not at a register-wide `xunknown1 [16]`.
+- `LinkCalls` starts a trial for each argument register a call left out though its callee is known to read it as a
+  parameter (`consumedArguments`). `RecoverArguments` accepts for them the caller's own unwritten input and, where the
+  callee reads the register on every path, a value the caller also uses elsewhere, but not what an earlier call
+  clobbered unless it is that call's result (`isResultRegister`). The shim fills the list after a first pass, from the
+  callees' own code, decompiles the function again, and checks the calls of the two against each other (`compareCalls`).
+- `RecoverArguments` also bounds how many arguments a variadic call keeps after the fixed ones (`optionalArguments`),
+and drops those of an unlocked call on the stack from the first one refused on (`allowsStackArgument`): in the second
+pass, one the first did not have and the callee does not read.
+- `RecoverResult` keeps a return value the function also stores where callers read it (`callersReadResult`), the result
+  of a function it ends with a jump to (`jumpResult`), and, of two return registers that hold one value (`vmov r0,s0` at
+  the end), the one it was moved to.
+- `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
+  known string's address (`integerPointerArgument`).
 
 ### Changing and updating the vendored sources
 
-Patch them only for a defect that nothing outside can work around; put everything else in the shim or the Rust side.
+Patch them only for a defect that nothing outside can work around; put everything else in the shim, `extensions.hh` or
+the Rust side.
 Each modified file says so in a line that starts with `// Modified for rampage:`, below its license header. Commit
 `8c91a333` holds the sources exactly as in Ghidra's tag `Ghidra_12.1.4_build` (from
 `Ghidra/Features/Decompiler/src/decompile/cpp`), so all patches to carry over to a new release are:

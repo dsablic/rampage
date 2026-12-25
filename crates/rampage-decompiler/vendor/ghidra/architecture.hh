@@ -13,10 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: integerPointerArgument, which ActionConstantPtr asks about constants passed as integers;
-// derivedCalleePrototype, which call-argument float typing asks about undefined parameter types; jumpCallsFunction,
-// jumpsCallFunctions and jumpResult, which FlowInfo asks about jumps to other functions; startsSeparateFunction, which it
-// asks about what follows a call; plainReturnJumps, for jumps to the return address.
+// Modified for rampage: jumpCallsFunction, jumpsCallFunctions and jumpResult, which FlowInfo asks about jumps to other
+// functions; startsSeparateFunction, which it asks about what follows a call; plainReturnJumps, for jumps to the return
+// address.
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -253,30 +252,6 @@ public:
   /// Write the given message to whatever the registered error stream is
   /// \param message is the error message
   virtual void printMessage(const string &message) const=0;
-  /// \brief rampage: whether \b value, passed where the locked prototype of the function at \b callee says
-  /// pointer-sized integer, may still be an address (ActionConstantPtr then takes it only at the exact start of a
-  /// string symbol). None by default.
-  virtual bool integerPointerArgument(const Address &callee,uintb value) const { return false; }
-  /// \brief rampage: whether the locked prototype of the function at \b callee was derived from its own use (callee
-  /// inference) rather than given by an analyst or a library. None by default.
-  virtual bool derivedCalleePrototype(const Address &callee) const { return false; }
-  /// \brief rampage: the argument registers of the direct call at \b site, where its own recovery left out some the
-  /// callee is known to read as parameters (null where it did not). None by default.
-  virtual const vector<ConsumedArgument> *consumedArguments(const Address &site) const { return (const vector<ConsumedArgument> *)0; }
-  /// \brief rampage: whether a direct call may pass the argument recovered at \b trial on the stack (its address is an
-  /// offset from the stack pointer at the callee's entry). Always by default.
-  virtual bool allowsStackArgument(const FuncCallSpecs &call,const ParamTrial &trial) const { return true; }
-  /// \brief rampage: comments to print before and after each argument of a direct call (empty for none), by argument.
-  /// None by default.
-  virtual void argumentComments(const FuncCallSpecs &call,vector<string> &before,vector<string> &after) const {}
-  /// \brief rampage: how many arguments a variadic call passes at most after the fixed ones, whose trials \b active
-  /// holds, or -1 for any number. Any number by default.
-  virtual int4 optionalArguments(const FuncCallSpecs &call,ParamActive &active) const { return -1; }
-  /// \brief rampage: whether a function returns a value of one register in the given storage. Never by default.
-  virtual bool isResultRegister(const Address &loc,int4 size) const { return false; }
-  /// \brief rampage: whether callers of the function at \b entry read all of the given storage as its result. Never by
-  /// default.
-  virtual bool callersReadResult(const Address &entry,const Address &loc,int4 size) const { return false; }
   /// \brief rampage: whether a direct jump to \b entry from another function whose frame is gone is a call to the function
   /// there followed by a return (a tail call), rather than flow into more of the jumping function's own code. Never by
   /// default.

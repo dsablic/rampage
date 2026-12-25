@@ -13,8 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: retain unlocked call-result type hints during token/cast inference.
-// Modified for rampage: hard-float ARM inputs and call arguments in float argument registers are floats.
 #include "typeop.hh"
 #include "funcdata.hh"
 
@@ -196,11 +194,6 @@ Datatype *TypeOp::propagateToPointer(TypeFactory *t,Datatype *dt,int4 sz,int4 wo
   }
   else if (meta == TYPE_PARTIALSTRUCT) {
     dt = ((TypePartialStruct *)dt)->getComponentForPtr();
-  }
-  else if (meta == TYPE_ARRAY && ((TypeArray *)dt)->getBase()->getMetatype() == TYPE_UNKNOWN) {
-    // rampage: a vector-width copy (`movups xmm0,[rdi]`) loads bytes of no known type; the pointer is to its first
-    // byte, not to an array the width of the register, which would outrank what the pointer's other uses say.
-    dt = ((TypeArray *)dt)->getBase();
   }
   return t->getTypePointer(sz,dt,wordsz);
 }
@@ -713,12 +706,6 @@ Datatype *TypeOpCall::getInputLocal(const PcodeOp *op,int4 slot) const
   if (param != (ProtoParameter*) 0) {
     if (param->isTypeLocked()) {
       ct = param->getType();
-      // rampage: an undefined parameter type locked from a derived prototype (callee inference, never an analyst's
-      // or a library's lock) still lets a VFP argument be a float
-      if (ct->getMetatype() == TYPE_UNKNOWN && ct->getSize() == op->getIn(slot)->getSize()
-	  && tlst->getArch()->derivedCalleePrototype(fc->getEntryAddress())
-	  && fc->isFloatRegisterInput(param->getAddress(),param->getSize()))
-	return tlst->getBase(ct->getSize(),TYPE_FLOAT);
       if ((ct->getMetatype() != TYPE_VOID) && (ct->getSize() <= op->getIn(slot)->getSize())) // parameter may not match varnode
 	return ct;
     }
@@ -729,11 +716,6 @@ Datatype *TypeOpCall::getInputLocal(const PcodeOp *op,int4 slot) const
 	return ct;
     }
   }
-  // rampage: an unlocked argument recovered from a hard-float VFP argument register is a float of its size (a
-  // constant argument then prints as one); any more specific use of the value still wins.
-  if ((param == (ProtoParameter *)0 || !param->isTypeLocked())
-      && fc->isFloatRegisterArgument(slot,op->getIn(slot)->getSize(),op->numInput()))
-    return tlst->getBase(op->getIn(slot)->getSize(),TYPE_FLOAT);
   return TypeOp::getInputLocal(op,slot);
 }
 
@@ -749,17 +731,7 @@ Datatype *TypeOpCall::getOutputLocal(const PcodeOp *op) const
     return TypeOp::getOutputLocal(op);
 
   fc = FuncCallSpecs::getFspecFromConst(vn->getAddr());
-  if (!fc->isOutputLocked()) {
-    ct = TypeOp::getOutputLocal(op);
-    // Native output-token/cast inference must see the same unlocked evidence as type propagation.
-    // Otherwise cast insertion replaces the hinted CALL output with an unknown-typed temporary.
-    if (op->getOut() != (Varnode *)0 && op->getParent() != (BlockBasic *)0) {
-      Datatype *hint = op->getParent()->getFuncdata()->getInferenceHint(op->getOut());
-      if (hint != (Datatype *)0 && hint->getSize() == op->getOut()->getSize() && hint->typeOrder(*ct) < 0)
-        ct = hint;
-    }
-    return ct;
-  }
+  if (!fc->isOutputLocked()) return TypeOp::getOutputLocal(op);
   ct = fc->getOutputType();
   if (ct->getMetatype() == TYPE_VOID) return TypeOp::getOutputLocal(op);
   return ct;

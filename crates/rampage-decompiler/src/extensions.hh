@@ -1,0 +1,734 @@
+// Our own printer, p-code operations and actions, installed in place of Ghidra's through its virtual methods, so that
+// the vendored sources need no change for them. Each does what the class it derives from does but for what its comment
+// says. ExtendedArchitecture installs them and declares what they ask the shim.
+#pragma once
+
+#include "coreaction.hh"
+#include "funcdata.hh"
+#include "printc.hh"
+#include "sleigh_arch.hh"
+#include "typeop.hh"
+
+#include <algorithm>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace rampage {
+
+// A register a call passes an argument in, whether the function called is known to read it as a parameter, and whether
+// it does so whichever way it runs.
+struct ConsumedArgument {
+    ghidra::VarnodeData storage;
+    bool reads;
+    bool always;
+};
+
+// Prints comments on arguments and names what has no symbol as rampage does.
+class Printer : public ghidra::PrintC {
+    // Between an argument and a comment about it.
+    static const ghidra::OpToken *commentSpace() {
+        static const ghidra::OpToken token = {"", "", 2, 3, true, ghidra::OpToken::space, 1, 0, nullptr};
+        return &token;
+    }
+    // TokenEmitter knows a comment in an expression by its color.
+    void pushComment(const std::string &text, const ghidra::PcodeOp *op) {
+        const ghidra::Varnode *none = nullptr;
+        pushAtom(Atom(text, vartoken, ghidra::EmitMarkup::comment_color, op, none));
+    }
+
+protected:
+    std::string genericFunctionName(const ghidra::Address &addr) override;
+    void pushAnnotation(const ghidra::Varnode *vn, const ghidra::PcodeOp *op) override;
+
+public:
+    explicit Printer(ghidra::Architecture *arch) : PrintC(arch) {}
+    void setEmitter(ghidra::Emit *replacement) {
+        static_cast<ghidra::EmitPrettyPrint *>(emit)->setEmitter(replacement);
+    }
+    void opCall(const ghidra::PcodeOp *op) override;
+};
+
+class ExtendedArchitecture : public ghidra::SleighArchitecture {
+    void buildInstructions(ghidra::DocumentStorage &store) override;
+    void buildAction(ghidra::DocumentStorage &store) override;
+
+public:
+    ExtendedArchitecture(const std::string &filename, const std::string &target, std::ostream *estream)
+        : SleighArchitecture(filename, target, estream) {
+        for (ghidra::PrintLanguage *language : printlist) delete language;
+        printlist.clear();
+        print = nullptr;
+        printlist.push_back(new Printer(this));
+        print = printlist.back();
+    }
+
+    Printer &printer() { return *static_cast<Printer *>(print); }
+
+    // What the calls of `function` are expected to look like, while it is analyzed: called with each of its calls
+    // before its inputs (false) and after its output (true) are set up; returns whether it set them.
+    struct CallHint {
+        const ghidra::Funcdata *function;
+        bool (*apply)(ghidra::Funcdata &, ghidra::FuncCallSpecs *, bool, void *);
+        void *context;
+    };
+
+    // Gives a hint for as long as it lives. A decompilation may run in the middle of another one, whose hint then holds
+    // again.
+    class CallHintScope {
+        ExtendedArchitecture &arch;
+        CallHint outer;
+
+    public:
+        CallHintScope(ExtendedArchitecture &architecture, const CallHint &hint)
+            : arch(architecture), outer(architecture.callHint) {
+            arch.callHint = hint;
+        }
+        CallHintScope(const CallHintScope &) = delete;
+        CallHintScope &operator=(const CallHintScope &) = delete;
+        ~CallHintScope() { arch.callHint = outer; }
+    };
+
+    bool applyCallHint(ghidra::Funcdata &function, ghidra::FuncCallSpecs *call, bool output) const {
+        return callHint.function == &function && callHint.apply(function, call, output, callHint.context);
+    }
+
+    // Whether `value`, passed where the locked prototype of the function at `callee` says pointer-sized integer, may
+    // still be an address. It is then taken only at the exact start of a string symbol.
+    virtual bool integerPointerArgument(const ghidra::Address &callee, ghidra::uintb value) const = 0;
+    // Whether the locked prototype of the function at `callee` was derived from its own use (callee inference) rather
+    // than given by an analyst or a library.
+    virtual bool derivedCalleePrototype(const ghidra::Address &callee) const = 0;
+    // The argument registers of the direct call at `site`, where its own recovery left out some the callee is known to
+    // read as parameters; null where it did not.
+    virtual const std::vector<ConsumedArgument> *consumedArguments(const ghidra::Address &site) const = 0;
+    // Whether a direct call may pass the argument recovered at `trial` on the stack (its address is an offset from the
+    // stack pointer at the callee's entry).
+    virtual bool allowsStackArgument(const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) const = 0;
+    // Comments to print before and after each argument of a direct call (empty for none), by argument.
+    virtual void argumentComments(const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
+                                  std::vector<std::string> &after) const = 0;
+    // How many arguments a variadic call passes at most after the fixed ones, whose trials `active` holds, or -1 for
+    // any number.
+    virtual ghidra::int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const = 0;
+    // Whether a function returns a value of one register in the given storage.
+    virtual bool isResultRegister(const ghidra::Address &loc, ghidra::int4 size) const = 0;
+    // Whether callers of the function at `entry` read all of the given storage as its result.
+    virtual bool callersReadResult(const ghidra::Address &entry, const ghidra::Address &loc,
+                                   ghidra::int4 size) const = 0;
+
+private:
+    CallHint callHint{nullptr, nullptr, nullptr};
+};
+
+inline const ExtendedArchitecture &extended(const ghidra::Architecture *arch) {
+    return *static_cast<const ExtendedArchitecture *>(arch);
+}
+
+inline std::string Printer::genericFunctionName(const ghidra::Address &addr) {
+    std::string name;
+    glb->nameFunction(addr, name);
+    return name;
+}
+
+// A volatile access with no symbol takes the global scope's name for its address, as a global variable there would (a
+// named region gives `periph_40011000`; otherwise the same `Ram40011000`).
+inline void Printer::pushAnnotation(const ghidra::Varnode *vn, const ghidra::PcodeOp *op) {
+    using namespace ghidra;
+    if (vn->getSpace() == glb->getDefaultDataSpace()) {
+        int4 size = 0;
+        if (op->code() == CPUI_CALLOTHER)
+            size = glb->userops.getOp(int4(op->getIn(0)->getOffset()))->extractAnnotationSize(vn, op);
+        const Scope *scope = op->getParent()->getFuncdata()->getScopeLocal();
+        if (scope->queryContainer(vn->getAddr(), size != 0 ? size : 1, op->getAddr()) == nullptr
+            && glb->translate->getRegisterName(vn->getSpace(), vn->getOffset(), size != 0 ? size : vn->getSize())
+                   .empty()) {
+            int4 index = 0;
+            std::string name = glb->symboltab->getGlobalScope()->buildVariableName(
+                vn->getAddr(), op->getAddr(), nullptr, index, Varnode::persist);
+            if (!name.empty()) {
+                pushAtom(Atom(name, vartoken, EmitMarkup::special_color, op, vn));
+                return;
+            }
+        }
+    }
+    PrintC::pushAnnotation(vn, op);
+}
+
+inline void Printer::opCall(const ghidra::PcodeOp *op) {
+    using namespace ghidra;
+    const Varnode *target = op->getIn(0);
+    const int4 count = op->numInput() - 1;
+    if (count == 0 || target->getSpace()->getType() != IPTR_FSPEC) return PrintC::opCall(op);
+    const FuncCallSpecs *call = FuncCallSpecs::getFspecFromConst(target->getAddr());
+    std::vector<std::string> before(count), after(count);
+    extended(glb).argumentComments(*call, before, after);
+    auto empty = [](const std::string &text) { return text.empty(); };
+    if (std::all_of(before.begin(), before.end(), empty) && std::all_of(after.begin(), after.end(), empty))
+        return PrintC::opCall(op);
+
+    pushOp(&function_call, op);
+    std::string name = call->getName();
+    if (name.empty()) name = genericFunctionName(call->getEntryAddress());
+    else if (call->getFuncdata() != nullptr) pushSymbolScope(call->getFuncdata()->getSymbol());
+    pushAtom(Atom(name, functoken, EmitMarkup::funcname_color, op, static_cast<const Funcdata *>(nullptr)));
+    for (int4 i = 0; i < count; ++i) {
+        if (i < count - 1) pushOp(&comma, op);
+        if (!after[i].empty()) pushOp(commentSpace(), op);
+        if (!before[i].empty()) {
+            pushOp(commentSpace(), op);
+            pushComment(before[i], op);
+        }
+        pushVn(op->getIn(i + 1), op, mods);
+        recurse();  // The argument before what follows it
+        if (!after[i].empty()) pushComment(after[i], op);
+    }
+}
+
+// Types what a hard-float call passes in float registers, and takes the hint for what a call returns.
+class CallOperation : public ghidra::TypeOpCall {
+public:
+    explicit CallOperation(ghidra::TypeFactory *types) : TypeOpCall(types) {}
+
+    ghidra::Datatype *getInputLocal(const ghidra::PcodeOp *op, ghidra::int4 slot) const override {
+        using namespace ghidra;
+        const Varnode *target = op->getIn(0);
+        if (slot == 0 || target->getSpace()->getType() != IPTR_FSPEC) return TypeOpCall::getInputLocal(op, slot);
+        const FuncCallSpecs *call = FuncCallSpecs::getFspecFromConst(target->getAddr());
+        const int4 size = op->getIn(slot)->getSize();
+        const ProtoParameter *param = call->getParam(slot - 1);
+        if (param != nullptr && param->isTypeLocked()) {
+            // An undefined parameter type locked from a derived prototype (callee inference, never an analyst's or a
+            // library's lock) still lets a VFP argument be a float.
+            const Datatype *type = param->getType();
+            if (type->getMetatype() == TYPE_UNKNOWN && type->getSize() == size
+                && extended(tlst->getArch()).derivedCalleePrototype(call->getEntryAddress())
+                && call->isFloatRegisterInput(param->getAddress(), param->getSize()))
+                return tlst->getBase(size, TYPE_FLOAT);
+            return TypeOpCall::getInputLocal(op, slot);
+        }
+        if (param != nullptr && param->isThisPointer()) {
+            const Datatype *type = param->getType();
+            if (type->getMetatype() == TYPE_PTR
+                && static_cast<const TypePointer *>(type)->getPtrTo()->getMetatype() == TYPE_STRUCT)
+                return TypeOpCall::getInputLocal(op, slot);
+        }
+        // An unlocked argument recovered from a hard-float VFP argument register is a float of its size (a constant
+        // argument then prints as one); any more specific use of the value still wins.
+        if (call->isFloatRegisterArgument(slot, size, op->numInput())) return tlst->getBase(size, TYPE_FLOAT);
+        return TypeOpCall::getInputLocal(op, slot);
+    }
+
+    // Native output-token/cast inference must see the same unlocked evidence as type propagation. Otherwise cast
+    // insertion replaces the hinted CALL output with an unknown-typed temporary.
+    ghidra::Datatype *getOutputLocal(const ghidra::PcodeOp *op) const override {
+        using namespace ghidra;
+        Datatype *type = TypeOpCall::getOutputLocal(op);
+        const Varnode *target = op->getIn(0);
+        if (target->getSpace()->getType() != IPTR_FSPEC || op->getOut() == nullptr || op->getParent() == nullptr
+            || FuncCallSpecs::getFspecFromConst(target->getAddr())->isOutputLocked()) return type;
+        Datatype *hint = op->getParent()->getFuncdata()->getInferenceHint(op->getOut());
+        if (hint == nullptr || hint->getSize() != op->getOut()->getSize()) return type;
+        return hint->typeOrder(*type) < 0 ? hint : type;
+    }
+};
+
+// What a LOAD or a STORE says of its pointer: a vector-width copy (`movups xmm0,[rdi]`) moves bytes of no known type;
+// the pointer is to the first of them, not to an array the width of the register, which would outrank what the
+// pointer's other uses say.
+inline ghidra::Datatype *accessedType(ghidra::Datatype *type) {
+    using namespace ghidra;
+    if (type->getMetatype() != TYPE_ARRAY) return type;
+    Datatype *element = static_cast<TypeArray *>(type)->getBase();
+    return element->getMetatype() == TYPE_UNKNOWN ? element : type;
+}
+
+class LoadOperation : public ghidra::TypeOpLoad {
+public:
+    explicit LoadOperation(ghidra::TypeFactory *types) : TypeOpLoad(types) {}
+    ghidra::Datatype *propagateType(ghidra::Datatype *type, ghidra::PcodeOp *op, ghidra::Varnode *in,
+                                    ghidra::Varnode *out, ghidra::int4 inslot, ghidra::int4 outslot) override {
+        return TypeOpLoad::propagateType(inslot == -1 ? accessedType(type) : type, op, in, out, inslot, outslot);
+    }
+};
+
+class StoreOperation : public ghidra::TypeOpStore {
+public:
+    explicit StoreOperation(ghidra::TypeFactory *types) : TypeOpStore(types) {}
+    ghidra::Datatype *propagateType(ghidra::Datatype *type, ghidra::PcodeOp *op, ghidra::Varnode *in,
+                                    ghidra::Varnode *out, ghidra::int4 inslot, ghidra::int4 outslot) override {
+        return TypeOpStore::propagateType(inslot == 2 ? accessedType(type) : type, op, in, out, inslot, outslot);
+    }
+};
+
+// Starts a trial for each register the callee is known to read as a parameter, also where the caller never names it,
+// and applies the hints on calls.
+class LinkCalls : public ghidra::ActionFuncLink {
+public:
+    explicit LinkCalls(const std::string &group) : ActionFuncLink(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new LinkCalls(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        // Before Ghidra's own, which adds the stack placeholder behind them.
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            FuncCallSpecs *call = data.getCallSpecs(i);
+            if (call->isInputLocked() || call->isDotdotdot()) continue;
+            PcodeOp *op = call->getOp();
+            const std::vector<ConsumedArgument> *consumed =
+                call->getEntryAddress().isInvalid() ? nullptr : arch.consumedArguments(op->getAddr());
+            if (consumed != nullptr) {
+                for (const ConsumedArgument &argument : *consumed) {
+                    const VarnodeData &storage = argument.storage;
+                    call->getActiveInput()->registerTrial(storage.getAddr(), storage.size);
+                    data.opInsertInput(op, data.newVarnode(storage.size, storage.getAddr()), op->numInput());
+                }
+            }
+            arch.applyCallHint(data, call, false);
+        }
+        int4 result = ActionFuncLink::apply(data);
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            FuncCallSpecs *call = data.getCallSpecs(i);
+            if (!call->isOutputLocked() && arch.applyCallHint(data, call, true)) call->clearActiveOutput();
+        }
+        return result;
+    }
+};
+
+// Keeps the arguments a callee is known to read, and leaves out those a call cannot pass.
+class RecoverArguments : public ghidra::ActionActiveParam {
+    // Decides on the trials of registers the callee is known to read as parameters, where that knowledge does.
+    static void checkConsumed(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
+        using namespace ghidra;
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        PcodeOp *op = call->getOp();
+        if (op->isDead() || call->isInputLocked() || call->isDotdotdot() || call->getEntryAddress().isInvalid()) return;
+        const std::vector<ConsumedArgument> *consumed = arch.consumedArguments(op->getAddr());
+        if (consumed == nullptr) return;
+        ParamActive *active = call->getActiveInput();
+        AncestorRealistic ancestors;
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            ParamTrial &trial = active->getTrial(i);
+            if (trial.isChecked()) continue;
+            auto argument = std::find_if(consumed->begin(), consumed->end(), [&](const ConsumedArgument &known) {
+                return known.reads && known.storage.getAddr() == trial.getAddress()
+                    && int4(known.storage.size) == trial.getSize();
+            });
+            if (argument == consumed->end()) continue;
+            const Varnode *value = op->getIn(trial.getSlot());
+            if (value->getSpace()->getType() == IPTR_SPACEBASE) continue;
+            if (ancestors.execute(op, trial.getSlot(), &trial, true)) {
+                // A value the callee reads whichever way it runs is an argument whatever else the caller does with it,
+                // unless it is what an earlier call left in a register that is not its result.
+                if (!argument->always
+                    || (trial.isIndCreateFormed() && !arch.isResultRegister(trial.getAddress(), trial.getSize())))
+                    continue;
+                trial.markActive();
+                if (trial.hasCondExeEffect()) active->markNeedsFinalCheck();
+            } else if (value->isInput() && !value->isUnaffected()) {
+                trial.markActive();  // The caller passes its own parameter on in place, as the callee reads it
+            }
+        }
+    }
+
+    static bool isFixed(const ghidra::FuncCallSpecs *call, const ghidra::ParamTrial &trial) {
+        for (ghidra::int4 i = 0; i < call->numParams(); ++i) {
+            const ghidra::ProtoParameter *param = call->getParam(i);
+            if (param->getAddress() == trial.getAddress() && param->getSize() == trial.getSize()) return true;
+        }
+        return false;
+    }
+
+    // Derives the inputs from the trials as the model does. A callee that takes only so many arguments after its fixed
+    // ones (optionalArguments) then keeps no more, none that is a float, and none at all where the first was filled in
+    // for the sake of a later one. An unlocked call keeps the arguments on the stack up to the first one
+    // allowsStackArgument refuses.
+    static void deriveInputs(const ExtendedArchitecture &arch, const ghidra::FuncCallSpecs *call,
+                             ghidra::ParamActive *active) {
+        using namespace ghidra;
+        int4 most = call->isDotdotdot() && call->isInputLocked() ? arch.optionalArguments(*call, *active) : -1;
+        std::vector<Address> seen;  // Trials with a value of their own
+        for (int4 i = 0; i < active->getNumTrials(); ++i)
+            if (active->getTrial(i).isActive()) seen.push_back(active->getTrial(i).getAddress());
+        call->deriveInputMap(active);
+        if (most < 0 && call->isInputLocked()) return;
+        bool refused = false;
+        int4 count = 0;
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {  // Sorted by the model: the stack in order
+            ParamTrial &trial = active->getTrial(i);
+            if (!trial.isUsed()) continue;
+            if (most < 0) {
+                if (trial.getAddress().getSpace()->getType() != IPTR_SPACEBASE) continue;
+                refused = refused || !arch.allowsStackArgument(*call, trial);
+                if (refused) trial.markNoUse();
+                continue;
+            }
+            if (isFixed(call, trial)) continue;
+            if (trial.getEntry() == nullptr || trial.getEntry()->getType() != TYPECLASS_FLOAT) {
+                if (count < most && std::find(seen.begin(), seen.end(), trial.getAddress()) != seen.end()) {
+                    count += 1;
+                    continue;
+                }
+                count = most;  // Nothing after one left out
+            }
+            trial.markNoUse();
+        }
+    }
+
+    // One call's step of ActionActiveParam::apply, with the two above in it.
+    void recover(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call, ghidra::AliasChecker &aliases) {
+        using namespace ghidra;
+        ParamActive *active = call->getActiveInput();
+        // An indirect call is not trimmable until a simplification pass had the chance to make it a direct one.
+        bool trimmable = active->getNumPasses() > 0 || call->getOp()->code() != CPUI_CALLIND;
+        if (!active->isFullyChecked()) {
+            checkConsumed(data, call);
+            call->checkInputTrialUse(data, aliases);
+        }
+        active->finishPass();
+        if (active->getNumPasses() > active->getMaxPass()) active->markFullyChecked();
+        else count += 1;  // There is still work to do
+        if (!trimmable || !active->isFullyChecked()) return;
+        if (active->needsFinalCheck()) call->finalInputCheck();
+        call->resolveModel(active);
+        deriveInputs(extended(data.getArch()), call, active);
+        call->buildInputFromTrials(data);
+        call->clearActiveInput();
+        count += 1;
+    }
+
+public:
+    explicit RecoverArguments(const std::string &group) : ActionActiveParam(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new RecoverArguments(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        AliasChecker aliases;
+        aliases.gather(&data, data.getArch()->getStackSpace(), true);
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            FuncCallSpecs *call = data.getCallSpecs(i);
+            try {
+                if (call->isInputActive()) recover(data, call, aliases);
+            } catch (LowlevelError &err) {
+                std::ostringstream text;
+                text << "Error processing " << call->getName();
+                if (call->getOp() != nullptr) text << " called at " << call->getOp()->getSeqNum();
+                text << ": " << err.explain;
+                throw LowlevelError(text.str());
+            }
+        }
+        return 0;
+    }
+};
+
+// Keeps results that Ghidra's own reading of the function would not take for one.
+class RecoverResult : public ghidra::ActionReturnRecovery {
+    // A scalar in one processor register, as far as a call's specification says.
+    static bool isScalar(const ghidra::Datatype *type) {
+        switch (type->getMetatype()) {
+        case ghidra::TYPE_PTR:
+        case ghidra::TYPE_INT:
+        case ghidra::TYPE_UINT:
+        case ghidra::TYPE_BOOL:
+        case ghidra::TYPE_FLOAT: return true;
+        default: return false;
+        }
+    }
+
+    // Adjacent register writes (for example POP RCX beside a CALL's RAX result) can leave temporary PIECE/SUBPIECE
+    // heritage plumbing. Give ordinary SSA simplification one pass before judging a known scalar call output; only the
+    // later COPY/CAST proof can make its return trial active.
+    static bool returnsKnownCall(const ghidra::Funcdata &data) {
+        using namespace ghidra;
+        if (data.numCalls() > 256) return false;
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            const FuncCallSpecs *call = data.getCallSpecs(i);
+            const PcodeOp *op = call->getOp();
+            if (op == nullptr || op->code() != CPUI_CALL) continue;
+            const ProtoParameter *output = call->getOutput();
+            const Address &address = output->getAddress();
+            const Datatype *type = call->isOutputLocked() ? output->getType()
+                : op->getOut() == nullptr                 ? nullptr
+                                                          : data.getInferenceHint(op->getOut());
+            if (type != nullptr && isScalar(type) && type->getSize() == output->getSize() && !call->isNoReturn()
+                && !call->isDotdotdot() && !call->hasInputErrors() && !call->hasOutputErrors()
+                && !output->isHiddenReturn() && !output->isIndirectStorage() && !address.isInvalid()
+                && address.getSpace()->getType() == IPTR_PROCESSOR
+                && !data.getArch()->translate
+                        ->getRegisterName(address.getSpace(), address.getOffset(), output->getSize()).empty())
+                return true;
+        }
+        return false;
+    }
+
+    // Recognizes only a same-width CALL -> COPY/CAST -> normal RETURN value shared by all returns.
+    static bool returnsCall(const ghidra::Funcdata &data, const ghidra::PcodeOp *ret, ghidra::int4 slot) {
+        using namespace ghidra;
+        if (slot < 1 || slot >= ret->numInput()) return false;
+        const Varnode *root = ret->getIn(slot);
+        const int4 width = root->getSize();
+        // The value `vn` is a copy of, one step back.
+        auto source = [width](const Varnode *vn) -> const Varnode * {
+            const PcodeOp *def = vn->getDef();
+            if (def == nullptr || (def->code() != CPUI_COPY && def->code() != CPUI_CAST) || def->numInput() != 1
+                || vn->getSize() != width || def->getIn(0)->getSize() != width) return nullptr;
+            return def->getIn(0);
+        };
+        int4 depth = 0;
+        while (root->isWritten() && (root->getDef()->code() == CPUI_COPY || root->getDef()->code() == CPUI_CAST)) {
+            root = source(root);
+            if (++depth > 16 || root == nullptr) return false;
+        }
+        if (!root->isWritten() || root->getDef()->code() != CPUI_CALL || root->isProtoPartial()
+            || root->getAddr().isInvalid() || root->getSpace()->getType() != IPTR_PROCESSOR
+            || data.getArch()->translate->getRegisterName(root->getSpace(), root->getOffset(), width).empty())
+            return false;
+        const FuncCallSpecs *call = data.getCallSpecs(root->getDef());
+        if (call == nullptr || call->isNoReturn() || call->isDotdotdot() || call->hasInputErrors()
+            || call->hasOutputErrors() || call->numParams() > 256 || call->getOutput()->isIndirectStorage()
+            || call->getOutput()->isHiddenReturn()) return false;
+        for (int4 i = 0; i < call->numParams(); ++i)
+            if (call->getParam(i)->isHiddenReturn() || call->getParam(i)->isIndirectStorage()) return false;
+        const Datatype *type = call->isOutputLocked() ? call->getOutputType() : data.getInferenceHint(root);
+        if (type == nullptr || type->getSize() != width || !isScalar(type)) return false;
+        int4 visited = 0;
+        for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
+            const PcodeOp *op = *iter;
+            if (++visited > 256) return false;
+            if (op->isDead() || op->getHaltType() != 0) continue;
+            if (slot >= op->numInput()) return false;
+            depth = 0;
+            for (const Varnode *value = op->getIn(slot); value != root;) {
+                value = source(value);
+                if (++depth > 16 || value == nullptr) return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether `ret` returns what the function its instruction jumps to (a tail call) returns in `trial`.
+    static bool returnsJumpResult(const ghidra::Funcdata &data, const ghidra::PcodeOp *ret,
+                                  const ghidra::ParamTrial &trial) {
+        using namespace ghidra;
+        for (const PcodeOp *op = ret->previousOp(); op != nullptr && op->getAddr() == ret->getAddr();
+             op = op->previousOp()) {
+            if (op->code() != CPUI_CALL) continue;
+            const FuncCallSpecs *call = data.getCallSpecs(op);
+            if (call == nullptr) return false;
+            const VarnodeData *result = data.getArch()->jumpResult(data.getAddress(), call->getEntryAddress());
+            const Address &loc = trial.getAddress();
+            return result != nullptr && result->space == loc.getSpace() && loc.getOffset() <= result->offset
+                && result->offset + result->size <= loc.getOffset() + trial.getSize();
+        }
+        return false;
+    }
+
+    // Whether `vn`, in the register of the trial at `slot`, was made there and is in the register of another trial too.
+    static bool madeInReturnRegister(ghidra::ParamActive *active, const ghidra::PcodeOp *ret,
+                                     const ghidra::Varnode *vn, ghidra::int4 slot) {
+        if (!vn->isWritten()) return false;
+        for (ghidra::int4 i = 0; i < active->getNumTrials(); ++i) {
+            const ghidra::ParamTrial &other = active->getTrial(i);
+            if (other.getSlot() != slot && other.getSlot() < ret->numInput() && ret->getIn(other.getSlot()) == vn
+                && other.getAddress() == vn->getAddr()) return true;
+        }
+        return false;
+    }
+
+    // Whether the value in `trial`'s register was moved there from the register of another trial. `vmov r0,s0` ends a
+    // function that computes an integer in a float register: both registers then hold what the function may return, and
+    // each seems to have a use besides; the one the value was moved to returns it.
+    static bool movedToReturn(ghidra::ParamActive *active, const ghidra::PcodeOp *ret,
+                              const ghidra::ParamTrial &trial) {
+        const ghidra::Varnode *vn = ret->getIn(trial.getSlot());
+        if (vn->getAddr() != trial.getAddress())  // The move is gone, its source is in both
+            return madeInReturnRegister(active, ret, vn, trial.getSlot());
+        if (vn->loneDescend() != ret) return false;
+        while (vn->isWritten() && vn->getDef()->code() == ghidra::CPUI_COPY) {
+            vn = vn->getDef()->getIn(0);
+            if (madeInReturnRegister(active, ret, vn, trial.getSlot())) return true;
+        }
+        return false;
+    }
+
+    // Whether another trial returns what `trial`'s register holds (movedToReturn).
+    static bool returnedElsewhere(ghidra::ParamActive *active, const ghidra::PcodeOp *ret,
+                                  const ghidra::ParamTrial &trial) {
+        const ghidra::Varnode *vn = ret->getIn(trial.getSlot());
+        if (!vn->isWritten() || vn->getAddr() != trial.getAddress()) return false;
+        for (ghidra::int4 i = 0; i < active->getNumTrials(); ++i) {
+            const ghidra::ParamTrial &other = active->getTrial(i);
+            if (other.getSlot() != trial.getSlot() && other.getSlot() < ret->numInput()
+                && ret->getIn(other.getSlot()) == vn && other.getAddress() != vn->getAddr()) return true;
+        }
+        return false;
+    }
+
+    static bool isResult(ghidra::Funcdata &data, ghidra::ParamActive *active, ghidra::PcodeOp *ret,
+                         ghidra::ParamTrial &trial, ghidra::AncestorRealistic &ancestors) {
+        if (returnedElsewhere(active, ret, trial)) return false;
+        if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial)) return true;
+        if (!ancestors.execute(ret, trial.getSlot(), &trial, false)) return false;
+        // A value callers read after the call is the result, also where the function stores it as well.
+        return extended(data.getArch()).callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
+            || movedToReturn(active, ret, trial)
+            || data.ancestorOpUse(data.getArch()->trim_recurse_max, ret->getIn(trial.getSlot()), ret, trial, 0, 0);
+    }
+
+public:
+    explicit RecoverResult(const std::string &group) : ActionReturnRecovery(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new RecoverResult(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        ParamActive *active = data.getActiveOutput();
+        if (active == nullptr) return 0;
+        if (active->getNumPasses() == 0 && returnsKnownCall(data)) {
+            if (active->getMaxPass() < 1) active->setMaxPass(1);
+            active->finishPass();
+            count += 1;
+            return 0;
+        }
+        AncestorRealistic ancestors;
+        for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
+            PcodeOp *ret = *iter;
+            if (ret->isDead() || ret->getHaltType() != 0) continue;
+            for (int4 i = 0; i < active->getNumTrials(); ++i) {
+                ParamTrial &trial = active->getTrial(i);
+                if (trial.isChecked()) continue;
+                if (isResult(data, active, ret, trial, ancestors)) trial.markActive();
+                count += 1;
+            }
+        }
+        // Ghidra's own then finds nothing left to check and does the rest. Where this was not the last pass, what is
+        // undecided stays so.
+        std::vector<ParamTrial> undecided;
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            ParamTrial &trial = active->getTrial(i);
+            undecided.push_back(trial);
+            if (!trial.isChecked()) trial.markInactive();
+        }
+        int4 result = ActionReturnRecovery::apply(data);
+        if (data.getActiveOutput() != nullptr)
+            for (int4 i = 0; i < active->getNumTrials(); ++i) active->getTrial(i) = undecided[i];
+        return result;
+    }
+};
+
+// Takes a constant passed as a pointer-sized integer for a string's address where integerPointerArgument allows it: a
+// prototype recovered from the callee's own use of the parameter (as `uint4`) does not know better.
+class FindStringArguments : public ghidra::ActionConstantPtr {
+    ghidra::int4 passes = 0;
+
+    static ghidra::SymbolEntry *stringAt(ghidra::Funcdata &data, const ghidra::Varnode *vn, const ghidra::PcodeOp *op,
+                                         ghidra::Address &address, ghidra::uintb &encoding) {
+        using namespace ghidra;
+        Architecture *arch = data.getArch();
+        const int4 slot = op->getSlot(vn);
+        if (slot == 0 || vn->isTypeLock() || vn->getTypeReadFacing(op)->getMetatype() == TYPE_PTR) return nullptr;
+        const FuncCallSpecs *call = data.getCallSpecs(op);
+        if (call == nullptr || !call->isInputLocked() || call->numParams() < slot) return nullptr;
+        const type_metatype meta = call->getParam(slot - 1)->getType()->getMetatype();
+        if (meta != TYPE_INT && meta != TYPE_UINT) return nullptr;
+        auto space = std::find_if(arch->inferPtrSpaces.begin(), arch->inferPtrSpaces.end(),
+                                  [&](const AddrSpace *known) { return int4(known->getAddrSize()) == vn->getSize(); });
+        const uintb value = vn->getOffset();
+        if (space == arch->inferPtrSpaces.end()
+            || !extended(arch).integerPointerArgument(call->getEntryAddress(), value)
+            || value < (*space)->getPointerLowerBound() || value > (*space)->getPointerUpperBound()
+            || bit_transitions(value, vn->getSize()) < 3) return nullptr;  // A single bit or a mask
+        address = arch->resolveConstant(*space, value, vn->getSize(), op->getAddr(), encoding);
+        if (address.isInvalid()) return nullptr;
+        SymbolEntry *entry = data.getScopeLocal()->getParent()->queryContainer(address, 1, Address());
+        if (entry == nullptr || entry->getAddr() != address) return nullptr;
+        const Datatype *type = entry->getSymbol()->getType();
+        return type->getMetatype() == TYPE_ARRAY && static_cast<const TypeArray *>(type)->getBase()->isCharPrint()
+            ? entry : nullptr;
+    }
+
+public:
+    explicit FindStringArguments(const std::string &group) : ActionConstantPtr(group) {}
+    void reset(ghidra::Funcdata &data) override {
+        passes = 0;
+        ActionConstantPtr::reset(data);
+    }
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new FindStringArguments(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        if (data.hasTypeRecoveryStarted() && passes < 4) {
+            passes += 1;
+            AddrSpace *constants = data.getArch()->getConstantSpace();
+            auto end = data.endLoc(constants);
+            for (auto iter = data.beginLoc(constants); iter != end;) {
+                Varnode *vn = *iter++;
+                if (!vn->isConstant()) break;  // New ones may come between
+                if (vn->getOffset() == 0 || vn->isPtrCheck() || vn->hasNoDescend() || vn->isSpacebase()) continue;
+                PcodeOp *op = vn->loneDescend();
+                if (op == nullptr || (op->code() != CPUI_CALL && op->code() != CPUI_CALLIND)) continue;
+                Address address;
+                uintb encoding;
+                SymbolEntry *entry = stringAt(data, vn, op, address, encoding);
+                if (entry == nullptr) continue;
+                vn->setPtrCheck();
+                data.spacebaseConstant(op, op->getSlot(vn), entry, address, encoding, vn->getSize());
+                count += 1;
+            }
+        }
+        return ActionConstantPtr::apply(data);
+    }
+};
+
+// Puts a `Replacement` in the place of every `Original` in a tree of actions and returns how many there were.
+template <typename Original, typename Replacement> int replaceAction(ghidra::Action *action) {
+    // Only a group's own class may name its list, but it may name it for any group.
+    struct Members : public ghidra::ActionGroup {
+        static std::vector<ghidra::Action *> &of(ghidra::ActionGroup *group) { return group->*(&Members::list); }
+    };
+    auto *group = dynamic_cast<ghidra::ActionGroup *>(action);
+    if (group == nullptr) return 0;
+    int replaced = 0;
+    for (ghidra::Action *&member : Members::of(group)) {
+        if (dynamic_cast<Original *>(member) == nullptr) {
+            replaced += replaceAction<Original, Replacement>(member);
+            continue;
+        }
+        ghidra::Action *replacement = new Replacement(member->getGroup());
+        delete member;
+        member = replacement;
+        replaced += 1;
+    }
+    return replaced;
+}
+
+inline void ExtendedArchitecture::buildInstructions(ghidra::DocumentStorage &store) {
+    using namespace ghidra;
+    Architecture::buildInstructions(store);
+    auto replace = [this](OpCode code, TypeOp *operation) {
+        delete inst[code];
+        inst[code] = operation;
+    };
+    replace(CPUI_CALL, new CallOperation(types));
+    replace(CPUI_LOAD, new LoadOperation(types));
+    replace(CPUI_STORE, new StoreOperation(types));
+}
+
+inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
+    using namespace ghidra;
+    Architecture::buildAction(store);
+    // Every other set of actions is made from this one.
+    Action *all = allacts.setCurrent("universal");
+    if (replaceAction<ActionFuncLink, LinkCalls>(all) != 1
+        || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1
+        || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
+        || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1)
+        throw LowlevelError("Ghidra's actions are not those rampage extends");
+    allacts.resetDefaults();
+}
+
+} // namespace rampage

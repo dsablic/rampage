@@ -345,10 +345,14 @@ next wave:
   callback. `decompile_entry`, which reads no whole program, does not know that nothing calls a handler. Also fixed:
   the reset handler of `raw-cortex-m-tables.elf` was refused, for the wrong `switch` value (`jumptable.cc`).
 - [ ] **Move older Ghidra patches out of the vendored sources** where nothing in Ghidra has to change, to make updates
-  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 37 files differ from 12.1.4, by
-  1,275 lines added and 87 removed. Done: far jumps, switch helpers and default function names, now in `shim.cc`. Look
-  first at the largest: `flow.cc` (tail calls, calls that do not return), `fspec.cc`/`fspec.hh`, `coreaction.cc`,
-  `grammar.cc`. Patches that fix a Ghidra bug stay, and could be offered upstream (`emulateutil.cc`, `jumptable.cc`).
+  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 32 files differ from 12.1.4, by
+  906 lines added and 70 removed. Done: far jumps, switch helpers and default names (`shim.cc`), and what the printer,
+  the p-code operations and the call, result and string-argument actions do differently (`src/extensions.hh`). Next:
+  `flow.cc` (240 lines: tail calls and calls that do not return). `FlowInfo` has no virtual methods, so the shim would
+  walk the function first and give Ghidra flow and prototype overrides; what it cannot know before is a jump table's
+  targets. Then `grammar.cc` and `type.cc` (type libraries), and the parameter order and float typing of hard-float ARM
+  in `fspec.cc`/`fspec.hh`. Patches that fix a Ghidra bug stay, and could be offered upstream (`emulateutil.cc`,
+  `jumptable.cc`).
 - [ ] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
   took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the
   server and workers per call). Find where our time goes (worker start, image load, prototype derivation, Ghidra)

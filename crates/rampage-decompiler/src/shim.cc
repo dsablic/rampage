@@ -8,6 +8,7 @@
 #include "printc.hh"
 #include "grammar.hh"
 #include "sleigh.hh"
+#include "extensions.hh"
 #include "tokens.hh"
 #include "results.hh"
 #include "local_variables.hh"
@@ -375,7 +376,7 @@ public:
 };
 
 // Mirrors RawBinaryArchitecture, but takes its bytes from a MemImage we own until init hands it over.
-class MemArchitecture : public SleighArchitecture {
+class MemArchitecture : public rampage::ExtendedArchitecture {
     MemImage *image;
 
     Scope *buildDatabase(DocumentStorage &store) override {
@@ -389,7 +390,6 @@ class MemArchitecture : public SleighArchitecture {
         // restoreFromSpec owns this pointer until initialization assigns Architecture::translate.
         return new JumpSleigh(loader, context);
     }
-
 
     void buildLoader(DocumentStorage &store) override {
         collectSpecFiles(*errorstream);
@@ -417,7 +417,7 @@ class MemArchitecture : public SleighArchitecture {
 
 public:
     MemArchitecture(const string &target, MemImage *img, ostream *estream)
-        : SleighArchitecture("memory", target, estream), image(img) {}
+        : ExtendedArchitecture("memory", target, estream), image(img) {}
 
     const string &selectedLanguage() const { return archid; }
 
@@ -453,10 +453,10 @@ public:
     // Registers a callee's own code reads as parameters that calls in the function being decompiled leave out (see
     // missingArguments), by callee entry; and by call, what it passes with them (callArguments). Empty but for the pass
     // that adds them, and seen by the function itself only.
-    std::map<uintb, std::vector<ghidra::ConsumedArgument>> consumed;
-    std::map<Address, std::vector<ghidra::ConsumedArgument>> consumedAt;
+    std::map<uintb, std::vector<rampage::ConsumedArgument>> consumed;
+    std::map<Address, std::vector<rampage::ConsumedArgument>> consumedAt;
     bool consumedWanted = false;
-    const std::vector<ghidra::ConsumedArgument> *consumedArguments(const Address &site) const override {
+    const std::vector<rampage::ConsumedArgument> *consumedArguments(const Address &site) const override {
         if (!consumedWanted) return nullptr;
         auto found = consumedAt.find(site);
         return found == consumedAt.end() ? nullptr : &found->second;
@@ -640,7 +640,7 @@ int4 MemArchitecture::optionalArguments(const ghidra::FuncCallSpecs &call, ghidr
     if (found == known.end() || call.numParams() != found->second) return -1;
     if (modeFlags == 0 || name.compare(0, 4, "open") != 0) return 1;
     for (int4 i = 0; i < active.getNumTrials(); ++i) {
-        if (active.getTrial(i).getFixedPosition() != found->second - 1) continue;
+        if (active.getTrial(i).getAddress() != call.getParam(found->second - 1)->getAddress()) continue;
         const Varnode *flags = call.getOp()->getIn(active.getTrial(i).getSlot());
         for (int4 depth = 0; depth < 8 && flags->isWritten() && flags->getDef()->code() == CPUI_COPY; ++depth)
             flags = flags->getDef()->getIn(0);
@@ -2652,7 +2652,7 @@ bool alwaysConsumes(Handle *handle, uintb entry, const ArgumentBytes &wanted, st
 // The registers among `missing` that a call to `entry` passes: those it reads itself, and those it leaves alone up to
 // a call to a function that takes them, followed breadth first. `limited` tells that a function reading one of them was
 // too large to be decompiled for it.
-std::vector<ghidra::ConsumedArgument> consumedThrough(Handle *handle, uintb entry, const ArgumentBytes &missing,
+std::vector<rampage::ConsumedArgument> consumedThrough(Handle *handle, uintb entry, const ArgumentBytes &missing,
                                                       size_t &budget, bool &limited) {
     MemArchitecture *arch = handle->arch;
     Scope *global = arch->symboltab->getGlobalScope();
@@ -2696,7 +2696,7 @@ std::vector<ghidra::ConsumedArgument> consumedThrough(Handle *handle, uintb entr
             known.first->second |= through;
         }
     }
-    std::vector<ghidra::ConsumedArgument> consumed;
+    std::vector<rampage::ConsumedArgument> consumed;
     for (const VarnodeData &storage : found) {
         std::set<uintb> visited;
         consumed.push_back({storage, true, alwaysConsumes(handle, entry, argumentBytes(handle, storage), visited)});
@@ -2933,7 +2933,7 @@ void missingArguments(Handle *handle, const std::map<uintb, ArgumentBytes> &miss
     size_t budget = consumedBudget;
     handle->consumedAsked.clear();
     // Installed only once complete: a callee decompiled here must not see them.
-    std::map<uintb, std::vector<ghidra::ConsumedArgument>> consumed;
+    std::map<uintb, std::vector<rampage::ConsumedArgument>> consumed;
     for (const auto &[target, bytes] : missing) {
         auto found = consumedThrough(handle, target, bytes, budget, limited);
         if (!found.empty()) consumed[target] = std::move(found);
@@ -2944,8 +2944,8 @@ void missingArguments(Handle *handle, const std::map<uintb, ArgumentBytes> &miss
 // What a call passes with what it left out: that, and the arguments it had, which Ghidra must be told as well. It looks
 // at registers in the ranges the function uses them in (`d0`) and takes one for no argument where it overlaps another,
 // so `s0` is forgotten once `s1` is known. Empty where nothing was left out.
-std::vector<ghidra::ConsumedArgument> callArguments(const Handle *handle, const CallRecord &call) {
-    std::vector<ghidra::ConsumedArgument> arguments;
+std::vector<rampage::ConsumedArgument> callArguments(const Handle *handle, const CallRecord &call) {
+    std::vector<rampage::ConsumedArgument> arguments;
     auto consumed = handle->arch->consumed.find(call.target);
     if (call.target == noCallee || consumed == handle->arch->consumed.end()) return arguments;
     const ArgumentBytes given = givenBytes(handle, call);
@@ -3748,7 +3748,7 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
             arch->plainReturnJumps = true;
         }
         std::unique_ptr<rampage::TokenEmitter> emitter(new rampage::TokenEmitter(handle->tokens));
-        arch->print->setEmitter(emitter.get());
+        arch->printer().setEmitter(emitter.get());
         handle->emitter = emitter.release();
         handle->nextExternal = arch->getDefaultCodeSpace()->getHighest();
         Handle *owner = handle.get();
@@ -4164,7 +4164,7 @@ const char *rampage_decomp_float_registers(void *h, uint8_t enabled) noexcept {
 }
 
 // Records that callers of the function at `entry` read `name` after the call before anything writes it: it holds the
-// function's result, also where the function's own code stores the same value (ActionReturnRecovery).
+// function's result, also where the function's own code stores the same value (RecoverResult).
 // Only the function's own decompilation sees it, so what callee inference keeps stays (`mutate` would reset it).
 const char *rampage_decomp_result_register(void *h, uint64_t entry, const char *name) noexcept {
     Handle *handle = static_cast<Handle *>(h);
@@ -4530,7 +4530,8 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             if (keepsInference(handle)) handle->temporaryFunctions.insert(addr);
         }
         fd->setInferenceHint(rampage::nativeInferenceHint, &hintContext);
-        fd->setCallInferenceHint(rampage::nativeCallInferenceHint, &hintContext);
+        rampage::ExtendedArchitecture::CallHintScope callHint(
+            *arch, {fd, rampage::nativeCallInferenceHint, &hintContext});
         trackEntryRegisters(handle, entry);
         arch->clearAnalysis(fd);
         // Clearing keeps the indirect calls an earlier decompilation resolved (FuncCallSpecs::deindirect). Direct from
@@ -4670,7 +4671,6 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         }
         rampage::verifyCalleeTypeHints(fd, hintContext);
         fd->setInferenceHint(nullptr, nullptr);
-        fd->setCallInferenceHint(nullptr, nullptr);
         if (!handle->preparingTypeHintContext) recordCalls(handle, fd);
         LimitedOutput buffer;
         std::ostream out(&buffer);
@@ -4704,7 +4704,6 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         return result;
     } catch (const LowlevelError &err) {
         if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
-        if (fd != nullptr) fd->setCallInferenceHint(nullptr, nullptr);
         try {
             if (fd != nullptr) rampage::restoreLocals(fd->getScopeLocal(), savedLocals);
         } catch (...) {
@@ -4714,19 +4713,16 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         return nullptr;
     } catch (const DecoderError &error) {
         if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
-        if (fd != nullptr) fd->setCallInferenceHint(nullptr, nullptr);
         handle->unsafeCleanup |= nativeMutation;
         failDecompilation(handle, fd, error.explain.c_str(), false);
         return nullptr;
     } catch (const std::exception &error) {
         if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
-        if (fd != nullptr) fd->setCallInferenceHint(nullptr, nullptr);
         handle->unsafeCleanup |= nativeMutation;
         failDecompilation(handle, fd, error.what(), false);
         return nullptr;
     } catch (...) {
         if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
-        if (fd != nullptr) fd->setCallInferenceHint(nullptr, nullptr);
         handle->unsafeCleanup |= nativeMutation;
         failDecompilation(handle, fd, "Unexpected native decompiler exception", false);
         return nullptr;

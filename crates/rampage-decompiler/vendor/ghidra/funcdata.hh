@@ -15,7 +15,7 @@
  */
 // Modified for rampage: keep function display names synchronized with symbol renames, and let a caller forget that
 // a previous analysis reached the type propagation limit (clearTypeRecoveryExceeded; clear() keeps that flag).
-// Also exposes bounded, unlocked native type-hint inference hooks.
+// Also exposes a bounded, unlocked native type-hint inference hook.
 #ifndef __FUNCDATA_HH__
 #define __FUNCDATA_HH__
 
@@ -89,8 +89,6 @@ class Funcdata {
   ScopeLocal *localmap;		///< Local variables (symbols in the function scope)
   Datatype *(*inferenceHint)(const Funcdata &,const Varnode *,void *) = nullptr;
   void *inferenceHintContext = nullptr;
-  bool (*callInferenceHint)(Funcdata &,FuncCallSpecs *,bool,void *) = nullptr;
-  void *callInferenceHintContext = nullptr;
 
   vector<FuncCallSpecs *> qlst;	///< List of calls this function makes
   vector<JumpTable *> jumpvec;	///< List of jump-tables for this function
@@ -149,14 +147,6 @@ public:
   }
   Datatype *getInferenceHint(const Varnode *vn) const {
     return inferenceHint == nullptr ? nullptr : inferenceHint(*this,vn,inferenceHintContext);
-  }
-  bool hasDirectCallReturnEvidence(const PcodeOp *ret,int4 slot) const;
-  void setCallInferenceHint(bool (*hint)(Funcdata &,FuncCallSpecs *,bool,void *),void *context) {
-    callInferenceHint = hint;
-    callInferenceHintContext = context;
-  }
-  bool applyCallInferenceHint(FuncCallSpecs *call,bool output) {
-    return callInferenceHint != nullptr && callInferenceHint(*this,call,output,callInferenceHintContext);
   }
   Funcdata(const string &nm,const string &disp,Scope *conf,const Address &addr,FunctionSymbol *sym,int4 sz=0);	///< Constructor
   ~Funcdata(void);							///< Destructor

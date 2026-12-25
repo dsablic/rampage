@@ -14,10 +14,7 @@
  * limitations under the License.
  */
 // Modified for rampage: preserve unlocked type-hint inference without analyst locks.
-// Modified for rampage: a constant passed as a locked integer parameter may still be a known string's address.
-// Modified for rampage: hard-float ARM inputs and call arguments in float argument registers are floats.
-// Modified for rampage: the result of a function jumped to at the end is the function's own.
-// Modified for rampage: of two return registers with one value, the one it was moved to returns it.
+// Modified for rampage: hard-float ARM inputs in float argument registers are floats.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -1078,7 +1075,6 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
 
 {
   bool needexacthit;
-  bool stringOnly = false;	// rampage: only the exact start of a symbol typed as a char array qualifies
   Architecture *glb = data.getArch();
   Varnode *outvn;
   if (vn->getTypeReadFacing(op)->getMetatype() == TYPE_PTR) { // Are we explicitly marked as a pointer
@@ -1101,12 +1097,7 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
       if (fc != (FuncCallSpecs *)0 && fc->isInputLocked() && fc->numParams() > slot-1) {
 	type_metatype meta = fc->getParam(slot-1)->getType()->getMetatype();
 	if (meta != TYPE_PTR && meta != TYPE_UNKNOWN) {
-	  // rampage: a pointer-sized integer parameter of a prototype recovered from the callee's own use of it (as
-	  // `uint4`) may still be passed a string's address, where the architecture says such a value may be one
-	  if ((meta != TYPE_INT && meta != TYPE_UINT) || vn->getSize() != spc->getAddrSize() ||
-	      !glb->integerPointerArgument(fc->getEntryAddress(), vn->getOffset()))
-	    return (SymbolEntry *)0;	// Definitely not passing a pointer
-	  stringOnly = true;
+	  return (SymbolEntry *)0;	// Definitely not passing a pointer
 	}
       }
       else if (!glb->infer_pointers)
@@ -1172,11 +1163,6 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
     }
     if (needexacthit && entry->getAddr() != rampoint)
       return (SymbolEntry *)0;
-    if (stringOnly) {
-      if (ptrType->getMetatype() != TYPE_ARRAY || !((TypeArray *)ptrType)->getBase()->isCharPrint() ||
-	  entry->getAddr() != rampoint)
-	return (SymbolEntry *)0;
-    }
   }
   return entry;
 }
@@ -1553,23 +1539,6 @@ void ActionFuncLink::funcLinkInput(FuncCallSpecs *fc,Funcdata &data)
       data.opInsertInput(op,data.newVarnode(param->getSize(),param->getAddress()),op->numInput());
     }
   }
-  if (!inputlocked && !varargs) {
-    // rampage: registers the callee is known to read as parameters are trials even where the caller never names them
-    const vector<ConsumedArgument> *consumed = (const vector<ConsumedArgument> *)0;
-    if (!fc->getEntryAddress().isInvalid())
-      consumed = data.getArch()->consumedArguments(fc->getOp()->getAddr());
-    if (consumed != (const vector<ConsumedArgument> *)0) {
-      PcodeOp *op = fc->getOp();
-      for(int4 i=0;i<consumed->size();++i) {
-	const VarnodeData &storage((*consumed)[i].storage);
-	active->registerTrial(storage.getAddr(),storage.size);
-	if ((*consumed)[i].reads)
-	  active->getTrial(active->getNumTrials()-1).setCalleeConsumes((*consumed)[i].always);
-	data.opInsertInput(op,data.newVarnode(storage.size,storage.getAddr()),op->numInput());
-      }
-    }
-    data.applyCallInferenceHint(fc,false);
-  }
   if (spacebase != (AddrSpace *)0)	// If we need it, create the stackplaceholder
     fc->createPlaceholder(data, spacebase);
 }
@@ -1630,7 +1599,7 @@ void ActionFuncLink::funcLinkOutput(FuncCallSpecs *fc,Funcdata &data)
       }
     }
   }
-  else if (!data.applyCallInferenceHint(fc,true))
+  else
     fc->initActiveOutput();
 }
 
@@ -1812,7 +1781,7 @@ int4 ActionActiveParam::apply(Funcdata &data)
 	  if (activeinput->needsFinalCheck())
 	    fc->finalInputCheck();
 	  fc->resolveModel(activeinput);
-	  fc->deriveCallInputMap(data.getArch(),activeinput);
+	  fc->deriveInputMap(activeinput);
 	  fc->buildInputFromTrials(data);
 	  fc->clearActiveInput();
 	  count += 1;
@@ -1967,101 +1936,11 @@ void ActionReturnRecovery::buildReturnOutput(ParamActive *active,PcodeOp *retop,
   }
 }
 
-/// \brief rampage: whether \b retop returns what the function its instruction jumps to (a tail call) returns in \b trial
-static bool returnsJumpResult(const Funcdata &data,const PcodeOp *retop,const ParamTrial &trial)
-
-{
-  for(const PcodeOp *op=retop->previousOp();op!=(const PcodeOp *)0 && op->getAddr()==retop->getAddr();op=op->previousOp()) {
-    if (op->code() != CPUI_CALL) continue;
-    const FuncCallSpecs *call = data.getCallSpecs(op);
-    if (call == (const FuncCallSpecs *)0) return false;
-    const VarnodeData *result = data.getArch()->jumpResult(data.getAddress(),call->getEntryAddress());
-    return result != (const VarnodeData *)0 && result->space == trial.getAddress().getSpace()
-	&& trial.getAddress().getOffset() <= result->offset
-	&& result->offset + result->size <= trial.getAddress().getOffset() + trial.getSize();
-  }
-  return false;
-}
-
-/// \brief rampage: whether \b vn, in the register of trial \b slot at \b retop, was made there and is in the register of
-/// another trial as well
-static bool madeInReturnRegister(ParamActive *active,const PcodeOp *retop,const Varnode *vn,int4 slot)
-
-{
-  if (!vn->isWritten()) return false;
-  for(int4 i=0;i<active->getNumTrials();++i) {
-    const ParamTrial &other(active->getTrial(i));
-    if (other.getSlot() != slot && other.getSlot() < retop->numInput() && retop->getIn(other.getSlot()) == vn
-	&& other.getAddress() == vn->getAddr())
-      return true;
-  }
-  return false;
-}
-
-/// \brief rampage: whether the value in \b trial's register at \b retop was moved there from the register of another trial
-///
-/// `vmov r0,s0` ends a function that computes an integer in a float register. Both registers then hold what the function
-/// may return, and each seems to have a use besides; the one the value was moved to returns it.
-static bool movedToReturn(ParamActive *active,const PcodeOp *retop,const ParamTrial &trial)
-
-{
-  const Varnode *vn = retop->getIn(trial.getSlot());
-  if (vn->getAddr() != trial.getAddress())	// The move is gone, its source is in both
-    return madeInReturnRegister(active,retop,vn,trial.getSlot());
-  if (vn->loneDescend() != retop) return false;
-  while(vn->isWritten() && vn->getDef()->code() == CPUI_COPY) {
-    vn = vn->getDef()->getIn(0);
-    if (madeInReturnRegister(active,retop,vn,trial.getSlot())) return true;
-  }
-  return false;
-}
-
-/// \brief rampage: whether another trial returns what \b trial's register holds at \b retop (movedToReturn)
-static bool returnedElsewhere(ParamActive *active,const PcodeOp *retop,const ParamTrial &trial)
-
-{
-  const Varnode *vn = retop->getIn(trial.getSlot());
-  if (!vn->isWritten() || vn->getAddr() != trial.getAddress()) return false;
-  for(int4 i=0;i<active->getNumTrials();++i) {
-    const ParamTrial &other(active->getTrial(i));
-    if (other.getSlot() != trial.getSlot() && other.getSlot() < retop->numInput()
-	&& retop->getIn(other.getSlot()) == vn && other.getAddress() != vn->getAddr())
-      return true;
-  }
-  return false;
-}
-
 int4 ActionReturnRecovery::apply(Funcdata &data)
 
 {
   ParamActive *active = data.getActiveOutput();
   if (active != (ParamActive *)0) {
-    // Adjacent register writes (for example POP RCX beside a CALL's RAX result) can leave temporary
-    // PIECE/SUBPIECE heritage plumbing. Give ordinary SSA simplification one pass before judging
-    // a known scalar call output; only the later COPY/CAST proof can make its return trial active.
-    if (active->getNumPasses() == 0 && data.numCalls() <= 256) {
-      for(int4 index=0;index<data.numCalls();++index) {
-        const FuncCallSpecs *call = data.getCallSpecs(index);
-        const ProtoParameter *output = call->getOutput();
-        const Address &address = output->getAddress();
-        const PcodeOp *callOp = call->getOp();
-        Datatype *type = call->isOutputLocked() ? output->getType()
-            : callOp == nullptr || callOp->getOut() == nullptr ? nullptr : data.getInferenceHint(callOp->getOut());
-        if (type == nullptr) continue;
-        type_metatype meta = type->getMetatype();
-        if (callOp == nullptr || callOp->code() != CPUI_CALL || type->getSize() != output->getSize()
-            || call->isNoReturn() || call->isDotdotdot() || call->hasInputErrors() || call->hasOutputErrors()
-            || output->isHiddenReturn() || output->isIndirectStorage() || address.isInvalid()
-            || address.getSpace()->getType() != IPTR_PROCESSOR
-            || (meta != TYPE_PTR && meta != TYPE_INT && meta != TYPE_UINT && meta != TYPE_BOOL && meta != TYPE_FLOAT)
-            || data.getArch()->translate->getRegisterName(address.getSpace(),address.getOffset(),
-                output->getSize()).empty()) continue;
-        if (active->getMaxPass() < 1) active->setMaxPass(1);
-        active->finishPass();
-        count += 1;
-        return 0;
-      }
-    }
     PcodeOp *op;
     Varnode *vn;
     list<PcodeOp *>::const_iterator iter,iterend;
@@ -2079,20 +1958,9 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
 	if (trial.isChecked()) continue; // Already checked
 	int4 slot = trial.getSlot();
 	vn = op->getIn(slot);
-	if (returnedElsewhere(active,op,trial)) {
-	  count += 1;
-	  continue;
-	}
-	if (data.hasDirectCallReturnEvidence(op,slot) || returnsJumpResult(data,op,trial))
-	  trial.markActive();
-	else if (ancestorReal.execute(op,slot,&trial,false)) {
-	  // rampage: a value callers read after the call is the result, also where the function stores it as well
-	  if (data.getArch()->callersReadResult(data.getAddress(),trial.getAddress(),trial.getSize())
-	      || movedToReturn(active,op,trial))
-	    trial.markActive();
-	  else if (data.ancestorOpUse(maxancestor,vn,op,trial,0,0))
+	if (ancestorReal.execute(op,slot,&trial,false))
+	  if (data.ancestorOpUse(maxancestor,vn,op,trial,0,0))
 	    trial.markActive(); // This varnode sees active use as a parameter
-	}
 	count += 1;
       }
     }

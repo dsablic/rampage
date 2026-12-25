@@ -44,7 +44,9 @@ public:
     explicit TokenEmitter(std::vector<Token> &values) : tokens(values) {}
     void tagVariable(const std::string &text, syntax_highlight color, const ghidra::Varnode *vn,
                      const ghidra::PcodeOp *op) override {
-        record({text, "variable", op == nullptr ? 0 : op->getAddr().getOffset(), op != nullptr}, [&] {
+        // Our printer's comments within an expression (Printer::pushComment); others are no tokens.
+        const char *kind = color == comment_color ? "comment" : "variable";
+        record({text, kind, op == nullptr ? 0 : op->getAddr().getOffset(), op != nullptr}, [&] {
             EmitNoMarkup::tagVariable(text, color, vn, op);
         });
     }
@@ -75,14 +77,6 @@ public:
         record({text, "field", op == nullptr ? 0 : op->getAddr().getOffset(), op != nullptr}, [&] {
             EmitNoMarkup::tagField(text, color, type, offset, op);
         });
-    }
-    // Only a comment within an expression comes in one piece; the others are printed word by word, and are no tokens.
-    void tagComment(const std::string &text, syntax_highlight color, const ghidra::AddrSpace *space,
-                    ghidra::uintb offset) override {
-        bool whole = text.size() > 4 && text.compare(0, 2, "/*") == 0 && text.compare(text.size() - 2, 2, "*/") == 0;
-        auto emit = [&] { EmitNoMarkup::tagComment(text, color, space, offset); };
-        if (whole) record({text, "comment", offset, true}, emit);
-        else emit();
     }
 };
 
