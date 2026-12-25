@@ -215,10 +215,11 @@ impl<'a> View<'a> {
         if offset >= segment.file_size || self.zero_fill.iter().any(|&(start, end)| start <= address && address < end) {
             return (DataStatus::ZeroFill, None, None, perms);
         }
-        let image_offset = segment.file_offset + offset;
+        // The stand-ins for a relocatable object's externs and its GOT lie nowhere in the file.
+        let image_offset = (!self.binary.is_synthetic(segment)).then_some(segment.file_offset + offset);
         match self.binary.read(address, 1).and_then(|bytes| bytes.first()).copied() {
-            Some(byte) => (DataStatus::Stored, Some(byte), Some(image_offset), perms),
-            None => (DataStatus::Unavailable, None, Some(image_offset), perms),
+            Some(byte) => (DataStatus::Stored, Some(byte), image_offset, perms),
+            None => (DataStatus::Unavailable, None, image_offset, perms),
         }
     }
 

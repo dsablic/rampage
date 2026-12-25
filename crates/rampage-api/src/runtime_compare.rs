@@ -103,7 +103,7 @@ impl<'a> ImageBytes<'a> {
             return None;
         }
         let file = usize::try_from(segment.file_offset.checked_add(offset)?).ok()?;
-        self.binary.image_bytes().get(file).copied()
+        self.binary.loaded_bytes().get(file).copied()
     }
 }
 

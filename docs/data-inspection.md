@@ -38,6 +38,7 @@ ELF mapped zero-fill follows load-segment extents, not TLS NOBITS section ranges
 
 Span `image_offset` is relative to the selected image; `file_offset` is relative to its outer file, including
 universal-binary and embedded-image selection. Addresses remain image VAs. Neither offset is a runtime address.
+In an object file the bytes have the relocations applied, and what stands for its externs and GOT has neither offset.
 
 Each complete word retains its raw value when all bytes are available. Interpretations distinguish:
 

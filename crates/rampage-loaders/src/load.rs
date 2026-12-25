@@ -1649,12 +1649,20 @@ impl Binary {
         self.loaded_bytes().get(start..end)
     }
 
-    /// The bytes segments map: the image's, or a relocatable object's loaded copy with its relocations applied.
-    fn loaded_bytes(&self) -> &[u8] {
+    /// The bytes segments map, which every [`Segment::file_offset`] counts into: the image's, or a relocatable object's
+    /// loaded copy. That is the file with its relocations applied, and after its end what [`Self::is_synthetic`] tells
+    /// apart.
+    pub fn loaded_bytes(&self) -> &[u8] {
         match &self.relocated {
             Some(relocated) => &relocated.bytes,
             None => self.image_bytes(),
         }
+    }
+
+    /// Whether the file holds none of `segment`'s bytes: the loader made it for a relocatable object, to stand for its
+    /// externs or as its GOT.
+    pub fn is_synthetic(&self, segment: &Segment) -> bool {
+        self.relocated.is_some() && segment.file_size > 0 && segment.file_offset >= self.image_bytes().len() as u64
     }
 
     /// A relocatable object's layout: its relocation sites, externs and the relocation types left unapplied.

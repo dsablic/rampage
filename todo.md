@@ -409,10 +409,14 @@ wrong C below was reproduced against the disassembly.
   pointer with the ISA bit set shows as unnamed data (now named).
 - [ ] **Two tests to repair.** `parity_processors::tests::roster_section_matches_the_project_matrix` (full profile only)
   measures 16 rows where 15 profiles are left without a native decoder.
-  `worker::tests::timeout_interrupts_a_blocked_stdin_writer_and_reaps_child` fails now and then on a busy machine: its
-  worker is stopped before it has written its pid file.
-- [ ] **`search` fails on some object files** with "search mapping extends beyond retained image bytes" (an older bug
+  `worker::tests::timeout_interrupts_a_blocked_stdin_writer_and_reaps_child` and
+  `successful_exit_does_not_wait_for_descendants_holding_pipes` fail when the worker tests run in parallel on macOS and
+  pass one at a time: the system checks each new executable on its first run, one after another (0.16 s each, 3.2 s
+  for 20 at once, 0.03 s the second time), and every test writes a new script. Run the script once before the clock starts.
+- [x] **`search` fails on some object files** with "search mapping extends beyond retained image bytes" (an older bug
   than this run, seen on a Mach-O `.o`).
+  Done: it was every object with an external symbol. `evaluate_function` had the same cause (unrelocated data) and took
+  externs for zeros; `functions_referencing` now finds an extern's users.
 - [ ] **A constant structure in flash** (a pin or bus descriptor passed by address) prints as `code_<address>` in the C
   rather than its values. `read_data` now names each word's target and shows the first words behind it (`points_to`).
   Left: fields narrower than a pointer, split by the widths the code loads them with, which needs a result shape of its

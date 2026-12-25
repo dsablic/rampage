@@ -576,14 +576,21 @@ fn runs_at_page_zero(binary: &Binary, segments: &[Segment<'_>]) -> bool {
     fixed_address && segments.iter().any(|segment| segment.start < NULL_GUARD)
 }
 
+/// What a relocatable object leaves undefined.
+fn externs(binary: &Binary) -> &[rampage_loaders::relocatable::Extern] {
+    binary.relocated().map_or(&[], |relocated| &relocated.externs)
+}
+
 impl<'a> ImageRam<'a> {
     fn new(binary: &'a Binary, pointer_bytes: u32) -> Self {
-        let image = binary.image_bytes();
+        let image = binary.loaded_bytes();
         let segments = binary
             .segments
             .iter()
-            // A segment with no permissions (Mach-O __PAGEZERO) reserves addresses; it maps nothing.
+            // A segment with no permissions (Mach-O __PAGEZERO) reserves addresses; it maps nothing. Nor does the one
+            // that stands for a relocatable object's externs, which lie outside it (see `stand_ins`).
             .filter(|segment| segment.size > 0 && (segment.perms.read || segment.perms.write || segment.perms.execute))
+            .filter(|segment| !externs(binary).iter().any(|item| segment.contains(item.address)))
             .map(|segment| {
                 let start = usize::try_from(segment.file_offset).unwrap_or(usize::MAX).min(image.len());
                 let length = usize::try_from(segment.file_size.min(segment.size)).unwrap_or(usize::MAX);
@@ -1285,10 +1292,14 @@ impl Project {
             .free_range(&bases, (binary.import_slots.len() as u64 * 16).max(16))
             .ok_or_else(|| invalid("no free range for import stand-ins"))?;
         for (index, slot) in binary.import_slots.iter().enumerate() {
-            let stand_in = stand_in_base + index as u64 * 16;
+            // A slot of an object's GOT leads to the extern itself, which other code reaches directly.
+            let item = externs(binary).iter().find(|item| item.name == slot.name);
+            let stand_in = item.map_or(stand_in_base + index as u64 * 16, |item| item.address);
             ram.slots.insert(slot.address, stand_in);
             ram.stand_ins.insert(stand_in, slot.name.clone());
         }
+        // An object's code reaches its externs at the places the loader gave them.
+        ram.stand_ins.extend(externs(binary).iter().map(|item| (item.address, item.name.clone())));
         // The library models use the binary's own convention, whatever the evaluated function's.
         let stub_abi = if request.stubs.unwrap_or(true) {
             Abi::select(binary.arch, binary.format, big_endian, Convention::Default).ok()
@@ -1315,6 +1326,12 @@ impl Project {
             let bytes = decode_hex(&write.hex, "memory write")?;
             if bytes.len() > MAX_MEMORY_WRITE_BYTES {
                 return Err(invalid(format!("a memory write is at most {MAX_MEMORY_WRITE_BYTES} bytes")));
+            }
+            // A value given for an object's extern variable defines it.
+            if ram.region_mut(address, bytes.len()).is_none()
+                && externs(binary).iter().any(|item| item.address == address)
+            {
+                ram.map(address, bytes.clone());
             }
             ram.write(address, &bytes)
                 .map_err(|_| invalid(format!("memory write at {address:#x} is outside the image")))?;

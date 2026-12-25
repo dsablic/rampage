@@ -1945,6 +1945,15 @@ fn import_targets(
             targets.insert(slot.address);
         }
     }
+    // A relocatable object's code reaches its externs at the places the loader gave them, slot or not. The object
+    // names no library for them.
+    for item in project.binary.relocated().map_or(&[][..], |relocated| &relocated.externs) {
+        charge_work(query, control, work, 1 + item.name.len() as u64)?;
+        if item.name == name && library.is_none() {
+            charge_work(query, control, work, tree_work(targets.len()))?;
+            targets.insert(item.address);
+        }
+    }
     for (address, retained_name) in project.inventory_loader_names() {
         charge_work(query, control, work, 1 + retained_name.len() as u64)?;
         if retained_name != name && retained_name.strip_suffix("@plt") != Some(name) {

@@ -13,7 +13,8 @@ pub(crate) struct ByteSpan {
     pub size: u64,
 }
 
-/// VA-sorted, nonoverlapping spans. Aliased mappings merge only when their backing agrees byte for byte.
+/// VA-sorted, nonoverlapping spans of [`Binary::loaded_bytes`]. Aliased mappings merge only when their backing agrees
+/// byte for byte. What the loader made for a relocatable object is left out: the file does not hold it.
 pub(crate) fn mapped_spans(binary: &Binary, range: Option<SearchRange>) -> Result<Vec<ByteSpan>, ApiError> {
     if binary.segments.len() > MAX_SEARCH_MAPPINGS {
         return Err(invalid("search mapping metadata exceeds the public mapping limit"));
@@ -29,7 +30,7 @@ pub(crate) fn mapped_spans(binary: &Binary, range: Option<SearchRange>) -> Resul
             .file_offset
             .checked_add(segment.file_size)
             .ok_or_else(|| invalid("search mapping file offset overflow"))?;
-        if file_end > binary.image_bytes().len() as u64 {
+        if file_end > binary.loaded_bytes().len() as u64 {
             return Err(invalid("search mapping extends beyond retained image bytes"));
         }
         let backed_end = segment.address + segment.file_size;
@@ -45,7 +46,7 @@ pub(crate) fn mapped_spans(binary: &Binary, range: Option<SearchRange>) -> Resul
                 claims.push((end, false, backing));
             }
         }
-        if segment.file_size == 0 {
+        if segment.file_size == 0 || binary.is_synthetic(segment) {
             continue;
         }
         let start = segment.address.max(range.map_or(0, |range| range.start));
@@ -661,13 +662,20 @@ pub(super) fn search(
         retained: Vec::new(),
         resume_at: None,
     };
+    if project.binary.relocated().is_some() {
+        scan.report.limitations.push(
+            "An object file is searched as loaded, with its relocations applied (as read_data shows it), not as \
+             stored; what stands for its externs and GOT is left out."
+                .into(),
+        );
+    }
     if control.cancelled() {
         scan.report.stop_reason = SearchStopReason::Cancelled;
     }
     let domains: Vec<&[ByteSpan]> = spans.chunk_by(|left, right| left.address + left.size == right.address).collect();
     let mut unscanned_from = None;
     for (index, pieces) in domains.iter().copied().enumerate() {
-        let view = VirtualBytes { pieces, image: project.binary.image_bytes() };
+        let view = VirtualBytes { pieces, image: project.binary.loaded_bytes() };
         let remaining = query.budget.scan_bytes - scan.report.scanned_bytes;
         if scan.report.stop_reason == SearchStopReason::Complete && control.cancelled() {
             scan.report.stop_reason = SearchStopReason::Cancelled;

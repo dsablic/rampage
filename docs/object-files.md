@@ -112,6 +112,17 @@ with code; the other 130 are machine-independent alias objects); compiler-rt's u
 function reaches an instruction the decompiler cannot read); ARM64 `libucrt.lib`'s `strtok`, outside the sample,
 fails a callee type-hint check in the decompiler.
 
+**Searching.** `search` looks at the object as loaded, with the relocations applied: bytes are matched as `read_data`
+shows them, so a pattern copied from a hex dump of the file misses where it covers a relocated field. A hit's file
+offset is where the file holds those bytes. The `extern`, `.got` and `.idata` segments are not searched and have no
+file offset, as the file does not hold them. `functions_referencing` an extern by name (`printf`; `_printf` in a
+Mach-O or 32-bit x86 COFF object) lists the functions that reach it, directly or through the GOT.
+
+**Evaluating.** `evaluate_function` runs an object's code with its relocated data. Externs are imports: a call to one
+runs the library model if there is one (`strlen`) and stops with `external_call` otherwise, a read of an extern variable
+stops with `external_read`, a write to one with `unmapped_write`. Give such a variable a value with `memory`
+(`{"address": "ext_counter", "hex": "0a000000"}`).
+
 **Modes.** `$a`, `$t` and `$d` mapping symbols and Thumb function symbols mark Thumb code, as they do in an
 executable; an M-profile object is all Thumb.
 

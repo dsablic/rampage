@@ -1025,7 +1025,7 @@ fn data_words(
         (_, false) => value.to_le_bytes().to_vec(),
         (_, true) => value.to_be_bytes().to_vec(),
     };
-    let image = project.binary.image_bytes();
+    let image = project.binary.loaded_bytes();
     let mut found = Vec::new();
     let mut total = 0usize;
     let mut scanned = 0u64;

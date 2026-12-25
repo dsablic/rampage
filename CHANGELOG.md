@@ -21,6 +21,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the known names. Of any other callee the call itself tells: a constant the caller loads lies behind it, or, with the
   caller's frame still in place, the start of another function. `ANALYSIS_VERSION` is 23, so stored analyses are
   redone.
+- `search` works on object files. In one that uses any external symbol, so nearly every one, each mode failed with
+  "search mapping extends beyond retained image bytes"; in the others bytes were matched without their relocations.
+  `functions_referencing` finds the users of an extern by its name.
+- `evaluate_function` on object files reads their data with the relocations applied, so calls through function pointers,
+  the GOT and pointer tables work. A call to an extern stops with `external_call` (it ran to the step limit), and a
+  read of an extern variable with `external_read` (it gave 0, and with it a wrong result).
+- `read_data` gives no file offset for what stands for an object file's externs and GOT; it gave one past its end.
 - Decompiled calls of the C library's math functions (`log10f`, `ceilf`, `powf`, `ldexpf`, `frexpf`, `fmod`, ...) have
   their prototypes, so that float arguments show: `log10f()` is `log10f(param_1)`. The prototypes follow how the file
   says it passes floats: ARM code with floats in core registers is decompiled with that convention. A program's own

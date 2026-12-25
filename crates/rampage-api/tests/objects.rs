@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rampage_analysis::discover::XrefKind;
 use rampage_api::{Project, Session, StringsQuery, XrefQuery};
+use serde_json::json;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/objects/");
 
@@ -316,4 +317,112 @@ fn an_image_offset_in_a_universal_library_opens_the_member_of_that_slice() {
     let binary = rampage_loaders::Binary::open_image(&path, Some(image), None).unwrap();
     assert_eq!(binary.arch, rampage_arch::Arch::Aarch64);
     assert_eq!(binary.archive_member.as_ref(), Some(member));
+}
+
+/// Every fixture object that has `main`, in each format, some with a GOT.
+fn every_object() -> impl Iterator<Item = (&'static str, Project)> {
+    let others = [
+        "objects-coff-x86_64.obj",
+        "objects-coff-bigobj.obj",
+        "objects-coff-x86.obj",
+        "objects-coff-aarch64.obj",
+        "objects-coff-thumb.obj",
+        "objects-macho-x86_64.o",
+        "objects-macho-arm64.o",
+    ];
+    OBJECTS.into_iter().chain(others).map(|name| (name, project(name)))
+}
+
+fn search(project: &Project, mode: serde_json::Value) -> rampage_api::search::SearchReport {
+    let mode = serde_json::from_value(mode).unwrap();
+    project.search(&rampage_api::search::SearchQuery::new(mode)).unwrap()
+}
+
+#[test]
+fn a_search_reads_an_object_as_loaded() {
+    for (name, project) in every_object() {
+        let text = search(&project, json!({"kind": "text", "pattern": "hello object", "encoding": "ascii"}));
+        let [hit] = &text.hits[..] else { panic!("{name}: {:?}", text.hits) };
+        assert_eq!(project.binary.read(hit.address, 12).unwrap(), b"hello object", "{name}");
+        let offset = hit.file_offset.unwrap() as usize;
+        assert_eq!(&project.binary.file_bytes()[offset..offset + 12], b"hello object", "{name}");
+
+        // `greeting` holds the string's address only once relocated.
+        let greeting = either(&project, "greeting");
+        let width = usize::from(project.binary.arch.default_pointer_size().unwrap());
+        let pointer = &hit.address.to_le_bytes()[..width];
+        let pattern = rampage_arch::hex::bytes(pointer);
+        let words = search(&project, json!({"kind": "bytes", "pattern": pattern}));
+        assert!(words.hits.iter().any(|hit| hit.address == greeting), "{name}: {:?}", words.hits);
+        search(&project, json!({"kind": "immediate", "immediate": {"value": 5}}));
+    }
+}
+
+#[test]
+fn a_search_leaves_out_what_the_file_does_not_hold() {
+    for (name, project) in every_object() {
+        let printf = either(&project, "printf");
+        // The place that stands for an extern function holds code of the loader's own.
+        let stub = project.binary.read(printf, 4).unwrap();
+        let hits = search(&project, json!({"kind": "bytes", "pattern": rampage_arch::hex::bytes(stub)})).hits;
+        let file = project.binary.image_bytes().len() as u64;
+        assert!(hits.iter().all(|hit| hit.address != printf && hit.image_offset.unwrap() < file), "{name}: {hits:?}");
+
+        let query = rampage_api::DataQuery { address: printf, size: 4, word_size: None };
+        let spans = project.inspect_data(&query).unwrap().spans;
+        assert_eq!(spans.len(), 1, "{name}: {spans:?}");
+        assert_eq!((spans[0].image_offset, spans[0].file_offset), (None, None), "{name}");
+    }
+}
+
+#[test]
+fn a_search_finds_the_users_of_an_extern() {
+    for (name, project) in every_object() {
+        let underscored = project.binary.symbol_by_name("_main").is_some();
+        let printf = if underscored { "_printf" } else { "printf" };
+        let reference = json!({"kind": "import", "name": printf});
+        let report = search(&project, json!({"kind": "functions_referencing", "reference": reference}));
+        let users: Vec<u64> = report.hits.iter().map(|hit| hit.code.as_ref().unwrap().native_function).collect();
+        assert_eq!(users, [either(&project, "main")], "{name}");
+        assert!(report.total_is_exact, "{name}: {:?}", report.import_note);
+    }
+}
+
+fn evaluate(project: &Project, request: serde_json::Value) -> rampage_api::evaluate::EvaluateReport {
+    project.evaluate_function(&serde_json::from_value(request).unwrap()).unwrap()
+}
+
+#[test]
+fn an_object_is_evaluated_with_its_relocated_data() {
+    use rampage_api::evaluate::StopReason;
+    for (name, project) in every_object() {
+        let at = |function: &str| format!("{:#x}", either(&project, function));
+        // Through a table of function pointers.
+        for (which, expected) in [(0, 14), (1, 21)] {
+            let request = json!({"at": at("dispatch"), "args": [which, 7], "return_bits": 32});
+            let report = evaluate(&project, request);
+            let result = report.result.unwrap_or_else(|| panic!("{name}: {}", report.detail));
+            assert_eq!(result.unsigned, expected, "{name}");
+        }
+
+        // What the object leaves undefined is outside it: neither a function that returns nor a zero.
+        let report = evaluate(&project, json!({"at": at("main"), "args": [1, 0]}));
+        assert_eq!(report.stop, StopReason::ExternalCall, "{name}: {}", report.detail);
+        assert!(report.detail.contains("hal_init"), "{name}: {}", report.detail);
+        let report = evaluate(&project, json!({"at": at("scale"), "args": [2]}));
+        assert_eq!(report.stop, StopReason::ExternalRead, "{name}: {}", report.detail);
+        assert!(report.detail.contains("ext_counter"), "{name}: {}", report.detail);
+    }
+}
+
+#[test]
+fn an_extern_variable_can_be_given_a_value() {
+    // table[x] * x + ext_counter for x in 0..3, the variable reached directly and through a GOT.
+    for name in OBJECTS {
+        let project = project(name);
+        let memory = json!([{"address": "ext_counter", "hex": "0a000000"}]);
+        let request = json!({"at": "sum", "args": [3], "memory": memory, "return_bits": 32});
+        let report = evaluate(&project, request);
+        assert_eq!(report.result.unwrap_or_else(|| panic!("{name}: {}", report.detail)).unsigned, 38, "{name}");
+    }
 }
