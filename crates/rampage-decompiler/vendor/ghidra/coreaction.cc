@@ -16,6 +16,7 @@
 // Modified for rampage: preserve unlocked type-hint inference without analyst locks.
 // Modified for rampage: a constant passed as a locked integer parameter may still be a known string's address.
 // Modified for rampage: hard-float ARM inputs and call arguments in float argument registers are floats.
+// Modified for rampage: the result of a function jumped to at the end is the function's own.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -1965,6 +1966,22 @@ void ActionReturnRecovery::buildReturnOutput(ParamActive *active,PcodeOp *retop,
   }
 }
 
+/// \brief rampage: whether \b retop returns what the function its instruction jumps to (a tail call) returns in \b trial
+static bool returnsJumpResult(const Funcdata &data,const PcodeOp *retop,const ParamTrial &trial)
+
+{
+  for(const PcodeOp *op=retop->previousOp();op!=(const PcodeOp *)0 && op->getAddr()==retop->getAddr();op=op->previousOp()) {
+    if (op->code() != CPUI_CALL) continue;
+    const FuncCallSpecs *call = data.getCallSpecs(op);
+    if (call == (const FuncCallSpecs *)0) return false;
+    const VarnodeData *result = data.getArch()->jumpResult(data.getAddress(),call->getEntryAddress());
+    return result != (const VarnodeData *)0 && result->space == trial.getAddress().getSpace()
+	&& trial.getAddress().getOffset() <= result->offset
+	&& result->offset + result->size <= trial.getAddress().getOffset() + trial.getSize();
+  }
+  return false;
+}
+
 int4 ActionReturnRecovery::apply(Funcdata &data)
 
 {
@@ -2013,7 +2030,7 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
 	if (trial.isChecked()) continue; // Already checked
 	int4 slot = trial.getSlot();
 	vn = op->getIn(slot);
-	if (data.hasDirectCallReturnEvidence(op,slot))
+	if (data.hasDirectCallReturnEvidence(op,slot) || returnsJumpResult(data,op,trial))
 	  trial.markActive();
 	else if (ancestorReal.execute(op,slot,&trial,false)) {
 	  // rampage: a value callers read after the call is the result, also where the function stores it as well

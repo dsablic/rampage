@@ -291,6 +291,9 @@ inline void verifyCalleeTypeHints(ghidra::Funcdata *function, const TypeHintCont
         const auto *call = function->getCallSpecs(i);
         const auto *shape = calleeShape(context, call);
         if (shape == nullptr) continue;
+        // A context looked at for its result alone, which nobody gave hints for, promised nothing.
+        const auto &hinted = shape->parameterHints;
+        if (!shape->outputHinted && std::find(hinted.begin(), hinted.end(), true) == hinted.end()) continue;
         const auto *op = call->getOp();
         if (!call->isInputLocked()) {
             if (op->numInput() - 1 != int4(shape->parameters.size()))

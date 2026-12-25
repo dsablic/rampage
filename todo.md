@@ -357,19 +357,31 @@ class question 36, app startup 42, router services 24, Cortex-M boot 8, external
 answers before low counts, so only the Cortex-M drop (11 to 8) compares. No fallback outside rampage was needed. The
 wrong C below was reproduced against the disassembly.
 
-- [ ] **Wrong C: a tail call is shown as the callee's body, or not at all.** A function ending in `pop {r4, lr};
+- [x] **Wrong C: a tail call is shown as the callee's body, or not at all.** A function ending in `pop {r4, lr};
   b log` shows what `log` does in place of the call; where `log` is an empty stub, a switch whose cases each tail-call
   it with a message becomes `return "message";`, the function gains a result, and `recovery_status` says no reported
   issues. A jump to the entry of another function (called elsewhere, named, or a stub) should be a call and a
   return, with its arguments. The argument scoring leaves 258 calls unscored for this reason (`tail_call_not_shown`),
   so it can measure the fix.
+  Done: the flow analysis makes such a jump a call and a return (`jumpCallsFunction`), passes the callee's result on,
+  and follows the stack pointer so that a jump with the frame still in place stays inside the function. Scoring: calls
+  scored 2860 to 3016, right 2595 to 2743, `tail_call_not_shown` 258 to 106, invented parameters 156 to 144; no
+  constant wrong. Left: functions only ever jumped to in stripped images; a stack pointer restored from memory; 8 more
+  calls miss an argument, all newly scored (a `double` in `d0` on hard-float ARM). A callee that only saves `r0` to its
+  frame reads as variadic, so its calls lose their arguments (`dead_store()`); older than this.
+- [ ] **Pieces of one large Thumb-1 function are taken for functions** where GCC reaches them with `bl` before their code
+  is explored; jumps between them now show as calls (`sub_800b572()` in `embedded-libs-m0.elf`), before as repeated
+  bodies. Decide it in discovery: such a piece uses the frame and registers of its caller.
 - [ ] **Wrong C: a missing out-pointer argument turns a variable into its initial value.** `v = -1; get(&obj, "KEY",
   &v)` with the address made by a pre-indexed store (`str r3, [r2, #-N]!`) shows `get(&obj, "KEY")`; nothing then
   seems to write `v`, so the loop that waits for it loses its exit and later code prints -1. The callee is a three
   instruction shim that ignores r0, moves r1 and r2 down and tail-calls. A missing argument that is the address of a
   local is worse than any other: check that case first.
-- [ ] **Wrong C: a conditional return shows as `(*UNRECOVERED_JUMPTABLE)()`.** After `push {lr}`, a predicated
+- [x] **Wrong C: a conditional return shows as `(*UNRECOVERED_JUMPTABLE)()`.** After `push {lr}`, a predicated
   `pop {pc}` (`popls`, `poplo`) in a loop is read as an indirect jump.
+  Done: every A32 pop of one register into `pc` was, conditional or not, as Ghidra's ARM specifications name no return
+  address; the shim names `lr`. Left: Thumb reads `push {r1}; pop {pc}` as a return; a callee without a symbol and with
+  more than 1,024 p-code operations is still read the old way when its callers' arguments are derived.
 - [ ] **Float arguments of imported math functions are left out**: `log10f()` and `ceilf()` where `s0` holds the value;
   `powf(a, b)` is right. Give the C math functions their prototypes.
 - [ ] **A loop is invented after a call that does not return** (`__cxa_end_cleanup`): the code after it, another
@@ -385,6 +397,10 @@ wrong C below was reproduced against the disassembly.
   class scope when the start is a method of a known class. Done: `classes_merged` and a note; the default is unchanged.
 - [x] Smaller: `subdirectories_not_read.paths` stops at 16 with no page (now `limit: 0` pages it); a MIPS16e function
   pointer with the ISA bit set shows as unnamed data (now named).
+- [ ] **Two tests to repair.** `parity_processors::tests::roster_section_matches_the_project_matrix` (full profile only)
+  measures 16 rows where 15 profiles are left without a native decoder.
+  `worker::tests::timeout_interrupts_a_blocked_stdin_writer_and_reaps_child` fails now and then on a busy machine: its
+  worker is stopped before it has written its pid file.
 - [ ] **`search` fails on some object files** with "search mapping extends beyond retained image bytes" (an older bug
   than this run, seen on a Mach-O `.o`).
 - [ ] **A constant structure in flash** (a pin or bus descriptor passed by address) prints as `code_<address>` in the C

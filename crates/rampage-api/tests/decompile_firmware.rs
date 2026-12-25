@@ -484,9 +484,9 @@ fn large_decompilations_trim_evidence_and_page_long_c() {
         assert!(text.len() <= 60_000, "{} bytes", text.len());
         (serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)), failed)
     };
-    // The largest: about 60 KB of C and 128 variables, 825 KB in full.
-    let large = "0x800a0b0";
-    let full = project.decompile(0x800a0b0).unwrap();
+    // The largest: about 46 KB of C, more with its JSON escapes and evidence.
+    let large = "0x8009aec";
+    let full = project.decompile(0x8009aec).unwrap();
     let (summary, failed) = call(json!({ "at": large, "view": "summary" }));
     assert!(!failed, "{summary}");
     let kept = summary["variables"].as_array().unwrap().len();

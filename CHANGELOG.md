@@ -8,6 +8,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
+  a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing
+  where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional
+  jumps are included. What counts as another function: one that something calls, or that has a name other than a split
+  part's (`parse.cold`). A jump made while the caller's frame is still in place stays inside the function. Worker
+  protocol 23; `DECOMPILE_CACHE_VERSION` is 15, so stored decompilations are redone.
+- Decompiled ARM (A32) functions that pop one register into `pc` (`pop {pc}`, `popls {pc}`) return there; that was
+  shown as `(*UNRECOVERED_JUMPTABLE)()`.
 - `xrefs` `to` a function lists the data words holding its address as `data_references`, apart from the code
   references: vtable slots, handler tables, constructor lists, factory pointers, each with its section, what holds it
   and the evidence (a relocation, or an aligned word equal to the entry with the right ISA bit). Such a function had

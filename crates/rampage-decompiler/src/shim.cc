@@ -430,6 +430,28 @@ public:
         return loc.getOffset() >= result.offset && loc.getOffset() + size <= result.offset + result.size;
     }
 
+    // Entries of functions a jump from another function calls (rampage_decomp_called_functions), in order.
+    std::vector<uintb> calledFunctions;
+    bool jumpCallsFunction(const Address &entry) const override {
+        return entry.getSpace() == getDefaultCodeSpace()
+            && std::binary_search(calledFunctions.begin(), calledFunctions.end(), entry.getOffset());
+    }
+
+    bool jumpsCallFunctions() const override {
+        const AddrSpace *stack = getStackSpace();
+        return !calledFunctions.empty() && stack != nullptr && stack->numSpacebase() == 1;
+    }
+
+    // Where the functions the one at `jumpResultsWanted` calls by a jump return their values (ownResult), by entry. For
+    // that function only: a derivation of another one's parameters never depends on which results were asked for.
+    std::map<uintb, VarnodeData> jumpResults;
+    uintb jumpResultsWanted = ~uintb(0);
+    const VarnodeData *jumpResult(const Address &caller, const Address &entry) const override {
+        if (caller.getOffset() != jumpResultsWanted) return nullptr;
+        auto found = jumpResults.find(entry.getOffset());
+        return found == jumpResults.end() ? nullptr : &found->second;
+    }
+
     // Until buildLoader hands the image to `loader` (which the base destructor frees), we still own it. This
     // keeps ownership correct when init fails partway, so the error path neither leaks nor double-frees.
     ~MemArchitecture() override {
@@ -492,8 +514,10 @@ struct FlowFacts {
     bool foreign = false;
     std::vector<VarnodeData> own;
     std::vector<uintb> calls;
-    // Functions it enters by a jump (tail calls), which its flow follows.
+    // Functions it enters by a jump, which its flow follows.
     std::vector<uintb> tails;
+    // Those of `calls` it calls by a jump, so that their results are its own (Architecture::jumpCallsFunction).
+    std::vector<uintb> jumped;
     // `calls` and `tails` without repeats or calls to itself.
     std::vector<uintb> callees;
     // Bytes of argument registers (Handle::argumentBytes) an instruction reads on some path from the entry before
@@ -561,6 +585,8 @@ struct Handle {
     // (consumedParameters).
     std::map<std::pair<AddrSpace *, uintb>, size_t> argumentBytes;
     std::map<uintb, std::vector<VarnodeData>> consumedParameters;
+    // Where those functions return a value, for those that do, as their own decompilation shows (ownResult).
+    std::map<uintb, VarnodeData> ownResults;
     // The parameters on the stack those functions read, likewise, and whether they do on every path.
     std::map<uintb, std::vector<std::pair<VarnodeData, bool>>> consumedStack;
     // Those of them the search under way asked for (consumedThrough): what others left there must not change it.
@@ -1546,6 +1572,13 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
     facts.offered &= ~unnamed;
 }
 
+// Whether `call` is a jump made a call: its instruction returns after it.
+bool jumpCall(const Funcdata &function, const PcodeOp *call) {
+    for (auto iter = function.beginOp(call->getAddr()); iter != function.endOp(call->getAddr()); ++iter)
+        if (iter->second->code() == CPUI_RETURN && iter->second->getHaltType() == 0) return true;
+    return false;
+}
+
 // The facts of the function at `entry` (FlowFacts), from the raw p-code of every instruction reachable from it in a
 // scratch function, without touching the registered function's own analysis state. They depend only on its code
 // and on which addresses are registered functions, so they are kept until resetCalleeInference.
@@ -1585,8 +1618,12 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
             switch (op->code()) {
             case CPUI_CALL: {
                 Address target = callTarget(scratch, op);
-                if (target.getSpace() != code) facts.unknown = true;
-                else facts.calls.push_back(target.getOffset());
+                if (target.getSpace() != code) {
+                    facts.unknown = true;
+                    break;
+                }
+                facts.calls.push_back(target.getOffset());
+                if (jumpCall(scratch, op)) facts.jumped.push_back(target.getOffset());
                 break;
             }
             case CPUI_CALLIND:
@@ -2237,6 +2274,7 @@ void resetCalleeInference(Handle *handle) {
     handle->limitedWrites.clear();
     handle->flowFacts.clear();
     handle->consumedParameters.clear();
+    handle->ownResults.clear();
     handle->consumedStack.clear();
     handle->underivablePrototypes.clear();
     handle->derivations.clear();
@@ -2336,12 +2374,88 @@ bool alwaysUsed(const Funcdata *function, const Varnode *input) {
     return !uses.empty();
 }
 
+const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry);
+
+// Where a function with this prototype returns its value; false where it returns none in one register.
+bool resultStorage(const FuncProto &proto, VarnodeData &storage) {
+    const ProtoParameter *output = proto.getOutput();
+    if (output->getType()->getMetatype() == TYPE_VOID || output->isHiddenReturn()) return false;
+    const Address &address = output->getAddress();
+    if (address.isInvalid() || address.getSpace()->getType() != IPTR_PROCESSOR) return false;
+    storage.space = address.getSpace();
+    storage.offset = address.getOffset();
+    storage.size = uint4(output->getSize());
+    return true;
+}
+
+// How many functions, one jumping to the next, the result of a jump is looked for through.
+constexpr size_t jumpedFunctions = 16;
+
+// Whether the functions reached from `entry` by jumps alone are few and none leads back to one before it: only then is
+// what each returns the same whichever of them is asked about first.
+bool jumpsEnd(Handle *handle, uintb entry, std::set<uintb> &above, size_t &budget) {
+    if (budget == 0 || !above.insert(entry).second) return false;
+    --budget;
+    const std::vector<uintb> jumped = flowFacts(handle, entry).jumped;
+    for (uintb target : jumped)
+        if (!jumpsEnd(handle, target, above, budget)) return false;
+    above.erase(entry);
+    return true;
+}
+
+// Where the function at `entry` returns a value: as its given prototype says, else as its own decompilation shows.
+// False where it returns none, or that is not known.
+bool ownResult(Handle *handle, uintb entry, VarnodeData &storage) {
+    Architecture *arch = handle->arch;
+    Funcdata *function =
+        arch->symboltab->getGlobalScope()->queryFunction(Address(arch->getDefaultCodeSpace(), entry));
+    if (function == nullptr || function->getFuncProto().isNoReturn()) return false;
+    if (function->getFuncProto().isOutputLocked()) return resultStorage(function->getFuncProto(), storage);
+    std::set<uintb> above;
+    size_t budget = jumpedFunctions;
+    if (!jumpsEnd(handle, entry, above, budget)) return false;
+    consumedParameters(handle, entry);
+    auto found = handle->ownResults.find(entry);
+    if (found == handle->ownResults.end()) return false;
+    storage = found->second;
+    return true;
+}
+
+// The results of the functions the one at `entry` calls by a jump, which are its own. Takes derived locks off
+// (relockAside) and clears the analysis of the functions it looks at.
+std::map<uintb, VarnodeData> jumpResults(Handle *handle, uintb entry) {
+    std::map<uintb, VarnodeData> results;
+    const std::vector<uintb> jumped = flowFacts(handle, entry).jumped;
+    for (uintb target : jumped) {
+        VarnodeData storage;
+        if (target != entry && ownResult(handle, target, storage)) results[target] = storage;
+    }
+    return results;
+}
+
+// Lets the function at `entry`, and no other, see `results` while in scope.
+struct JumpResultsScope {
+    MemArchitecture *arch;
+    std::map<uintb, VarnodeData> results;
+    uintb wanted;
+    JumpResultsScope(MemArchitecture *arch, uintb entry, const std::map<uintb, VarnodeData> &now)
+        : arch(arch), results(arch->jumpResults), wanted(arch->jumpResultsWanted) {
+        arch->jumpResults = now;
+        arch->jumpResultsWanted = entry;
+    }
+    ~JumpResultsScope() {
+        arch->jumpResults.swap(results);
+        arch->jumpResultsWanted = wanted;
+    }
+};
+
 // The parameters in registers the function at `entry` reads itself, by the two tests above. A property of its own
 // code: no derived lock on it or its callees is seen while it is decompiled, so it is kept for the engine's life.
 // `relockAside` puts the locks back.
 const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) {
     auto known = handle->consumedParameters.find(entry);
     if (known != handle->consumedParameters.end()) return known->second;
+    const std::map<uintb, VarnodeData> results = jumpResults(handle, entry);
     Architecture *arch = handle->arch;
     AddrSpace *code = arch->getDefaultCodeSpace();
     Scope *global = arch->symboltab->getGlobalScope();
@@ -2355,6 +2469,7 @@ const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) 
             Funcdata *callee = global->queryFunction(Address(code, target));
             if (callee != nullptr) setAside(handle, callee);
         }
+        JumpResultsScope wanted(handle->arch, entry, results);
         try {
             arch->clearAnalysis(function);
             function->followFlow(Address(code, 0), Address(code, code->getHighest()));
@@ -2385,6 +2500,8 @@ const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) 
             }
             dropHalves(handle, facts, consumed);
             handle->consumedStack[entry] = std::move(stack);
+            VarnodeData result;
+            if (resultStorage(proto, result)) handle->ownResults[entry] = result;
         } catch (const ghidra::RampageDeadline &) {
             arch->clearAnalysis(function);
             throw;
@@ -3534,6 +3651,11 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         // registers, so its prototypes are unchanged.
         if (std::strncmp(langid, "ARM:", 4) == 0) {
             for (auto &model : arch->protoModels) model.second->setCoreBeforeFloat(true);
+            // The ARM specs name no return address, so a jump to the saved one (`ldrls pc, [sp], #4`, how a lone
+            // `push {lr}` is popped) reads as an indirect jump instead of a return. Set after init: named in the
+            // spec, it would also join every prototype model's effects.
+            arch->defaultReturnAddr = arch->translate->getRegister("lr");
+            arch->plainReturnJumps = true;
         }
         std::unique_ptr<rampage::TokenEmitter> emitter(new rampage::TokenEmitter(handle->tokens));
         arch->print->setEmitter(emitter.get());
@@ -3682,6 +3804,22 @@ const char *rampage_decomp_tail_call(void *h, uint64_t site) noexcept {
         if (handle->tailCalls.size() >= 65536) throw LowlevelError("Tail call sites exceed 65536");
         nativeMutation = true;
         handle->tailCalls.insert(site);
+    });
+}
+
+// Says which functions, `count` entries in ascending order, a direct jump from another function calls: such a jump,
+// conditional or not, reads as a call followed by a return rather than as flow into the function's code. Replaces the
+// entries given before.
+const char *rampage_decomp_called_functions(void *h, const uint64_t *entries, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        if (count != 0 && entries == nullptr) throw LowlevelError("Missing called function list");
+        uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
+        for (size_t index = 0; index < count; ++index)
+            if (entries[index] > highest || (index != 0 && entries[index] <= entries[index - 1]))
+                throw LowlevelError("Called functions exceed the code space or are not in ascending order");
+        nativeMutation = true;
+        handle->arch->calledFunctions.assign(entries, entries + count);
     });
 }
 
@@ -4264,6 +4402,10 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         Address high(arch->getDefaultCodeSpace(), arch->getDefaultCodeSpace()->getHighest());
         for (uintb site : handle->tailCalls)
             fd->getOverride().insertFlowOverride(Address(arch->getDefaultCodeSpace(), site), Override::CALL_RETURN);
+        const std::map<uintb, VarnodeData> results = jumpResults(handle, addr);
+        relockAside(handle);
+        JumpResultsScope jumps(arch, addr, results);
+        arch->clearAnalysis(fd);
         fd->followFlow(low, high);
         if (handle->inferCalleeEffects) inferCalleeEffects(handle, fd);
         CalleeView view;

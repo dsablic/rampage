@@ -435,6 +435,7 @@ unsafe extern "C" {
     ) -> *const c_char;
     fn rampage_decomp_noreturn(handle: *mut Opaque, addr: u64, indirect: u8) -> *const c_char;
     fn rampage_decomp_tail_call(handle: *mut Opaque, site: u64) -> *const c_char;
+    fn rampage_decomp_called_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
         handle: *mut Opaque,
@@ -811,6 +812,16 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle and a checked address; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_tail_call(self.handle, site) })
+    }
+
+    /// Says which functions a direct jump from another function calls, by entry in ascending order: a jump to one,
+    /// conditional or not, reads as a call and a return (`log("idle"); return;`) rather than as flow into its code.
+    /// A jump to any other address, and one to the function's own entry, is followed. Replaces the entries given before.
+    pub fn set_called_functions(&mut self, entries: &[u64]) -> Result<(), Error> {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle; `entries` holds `entries.len()` live addresses for the call; the native side
+        // checks them; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_called_functions(self.handle, entries.as_ptr(), entries.len()) })
     }
 
     /// Names the global at a data address that has no typed symbol, so its uses print `name` rather than Ghidra's

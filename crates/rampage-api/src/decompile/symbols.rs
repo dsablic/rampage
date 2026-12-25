@@ -152,6 +152,8 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
             operations.push(WorkerOperation::TailCall { site: item.address });
         }
     }
+    let called = super::tail_calls::called_functions(binary, &analysis.program, &identities);
+    operations.push(WorkerOperation::CalledFunctions { packed: rampage_decompiler::worker::pack_addresses(&called) });
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
         // A function with no loader name takes the prototype of the library function identification matched it to,
@@ -1193,6 +1195,10 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             }
             WorkerOperation::TailCall { site } => {
                 engine.add_tail_call(site).map_err(|error| failure(site, "mark tail call", error))?
+            }
+            WorkerOperation::CalledFunctions { packed } => {
+                let entries = rampage_decompiler::worker::unpack_addresses(&packed);
+                engine.set_called_functions(&entries).map_err(|error| failure(0, "set called functions", error))?
             }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?

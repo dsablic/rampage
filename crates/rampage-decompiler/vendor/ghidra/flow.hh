@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a jump to another function is a call and a return where the architecture says so.
 /// \file flow.hh
 /// \brief Utilities for following control-flow in p-code generated from machine instructions
 
@@ -78,6 +79,10 @@ private:
     SeqNum seqnum;	///< Sequence number of first PcodeOp in the instruction (or INVALID if no p-code)
     int4 size;		///< Number of bytes in the instruction
   };
+  /// \brief rampage: storage known to hold the stack pointer's value at the function's entry plus a constant
+  typedef map<pair<Address,int4>,uintb> Frame;
+  /// \brief rampage: the frames an address may be reached with (an instruction may run on a condition); none if unknown
+  typedef vector<Frame> Frames;
   Architecture *glb;			///< Owner of the function
   Funcdata &data;			///< The function being flow-followed
   PcodeOpBank &obank;			///< Container for generated p-code
@@ -89,6 +94,7 @@ private:
   vector<PcodeOp *> tablelist;		///< List of BRANCHIND ops (preparing for jump table recovery)
   vector<PcodeOp *> injectlist;		///< List of p-code ops that need injection
   map<Address,VisitStat> visited;	///< Map of machine instructions that have been visited so far
+  map<Address,Frames> frames;		///< rampage: Frames at addresses still to visit, and after indirect jumps
   list<PcodeOp *> block_edge1;		///< Source p-code op (Edges between basic blocks)
   list<PcodeOp *> block_edge2;		///< Destination p-code op (Edges between basic blocks)
   uint4 insn_count;			///< Number of instructions flowed through
@@ -111,6 +117,10 @@ private:
   void newAddress(PcodeOp *from,const Address &to);	///< Register a new (non fall-thru) flow target
   void deleteRemainingOps(list<PcodeOp *>::const_iterator oiter);
   PcodeOp *xrefControlFlow(list<PcodeOp *>::const_iterator oiter,bool &startbasic,bool &isfallthru,FuncCallSpecs *fc);
+  static void mergeFrames(Frames &into,const Frames &from);	///< rampage: Add the frames of another path
+  bool isFrameGone(const Frames &now) const;		///< rampage: May the stack pointer be what it was at the entry
+  void updateFrame(Frame &frame,const PcodeOp *op) const;	///< rampage: Follow one op's effect on a frame
+  void callJumpedFunctions(list<PcodeOp *>::const_iterator oiter,const Address &curaddr,const Address &nextaddr);	///< rampage: Make jumps to other functions calls
   bool processInstruction(const Address &curaddr,bool &startbasic);
   void fallthru(void);					///< Process (the next) sequence of instructions in fall-thru order
   PcodeOp *findRelTarget(PcodeOp *op,Address &res) const;

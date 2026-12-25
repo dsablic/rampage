@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a jump to another function is a call and a return where the architecture says so.
+// Modified for rampage: a jump to the return address is not warned about where the architecture calls it ordinary.
 #include "flow.hh"
 
 namespace ghidra {
@@ -230,6 +232,11 @@ void FlowInfo::newAddress(PcodeOp *from,const Address &to)
     data.opMarkStartBasic(op);
     return;
   }
+  if (from->code() == CPUI_BRANCHIND) {	// rampage: a jump table's targets are reached with the frame of the jump
+    map<Address,Frames>::const_iterator iter = frames.find(from->getAddr());
+    if (iter != frames.end())
+      frames.insert(pair<const Address,Frames>(to,(*iter).second));
+  }
   addrlist.push_back(to);
 }
 
@@ -371,6 +378,165 @@ PcodeOp *FlowInfo::xrefControlFlow(list<PcodeOp *>::const_iterator oiter,bool &s
   return op;
 }
 
+/// \param into receives the frames of \b from it does not have yet, up to a small number
+/// \param from is the other set of frames
+void FlowInfo::mergeFrames(Frames &into,const Frames &from)
+
+{
+  for(int4 i=0;i<from.size();++i) {
+    if (into.size() >= 4) return;
+    if (find(into.begin(),into.end(),from[i]) == into.end())
+      into.push_back(from[i]);
+  }
+}
+
+/// \param now is the set of frames, one for each way the instruction may be reached
+/// \return \b true if in one of them the stack pointer is known to be what it was at the function's entry
+bool FlowInfo::isFrameGone(const Frames &now) const
+
+{
+  const VarnodeData &sp(glb->getStackSpace()->getSpacebase(0));
+  const pair<Address,int4> key(sp.getAddr(),sp.size);
+  for(int4 i=0;i<now.size();++i) {
+    Frame::const_iterator iter = now[i].find(key);
+    if (iter != now[i].end() && (*iter).second == 0)
+      return true;
+  }
+  return false;
+}
+
+/// Copies and constant offsets of a known value are known; whatever else is written is not.
+/// \param frame is the frame to update
+/// \param op is the raw p-code op
+void FlowInfo::updateFrame(Frame &frame,const PcodeOp *op) const
+
+{
+  if (op->code() == CPUI_CALL || op->code() == CPUI_CALLIND) {
+    // What a call instruction pushes, the callee pops
+    const VarnodeData &sp(glb->getStackSpace()->getSpacebase(0));
+    Frame::iterator iter = frame.find(pair<Address,int4>(sp.getAddr(),sp.size));
+    int4 extrapop = glb->defaultfp->getExtraPop();
+    if (iter == frame.end()) return;
+    if (extrapop == ProtoModel::extrapop_unknown)
+      frame.erase(iter);
+    else
+      (*iter).second = ((*iter).second + (uintb)(intb)extrapop) & calc_mask(sp.size);
+    return;
+  }
+  const Varnode *out = op->getOut();
+  if (out == (const Varnode *)0) return;
+  bool known = false;
+  uintb value = 0;
+  if (op->code() == CPUI_COPY || op->code() == CPUI_INT_ADD || op->code() == CPUI_INT_SUB) {
+    int4 base = (op->code() == CPUI_INT_ADD && op->getIn(0)->isConstant()) ? 1 : 0;
+    const Varnode *vn = op->getIn(base);
+    Frame::const_iterator iter = frame.find(pair<Address,int4>(vn->getAddr(),vn->getSize()));
+    if (iter != frame.end() && (op->code() == CPUI_COPY || op->getIn(1-base)->isConstant())) {
+      known = true;
+      value = (*iter).second;
+      if (op->code() == CPUI_INT_ADD) value += op->getIn(1-base)->getOffset();
+      else if (op->code() == CPUI_INT_SUB) value -= op->getIn(1)->getOffset();
+      value &= calc_mask(vn->getSize());
+    }
+  }
+  for(Frame::iterator iter=frame.begin();iter!=frame.end();) {
+    const Address &addr((*iter).first.first);
+    if (out->getAddr().overlap(0,addr,(*iter).first.second) >= 0 || addr.overlap(0,out->getAddr(),out->getSize()) >= 0)
+      frame.erase(iter++);
+    else
+      ++iter;
+  }
+  if (known)
+    frame[pair<Address,int4>(out->getAddr(),out->getSize())] = value;
+}
+
+/// \brief rampage: turn an instruction's jump to another function (Architecture::jumpCallsFunction) into a tail call
+///
+/// `goto f` becomes a CALL to f and a RETURN. `if (c) goto f`, when it ends the instruction, becomes a branch to the next
+/// instruction where c is false, then the CALL and the RETURN. A jump to the function's own entry stays a loop, and one
+/// made while the frame may still be there is flow into code that uses the frame, whatever else calls that code. To know,
+/// the stack pointer is followed from the entry along the first path to each instruction.
+/// \param oiter points at the instruction's first p-code op, the last ones in the raw p-code list
+/// \param curaddr is the address of the instruction
+/// \param nextaddr is the address of the instruction after it
+void FlowInfo::callJumpedFunctions(list<PcodeOp *>::const_iterator oiter,const Address &curaddr,const Address &nextaddr)
+
+{
+  Frames now,skipped;
+  map<Address,Frames>::iterator known = frames.find(curaddr);
+  if (known != frames.end()) {
+    now.swap((*known).second);
+    frames.erase(known);
+  }
+  else if (curaddr == data.getAddress()) {
+    const VarnodeData &sp(glb->getStackSpace()->getSpacebase(0));
+    now.resize(1);
+    now[0][pair<Address,int4>(sp.getAddr(),sp.size)] = 0;
+  }
+  while(oiter != obank.endDead()) {
+    PcodeOp *op = *oiter++;
+    bool conditional = (op->code() == CPUI_CBRANCH);
+    if (op->code() == CPUI_BRANCHIND)
+      frames[curaddr] = now;		// For the targets, once the table is known (newAddress)
+    if (!conditional && op->code() != CPUI_BRANCH) {
+      for(int4 i=0;i<now.size();++i)
+	updateFrame(now[i],op);
+      continue;
+    }
+    Address entry = op->getIn(0)->getAddr();
+    if (entry.isConstant() || (conditional && entry == nextaddr)) {
+      mergeFrames(skipped,now);		// The rest of the instruction runs on a condition
+      continue;
+    }
+    if (entry == data.getAddress() || !glb->jumpCallsFunction(entry) || !isFrameGone(now)
+	|| (conditional && oiter != obank.endDead())) {	// What follows in the instruction runs only where the jump does not
+      if (!seenInstruction(entry))
+	frames.insert(pair<const Address,Frames>(entry,now));
+      continue;
+    }
+    PcodeOp *call = op;
+    if (conditional) {
+      mergeFrames(skipped,now);
+      data.opFlipCondition(op);		// Taken where the jump is not, over the call
+      data.opSetInput(op,data.newCodeRef(nextaddr),0);
+      call = data.newOp(1,curaddr);
+      data.opSetInput(call,data.newCodeRef(entry),0);
+      data.opDeadInsertAfter(call,op);
+    }
+    data.opSetOpcode(call,CPUI_CALL);
+    PcodeOp *last = call;
+    const VarnodeData *result = glb->jumpResult(data.getAddress(),entry);
+    if (result != (const VarnodeData *)0) {	// Name the result's storage, which nothing else in the function may do
+      last = data.newOp(1,curaddr);
+      data.opSetOpcode(last,CPUI_COPY);
+      data.newVarnodeOut(result->size,result->getAddr(),last);
+      data.opSetInput(last,data.newVarnode(result->size,result->getAddr()),0);
+      data.opDeadInsertAfter(last,call);
+    }
+    PcodeOp *ret = data.newOp(1,curaddr);
+    data.opSetOpcode(ret,CPUI_RETURN);
+    data.opSetInput(ret,data.newConstant(1,0),0);
+    data.opDeadInsertAfter(ret,last);
+  }
+  // What the instruction did holds after it unless it ended in a jump or a return; what was before holds where it was skipped.
+  PcodeOp *final = obank.endDead() == obank.beginDead() ? (PcodeOp *)0 : *(--obank.endDead());
+  bool ends = final != (PcodeOp *)0 && final->getAddr() == curaddr
+	&& (final->code() == CPUI_BRANCH || final->code() == CPUI_BRANCHIND || final->code() == CPUI_RETURN);
+  if (!ends)
+    mergeFrames(skipped,now);
+  for(int4 i=0;i<skipped.size();++i) {
+    Frame &frame(skipped[i]);
+    for(Frame::iterator iter=frame.begin();iter!=frame.end();) {	// Temporaries last for one instruction
+      if ((*iter).first.first.getSpace()->getType() == IPTR_INTERNAL)
+	frame.erase(iter++);
+      else
+	++iter;
+    }
+  }
+  if (!skipped.empty() && !seenInstruction(nextaddr))
+    frames.insert(pair<const Address,Frames>(nextaddr,skipped));
+}
+
 /// \brief Generate p-code for a single machine instruction and process discovered flow information
 ///
 /// P-code is generated (to the raw \e dead list in PcodeOpBank). Errors for unimplemented
@@ -473,8 +639,12 @@ bool FlowInfo::processInstruction(const Address &curaddr,bool &startbasic)
     data.opMarkStartInstruction(*oiter); // Mark the first op in the instruction
     if (flowoverride != Override::NONE)
       data.overrideFlow(curaddr,flowoverride);
+    else if (glb->jumpsCallFunctions())
+      callJumpedFunctions(oiter,curaddr,curaddr+step);
     xrefControlFlow(oiter,startbasic,isfallthru,(FuncCallSpecs *)0);
   }
+  else if (glb->jumpsCallFunctions())
+    callJumpedFunctions(oiter,curaddr,curaddr+step);	// rampage: a nop keeps the frame
 
   if (isfallthru)
     addrlist.push_back(curaddr+step);
@@ -729,7 +899,8 @@ void FlowInfo::truncateIndirectJump(PcodeOp *op,JumpTable::RecoveryMode mode)
 {
   if (mode == JumpTable::fail_return) {
     data.opSetOpcode(op,CPUI_RETURN);	// Turn jump into return
-    data.warning("Treating indirect jump as return",op->getAddr());
+    if (!glb->plainReturnJumps) // rampage
+      data.warning("Treating indirect jump as return",op->getAddr());
   }
   else {
     data.opSetOpcode(op,CPUI_CALLIND); // Turn jump into call

@@ -60,11 +60,10 @@ struct Gate {
 }
 
 const GATES: [Gate; 4] = [
-    Gate { build: "x86_64-O2", invented: 14, leftover: 0, scored: 407, right_constants: 64 },
-    Gate { build: "aarch64-O2", invented: 10, leftover: 0, scored: 407, right_constants: 66 },
-    Gate { build: "arm-hard-O2", invented: 16, leftover: 1, scored: 403, right_constants: 63 },
-    // 412, as in the recorded baseline: main's 413th call was wrong, and placeable only by the register nothing sets.
-    Gate { build: "thumb-hard-O2", invented: 17, leftover: 1, scored: 412, right_constants: 69 },
+    Gate { build: "x86_64-O2", invented: 10, leftover: 0, scored: 425, right_constants: 66 },
+    Gate { build: "aarch64-O2", invented: 6, leftover: 0, scored: 425, right_constants: 67 },
+    Gate { build: "arm-hard-O2", invented: 16, leftover: 1, scored: 417, right_constants: 63 },
+    Gate { build: "thumb-hard-O2", invented: 17, leftover: 1, scored: 425, right_constants: 69 },
 ];
 
 /// Everything in which a build is worse than its gate allows, with the cases; empty when it passes.

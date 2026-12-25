@@ -36,7 +36,7 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -74,6 +74,23 @@ pub fn unpack_strings(packed: &[u64]) -> Result<Vec<(u64, u64)>, crate::Error> {
             (previous, length)
         })
         .collect())
+}
+
+/// Packs ascending addresses for [`WorkerOperation::CalledFunctions`]: each as its distance from the previous one.
+pub fn pack_addresses(addresses: &[u64]) -> Vec<u64> {
+    let mut previous = 0;
+    addresses.iter().map(|&address| address.wrapping_sub(std::mem::replace(&mut previous, address))).collect()
+}
+
+/// Inverse of [`pack_addresses`].
+pub fn unpack_addresses(packed: &[u64]) -> Vec<u64> {
+    packed
+        .iter()
+        .scan(0u64, |previous, &delta| {
+            *previous = previous.wrapping_add(delta);
+            Some(*previous)
+        })
+        .collect()
 }
 
 /// Parent-owned cleanup proof, independent of result category and diagnostic metrics. Confirmed covers
@@ -466,6 +483,11 @@ pub enum WorkerOperation {
     /// Treat the direct jump at `site` as a tail call (see `Decompiler::add_tail_call`).
     TailCall {
         site: u64,
+    },
+    /// The functions a jump from another function calls (see `Decompiler::set_called_functions`), packed by
+    /// [`pack_addresses`]; since protocol 23.
+    CalledFunctions {
+        packed: Vec<u64>,
     },
     /// Name the untyped global at a data address (see `Decompiler::set_data_name`).
     DataName {
@@ -1547,6 +1569,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             }
             WorkerOperation::NoReturn { address, indirect } => engine.set_noreturn(address, indirect),
             WorkerOperation::TailCall { site } => engine.add_tail_call(site),
+            WorkerOperation::CalledFunctions { packed } => engine.set_called_functions(&unpack_addresses(&packed)),
             WorkerOperation::DataName { address, name } => engine.set_data_name(address, &name),
             WorkerOperation::DataRegion { first, last, prefix } => engine.add_data_region(first, last, &prefix),
             WorkerOperation::Strings { packed, integer_floor } => {

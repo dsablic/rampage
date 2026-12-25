@@ -91,10 +91,15 @@ __attribute__((naked, noinline)) void aligned_frame(int a, int b, int c, int d) 
 __attribute__((naked, noinline)) void aligned_frame_maybe(int a, int b, int c, int d) {
     __asm__("push {r3, lr}\n bl maybe_five\n ldr r3, =sink\n movs r2, #1\n str r2, [r3]\n pop {r3, pc}\n .ltorg");
 }
-/* A frame popped on two paths, before jumps to functions with frames of their own: Ghidra restarts its analysis. */
+/* A frame popped on two paths, before jumps to pieces of the function with frames of their own (no function starts
+   there, so they are no calls): Ghidra restarts its analysis. */
 __attribute__((naked, noinline)) void restarts(int *a, int b, int c, int d) {
     __asm__("push {r7, lr}\n mov r7, sp\n cbz r0, 1f\n ldr r3, [r0, #4]\n cmp r3, #0\n itt ne\n popne.w {r7, lr}\n"
-            "bne.w dead_store\n 1: mov r0, r1\n pop.w {r7, lr}\n b.w own_fcntl");
+            "bne.w 2f\n 1: mov r0, r1\n pop.w {r7, lr}\n b.w 3f\n"
+            "2: push {r7, lr}\n sub sp, #8\n str r0, [sp, #4]\n bl four\n ldr r0, =sink\n movs r1, #1\n str r1, [r0]\n"
+            "add sp, #8\n pop {r7, pc}\n"
+            "3: push {r7, lr}\n sub sp, #8\n movs r3, #5\n str r3, [sp]\n movs r3, #4\n bl fcntl\n ldr r0, =sink\n"
+            "movs r1, #1\n str r1, [r0]\n add sp, #8\n pop {r7, pc}\n .ltorg");
 }
 __attribute__((naked, noinline)) void aligned_frame_five(int a, int b, int c, int d) {
     __asm__("push {r1, r2, r3, lr}\n movs r4, #7\n str r4, [sp]\n bl five\n ldr r3, =sink\n movs r2, #1\n"

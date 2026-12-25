@@ -56,6 +56,14 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   Decompiling a function whose calls miss arguments takes about twice as long, since it is done again with them. A
   parameter its function never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
   ([type propagation](type-propagation.md#parameter-types-from-callees)).
+- **A tail call shows as a call only where the target is known to be a function**: something calls it, or it has a name
+  that is not a split part's (`.cold`). In a stripped image a function that is only ever jumped to is still shown as part
+  of each function that jumps to it. The jump must also leave with the stack pointer the function was entered with: it
+  is followed through copies and constant offsets only, so after a computed one (a frame restored from memory or
+  aligned) the target's code is shown instead. A conditional jump that is not the last operation of its instruction is
+  not turned into a call. Where discovery splits one large function into pieces (see Thumb-1 `bl` below), the jumps
+  between the pieces can show as calls.
+- **`pop {pc}` in Thumb always shows as a return**, even where the popped word is one the function pushed to jump to.
 - **Shared class types need `recover_classes` with `apply`, and come from direct calls and RTTI vtables.** It
   groups parameters passed unchanged to a direct callee and the `this` of methods one class's vtable lists; without
   RTTI, a class reached only through vtables or function pointers stays per function. Without RTTI a base and a

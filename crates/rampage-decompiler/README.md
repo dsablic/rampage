@@ -56,6 +56,13 @@ from the first one refused on. The shim refuses, in the second pass, one the fir
 read (`passesOnStack`).
 A result callers read: `architecture.hh` (`callersReadResult`) lets `coreaction.cc` (`ActionReturnRecovery`) keep a
 return value the function also stores. Without answers from the shim, all of these behave as upstream.
+Tail calls: `architecture.hh` (`jumpCallsFunction`) tells `flow.cc` (`callJumpedFunctions`) which entries a direct jump
+calls: the jump becomes a CALL and a RETURN, a conditional one a branch over them. `flow.hh`/`flow.cc` follow the stack
+pointer from the entry (`frames`), and a jump made while the frame may still be there stays flow into the function's own
+code. `architecture.hh` (`jumpResult`) names where the callee leaves its result, which `coreaction.cc`
+(`returnsJumpResult`, in `ActionReturnRecovery`) then keeps as the function's own.
+Returns through a jump: `architecture.hh` (`plainReturnJumps`) lets the shim, which names `lr` as the return address
+of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a return without a warning.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can
 be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.
 Other vendored sources are unchanged.
