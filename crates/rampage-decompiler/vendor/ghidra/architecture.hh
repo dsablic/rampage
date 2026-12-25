@@ -13,9 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: jumpCallsFunction, jumpsCallFunctions and jumpResult, which FlowInfo asks about jumps to other
-// functions; startsSeparateFunction, which it asks about what follows a call; plainReturnJumps, for jumps to the return
-// address.
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -195,7 +192,6 @@ public:
   map<string,ProtoModel *> protoModels; ///< Parsed forms of possible prototypes
   ProtoModel *defaultfp;	///< Parsed form of default prototype
   VarnodeData defaultReturnAddr;	///< Default storage location of return address (for current function)
-  bool plainReturnJumps = false;	///< rampage: A jump to the return address is an ordinary return, not warned about
   ProtoModel *evalfp_current;	///< Function proto to use when evaluating current function
   ProtoModel *evalfp_called;	///< Function proto to use when evaluating called functions
   TypeFactory *types;		///< List of types for this binary
@@ -252,18 +248,6 @@ public:
   /// Write the given message to whatever the registered error stream is
   /// \param message is the error message
   virtual void printMessage(const string &message) const=0;
-  /// \brief rampage: whether a direct jump to \b entry from another function whose frame is gone is a call to the function
-  /// there followed by a return (a tail call), rather than flow into more of the jumping function's own code. Never by
-  /// default.
-  virtual bool jumpCallsFunction(const Address &entry) const { return false; }
-  /// \brief rampage: whether jumpCallsFunction holds for any address. If not, FlowInfo does not follow frames.
-  virtual bool jumpsCallFunctions(void) const { return false; }
-  /// \brief rampage: whether \b entry is certain to start a function of its own, which no code before it runs into on its
-  /// frame: a call right before it did not return. Never by default.
-  virtual bool startsSeparateFunction(const Address &entry) const { return false; }
-  /// \brief rampage: where the function at \b entry, which the one at \b caller calls by such a jump, returns its
-  /// value, which is then the caller's too; null where it returns none or that is not known. Null by default.
-  virtual const VarnodeData *jumpResult(const Address &caller,const Address &entry) const { return (const VarnodeData *)0; }
   virtual void encode(Encoder &encoder) const;		///< Encode \b this architecture to a stream
   virtual void restoreXml(DocumentStorage &store);	///< Restore the Architecture state from XML documents
   virtual void nameFunction(const Address &addr,string &name) const;	///< Pick a default name for a function

@@ -302,8 +302,8 @@ public:
     }
 };
 
-// The translator, with calls that are jumps in truth emitted as the jump. The decompiler's own code then needs to know
-// nothing of them.
+// The translator, with calls that are jumps in truth emitted as the jump, and what a FlowWalk finds. The decompiler's
+// own code then needs to know nothing of them.
 class JumpSleigh : public Sleigh {
     // Passes on one instruction's p-code with its CALL replaced.
     class JumpEmit : public PcodeEmit {
@@ -364,10 +364,22 @@ public:
     std::vector<uintb> farJumps;
     // Functions that dispatch a switch, with their kind (rampage_decomp_switch_helper).
     std::map<uintb, uint32_t> switchHelpers;
+    // The walk through the function whose flow is being followed.
+    rampage::FlowWalk *walk = nullptr;
 
     JumpSleigh(LoadImage *image, ContextDatabase *database) : Sleigh(image, database) {}
 
     int4 oneInstruction(PcodeEmit &emit, const Address &address) const override {
+        if (walk == nullptr || !walk->changes()) return replaceCalls(emit, address);
+        rampage::RawInstruction raw;
+        const int4 length = replaceCalls(raw, address);
+        walk->visit(raw.operations, address, address + length);
+        for (rampage::RawOperation &operation : raw.operations) operation.emit(emit);
+        return length;
+    }
+
+private:
+    int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
         if ((farJumps.empty() && switchHelpers.empty()) || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
         JumpEmit jumps(*this, emit);
@@ -378,6 +390,19 @@ public:
 // Mirrors RawBinaryArchitecture, but takes its bytes from a MemImage we own until init hands it over.
 class MemArchitecture : public rampage::ExtendedArchitecture {
     MemImage *image;
+
+    // Leaves out a warning about what is ordinary here.
+    class Comments : public ghidra::CommentDatabaseInternal {
+        const MemArchitecture &arch;
+
+    public:
+        explicit Comments(const MemArchitecture &architecture) : arch(architecture) {}
+        bool addCommentNoDuplicate(uint4 type, const Address &function, const Address &address,
+                                   const string &text) override {
+            if (arch.plainReturnJumps && text.find("Treating indirect jump as return") != string::npos) return false;
+            return CommentDatabaseInternal::addCommentNoDuplicate(type, function, address, text);
+        }
+    };
 
     Scope *buildDatabase(DocumentStorage &store) override {
         symboltab = new Database(this, true);
@@ -390,6 +415,8 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         // restoreFromSpec owns this pointer until initialization assigns Architecture::translate.
         return new JumpSleigh(loader, context);
     }
+
+    void buildCommentDB(DocumentStorage &store) override { commentdb = new Comments(*this); }
 
     void buildLoader(DocumentStorage &store) override {
         collectSpecFiles(*errorstream);
@@ -545,7 +572,11 @@ public:
             && std::binary_search(separateFunctions.begin(), separateFunctions.end(), entry.getOffset());
     }
 
-    JumpSleigh &jumpSleigh() { return *const_cast<JumpSleigh *>(static_cast<const JumpSleigh *>(translate)); }
+    // Whether a jump to the return address is an ordinary return.
+    bool plainReturnJumps = false;
+
+    rampage::FlowWalk *&flowWalk() const override { return jumpSleigh().walk; }
+    JumpSleigh &jumpSleigh() const { return *const_cast<JumpSleigh *>(static_cast<const JumpSleigh *>(translate)); }
 
     // As rampage names a function without a name everywhere.
     void nameFunction(const Address &addr, string &name) const override {
@@ -1765,7 +1796,7 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
     } aside(arch);
     try {
         Funcdata scratch("rampage_callee_writes", "rampage_callee_writes", global, start, nullptr);
-        scratch.followFlow(Address(code, 0), Address(code, code->getHighest()));
+        rampage::followFlow(scratch, Address(code, 0), Address(code, code->getHighest()));
         facts.unknown = scratch.hasUnimplemented() || scratch.hasBadData();
         facts.operations = size_t(std::distance(scratch.beginOpAll(), scratch.endOpAll()));
         facts.undecoded = facts.unknown;
@@ -2164,7 +2195,7 @@ bool onlySaved(const Varnode *input) {
 PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
     Architecture *arch = handle->arch;
     AddrSpace *code = arch->getDefaultCodeSpace();
-    function->followFlow(Address(code, 0), Address(code, code->getHighest()));
+    rampage::followFlow(*function, Address(code, 0), Address(code, code->getHighest()));
     if (handle->inferCalleeEffects) inferCalleeEffects(handle, function);
     freshAnalysis(handle, function);
     OwnEffectsLifted ownEffects(handle, function);
@@ -2284,7 +2315,7 @@ Derivation deriveCalleePrototype(Handle *handle, Funcdata *function, std::set<ui
     deriving.insert(entry);
     try {
         arch->clearAnalysis(function);
-        function->followFlow(low, high);
+        rampage::followFlow(*function, low, high);
         std::vector<uintb> callees = directCallees(function);
         bool opaque = !derivableFlow(handle, function);
         arch->clearAnalysis(function);
@@ -2729,7 +2760,7 @@ const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) 
         CallerFactsScope wanted(handle, entry, results);
         try {
             arch->clearAnalysis(function);
-            function->followFlow(Address(code, 0), Address(code, code->getHighest()));
+            rampage::followFlow(*function, Address(code, 0), Address(code, code->getHighest()));
             if (handle->inferCalleeEffects) inferCalleeEffects(handle, function);
             freshAnalysis(handle, function);
             OwnEffectsLifted ownEffects(handle, function);
@@ -3497,7 +3528,7 @@ void resolveVirtualCalls(Handle *handle, Funcdata *function, const Address &low,
         function->getOverride().insertProtoOverride(call, unlockedPrototype(arch, thiscall));
     for (int4 pass = 0; pass < 2; ++pass) {
         hintContext.edges = 0;
-        function->followFlow(low, high);
+        rampage::followFlow(*function, low, high);
         arch->allacts.getCurrent()->reset(*function);
         arch->allacts.getCurrent()->perform(*function);
         std::vector<Address> foreign;
@@ -4739,14 +4770,14 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         relockAside(handle);
         CallerFactsScope jumps(handle, addr, results);
         arch->clearAnalysis(fd);
-        fd->followFlow(low, high);
+        rampage::followFlow(*fd, low, high);
         if (handle->inferCalleeEffects) inferCalleeEffects(handle, fd);
         CalleeView view;
         bool viewed = handle->deriveCalleePrototypes && handle->vtables.empty();
         if (handle->deriveCalleePrototypes) {
             view = deriveCalleePrototypes(handle, fd);
             if (viewed) applyView(handle, fd, view);
-            fd->followFlow(low, high);
+            rampage::followFlow(*fd, low, high);
         }
         if (!handle->preparingTypeHintContext) {
             handle->calleeTypeShapes.clear();
@@ -4802,7 +4833,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
                     relockAside(handle);
                     applyView(handle, fd, view);
                 }
-                fd->followFlow(low, high);
+                rampage::followFlow(*fd, low, high);
             }
             hintContext.callees = &handle->calleeTypeShapes;
         }
@@ -4817,7 +4848,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         if (handle->firstRestarted && !fd->getOverride().hasDeadcodeDelays()) {
             arch->clearAnalysis(fd);
             hintContext.edges = 0;
-            fd->followFlow(low, high);
+            rampage::followFlow(*fd, low, high);
             arch->allacts.getCurrent()->reset(*fd);
             arch->allacts.getCurrent()->perform(*fd);
         }
@@ -4828,7 +4859,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             rampage::applyLocals(fd, local->second, savedLocals);
             arch->clearAnalysis(fd);
             hintContext.edges = 0;
-            fd->followFlow(low, high);
+            rampage::followFlow(*fd, low, high);
             arch->allacts.getCurrent()->reset(*fd);
             arch->allacts.getCurrent()->perform(*fd);
             rampage::verifyLocals(fd, local->second, savedLocals);
@@ -4839,7 +4870,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             if (!hintContext.own.empty()) {
                 arch->clearAnalysis(fd);
                 hintContext.edges = 0;
-                fd->followFlow(low, high);
+                rampage::followFlow(*fd, low, high);
                 arch->allacts.getCurrent()->reset(*fd);
                 arch->allacts.getCurrent()->perform(*fd);
                 rampage::verifyTypeHints(fd, hintContext.own, savedLocals);

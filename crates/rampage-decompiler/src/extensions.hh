@@ -4,6 +4,7 @@
 #pragma once
 
 #include "coreaction.hh"
+#include "flow_walk.hh"
 #include "funcdata.hh"
 #include "printc.hh"
 #include "sleigh_arch.hh"
@@ -50,7 +51,7 @@ public:
     void opCall(const ghidra::PcodeOp *op) override;
 };
 
-class ExtendedArchitecture : public ghidra::SleighArchitecture {
+class ExtendedArchitecture : public ghidra::SleighArchitecture, public FunctionEntries {
     void buildInstructions(ghidra::DocumentStorage &store) override;
     void buildAction(ghidra::DocumentStorage &store) override;
 
@@ -122,6 +123,8 @@ public:
     }
     // The first of each two float registers the function at `entry` reads as the double it was entered with.
     virtual std::vector<ghidra::Address> readsDoubles(const ghidra::Address &entry) const = 0;
+    // The walk the translator hands the instructions to (followFlow); null where none is.
+    virtual FlowWalk *&flowWalk() const = 0;
     // Whether every caller of the function at `entry` is known and none reads what it leaves in the given storage.
     virtual bool callersIgnoreResult(const ghidra::Address &entry, const ghidra::Address &loc,
                                      ghidra::int4 size) const = 0;
@@ -139,6 +142,42 @@ private:
 inline const ExtendedArchitecture &extended(const ghidra::Architecture *arch) {
     return *static_cast<const ExtendedArchitecture *>(arch);
 }
+
+// Runs `follow`, which has Ghidra follow the flow of `data`, with a FlowWalk for it. Ghidra may do so for another
+// function meanwhile.
+template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) {
+    const ExtendedArchitecture &arch = extended(data.getArch());
+    FlowWalk walk(data, arch, arch);
+    struct Scope {
+        FlowWalk *&current;
+        FlowWalk *outer;
+        Scope(FlowWalk *&current, FlowWalk *walk) : current(current), outer(current) { current = walk; }
+        ~Scope() { current = outer; }
+    };
+    {
+        Scope scope(arch.flowWalk(), &walk);
+        follow();
+    }
+    walk.markHalts();
+}
+
+inline void followFlow(ghidra::Funcdata &data, const ghidra::Address &low, const ghidra::Address &high) {
+    walkFlow(data, [&]() { data.followFlow(low, high); });
+}
+
+// Follows the function's flow, where that is not done yet, with a FlowWalk.
+class StartAnalysis : public ghidra::ActionStart {
+public:
+    explicit StartAnalysis(const std::string &group) : ActionStart(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new StartAnalysis(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        ghidra::int4 result = 0;
+        walkFlow(data, [&]() { result = ActionStart::apply(data); });
+        return result;
+    }
+};
 
 // Whether a function of this prototype takes a double in the float register at `low` and the next one, which the
 // conventions of hard-float ARM list one by one (`d0` is `s0` and `s1`).
@@ -333,7 +372,7 @@ class LinkCalls : public ghidra::ActionFuncLink {
     // registers Ghidra takes the second for something the call only left there, and the first for the result.
     static bool returnDouble(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
         using namespace ghidra;
-        const VarnodeData *result = data.getArch()->jumpResult(data.getAddress(), call->getEntryAddress());
+        const VarnodeData *result = extended(data.getArch()).jumpResult(data.getAddress(), call->getEntryAddress());
         if (result == nullptr || result->size != 8 || !call->isFloatRegisterInput(result->getAddr(), 4)) return false;
         ParameterPieces output;
         output.addr = result->getAddr();
@@ -462,7 +501,7 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         }
     }
 
-    // Makes the trial for the low half of a double, all Ghidra passes of one the caller writes whole, one for the double.
+    // Makes the trial for the low half of a double, all Ghidra passes of one the caller writes whole, one for the pair.
     static void joinDoubles(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
         using namespace ghidra;
         ParamActive *active = call->getActiveInput();
@@ -1012,7 +1051,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
             if (op->code() != CPUI_CALL) continue;
             const FuncCallSpecs *call = data.getCallSpecs(op);
             if (call == nullptr) return false;
-            const VarnodeData *result = data.getArch()->jumpResult(data.getAddress(), call->getEntryAddress());
+            const VarnodeData *result = extended(data.getArch()).jumpResult(data.getAddress(), call->getEntryAddress());
             const Address &loc = trial.getAddress();
             return result != nullptr && result->space == loc.getSpace() && loc.getOffset() <= result->offset
                 && result->offset + result->size <= loc.getOffset() + trial.getSize();
@@ -1508,7 +1547,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     Architecture::buildAction(store);
     // Every other set of actions is made from this one.
     Action *all = allacts.setCurrent("universal");
-    if (replaceAction<ActionPrototypeTypes, NameRegisters>(all) != 1
+    if (replaceAction<ActionStart, StartAnalysis>(all) != 1
+        || replaceAction<ActionPrototypeTypes, NameRegisters>(all) != 1
         || replaceAction<ActionFuncLink, LinkCalls>(all) != 1
         || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1
         || replaceAction<ActionInputPrototype, RecoverParameters>(all) != 1

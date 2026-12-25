@@ -37,18 +37,9 @@ second turn the first one had.
 Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `onlyOpUse`) no longer takes a STORE through
 an argument register for a use other than the call where the storing instruction also makes the address, or where it
 stores a word at exactly the address of a local.
-Tail calls: `architecture.hh` (`jumpCallsFunction`) tells `flow.cc` (`callJumpedFunctions`) which entries a direct jump
-calls: the jump becomes a CALL and a RETURN, a conditional one a branch over them. `flow.hh`/`flow.cc` follow the stack
-pointer from the entry (`frames`), and a jump made while the frame may still be there stays flow into the function's own
-code. `architecture.hh` (`jumpResult`) names where the callee leaves its result.
-Calls that do not return: `flow.hh`/`flow.cc` (`endsAfterCall`) end the path at a call, or at the nops behind it, with a
-literal behind it that the function loads or, while the frame is still there, an entry of which `architecture.hh`
-(`startsSeparateFunction`) says that a function certainly starts there.
 Switch values: `jumptable.cc` (`findSmallestNormal`) keeps a value a guard bounds, not the index of what it was loaded
 from, though that has fewer values: the guard may turn some of what is loaded away.
 Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.
-Returns through a jump: `architecture.hh` (`plainReturnJumps`) lets the shim, which names `lr` as the return address
-of 32-bit ARM, have `flow.cc` (`truncateIndirectJump`) turn a jump to it into a return without a warning.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can
 be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.
 Other vendored sources are unchanged but for small additions that their notices describe.
@@ -58,7 +49,20 @@ What needs no patch is done in our own code, by classes that derive from Ghidra'
 In `src/shim.cc`, `JumpSleigh` emits the p-code of two kinds of Thumb-1 `bl` as the jump each is: one to a label of its
 own function out of `b`'s reach (`far_jumps`), and one to a switch helper of libgcc, `__gnu_thumb1_case_*`
 (`switch_helper`), as the table lookup and an indirect jump. `MemArchitecture` names functions `sub_<address>`
-(`nameFunction`) and answers what the classes below ask.
+(`nameFunction`) and answers what the classes below ask. It names `lr` as the return address of 32-bit ARM, so that
+Ghidra turns a jump to it into a return, and its comment database leaves out the warning about that.
+
+`src/flow_walk.hh` decides which jumps are calls and which calls do not return, for which `FlowInfo` has no virtual
+method. The translator hands it each instruction's p-code before Ghidra gets it (`rampage::followFlow` and
+`StartAnalysis` say for which function; use these, not `Funcdata::followFlow`):
+
+- Tail calls (`callJumpedFunctions`): a direct jump to an entry of which `jumpCallsFunction` says so becomes a CALL and
+  a RETURN, a conditional one a branch over them. The walk follows the stack pointer from the entry (`frames`), and a
+  jump made while the frame may still be there stays flow into the function's own code. `jumpResult` names where the
+  callee leaves its result.
+- Calls that do not return (`endsAfterCall`): the path ends at a call, or at the nops behind it, with a literal behind
+  it that the function loads or, while the frame is still there, an entry of which `startsSeparateFunction` says that a
+  function certainly starts there.
 
 In `src/extensions.hh`, `ExtendedArchitecture` puts these in the place of Ghidra's when it builds its printer, p-code
 operations and actions, and refuses to start if an action it replaces is not there as often as expected:
