@@ -317,14 +317,16 @@ mod tests {
         let section = measure(&root).unwrap();
         let rows = section["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 16);
-        // The Cortex-M profile is natively decoded and measured on its own fixture, not in the Sleigh roster.
-        let sleigh = || RawProfile::ALL.into_iter().filter(|profile| !profile.native_decoder());
-        assert_eq!(rows.len(), sleigh().count());
+        // The natively decoded profiles are measured on fixtures of their own, not in the Sleigh roster, except
+        // Xtensa: it was in the roster before it had a native decoder, and stays measured there.
+        let in_roster = |profile: &RawProfile| !profile.native_decoder() || *profile == RawProfile::Xtensa;
+        let profiles = || RawProfile::ALL.into_iter().filter(in_roster);
+        assert_eq!(rows.len(), profiles().count());
         let totals = &section["totals"];
         assert_eq!(totals["truth_entries"], 32);
         assert_eq!(totals["manual"], json!({"retained": 32, "exact_extents": 23}));
         assert_eq!(totals["call_only"], json!({"retained": 27, "exact_extents": 20}));
-        assert_eq!(totals["decompile_ok"], json!(["msp430", "avr8"]));
+        assert_eq!(totals["decompile_ok"], json!(["msp430", "avr8", "Xtensa-v1"]));
         for row in rows {
             assert_eq!(row["admission"], "project");
             assert_eq!(row["ghidra_seeded_functions"], row["truth_entries"], "{}", row["fixture"]);
@@ -342,7 +344,7 @@ mod tests {
             }
         }
         let languages: BTreeSet<_> = rows.iter().map(|row| row["language_id"].as_str().unwrap()).collect();
-        let roster: BTreeSet<_> = sleigh().map(|profile| profile.language_id()).collect();
+        let roster: BTreeSet<_> = profiles().map(|profile| profile.language_id()).collect();
         assert_eq!(languages, roster);
         let hexagon = rows.iter().find(|row| row["fixture"] == "Hexagon-v2").unwrap();
         assert_eq!(hexagon["manual"]["misses_by_gate_reason"], json!({"processor_helper_required": 2}));

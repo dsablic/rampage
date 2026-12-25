@@ -407,12 +407,13 @@ wrong C below was reproduced against the disassembly.
   class scope when the start is a method of a known class. Done: `classes_merged` and a note; the default is unchanged.
 - [x] Smaller: `subdirectories_not_read.paths` stops at 16 with no page (now `limit: 0` pages it); a MIPS16e function
   pointer with the ISA bit set shows as unnamed data (now named).
-- [ ] **Two tests to repair.** `parity_processors::tests::roster_section_matches_the_project_matrix` (full profile only)
-  measures 16 rows where 15 profiles are left without a native decoder.
+- [x] **Three tests to repair.** `parity_processors::tests::roster_section_matches_the_project_matrix` (full profile only)
+  measured 16 rows where 15 profiles are left without a native decoder.
+  Done: the extra one is Xtensa, which got a native decoder and decompiles since the roster was recorded.
   `worker::tests::timeout_interrupts_a_blocked_stdin_writer_and_reaps_child` and
-  `successful_exit_does_not_wait_for_descendants_holding_pipes` fail when the worker tests run in parallel on macOS and
-  pass one at a time: the system checks each new executable on its first run, one after another (0.16 s each, 3.2 s
-  for 20 at once, 0.03 s the second time), and every test writes a new script. Run the script once before the clock starts.
+  `successful_exit_does_not_wait_for_descendants_holding_pipes` failed when the worker tests ran in parallel on macOS,
+  which checks each new executable on its first run, one after another.
+  Done: each test's script is run once before the test starts.
 - [x] **`search` fails on some object files** with "search mapping extends beyond retained image bytes" (an older bug
   than this run, seen on a Mach-O `.o`).
   Done: it was every object with an external symbol. `evaluate_function` had the same cause (unrelocated data) and took

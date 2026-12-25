@@ -4055,10 +4055,15 @@ mod tests {
             let pid = directory.join("pid");
             let fixture = Self { directory, executable, pid };
             let quoted_pid = fixture.pid.display().to_string().replace('\'', "'\\''");
-            let script = format!("#!/bin/sh\nprintf '%s' \"$$\" > '{quoted_pid}'\n{body}\n");
+            let script =
+                format!("#!/bin/sh\n[ \"$1\" = warm-up ] && exit 0\nprintf '%s' \"$$\" > '{quoted_pid}'\n{body}\n");
             fs::write(&fixture.executable, script).expect("write fixture");
             fs::set_permissions(&fixture.executable, fs::Permissions::from_mode(0o700))
                 .expect("make fixture executable");
+            // macOS checks an executable on its first run, one after another across the system: with these tests in
+            // parallel that takes seconds, which must not count toward a test's timeout.
+            let warm_up = std::process::Command::new(&fixture.executable).arg("warm-up").status();
+            assert!(warm_up.expect("run fixture").success());
             fixture
         }
 
