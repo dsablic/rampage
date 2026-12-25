@@ -10,19 +10,12 @@ A `Decompiler` is opened once over a program's executable segments and decompile
 library set (the Makefile's `LIBDECOMP` sources) without the BFD loader, the Ghidra-process bridge and the
 SLEIGH compiler. `src/shim.cc` is rampage's own C ABI over that library.
 
-Vendored integration changes: `loadimage.hh` adds instruction-lookahead, instruction-range
-validation and partial-string-read hooks; `sleigh.cc` validates decoded lengths; `stringmanage.cc` consumes only
-available string bytes; `sleigh.hh` and `sleigh.cc` expose translation-cache invalidation without re-registering
-context variables; `funcdata.hh` synchronizes display names and adds `clearTypeRecoveryExceeded` (the shim calls it
-before each analysis on Cortex-M handles, whose output must not depend on an earlier analysis of the same function), and
-`funcdata.cc` resets per-analysis recovery flags;
-`prettyprint.hh` allows an address-aware token emitter. Default
-loader hooks preserve upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment
-for Darwin.
-`funcdata.hh` (`setInferenceHint`) holds the callback that `InferTypes` asks for unlocked evidence of a type.
-A second analysis: `override.hh` adds `clearIndirect` and `clearDeadcodeDelay`, so that one starts from neither the
-indirect calls the first one resolved nor the delays it was restarted for, and `hasDeadcodeDelays`, so that one gets the
-second turn the first one had.
+Vendored integration changes: `loadimage.hh` adds instruction-lookahead, instruction-range validation and
+partial-string-read hooks, whose defaults preserve upstream behavior; `sleigh.cc` validates decoded lengths;
+`stringmanage.cc` consumes only available string bytes; `sleigh.hh` and `sleigh.cc` expose translation-cache
+invalidation without re-registering context variables; `funcdata.cc` resets per-analysis recovery flags.
+Type evidence: `coreaction.cc` (`buildLocaltypes`) asks the architecture which type inference starts a value with
+(`startingType`, a virtual in `architecture.hh`).
 Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `onlyOpUse`) no longer takes a STORE through
 an argument register for a use other than the call where the storing instruction also makes the address, or where it
 stores a word at exactly the address of a local.
@@ -62,12 +55,16 @@ compiler's `int`, and bounds literals, arrays and sizes. `src/declared_types.hh`
 `DeclaredTypes` places fields at given offsets by having Ghidra decode the structure (`defineAggregate`), and
 `DeclaredFunction` keeps a function type as declared, before the calling convention lowers it.
 
-`src/prototypes.hh` asks and changes what Ghidra keeps private about prototypes, through explicit template
-instantiations (`Reach`), which may name private members: one that a later Ghidra renames fails the build. It sets and
-drops what calls of one function do to registers (`overrideEffects`, `clearEffectOverrides`), tells float argument
-registers (`hasFloatRegister`), puts recovered parameters in core registers before those in float registers, and those
-before the stack (`sortCoreBeforeFloat`, for 32-bit ARM, whose conventions in Ghidra list s0-s15 before r0-r3), and
-reads where a call's recovered arguments were from the trials Ghidra leaves (`recoveredArguments`).
+`src/reach.hh` names private members of Ghidra's classes through explicit template instantiations (`Reach`), which C++
+allows: one that a later Ghidra renames fails the build. With it a second analysis starts from neither the indirect
+calls the first one resolved nor the delays it was restarted for, and `src/prototypes.hh` sets and drops what calls of
+one function do to registers (`overrideEffects`, `clearEffectOverrides`), tells float argument registers
+(`hasFloatRegister`), orders the parameters recovered (`sortCoreBeforeFloat`: core registers, float registers, stack;
+for 32-bit ARM, whose conventions in Ghidra list s0-s15 before r0-r3), and reads where a call's recovered arguments were
+from the trials Ghidra leaves (`recoveredArguments`).
+
+`src/stack_slots.hh` gives the rules of Darwin's AArch64 convention whose `<goto_stack>` has `align="8"` an action that
+takes up whole aligned slots (`GotoStackSlot`). Ghidra does not look at that attribute.
 
 In `src/extensions.hh`, `ExtendedArchitecture` puts these in the place of Ghidra's when it builds its printer, p-code
 operations and actions, and refuses to start if an action it replaces is not there as often as expected:
@@ -96,18 +93,18 @@ pass, one the first did not have and the callee does not read.
   and doubles in float registers too: the hard-float ARM conventions list the registers of their halves only. Both hand
   Ghidra the halves, then join what it accepted. `MarkParameters` marks such a double as a value the program sets, as
   Ghidra marks inputs that may be parameters.
-- `InferTypes` starts type inference from two more things (`seed`): a value entered with in a hard-float argument
-  register that nothing types is a float, and evidence from elsewhere (`getInferenceHint`) counts as the value's own
-  uses do. `floatRegisterTyping` is set only when the ELF header declares the hard-float ABI. Its `apply` repeats
-  Ghidra's, so compare the two when updating.
+- `startingType` starts type inference from two more things: a value entered with in a hard-float argument register that
+  nothing types is a float, and evidence from elsewhere (`setInferenceHint`) counts as the value's own uses do.
+  `floatRegisterTyping` is set only when the ELF header declares the hard-float ABI.
 - `NameRegisters` also cuts the extension of narrow parameters to what a caller guarantees (`extendedArgumentBytes`).
 - `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
   known string's address (`integerPointerArgument`).
 
 ### Changing and updating the vendored sources
 
-Patch them only for a defect that nothing outside can work around; put everything else in the shim, `extensions.hh` or
-the Rust side.
+Change them as little as possible, so that a newer Ghidra brings its fixes and features by itself. Do outside what is
+cheap there: override a virtual method, use an existing function, or reach a private member. Do not copy or rewrite a
+part of Ghidra to avoid a patch, as its later fixes would not arrive; add a small patch or a one-line hook instead.
 Each modified file says so in a line that starts with `// Modified for rampage:`, below its license header. Commit
 `8c91a333` holds the sources exactly as in Ghidra's tag `Ghidra_12.1.4_build` (from
 `Ghidra/Features/Decompiler/src/decompile/cpp`), so all patches to carry over to a new release are:

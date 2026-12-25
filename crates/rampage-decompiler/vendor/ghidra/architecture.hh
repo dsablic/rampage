@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a hook for the data-type that inference starts a Varnode with (startingType).
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -251,6 +252,8 @@ public:
   virtual void encode(Encoder &encoder) const;		///< Encode \b this architecture to a stream
   virtual void restoreXml(DocumentStorage &store);	///< Restore the Architecture state from XML documents
   virtual void nameFunction(const Address &addr,string &name) const;	///< Pick a default name for a function
+  /// rampage: the data-type inference starts \b vn with, where its own uses say \b ct
+  virtual Datatype *startingType(const Funcdata &data,Varnode *vn,Datatype *ct,bool &needsBlock) const { return ct; }
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream
   void printDebug(const string &message) const { *debugstream << message << endl; }	///< Print message to the debug stream

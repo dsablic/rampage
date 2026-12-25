@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: an earlier analysis's resolved indirect calls and dead code delays can be asked about and forgotten.
 /// \file override.hh
 /// \brief A system for sending override commands to the decompiler
 
@@ -69,9 +68,6 @@ private:
   static string generateDeadcodeDelayMessage(int4 index,Architecture *glb);
 public:
   ~Override(void) { clear(); }		///< Destructor
-  void clearDeadcodeDelay(void) { deadcodedelay.clear(); }	///< rampage: Forget the delays earlier analysis was restarted for
-  bool hasDeadcodeDelays(void) const { return !deadcodedelay.empty(); }	///< rampage: Was earlier analysis restarted for any
-  void clearIndirect(void) { indirectover.clear(); }	///< rampage: Forget the indirect calls earlier analysis resolved
   void insertForceGoto(const Address &targetpc,const Address &destpc);
   void insertDeadcodeDelay(AddrSpace *spc,int4 delay);
   bool hasDeadcodeDelay(AddrSpace *spc) const;

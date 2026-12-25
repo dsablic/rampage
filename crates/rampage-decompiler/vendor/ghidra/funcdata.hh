@@ -13,9 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: keep function display names synchronized with symbol renames, and let a caller forget that
-// a previous analysis reached the type propagation limit (clearTypeRecoveryExceeded; clear() keeps that flag).
-// Also exposes a bounded, unlocked native type-hint inference hook.
 #ifndef __FUNCDATA_HH__
 #define __FUNCDATA_HH__
 
@@ -87,8 +84,6 @@ class Funcdata {
   Address baseaddr;		///< Starting code address of binary data
   FuncProto funcp;		///< Prototype of this function
   ScopeLocal *localmap;		///< Local variables (symbols in the function scope)
-  Datatype *(*inferenceHint)(const Funcdata &,const Varnode *,void *) = nullptr;
-  void *inferenceHintContext = nullptr;
 
   vector<FuncCallSpecs *> qlst;	///< List of calls this function makes
   vector<JumpTable *> jumpvec;	///< List of jump-tables for this function
@@ -140,18 +135,9 @@ class Funcdata {
   static PcodeOp *findPrimaryBranch(PcodeOpTree::const_iterator iter,PcodeOpTree::const_iterator enditer,
 				    bool findbranch,bool findcall,bool findreturn);
 public:
-  /// Ephemeral, unlocked evidence seed. The owner clears this callback before its context expires.
-  void setInferenceHint(Datatype *(*hint)(const Funcdata &,const Varnode *,void *),void *context) {
-    inferenceHint = hint;
-    inferenceHintContext = context;
-  }
-  Datatype *getInferenceHint(const Varnode *vn) const {
-    return inferenceHint == nullptr ? nullptr : inferenceHint(*this,vn,inferenceHintContext);
-  }
   Funcdata(const string &nm,const string &disp,Scope *conf,const Address &addr,FunctionSymbol *sym,int4 sz=0);	///< Constructor
   ~Funcdata(void);							///< Destructor
   const string &getName(void) const { return name; }			///< Get the function's local symbol name
-  void setDisplayName(const string &value) { name = value; displayName = value; }
   const string &getDisplayName(void) const { return displayName; }	///< Get the name to display in output
   const Address &getAddress(void) const { return baseaddr; }		///< Get the entry point address
   int4 getSize(void) const { return size; }				///< Get the function body size in bytes
@@ -194,8 +180,6 @@ public:
   /// \param val is \b true if data-type analysis is enabled
   void setTypeRecovery(bool val) { flags = val ? (flags | typerecovery_on) : (flags & ~typerecovery_on); }
   void setTypeRecoveryExceeded(void) { flags |= typerecovery_exceeded; }	///< Mark propagation passes have reached maximum
-  /// rampage: forget a previous analysis reaching the maximum, which clear() keeps, so a new one starts the same
-  void clearTypeRecoveryExceeded(void) { flags &= ~((uint4)typerecovery_exceeded); }
   void startCastPhase(void) { cast_phase_index = vbank.getCreateIndex(); }	///< Start the \b cast insertion phase
   uint4 getCastPhaseIndex(void) const { return cast_phase_index; }	///< Get creation index at the start of \b cast insertion
   uint4 getHighLevelIndex(void) const { return high_level_index; }	///< Get creation index at the start of HighVariable creation

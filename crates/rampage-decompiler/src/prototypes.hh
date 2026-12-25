@@ -1,37 +1,19 @@
 // What rampage asks of a function's prototype, or changes in it, that Ghidra has no public function for.
 #pragma once
 
-#include "coreaction.hh"
+#include "fspec.hh"
 #include "funcdata.hh"
+#include "reach.hh"
 
 #include <algorithm>
 #include <vector>
 
 namespace rampage {
 
-// Private members of Ghidra's classes, by a tag: C++ lets an explicit instantiation name them. One that a later Ghidra
-// renames does not compile.
-template <typename Tag, typename Tag::Pointer Member> struct Reach {
-    friend typename Tag::Pointer reach(Tag) { return Member; }
-};
-#define RAMPAGE_REACH(tag, member, ...)      \
-    struct tag {                             \
-        using Pointer = __VA_ARGS__;         \
-        friend Pointer reach(tag);           \
-    };                                       \
-    template struct Reach<tag, &ghidra::member>;
-
-RAMPAGE_REACH(PrototypeEffects, FuncProto::effectlist, std::vector<ghidra::EffectRecord> ghidra::FuncProto::*)
-RAMPAGE_REACH(MergeEffects, FuncProto::decodeEffect, void (ghidra::FuncProto::*)())
-RAMPAGE_REACH(PrototypeModel, FuncProto::model, ghidra::ProtoModel *ghidra::FuncProto::*)
-RAMPAGE_REACH(ModelInputs, ProtoModel::input, ghidra::ParamList *ghidra::ProtoModel::*)
-RAMPAGE_REACH(BuildLocalTypes, ActionInferTypes::buildLocaltypes, void (*)(ghidra::Funcdata &))
-RAMPAGE_REACH(PropagateType, ActionInferTypes::propagateOneType, void (*)(ghidra::TypeFactory *, ghidra::Varnode *))
-RAMPAGE_REACH(PropagateReturns, ActionInferTypes::propagateAcrossReturns, void (*)(ghidra::Funcdata &))
-RAMPAGE_REACH(PropagateStack, ActionInferTypes::propagateSpacebaseRef,
-              void (*)(ghidra::Funcdata &, ghidra::Varnode *))
-RAMPAGE_REACH(WriteTypes, ActionInferTypes::writeBack, bool (*)(ghidra::Funcdata &))
-#undef RAMPAGE_REACH
+RAMPAGE_REACH(PrototypeEffects, &ghidra::FuncProto::effectlist, std::vector<ghidra::EffectRecord> ghidra::FuncProto::*)
+RAMPAGE_REACH(MergeEffects, &ghidra::FuncProto::decodeEffect, void (ghidra::FuncProto::*)())
+RAMPAGE_REACH(PrototypeModel, &ghidra::FuncProto::model, ghidra::ProtoModel *ghidra::FuncProto::*)
+RAMPAGE_REACH(ModelInputs, &ghidra::ProtoModel::input, ghidra::ParamList *ghidra::ProtoModel::*)
 
 // Drops what overrideEffects set, so that the calling convention's effects apply again.
 inline void clearEffectOverrides(ghidra::FuncProto &proto) { (proto.*reach(PrototypeEffects())).clear(); }

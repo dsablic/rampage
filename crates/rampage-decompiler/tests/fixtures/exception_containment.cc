@@ -117,7 +117,7 @@ void apply(Handle *handle, Operation operation) {
     case Operation::Import:
         rampage_decomp_import(handle, 0x2000, 0, 0, "a_long_import_name_requiring_allocation"); break;
     case Operation::Prototype:
-        rampage_decomp_prototype(handle, 0x1000, 0, "int4 identity(int4 argument_name)"); break;
+        rampage_decomp_prototype(handle, 0x1000, 0, 0, "int4 identity(int4 argument_name)"); break;
     case Operation::Global:
         rampage_decomp_global(handle, 0x2000, "int4 a_long_global_name_requiring_allocation"); break;
     case Operation::Parse:
@@ -190,7 +190,7 @@ void testHelpers(Handle *handle) {
         rampage_decomp_close(handle);
     });
     childTest("printer cleanup", 0, [&] {
-        handle->arch->print->setEmitter(new ThrowingEmitter(handle->tokens));
+        handle->arch->printer().setEmitter(new ThrowingEmitter(handle->tokens));
         failDecompilation(handle, nullptr, "Native failure", true);
         checkPoisoned(handle);
         rampage_decomp_close(handle);

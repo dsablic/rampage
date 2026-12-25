@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: the architecture may choose the data-type that inference starts a Varnode with (startingType).
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -5078,6 +5079,7 @@ void ActionInferTypes::buildLocaltypes(Funcdata &data)
     }
     else
       ct = vn->getLocalType(needsBlock);
+    ct = data.getArch()->startingType(data,vn,ct,needsBlock);	// rampage
     if (needsBlock)
       vn->setStopUpPropagation();
 #ifdef TYPEPROP_DEBUG

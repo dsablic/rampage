@@ -1192,7 +1192,7 @@ class DecodeSleigh : public Sleigh {
 public:
     DecodeSleigh(LoadImage *image, ContextDatabase *context) : Sleigh(image, context) {}
     bool hasContextCommits(const Address &address) const {
-        return obtainContext(address, ParserContext::disassembly)->hasContextCommits();
+        return rampage::hasContextCommits(*obtainContext(address, ParserContext::disassembly));
     }
 };
 
@@ -1359,10 +1359,10 @@ void freshAnalysis(Handle *handle, Funcdata *function) {
         if (space != nullptr && function->getOverride().hasDeadcodeDelay(space))
             function->setDeadCodeDelay(space, space->getDeadcodeDelay());
     }
-    function->getOverride().clearDeadcodeDelay();
+    rampage::clearDeadcodeDelays(function->getOverride());
     if (!keepsInference(handle)) return;
     forgetDiscovered(handle, true);
-    function->clearTypeRecoveryExceeded();
+    rampage::clearTypeRecoveryExceeded(*function);
 }
 
 // Callee register effects. Ghidra assumes every call clobbers what the calling convention says it may (r0-r3 and
@@ -2207,15 +2207,15 @@ PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
     evidence.deriveParameters = handle->parameterEvidence
         && handle->localOverrides.count(function->getAddress().getOffset()) == 0;
     evidence.classes = &handle->classParameters;
-    function->setInferenceHint(rampage::nativeInferenceHint, &evidence);
+    handle->arch->setInferenceHint(function, rampage::nativeInferenceHint, &evidence);
     try {
         arch->allacts.getCurrent()->reset(*function);
         arch->allacts.getCurrent()->perform(*function);
     } catch (...) {
-        function->setInferenceHint(nullptr, nullptr);
+        handle->arch->setInferenceHint(function, nullptr, nullptr);
         throw;
     }
-    function->setInferenceHint(nullptr, nullptr);
+    handle->arch->setInferenceHint(function, nullptr, nullptr);
     PrototypePieces pieces;
     function->getFuncProto().getPieces(pieces);
     // Pieces keep types, not storage: a lock lays them out again by the calling convention. Where that is not where
@@ -4036,7 +4036,7 @@ const char *rampage_decomp_symbol(void *h, uint64_t addr, const char *name) noex
         if (function == nullptr) global->addFunction(entry, name);
         else {
             global->renameSymbol(function->getSymbol(), name);
-            function->setDisplayName(name);
+            rampage::setDisplayName(*function, name);
         }
     });
 }
@@ -4600,13 +4600,13 @@ const char *rampage_decomp_test_hint_input_identity(void *h, uint64_t function) 
             // the same storage and width but no symbol mapping: it must not inherit an input hint.
             rampage::TypeHintContext context{{}, nullptr};
             context.own.push_back({{input->getAddr(), input->getSize(), {}, "", hint}, false, true});
-            fd->setInferenceHint(rampage::nativeInferenceHint, &context);
-            bool identityPreserved = InferenceHintIdentityProbe::check(*fd, input, hint);
-            fd->setInferenceHint(nullptr, nullptr);
+            handle->arch->setInferenceHint(fd, rampage::nativeInferenceHint, &context);
+            bool identityPreserved = rampage::InferenceHintIdentityProbe::check(*fd, input, hint);
+            handle->arch->setInferenceHint(fd, nullptr, nullptr);
             if (!identityPreserved)
                 throw LowlevelError("Unmapped register reuse acquired an unrelated parameter hint");
         } catch (...) {
-            fd->setInferenceHint(nullptr, nullptr);
+            handle->arch->setInferenceHint(fd, nullptr, nullptr);
             handle->arch->clearAnalysis(fd);
             throw;
         }
@@ -4769,7 +4769,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             fd = global->addFunction(entry, funcname)->getFunction();
             if (keepsInference(handle)) handle->temporaryFunctions.insert(addr);
         }
-        fd->setInferenceHint(rampage::nativeInferenceHint, &hintContext);
+        handle->arch->setInferenceHint(fd, rampage::nativeInferenceHint, &hintContext);
         rampage::ExtendedArchitecture::CallHintScope callHint(
             *arch, {fd, rampage::nativeCallInferenceHint, &hintContext});
         trackEntryRegisters(handle, entry);
@@ -4777,7 +4777,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         // Clearing keeps the indirect calls an earlier decompilation resolved (FuncCallSpecs::deindirect). Direct from
         // the start, a call through a saved register would no longer count as a use of it, and what the function only
         // keeps in an argument register would read as an argument of the calls before.
-        fd->getOverride().clearIndirect();
+        rampage::clearIndirectCalls(fd->getOverride());
         // The entry is not a lower flow bound: cold blocks and tail targets can precede it.
         Address low(arch->getDefaultCodeSpace(), 0);
         Address high(arch->getDefaultCodeSpace(), arch->getDefaultCodeSpace()->getHighest());
@@ -4863,7 +4863,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         arch->resultWanted = !handle->preparingTypeHintContext;
         arch->consumedWanted = !handle->preparingTypeHintContext;
         arch->allacts.getCurrent()->perform(*fd);
-        if (handle->firstRestarted && !fd->getOverride().hasDeadcodeDelays()) {
+        if (handle->firstRestarted && !rampage::hasDeadcodeDelays(fd->getOverride())) {
             arch->clearAnalysis(fd);
             hintContext.edges = 0;
             rampage::followFlow(*fd, low, high);
@@ -4911,7 +4911,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             }
         }
         rampage::verifyCalleeTypeHints(fd, hintContext);
-        fd->setInferenceHint(nullptr, nullptr);
+        handle->arch->setInferenceHint(fd, nullptr, nullptr);
         if (!handle->preparingTypeHintContext) recordCalls(handle, fd);
         if (!fd->getFuncProto().isOutputLocked() && tooLargeForResult(handle, addr))
             fd->warningHeader("A function this one ends with a jump to is too large to look for its result");
@@ -4946,7 +4946,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         handle->fallbackError = false;
         return result;
     } catch (const LowlevelError &err) {
-        if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
+        if (fd != nullptr) handle->arch->setInferenceHint(fd, nullptr, nullptr);
         try {
             if (fd != nullptr) rampage::restoreLocals(fd->getScopeLocal(), savedLocals);
         } catch (...) {
@@ -4955,17 +4955,17 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         failDecompilation(handle, fd, err.explain.c_str(), true);
         return nullptr;
     } catch (const DecoderError &error) {
-        if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
+        if (fd != nullptr) handle->arch->setInferenceHint(fd, nullptr, nullptr);
         handle->unsafeCleanup |= nativeMutation;
         failDecompilation(handle, fd, error.explain.c_str(), false);
         return nullptr;
     } catch (const std::exception &error) {
-        if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
+        if (fd != nullptr) handle->arch->setInferenceHint(fd, nullptr, nullptr);
         handle->unsafeCleanup |= nativeMutation;
         failDecompilation(handle, fd, error.what(), false);
         return nullptr;
     } catch (...) {
-        if (fd != nullptr) fd->setInferenceHint(nullptr, nullptr);
+        if (fd != nullptr) handle->arch->setInferenceHint(fd, nullptr, nullptr);
         handle->unsafeCleanup |= nativeMutation;
         failDecompilation(handle, fd, "Unexpected native decompiler exception", false);
         return nullptr;
@@ -5070,7 +5070,7 @@ char *addMissingArguments(void *h, uint64_t addr, const char *name, uint8_t thum
         arch->consumedWanted = arch->resultWanted = false;
         AddrSpace *code = arch->getDefaultCodeSpace();
         Funcdata *function = arch->symboltab->getGlobalScope()->queryFunction(Address(code, addr));
-        const bool restarted = function != nullptr && function->getOverride().hasDeadcodeDelays();
+        const bool restarted = function != nullptr && rampage::hasDeadcodeDelays(function->getOverride());
         if (function != nullptr) arch->clearAnalysis(function);
         missingArguments(handle, missing, limited);
         for (const auto &[site, call] : before) {

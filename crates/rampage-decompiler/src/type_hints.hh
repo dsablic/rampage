@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensions.hh"
 #include "local_variables.hh"
 #include "results.hh"
 #include <algorithm>
@@ -735,36 +736,36 @@ inline void verifyTypeHints(ghidra::Funcdata *function, const std::vector<Resolv
     }
 }
 
-} // namespace rampage
+RAMPAGE_REACH(ClearSymbolLinks, &ghidra::Varnode::clearSymbolLinks, void (ghidra::Varnode::*)())
+RAMPAGE_REACH(SetSymbolEntry, &ghidra::Varnode::setSymbolEntry, void (ghidra::Varnode::*)(ghidra::SymbolEntry *))
 
-namespace ghidra {
-
-// Only this bounded regression probe can detach/restore symbol links; Varnode's mutators stay private.
+// Detaches and restores symbol links, for a regression test only.
 class InferenceHintIdentityProbe {
 public:
-    static bool check(Funcdata &function, Varnode *input, Datatype *hint) {
+    static bool check(ghidra::Funcdata &function, ghidra::Varnode *input, ghidra::Datatype *hint) {
+        using namespace ghidra;
         if (!function.isProcComplete() || input == nullptr || hint == nullptr
             || input->getSize() != hint->getSize()
             || function.findVarnodeInput(input->getSize(), input->getAddr()) != input) return false;
         SymbolEntry *original = input->getSymbolEntry();
-        input->clearSymbolLinks();
+        (input->*reach(ClearSymbolLinks()))();
         bool inputMatches;
         try {
-            inputMatches = function.getInferenceHint(input) == hint;
+            inputMatches = inferenceHint(function, input) == hint;
         } catch (...) {
-            if (original != nullptr) input->setSymbolEntry(original);
+            if (original != nullptr) (input->*reach(SetSymbolEntry()))(original);
             throw;
         }
-        if (original != nullptr) input->setSymbolEntry(original);
+        if (original != nullptr) (input->*reach(SetSymbolEntry()))(original);
         PcodeOp *definition = function.newOp(2, function.getAddress() + 1);
         function.opSetOpcode(definition, CPUI_INT_ADD);
         function.opSetInput(definition, input, 0);
         function.opSetInput(definition, function.newConstant(input->getSize(), 1), 1);
         Varnode *later = function.newVarnodeOut(input->getSize(), input->getAddr(), definition);
-        later->clearSymbolLinks();
+        (later->*reach(ClearSymbolLinks()))();
         Datatype *before = later->getType();
-        return inputMatches && function.getInferenceHint(later) == nullptr && later->getType() == before;
+        return inputMatches && inferenceHint(function, later) == nullptr && later->getType() == before;
     }
 };
 
-} // namespace ghidra
+} // namespace rampage

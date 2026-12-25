@@ -10,9 +10,11 @@
 #include "printc.hh"
 #include "prototypes.hh"
 #include "sleigh_arch.hh"
+#include "stack_slots.hh"
 #include "typeop.hh"
 
 #include <algorithm>
+#include <map>
 #include <sstream>
 #include <set>
 #include <string>
@@ -48,7 +50,7 @@ protected:
 public:
     explicit Printer(ghidra::Architecture *arch) : PrintC(arch) {}
     void setEmitter(ghidra::Emit *replacement) {
-        static_cast<ghidra::EmitPrettyPrint *>(emit)->setEmitter(replacement);
+        setLowLevelEmitter(*static_cast<ghidra::EmitPrettyPrint *>(emit), replacement);
     }
     void opCall(const ghidra::PcodeOp *op) override;
 };
@@ -57,6 +59,8 @@ class ExtendedArchitecture : public ghidra::SleighArchitecture, public FunctionE
     void buildInstructions(ghidra::DocumentStorage &store) override;
     void buildAction(ghidra::DocumentStorage &store) override;
     void buildTypegrp(ghidra::DocumentStorage &) override { types = new DeclaredTypes(this); }
+    ghidra::Datatype *startingType(const ghidra::Funcdata &data, ghidra::Varnode *vn, ghidra::Datatype *type,
+                                   bool &needsBlock) const override;
 
 public:
     ExtendedArchitecture(const std::string &filename, const std::string &target, std::ostream *estream)
@@ -153,12 +157,29 @@ public:
     // The functions found to return a value in a float register that nothing locks, by entry (RecoverResult).
     std::set<ghidra::Address> floatResults;
 
+    // Evidence from elsewhere of the type of a value of `function` (null for none), which locks nothing. Whoever sets
+    // it takes it back before its context ends, with null.
+    using InferenceHint = ghidra::Datatype *(*)(const ghidra::Funcdata &, const ghidra::Varnode *, void *);
+    void setInferenceHint(const ghidra::Funcdata *function, InferenceHint hint, void *context) {
+        if (hint == nullptr) inferenceHints.erase(function);
+        else inferenceHints[function] = {hint, context};
+    }
+    ghidra::Datatype *inferenceHint(const ghidra::Funcdata &function, const ghidra::Varnode *value) const {
+        auto found = inferenceHints.find(&function);
+        return found == inferenceHints.end() ? nullptr : found->second.first(function, value, found->second.second);
+    }
+
 private:
     CallHint callHint{nullptr, nullptr, nullptr};
+    std::map<const ghidra::Funcdata *, std::pair<InferenceHint, void *>> inferenceHints;
 };
 
 inline const ExtendedArchitecture &extended(const ghidra::Architecture *arch) {
     return *static_cast<const ExtendedArchitecture *>(arch);
+}
+
+inline ghidra::Datatype *inferenceHint(const ghidra::Funcdata &function, const ghidra::Varnode *value) {
+    return extended(function.getArch()).inferenceHint(function, value);
 }
 
 // Runs `follow`, which has Ghidra follow the flow of `data`, with a FlowWalk for it. Ghidra may do so for another
@@ -365,7 +386,7 @@ public:
         const Varnode *target = op->getIn(0);
         if (target->getSpace()->getType() != IPTR_FSPEC || op->getOut() == nullptr || op->getParent() == nullptr
             || FuncCallSpecs::getFspecFromConst(target->getAddr())->isOutputLocked()) return type;
-        Datatype *hint = op->getParent()->getFuncdata()->getInferenceHint(op->getOut());
+        Datatype *hint = inferenceHint(*op->getParent()->getFuncdata(), op->getOut());
         if (hint == nullptr || hint->getSize() != op->getOut()->getSize()) return type;
         return hint->typeOrder(*type) < 0 ? hint : type;
     }
@@ -823,6 +844,44 @@ class RecoverParameters : public ghidra::ActionInputPrototype {
         }
     }
 
+    // Puts what Ghidra found in rampage's order, and types what is in float registers and has no type as floats, read
+    // or not: one that the function ignores keeps the later ones in place.
+    static void arrange(ghidra::Funcdata &data) {
+        using namespace ghidra;
+        FuncProto &proto = data.getFuncProto();
+        const auto rank = [&](const ParameterPieces &piece) {
+            if (piece.addr.getSpace()->getType() == IPTR_SPACEBASE) return 2;
+            const int4 size = piece.type->getSize();
+            return hasFloatRegister(proto, piece.addr, size) || (size == 8 && passesDouble(proto, piece.addr)) ? 1 : 0;
+        };
+        std::vector<ParameterPieces> pieces;
+        bool isMethod = false, changed = false;
+        for (int4 i = 0; i < proto.numParams(); ++i) {
+            const ProtoParameter *parameter = proto.getParam(i);
+            ParameterPieces piece;
+            piece.addr = parameter->getAddress();
+            piece.type = parameter->getType();
+            piece.flags = 0;
+            const int4 size = parameter->getSize();
+            if (data.isHighOn() && piece.type->getMetatype() == TYPE_UNKNOWN
+                && (isFloatRegisterInput(proto, piece.addr, size) || (size == 8 && passesDouble(proto, piece.addr)))) {
+                piece.type = data.getArch()->types->getBase(size, TYPE_FLOAT);
+                changed = true;
+            }
+            isMethod = isMethod || parameter->isThisPointer();
+            pieces.push_back(piece);
+        }
+        const auto before = [&](const ParameterPieces &a, const ParameterPieces &b) { return rank(a) < rank(b); };
+        if (extended(data.getArch()).coreRegistersFirst && !std::is_sorted(pieces.begin(), pieces.end(), before)) {
+            std::stable_sort(pieces.begin(), pieces.end(), before);
+            changed = true;
+        }
+        if (!changed) return;
+        proto.clearUnlockedInput();
+        for (size_t i = 0; i < pieces.size(); ++i) proto.setParam(int4(i), "", pieces[i]);
+        if (isMethod) proto.getParam(0)->setThisPointer(true);
+    }
+
 public:
     explicit RecoverParameters(const std::string &group) : ActionInputPrototype(group) {}
     ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
@@ -835,6 +894,11 @@ public:
             return input->getSize() == 8 && passesDouble(proto, input->getAddr()) && !input->hasNoDescend();
         };
         if (proto.isInputLocked()) return ActionInputPrototype::apply(data);
+        if (std::none_of(data.beginDef(Varnode::input), data.endDef(Varnode::input), isDouble)) {
+            const int4 result = ActionInputPrototype::apply(data);
+            arrange(data);
+            return result;
+        }
         data.getScopeLocal()->clearCategory(Symbol::fake_input);
         proto.clearUnlockedInput();
         ParamActive active(false);
@@ -874,20 +938,7 @@ public:
         }
         if (data.isHighOn()) proto.updateInputTypes(data, inputs, &active);
         else proto.updateInputNoTypes(data, inputs, &active);
-        for (int4 i = 0; data.isHighOn() && i < proto.numParams(); ++i) {
-            const ProtoParameter *parameter = proto.getParam(i);
-            const Address storage = parameter->getAddress();
-            const int4 size = parameter->getSize();
-            // Read or not: a float that the function ignores keeps the later ones in place.
-            if (parameter->getType()->getMetatype() != TYPE_UNKNOWN
-                || !(isFloatRegisterInput(proto, storage, size) || (size == 8 && passesDouble(proto, storage))))
-                continue;
-            ParameterPieces pieces;
-            pieces.addr = storage;
-            pieces.type = data.getArch()->types->getBase(size, TYPE_FLOAT);
-            pieces.flags = 0;
-            proto.setParam(i, "", pieces);
-        }
+        arrange(data);
         data.clearDeadVarnodes();
         return 0;
     }
@@ -1047,7 +1098,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
             const Address &address = output->getAddress();
             const Datatype *type = call->isOutputLocked() ? output->getType()
                 : op->getOut() == nullptr                 ? nullptr
-                                                          : data.getInferenceHint(op->getOut());
+                                                          : inferenceHint(data, op->getOut());
             if (type != nullptr && isScalar(type) && type->getSize() == output->getSize() && !call->isNoReturn()
                 && !call->isDotdotdot() && !call->hasInputErrors() && !call->hasOutputErrors()
                 && !output->isHiddenReturn() && !output->isIndirectStorage() && !address.isInvalid()
@@ -1087,7 +1138,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
             || call->getOutput()->isHiddenReturn()) return false;
         for (int4 i = 0; i < call->numParams(); ++i)
             if (call->getParam(i)->isHiddenReturn() || call->getParam(i)->isIndirectStorage()) return false;
-        const Datatype *type = call->isOutputLocked() ? call->getOutputType() : data.getInferenceHint(root);
+        const Datatype *type = call->isOutputLocked() ? call->getOutputType() : inferenceHint(data, root);
         if (type == nullptr || type->getSize() != width || !isScalar(type)) return false;
         int4 visited = 0;
         for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
@@ -1495,72 +1546,25 @@ public:
     }
 };
 
-// Infers types as ActionInferTypes does, starting from two more things: a value the function is entered with in a float
-// argument register and that nothing types (only copied or passed on) is a float, and evidence from elsewhere
-// (Funcdata::getInferenceHint) counts as the value's own uses do, the most specific first. Neither locks a type.
-class InferTypes : public ghidra::ActionInferTypes {
-    ghidra::int4 passes = 0;
-
-    static void seed(ghidra::Funcdata &data) {
-        using namespace ghidra;
-        for (auto iter = data.beginLoc(); iter != data.endLoc(); ++iter) {
-            Varnode *vn = *iter;
-            if (vn->isAnnotation() || vn->isTypeLock() || (!vn->isWritten() && vn->hasNoDescend())) continue;
-            Datatype *type = vn->getTempType();
-            const SymbolEntry *entry = vn->getSymbolEntry();
-            const Symbol *symbol = entry == nullptr ? nullptr : entry->getSymbol();
-            // Where only the size of the variable is given, its type is still to be found.
-            if (symbol != nullptr && symbol->isTypeLocked() && symbol->isSizeTypeLocked()) {
-                bool blocks = false;
-                type = vn->getLocalType(blocks);
-                if (blocks) vn->setStopUpPropagation();
-            }
-            if (vn->isInput() && type->getMetatype() == TYPE_UNKNOWN
-                && isFloatRegisterInput(data.getFuncProto(), vn->getAddr(), vn->getSize()))
-                type = data.getArch()->types->getBase(vn->getSize(), TYPE_FLOAT);
-            if (symbol == nullptr || !symbol->isTypeLocked() || symbol->isSizeTypeLocked()) {
-                Datatype *hint = data.getInferenceHint(vn);
-                if (hint != nullptr && hint->getSize() == vn->getSize() && hint->typeOrder(*type) < 0) type = hint;
-            }
-            vn->setTempType(type);
-        }
-    }
-
-public:
-    explicit InferTypes(const std::string &group) : ActionInferTypes(group) {}
-    void reset(ghidra::Funcdata &data) override {
-        passes = 0;
-        ActionInferTypes::reset(data);
-    }
-    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
-        return groups.contains(getGroup()) ? new InferTypes(getGroup()) : nullptr;
-    }
-    ghidra::int4 apply(ghidra::Funcdata &data) override {
-        using namespace ghidra;
-        if (!data.hasTypeRecoveryStarted()) return 0;
-        if (passes >= 7) {  // Ghidra's limit
-            if (passes == 7) {
-                data.warningHeader("Type propagation algorithm not settling");
-                data.setTypeRecoveryExceeded();
-                passes += 1;
-            }
-            return 0;
-        }
-        data.getScopeLocal()->applyTypeRecommendations();
-        reach(BuildLocalTypes())(data);
-        seed(data);
-        for (auto iter = data.beginLoc(); iter != data.endLoc(); ++iter) {
-            Varnode *vn = *iter;
-            if (vn->isAnnotation() || (!vn->isWritten() && vn->hasNoDescend())) continue;
-            reach(PropagateType())(data.getArch()->types, vn);
-        }
-        reach(PropagateReturns())(data);
-        Varnode *stack = data.findSpacebaseInput(data.getScopeLocal()->getSpaceId());
-        if (stack != nullptr) reach(PropagateStack())(data, stack);
-        if (reach(WriteTypes())(data)) passes += 1;
-        return 0;
-    }
-};
+// A value the function is entered with in a float argument register and that nothing types (only copied or passed on)
+// is a float, and evidence from elsewhere (inferenceHint) counts as the value's own uses do, the most specific first.
+// Neither locks a type.
+inline ghidra::Datatype *ExtendedArchitecture::startingType(const ghidra::Funcdata &data, ghidra::Varnode *vn,
+                                                            ghidra::Datatype *type, bool &needsBlock) const {
+    using namespace ghidra;
+    if (vn->isTypeLock()) return type;
+    const SymbolEntry *entry = vn->getSymbolEntry();
+    const Symbol *symbol = entry == nullptr ? nullptr : entry->getSymbol();
+    const bool isTyped = symbol != nullptr && symbol->isTypeLocked() && !symbol->isSizeTypeLocked();
+    // Where only the size of the variable is given, its type is still to be found.
+    if (symbol != nullptr && symbol->isTypeLocked() && !isTyped) type = vn->getLocalType(needsBlock);
+    if (vn->isInput() && type->getMetatype() == TYPE_UNKNOWN
+        && isFloatRegisterInput(data.getFuncProto(), vn->getAddr(), vn->getSize()))
+        type = types->getBase(vn->getSize(), TYPE_FLOAT);
+    if (isTyped) return type;
+    Datatype *hint = inferenceHint(data, vn);
+    return hint != nullptr && hint->getSize() == vn->getSize() && hint->typeOrder(*type) < 0 ? hint : type;
+}
 
 inline std::vector<ghidra::Action *> &actionsOf(ghidra::ActionGroup *group) {
     // Only a group's own class may name its list, but it may name it for any group.
@@ -1673,6 +1677,7 @@ inline void ExtendedArchitecture::buildInstructions(ghidra::DocumentStorage &sto
 
 inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     using namespace ghidra;
+    alignStackSlots(*this, store.getTag("compiler_spec"));  // The first step of ours after the models are read
     Architecture::buildAction(store);
     // Every other set of actions is made from this one.
     Action *all = allacts.setCurrent("universal");
@@ -1684,7 +1689,6 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || replaceAction<ActionDirectWrite, MarkParameters>(all) != 4
         || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
         || replaceAction<ActionActiveReturn, RecoverCallResults>(all) != 1
-        || replaceAction<ActionInferTypes, InferTypes>(all) != 1
         || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
         || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
