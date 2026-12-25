@@ -353,8 +353,15 @@ next wave:
   `-marm -O2`.
   Done: the frame had no part in it, but a call on one path only: Ghidra does not look for the return address behind
   a join of paths. `FollowReturnAddress` (`extensions.hh`) does. All 75 return types in that program are right.
-- [ ] **A double result shows as its low half** (`xunknown4 widen(…) { return SUB84(x * 0.5, 0); }`): Ghidra's ARM model
+- [x] **A double result shows as its low half** (`xunknown4 widen(…) { return SUB84(x * 0.5, 0); }`): Ghidra's ARM model
   recovers `d0` as `s0` only. `widen` and `widened` in `float-results-arm.elf`.
+  Done: `RecoverResult` joins the halves where the function writes `d0` as one, `RecoverCallResults` where a caller
+  reads both (`extensions.hh`), and `float_results.rs` tells the decompiler of functions whose callers read `d0`. Left:
+  the result of a tail call through an ARM veneer (`ldr pc, [pc, #-4]`), a structure of two doubles, which shows as its
+  first, and `double` parameters (below).
+- [ ] **Wrong C: a call's result returned after other work is lost** on hard-float ARM: `float x = arith(p); p->n = 1;
+  return x;`, or with a `double`, is `void`, since no instruction of the function names `s0` or `d0` after the call,
+  also where its callers read the result (`float_results.rs` knows).
 - [x] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
   to it, has no result (exception return restores r0), and takes no arguments either.
   Done: `decompile/handlers.rs` gives each `void (void)` before any library, debug or analyst signature. Of 43 handlers
@@ -531,8 +538,7 @@ and hand-tallied. A new question (how the firmware talks to an external chip) to
   Done: evidence from the callers, hard-float ARM ELF only: `s0` read after a direct call before anything writes it
   makes the stored value the result too. A function using `s0` as scratch stays `void`, and so does one whose
   caller reads `s1` too.
-  Left: results only passed on, functions called only through pointers, and `double` in `d0` (Ghidra's ARM model
-  recovers its low half only, worse than nothing).
+  Left: functions called only through pointers. Results only passed on and `double` in `d0` are done since (above).
 - [x] **Wrong C: a pointer to a vtable prints as a string**: `obj->field_0x0 = "\x10AB"` where the literal addresses a
   table of code pointers whose first bytes happen to be printable. Print the symbol or address when the target is a
   known vtable or holds pointers.

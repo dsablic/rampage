@@ -274,6 +274,21 @@ public:
 // Starts a trial for each register the callee is known to read as a parameter, also where the caller never names it,
 // and applies the hints on calls.
 class LinkCalls : public ghidra::ActionFuncLink {
+    // Gives a call the function ends with (Architecture::jumpResult) the double it is known to return: from the two
+    // registers Ghidra takes the second for something the call only left there, and the first for the result.
+    static bool returnDouble(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
+        using namespace ghidra;
+        const VarnodeData *result = data.getArch()->jumpResult(data.getAddress(), call->getEntryAddress());
+        if (result == nullptr || result->size != 8 || !call->isFloatRegisterInput(result->getAddr(), 4)) return false;
+        ParameterPieces output;
+        output.addr = result->getAddr();
+        output.type = data.getArch()->types->getBase(8, TYPE_FLOAT);
+        output.flags = 0;
+        call->setOutput(output);
+        data.newVarnodeOut(8, output.addr, call->getOp());
+        return true;
+    }
+
 public:
     explicit LinkCalls(const std::string &group) : ActionFuncLink(group) {}
     ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
@@ -301,7 +316,8 @@ public:
         int4 result = ActionFuncLink::apply(data);
         for (int4 i = 0; i < data.numCalls(); ++i) {
             FuncCallSpecs *call = data.getCallSpecs(i);
-            if (!call->isOutputLocked() && arch.applyCallHint(data, call, true)) call->clearActiveOutput();
+            if (!call->isOutputLocked() && (arch.applyCallHint(data, call, true) || returnDouble(data, call)))
+                call->clearActiveOutput();
         }
         return result;
     }
@@ -431,6 +447,49 @@ public:
             }
         }
         return 0;
+    }
+};
+
+// Takes a double a hard-float call returns as a whole. Where the caller reads both registers as one, Ghidra looks for
+// the result in the first alone, and the second is something else the call left there. What nothing reads is gone by
+// now.
+class RecoverCallResults : public ghidra::ActionActiveReturn {
+public:
+    explicit RecoverCallResults(const std::string &group) : ActionActiveReturn(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new RecoverCallResults(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            FuncCallSpecs *call = data.getCallSpecs(i);
+            if (!call->isOutputActive()) continue;
+            ParamActive *active = call->getActiveOutput();
+            // More float registers than two hold several doubles, which no one value is.
+            const Varnode *low = nullptr, *high = nullptr;
+            int4 floats = 0;
+            for (const PcodeOp *op = call->getOp()->previousOp(); op != nullptr && op->code() == CPUI_INDIRECT;
+                 op = op->previousOp()) {
+                const Varnode *left = op->getOut();
+                if (!op->isIndirectCreation() || !call->isFloatRegisterInput(left->getAddr(), left->getSize()))
+                    continue;
+                floats += 1;
+                if (low == nullptr || left->getAddr() < low->getAddr()) std::swap(low, left);
+                if (left != nullptr && left != low) high = left;
+            }
+            if (floats != 2 || low->getSize() != 4 || high->getSize() != 4 || low->getAddr().isBigEndian()
+                || high->getAddr() != low->getAddr() + 4 || !startsDouble(call, low->getAddr())
+                || active->whichTrial(low->getAddr(), 4) < 0 || active->whichTrial(high->getAddr(), 4) >= 0) continue;
+            active->registerTrial(high->getAddr(), 4);
+        }
+        return ActionActiveReturn::apply(data);
+    }
+
+private:
+    // Whether the convention returns the low half of a double in the register at `low`, its first float one.
+    static bool startsDouble(const ghidra::FuncCallSpecs *call, const ghidra::Address &low) {
+        return call->possibleOutputParam(low, 4) && call->possibleOutputParam(low + 4, 4)
+            && !call->isFloatRegisterInput(low - 4, 4);
     }
 };
 
@@ -635,8 +694,104 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         return extended(data.getArch()).returnsOneFloatRegister(data.getAddress());
     }
 
+    // Whether `vn`, two float registers a function ends with (`d0`), is not two values on any path; `written` is set
+    // where it was written as one on some. `vcvt.f32.f64 s0,d0` leaves a float beside half of what was there before.
+    static bool isDouble(const ghidra::Varnode *vn, bool &written) {
+        using namespace ghidra;
+        std::set<const Varnode *> visited{vn};
+        std::vector<const Varnode *> pending{vn};
+        while (!pending.empty()) {
+            const Varnode *value = pending.back();
+            pending.pop_back();
+            if (visited.size() > 256) return false;
+            if (!value->isWritten()) continue;  // As the function was entered with it
+            const PcodeOp *def = value->getDef();
+            switch (def->code()) {
+            case CPUI_INDIRECT:
+            case CPUI_PIECE: return false;
+            case CPUI_MULTIEQUAL:
+                for (int4 i = 0; i < def->numInput(); ++i)
+                    if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+                break;
+            default: written = true;
+            }
+        }
+        return true;
+    }
+
+    // Ghidra's ARM conventions return a double in two float registers, but it takes the first alone where the function
+    // writes both as one. Makes that one trial for the double until resolved (splitDouble).
+    static void joinDouble(ghidra::Funcdata &data, ghidra::ParamActive *active) {
+        using namespace ghidra;
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            const ParamTrial &trial = active->getTrial(i);
+            const int4 slot = trial.getSlot();
+            const Address low = trial.getAddress();
+            if (trial.getSize() != 4 || low.isBigEndian() || !data.getFuncProto().isFloatRegisterInput(low, 4)
+                || !data.getFuncProto().isFloatRegisterInput(low + 4, 4)) continue;
+            std::vector<std::pair<PcodeOp *, Varnode *>> values;
+            bool found = true, written = false;
+            for (auto iter = data.beginOp(CPUI_RETURN); found && iter != data.endOp(CPUI_RETURN); ++iter) {
+                PcodeOp *ret = *iter;
+                if (ret->isDead() || ret->getHaltType() != 0) continue;
+                PcodeOp *half = slot < ret->numInput() ? ret->getIn(slot)->getDef() : nullptr;
+                found = half != nullptr && half->code() == CPUI_SUBPIECE && half->getIn(1)->getOffset() == 0
+                    && half->getIn(0)->getSize() == 8 && half->getIn(0)->getAddr() == low
+                    && isDouble(half->getIn(0), written);
+                if (found) values.emplace_back(ret, half->getIn(0));
+            }
+            if (!found || !written) continue;
+            for (const auto &value : values) data.opSetInput(value.first, value.second, slot);
+            active->getTrial(i) = ParamTrial(low, 8, slot);
+        }
+    }
+
+    // Gives each half of a double (joinDouble) that is a result its trial, as the convention has it.
+    static void splitDouble(ghidra::Funcdata &data, ghidra::ParamActive *active) {
+        using namespace ghidra;
+        for (int4 i = 0, count = active->getNumTrials(); i < count; ++i) {
+            const ParamTrial whole = active->getTrial(i);
+            const Address low = whole.getAddress();
+            if (whole.getSize() != 8 || !data.getFuncProto().isFloatRegisterInput(low, 4)) continue;
+            active->registerTrial(low + 4, 4);
+            ParamTrial &high = active->getTrial(count);
+            active->getTrial(i) = ParamTrial(low, 4, whole.getSlot());
+            if (whole.isActive()) {
+                active->getTrial(i).markActive();
+                high.markActive();
+            } else {
+                active->getTrial(i).markInactive();
+                high.markInactive();
+            }
+            for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
+                PcodeOp *ret = *iter;
+                if (ret->isDead() || ret->getHaltType() != 0) continue;
+                Varnode *value = ret->getIn(whole.getSlot());
+                for (int4 offset : {0, 4}) {
+                    PcodeOp *half = data.newOp(2, ret->getAddr());
+                    data.opSetOpcode(half, CPUI_SUBPIECE);
+                    Varnode *out = data.newVarnodeOut(4, low + offset, half);
+                    data.opSetInput(half, value, 0);
+                    data.opSetInput(half, data.newConstant(4, offset), 1);
+                    data.opInsertBefore(half, ret);
+                    if (offset == 0) data.opSetInput(ret, out, whole.getSlot());
+                    else data.opInsertInput(ret, out, high.getSlot());
+                }
+            }
+            return;
+        }
+    }
+
     static bool isResult(ghidra::Funcdata &data, ghidra::ParamActive *active, ghidra::PcodeOp *ret,
                          ghidra::ParamTrial &trial, ghidra::AncestorRealistic &ancestors) {
+        // Callers that read a double settle it, also where a path returns the function's own first parameter.
+        const auto isRead = [&](const ghidra::ParamTrial &result) {
+            return result.getSize() == 8
+                && extended(data.getArch()).callersReadResult(data.getAddress(), result.getAddress(), 8);
+        };
+        if (isRead(trial)) return true;
+        for (ghidra::int4 i = 0; i < active->getNumTrials(); ++i)
+            if (isRead(active->getTrial(i))) return false;
         if (returnedElsewhere(active, ret, trial)) return false;
         // `s->w = sinf(x);` and `sinf(x);` leave the result where `return sinf(x);` does: the callers tell them apart.
         if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial))
@@ -658,6 +813,7 @@ public:
         using namespace ghidra;
         ParamActive *active = data.getActiveOutput();
         if (active == nullptr) return 0;
+        joinDouble(data, active);
         if (active->getNumPasses() == 0 && returnsKnownCall(data)) {
             if (active->getMaxPass() < 1) active->setMaxPass(1);
             active->finishPass();
@@ -675,6 +831,14 @@ public:
                 count += 1;
             }
         }
+        const auto isActive = [](const ParamTrial &trial) { return trial.isActive(); };
+        const auto actives = [&]() {
+            std::vector<ParamTrial> found;
+            for (int4 i = 0; i < active->getNumTrials(); ++i)
+                if (isActive(active->getTrial(i))) found.push_back(active->getTrial(i));
+            return found;
+        }();
+        if (active->getNumPasses() >= active->getMaxPass()) splitDouble(data, active);
         // Ghidra's own then finds nothing left to check and does the rest. Where this was not the last pass, what is
         // undecided stays so.
         std::vector<ParamTrial> undecided;
@@ -685,13 +849,11 @@ public:
         }
         std::set<Address> &floats = static_cast<ExtendedArchitecture *>(data.getArch())->floatResults;
         floats.erase(data.getAddress());
-        const auto isActive = [](const ParamTrial &trial) { return trial.isActive(); };
-        const auto only = std::find_if(undecided.begin(), undecided.end(), isActive);
-        bool isFloat = std::count_if(undecided.begin(), undecided.end(), isActive) == 1
-            && data.getFuncProto().isFloatRegisterInput(only->getAddress(), only->getSize());
+        bool isFloat = actives.size() == 1 && data.getFuncProto().isFloatRegisterInput(actives[0].getAddress(), 4);
         for (auto iter = data.beginOp(CPUI_RETURN); isFloat && iter != data.endOp(CPUI_RETURN); ++iter)
-            if (!(*iter)->isDead() && (*iter)->getHaltType() == 0)
-                isFloat = only->getSlot() < (*iter)->numInput() && isWhole(data, (*iter)->getIn(only->getSlot()));
+            if (actives[0].getSize() != 8 && !(*iter)->isDead() && (*iter)->getHaltType() == 0)
+                isFloat = actives[0].getSlot() < (*iter)->numInput()
+                    && isWhole(data, (*iter)->getIn(actives[0].getSlot()));
         int4 result = ActionReturnRecovery::apply(data);
         if (isFloat && data.getActiveOutput() == nullptr) floats.insert(data.getAddress());
         if (data.getActiveOutput() != nullptr)
@@ -882,6 +1044,7 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     if (replaceAction<ActionFuncLink, LinkCalls>(all) != 1
         || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1
         || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
+        || replaceAction<ActionActiveReturn, RecoverCallResults>(all) != 1
         || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
         || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");

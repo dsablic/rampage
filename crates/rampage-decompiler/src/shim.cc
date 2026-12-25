@@ -501,7 +501,7 @@ public:
         auto found = results.find(resultEntry);
         if (found == results.end() || found->second.space != loc.getSpace()) return false;
         const VarnodeData &result = found->second;
-        return loc.getOffset() >= result.offset && loc.getOffset() + size <= result.offset + result.size;
+        return loc.getOffset() == result.offset && uint4(size) == result.size;
     }
 
     // The registers every known caller leaves unread after the call, by entry; likewise for that function only.

@@ -39,13 +39,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `float4` instead of `xunknown4`, unless it or a function it calls may leave a double there. One whose last call
   returns a float, stored or not (`s->w = sinf(x);`), returns nothing where every caller is known and none can read
   `s0` after the call; it seemed to return that float. A function that an export or a pointer names keeps the result.
+- Hard-float ARM ELF: a function that returns a `double` returns `float8`. It showed the low half only, as `xunknown4`
+  (`return SUB84(x * 0.5,0);`, and `return 0;` for `return 1.5;`), or nothing where it also stores the value. Its
+  callers show the call's result as one value instead of `CONCAT44(extraout_s1,…)`.
 - 32-bit ARM: `ldr pc, [sp], #4`, how a lone `push {lr}` is popped, is a return also in a function that makes a call on
   one path only. It showed as a call through `UNRECOVERED_JUMPTABLE`, whose result the function returned.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took
   the lookup's index for the switch value and followed table entries that the bounds check excludes: such a function
   was refused with "Unavailable instruction".
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 25 and the worker
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 26 and the worker
   protocol 28, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing

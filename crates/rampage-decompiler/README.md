@@ -79,7 +79,8 @@ and drops those of an unlocked call on the stack from the first one refused on (
 pass, one the first did not have and the callee does not read.
 - `RecoverResult` keeps a return value the function also stores where callers read it (`callersReadResult`), the result
   of a function it ends with a jump to (`jumpResult`), and, of two return registers that hold one value (`vmov r0,s0` at
-  the end), the one it was moved to.
+  the end), the one it was moved to. It also returns a double as a whole, whose low half only Ghidra takes for the
+  result (`joinDouble`); `RecoverCallResults` does the same for the result of a call.
 - `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
   known string's address (`integerPointerArgument`).
 

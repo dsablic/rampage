@@ -15,6 +15,9 @@ struct Unit {
 struct Pair {
     float x, y;
 };
+struct WidePair {
+    double x, y;
+};
 volatile float fsink;
 volatile double dsink;
 Unit units[4];
@@ -92,9 +95,24 @@ NOINLINE void doubled(Unit *unit) {
 NOINLINE float scale(float value) { return value * 0.5f; }
 NOINLINE float converted(Unit *unit) { return scale(unit->level); }
 NOINLINE void convert(Unit *unit) { consume(converted(unit)); }
-// Returns a double, or half of one as far as s0 shows: its own, and a call's.
+// Returns a double, whose low half is what s0 shows: its own, and a call's.
 NOINLINE double widen(Unit *unit) { return unit->wide * 0.5; }
 NOINLINE double widened(Unit *unit) { return widen(unit + 1); }
+// One it only loads, one of two, and its own parameter on one path.
+NOINLINE double width(Unit *unit) { return unit->wide; }
+NOINLINE double chosen(Unit *unit, int index) { return index ? unit->wide * unit->wide : 1.5; }
+NOINLINE double raised(double value, int up) { return up ? value + value : value; }
+// A float, made in half of the register a call left a double in.
+NOINLINE float narrowed(Unit *unit) { return (float)widen(unit); }
+// Two doubles, which no one value is.
+NOINLINE WidePair wide_pair(Unit *unit) {
+    WidePair pair = {unit->wide * 0.25, unit->wide + 1.0};
+    return pair;
+}
+NOINLINE void wide_paired(Unit *unit) {
+    WidePair pair = wide_pair(unit);
+    unit->wide = pair.x * pair.y;
+}
 // Stores a call's result, which its caller reads too, by a tail call.
 NOINLINE float rounded(Unit *unit) {
     float value = ceilf(unit->level);
@@ -127,6 +145,11 @@ void _start() {
     doubled(units + 3);
     convert(units);
     dsink = widened(units);
+    dsink = width(units);
+    dsink = chosen(units, 1);
+    dsink = raised(2.0, 1);
+    fsink = narrowed(units);
+    wide_paired(units);
     forward(units);
     pointed(units);
     hook(units);

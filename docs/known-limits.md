@@ -189,17 +189,19 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `calls_slots` reads the first 12 instructions of each slot.
 - Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before VFP
   ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the code, so
-  a function taking a float before an integer shows the float later. ELFs whose floats
-  travel in core registers get Ghidra's model for that; such values are recovered as integers unless a prototype types
-  them. In an ELF whose header declares the hard-float ABI, a
-  parameter or argument in a VFP argument register that nothing else types is shown as a float, though the code may pass
-  a vector or an integer's bits there; softfp code (no such flag, s-registers only scratch) and raw images (Cortex-M
-  firmware with an FPU included: nothing says which ABI it was built for) keep those values untyped. A float result a
-  function also stores is returned (`float4`) only when the code after a direct call reads `s0` before writing it; one
-  that callers only pass on, a function called only through pointers, two floats in `s0` and `s1` (`float _Complex`),
-  and a `double` in `d0` still read as `void`. If no caller reads the second of two floats, the result shows as the
-  first. Where a function uses both `s0` and the wider register over it, a call's result can show as `extraout_s0` or
-  `in_d0`. A callee that ignores one of its float registers still lists it (s4 among s0-s6).
+  a function taking a float before an integer shows the float later. ELFs whose floats travel in core registers get
+  Ghidra's model for that; such values are recovered as integers unless a prototype types them. In an ELF whose header
+  declares the hard-float ABI, a parameter or argument in a VFP argument register that nothing else types is shown as a
+  float, though the code may pass a vector or an integer's bits there; softfp code (no such flag, s-registers only
+  scratch) and raw images (Cortex-M firmware with an FPU included: nothing says which ABI it was built for) keep those
+  values untyped. A float or double result a function also stores is returned (`float4`, `float8`) only when the code
+  after a direct call reads `s0` or `d0` before writing it or passes it on to a function that takes it; that of a
+  function called only through pointers, and two floats in `s0` and `s1` (`float _Complex`), still read as `void`, and
+  so does a call's result that a function returns after doing something else (`x = f(p); p->n = 1; return x;`). If no
+  caller reads the second of two floats, the result shows as the first; a structure of two doubles always does. A
+  `double` parameter shows as `in_d0`, and is missing from calls. Where a function uses both `s0` and the wider register
+  over it, a call's result can show as `extraout_s0` or `in_d0`. A callee that ignores one of its float registers still
+  lists it (s4 among s0-s6).
 - `search` field mode's `class` visits the vtable's slot targets and the functions referencing the vtable: a
   constructor inlined into another function, and methods reached only through a base class's table, are not visited.
   `list_strings` `refs` counts references to a string's first byte; references into it are `tail_references`, and

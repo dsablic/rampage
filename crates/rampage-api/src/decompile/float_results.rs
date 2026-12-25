@@ -1,12 +1,13 @@
-//! Which functions return a float, from their callers, for hard-float 32-bit ARM ELF. A function that stores its
-//! result and also leaves it in `s0` reads as `void` from its own code alone: `s0` might be scratch. A caller that
-//! reads `s0` after the call before anything writes it settles it, since a call may clobber `s0` (AAPCS-VFP), so what
-//! it holds there is the callee's result. So does one that leaves `s0` alone up to its next call or tail call, where
-//! the function called there takes a float in `s0`: its own code reads the register before writing it, or passes it on
-//! to one that does, or it is an import the C library's prototypes say so of. Where a caller reads `s1` so too, the
-//! result is two floats, which one register does not hold, and nothing is said. Only straight-line code after a direct
-//! call is read; a result that is only returned again, one passed on to a call through a pointer, and one of a function
-//! called through a pointer only, are not found.
+//! Which functions return a float or a double, from their callers, for hard-float 32-bit ARM ELF. A function that
+//! stores its result and also leaves it in `s0` reads as `void` from its own code alone: `s0` might be scratch. A
+//! caller that reads `s0` after the call before anything writes it settles it, since a call may clobber `s0`
+//! (AAPCS-VFP), so what it holds there is the callee's result. So does one that leaves `s0` alone up to its next call
+//! or tail call, where the function called there takes a float in `s0`: its own code reads the register before writing
+//! it, or passes it on to one that does, or it is an import the C library's prototypes say so of. A double in `d0`,
+//! which is `s0` and `s1`, is found the same way. Where a caller reads `s1` by itself too, the result is two floats,
+//! which no one value is, and nothing is said. Only straight-line code after a direct call is read; a result that is
+//! only returned again, one passed on to a call through a pointer, and one of a function called through a pointer only,
+//! are not found.
 //!
 //! The other way round, a function whose last call returns a float ends with that in `s0`, as if it returned it. Where
 //! every caller is known (no pointer to the function, no export) and none can read `s0` after the call, it does not.
@@ -31,8 +32,8 @@ const MAX_PASSED: usize = 4;
 /// Callers looked at in turn, where each ends with `s0` as the one before left it.
 const MAX_CALLERS: usize = 4;
 
-/// `ResultRegister` operations for those of `functions` whose callers read `s0` as their result, and `IgnoredResult`
-/// ones for those whose callers are known not to.
+/// `ResultRegister` operations for those of `functions` whose callers read `s0` or `d0` as their result, and
+/// `IgnoredResult` ones for those whose callers are known not to.
 pub(super) fn plan(project: &Project, functions: &[u64]) -> Vec<WorkerOperation> {
     let binary = &project.binary;
     if binary.arch != Arch::Arm || !crate::evaluate::elf_arm_hard_float(binary) {
@@ -58,16 +59,19 @@ pub(super) fn plan(project: &Project, functions: &[u64]) -> Vec<WorkerOperation>
             reader = Some(Reader { project, program, decoder, space, s0, imports, handlers, taken, ignored });
         }
         let Some(reader) = reader.as_mut() else { break };
-        // One caller that takes two floats outweighs any number that use the first only.
-        let mut single = false;
-        let wide = sites.take(MAX_SITES).any(|site| {
-            let read = reader.result_read(site);
-            single |= read == Read::Single;
-            read == Read::Wide
-        });
-        if single && !wide {
-            operations.push(WorkerOperation::ResultRegister { address, register: "s0".to_owned() });
-        } else if !single && !wide && reader.is_ignored(address, 0) {
+        // One caller that takes two floats outweighs any number that use the first only, and callers that differ on
+        // whether it is a float or a double say nothing.
+        let mut found: Vec<Read> =
+            sites.take(MAX_SITES).map(|site| reader.result_read(site)).filter(|&read| read != Read::No).collect();
+        found.dedup();
+        let register = match found[..] {
+            [Read::Single] => Some("s0"),
+            [Read::Double] => Some("d0"),
+            _ => None,
+        };
+        if let Some(register) = register {
+            operations.push(WorkerOperation::ResultRegister { address, register: register.to_owned() });
+        } else if found.is_empty() && reader.is_ignored(address, 0) {
             // `d0` is `s0` and `s1`.
             operations.push(WorkerOperation::IgnoredResult { address, register: "d0".to_owned() });
         }
@@ -90,7 +94,9 @@ fn mode_start(project: &Project, site: u64) -> u64 {
 enum Read {
     /// It reads `s0` before writing it or branching away, or passes it on to a function that takes a float there.
     Single,
-    /// It reads `s1` too: two floats or a double come back (`float _Complex`, `struct { float x, y; }`).
+    /// It reads `d0` first, or passes it on to a function that takes a double there.
+    Double,
+    /// It reads `s1` too: two floats come back (`float _Complex`, `struct { float x, y; }`), or a double by halves.
     Wide,
     /// It says nothing, or whether it reads `s1` later is not known.
     No,
@@ -101,7 +107,9 @@ enum Read {
 enum Taken {
     /// It reads the register as a float before writing it: a parameter.
     Float,
-    /// It reads it as part of something wider (`d0`).
+    /// It reads it as the first half of `d0`: a double.
+    Double,
+    /// It reads it as another part of something wider.
     Wider,
     /// It writes it first, or never uses it.
     Unread,
@@ -136,6 +144,11 @@ impl Reader<'_> {
         node.space == self.space && node.offset == Some(start) && node.size == 4
     }
 
+    /// Whether `node` holds the float register at `start` and the next one, as a double does.
+    fn is_double(&self, node: &Varnode, start: u64) -> bool {
+        node.space == self.space && node.offset == Some(start) && node.size == 8
+    }
+
     /// Makes the decoder read code as at `address`, a function's or a discovered block's start.
     fn set_mode(&mut self, address: u64) {
         let thumb = crate::peripherals::thumb_at(&self.project.binary, &self.program.code_modes, address);
@@ -168,7 +181,8 @@ impl Reader<'_> {
                 continue;
             }
             for op in &instruction.pcode {
-                if other && !first_lane(&instruction) && op.inputs.iter().any(|input| self.touches(input, s1)) {
+                let wide = |input: &Varnode| self.touches(input, s1) && !self.is_double(input, s0);
+                if other && !first_lane(&instruction) && op.inputs.iter().any(wide) {
                     return Read::Wide;
                 }
                 if op.inputs.iter().any(|input| self.is_float(input, s0)) {
@@ -188,9 +202,11 @@ impl Reader<'_> {
                         None => Read::No,
                     };
                 }
-                // Any other overlap (a write of s0 or d0, a double or vector read) says nothing about a float. A
-                // double result is left out: Ghidra's ARM model recovers `d0` as its low half only, and half a value
-                // reads worse than none.
+                // Unless an instruction reads the one half only, where its p-code reads both.
+                if other && !first_lane(&instruction) && op.inputs.iter().any(|input| self.is_double(input, s0)) {
+                    return Read::Double;
+                }
+                // Any other overlap (a write of s0 or d0, a vector read) says nothing.
                 if op.inputs.iter().chain(&op.output).any(|node| self.touches(node, s0)) {
                     return Read::No;
                 }
@@ -222,14 +238,16 @@ impl Reader<'_> {
 
     /// What a call of `callee` with `s0` as an earlier call left it, and `s1` too if `other`, says of that call.
     fn passed_on(&mut self, callee: u64, other: bool) -> Read {
-        if self.takes(callee, self.s0, 0) != Taken::Float {
-            return Read::No;
+        match self.takes(callee, self.s0, 0) {
+            Taken::Float => {}
+            Taken::Double if other => return Read::Double,
+            _ => return Read::No,
         }
         if !other {
             return Read::Single;
         }
         match self.takes(callee, self.s0 + 4, 0) {
-            Taken::Float | Taken::Wider => Read::Wide,
+            Taken::Float | Taken::Double | Taken::Wider => Read::Wide,
             Taken::Unread => Read::Single,
             Taken::Unknown => Read::No,
         }
@@ -252,16 +270,19 @@ impl Reader<'_> {
 
     fn takes_in_code(&mut self, entry: u64, register: u64, depth: usize) -> Taken {
         self.set_mode(entry);
-        let mut float = false;
+        let (mut float, mut double) = (false, false);
         let mut passed = BTreeSet::new();
         let known = self.walk(entry, &mut |reader, instruction, op| {
             if op.inputs.iter().any(|input| reader.touches(input, register)) {
                 // `first_lane` is about the lane s0 is.
                 let lane = register == reader.s0 && first_lane(instruction);
-                if !lane && !op.inputs.iter().any(|input| reader.is_float(input, register)) {
+                if lane || op.inputs.iter().any(|input| reader.is_float(input, register)) {
+                    float = true;
+                } else if op.inputs.iter().any(|input| reader.is_double(input, register)) {
+                    double = true;
+                } else {
                     return Step::Stop;
                 }
-                float = true;
                 return Step::End;
             }
             if matches!(op.name.as_str(), "CALL" | "BRANCH")
@@ -275,13 +296,15 @@ impl Reader<'_> {
         });
         match known {
             Walk::Stopped => return Taken::Wider,
+            _ if float && double => return Taken::Wider,
             _ if float => return Taken::Float,
+            _ if double => return Taken::Double,
             Walk::Known | Walk::Unknown => {}
         }
         if depth < MAX_PASSED {
             for callee in passed {
                 let taken = self.takes(callee, register, depth + 1);
-                if matches!(taken, Taken::Float | Taken::Wider) {
+                if matches!(taken, Taken::Float | Taken::Double | Taken::Wider) {
                     return taken;
                 }
             }
@@ -465,8 +488,8 @@ enum Walk {
     Unknown,
 }
 
-/// What the C library's prototype for the import `name` says of float register `index`. Only one whose first floats
-/// are all `float` is read: a `double` among them takes two registers, and later floats fill gaps.
+/// What the C library's prototype for the import `name` says of float register `index`. A `double` takes two registers:
+/// only one that is the first is told apart.
 fn import_takes(name: &str, index: usize) -> Taken {
     let name = name.split('@').next().unwrap_or(name);
     let Some(prototype) = rampage_decompiler::c_prototype(name) else { return Taken::Unknown };
@@ -481,6 +504,7 @@ fn import_takes(name: &str, index: usize) -> Taken {
         });
     match floats.nth(index) {
         Some("float" | "float4") => Taken::Float,
+        Some(_) if index == 0 => Taken::Double,
         Some(_) => Taken::Wider,
         None => Taken::Unread,
     }
@@ -518,7 +542,7 @@ mod tests {
     fn a_library_prototype_says_which_float_registers_it_takes() {
         assert_eq!([0, 1].map(|index| import_takes("ceilf@plt", index)), [Taken::Float, Taken::Unread]);
         assert_eq!([0, 1].map(|index| import_takes("powf", index)), [Taken::Float, Taken::Float]);
-        assert_eq!(import_takes("floor", 0), Taken::Wider);
+        assert_eq!(import_takes("floor", 0), Taken::Double);
         assert_eq!(import_takes("printf", 0), Taken::Unread);
         assert_eq!(import_takes("memcpy", 0), Taken::Unread);
         // Not one there is a prototype for.
