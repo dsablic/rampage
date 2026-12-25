@@ -1011,6 +1011,75 @@ pub fn summarize(
     Ok(())
 }
 
+/// Every function's C under a comment with its address and name, or as JSON rows. A failed function is a comment (a row
+/// with `error`), and does not fail the command.
+fn decompile_all(out: &mut impl Write, project: &Project, jobs: Option<u16>, options: &Options) -> Result<()> {
+    let started = std::time::Instant::now();
+    match rampage_api::find_decompiler_worker() {
+        Some(worker) => project.set_decompiler_worker(Some(rampage_api::DecompilerWorkerConfig {
+            executable: Some(worker),
+            ..Default::default()
+        })),
+        None => eprintln!("rampage: no rampage-worker beside this program: decompiling in one process"),
+    }
+    let processors = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let jobs = jobs.map_or(processors.div_ceil(2), usize::from);
+    let functions = project.function_addresses()?;
+    let render = |address: u64, result: std::result::Result<&rampage_api::Decompilation, rampage_api::ApiError>| {
+        let failed = result.is_err();
+        let text = match (result, options.json) {
+            (Ok(result), true) => serde_json::json!({
+                "address": format!("{address:#x}"),
+                "name": result.name,
+                "code": result.code,
+                "recovery_status": result.recovery_status,
+            })
+            .to_string(),
+            (Err(error), true) => serde_json::json!({
+                "address": format!("{address:#x}"),
+                "name": project.function_name(address),
+                "error": error.to_string(),
+            })
+            .to_string(),
+            (Ok(result), false) => {
+                format!("/* {address:#x} {} */\n{}\n", comment_text(&result.name), result.code)
+            }
+            (Err(error), false) => format!(
+                "/* {address:#x} {}: not decompiled: {} */\n\n",
+                comment_text(&project.function_name(address)),
+                comment_text(&error.to_string())
+            ),
+        };
+        (text, failed)
+    };
+    let (mut written, mut failed) = (0usize, 0usize);
+    let mut outcome = if options.json { write!(out, "[") } else { Ok(()) };
+    if outcome.is_ok() {
+        project.decompile_each(&functions, jobs, render, |(text, error)| {
+            let separator = match (options.json, written) {
+                (false, _) => "",
+                (true, 0) => "\n",
+                (true, _) => ",\n",
+            };
+            outcome = write!(out, "{separator}{text}");
+            written += 1;
+            failed += usize::from(error);
+            outcome.is_ok()
+        });
+    }
+    outcome?;
+    if options.json {
+        writeln!(out, "\n]")?;
+    }
+    eprintln!("{written} functions, {failed} not decompiled, in {:.1} s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `text` for a C comment: one that ends it would let the rest out.
+fn comment_text(text: &str) -> String {
+    text.replace("*/", "* /").replace('\n', " ")
+}
+
 pub fn decompile(out: &mut impl Write, args: &crate::args::DecompileArgs, options: &Options) -> Result<()> {
     let project = open(&args.file, options)?;
     if args.isolated {
@@ -1022,7 +1091,10 @@ pub fn decompile(out: &mut impl Write, args: &crate::args::DecompileArgs, option
             ..Default::default()
         }));
     }
-    let address = project.resolve(&args.at)?;
+    if args.all {
+        return decompile_all(out, &project, args.jobs, options);
+    }
+    let address = project.resolve(args.at.as_deref().expect("--at is required without --all"))?;
     if args.exact_entry {
         let result = project.decompile_entry(&rampage_api::DecompileEntryRequest {
             address,

@@ -380,18 +380,24 @@ next wave:
   callback. `decompile_entry`, which reads no whole program, does not know that nothing calls a handler. Also fixed:
   the reset handler of `raw-cortex-m-tables.elf` was refused, for the wrong `switch` value (`jumptable.cc`).
 - [ ] **Move older Ghidra patches out of the vendored sources** where nothing in Ghidra has to change, to make updates
-  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 29 files differ from 12.1.4, by
-  636 lines added and 69 removed. Done: far jumps, switch helpers and default names (`shim.cc`); what the printer, the
+  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 31 files differ from 12.1.4, by
+  690 lines added and 71 removed. Done: far jumps, switch helpers and default names (`shim.cc`); what the printer, the
   p-code operations and the call, result and string-argument actions do differently (`src/extensions.hh`); tail calls
   and calls that do not return (`src/flow_walk.hh`: the translator changes each instruction's p-code while Ghidra
   follows the flow, so nothing has to be walked before), after which `flow.cc`, `flow.hh` and `architecture.hh` are
   Ghidra's own. Next: `grammar.cc` and `type.cc` (type libraries), and the parameter order and float typing of
   hard-float ARM in `fspec.cc`/`fspec.hh`. Patches that fix a Ghidra bug stay, and could be offered upstream
   (`emulateutil.cc`, `jumptable.cc`).
-- [ ] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
+- [x] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
   took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the
   server and workers per call). Find where our time goes (worker start, image load, prototype derivation, Ghidra)
   before choosing a fix; then a whole-program export or job.
+  Done. Most of the time went into 166 worker processes for 39 functions: half only asked for the program's language,
+  most others decompiled one callee for a comment, and each spent 0.12 s of 0.16 s on setup. Workers now take several
+  functions (`decompile/several.rs`): 3.4 s in place of 13.4 s for 39 functions on another Mach-O, of 8,232 functions,
+  and 43 s for all of it with `function decompile --all`. Some functions never ended (a stack buffer Ghidra moved lower
+  each round, `varmap.cc`) or decompiled a huge jump target for its result. What is left is Ghidra's own time, and
+  the second pass for missing arguments (over half of the worker time in one profile).
 - [x] **AArch64 calls miss arguments too**: the same comparison shows `die()` for `die(msg, ...)` and `init()` for
   `init(x0)` where the caller passes them. Done with the fourteenth-run argument fix: `die(msg)` is shown; of 461
   scored AArch64 calls, 403 were right before and 450 are now.

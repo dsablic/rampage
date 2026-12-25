@@ -608,8 +608,8 @@ named in `omitted`) with its `at`, or its `error`, in the order given (entries n
 the next function would not fit the 60,000-byte result, or the call has run 60 seconds, it and the rest are named
 in `next`, the arguments (with the same `view`, `exact_entry`, `explore_encrypted`, `declarations`) of the call
 that continues, with `next_note` saying why; a function whose C needs pages is named in `decompile_alone`
-(decompile it alone to page it). `page` refuses with a list. With a supervised worker up to four functions of a
-list decompile at once, each in its own worker process. `declarations: false` (one function or a list) drops the
+(decompile it alone to page it). `page` refuses with a list. With a supervised worker a list decompiles in up to
+four worker processes at once, each with up to four functions. `declarations: false` (one function or a list) drops the
 local variable declarations Ghidra prints at the top of the body, counted in `declarations_omitted`; their tokens
 go and later spans move with the text. Pages are of the C without them, so a `code_page` says `declarations: false`
 to pass again with `next_page`. `decompile` returns C with its diagnostics and structured recovery evidence;

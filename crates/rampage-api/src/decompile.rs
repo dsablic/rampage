@@ -10,6 +10,7 @@ mod go_abi;
 mod handlers;
 mod image;
 mod isolated;
+mod several;
 
 /// One function's structured result, or why it has none.
 pub(crate) type StructureOutcome = Result<rampage_decompiler::StructuredResult, String>;
@@ -49,6 +50,7 @@ impl Eq for DecompilerConfigurationRevision {}
 
 pub(crate) use go_abi::GoPrototypes;
 pub(crate) use isolated::query_types as isolated_type_query;
+pub(crate) use several::Ready;
 pub(crate) use symbols::posix_context;
 pub(crate) use symbols::stub_targets as import_stub_targets;
 pub(crate) use symbols::{CodeDataAccesses, code_data_accesses, stores_candidate};
@@ -528,8 +530,8 @@ impl Project {
             // from another build) ends the run at once.
             let mut pending: Vec<&[(u64, String)]> = named.chunks(STRUCTURE_BATCH).rev().collect();
             while let Some(chunk) = pending.pop() {
-                match isolated::decompile_batch(self, &annotations, &options, &config, chunk, limit) {
-                    Ok(results) => out.extend(results.into_iter().map(|result| {
+                match isolated::decompile_batch(self, &annotations, &options, &config, chunk, limit, false) {
+                    Ok((results, _)) => out.extend(results.into_iter().map(|result| {
                         let outcome = result.structure.ok_or_else(|| result.error.unwrap_or_default());
                         (result.address, outcome)
                     })),

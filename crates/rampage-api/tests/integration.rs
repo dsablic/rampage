@@ -96,6 +96,7 @@ mod runtime_compare;
 mod search_wrapper;
 mod signature_import;
 mod sleigh_surface;
+mod slow_functions;
 mod tail_calls;
 mod test_targets;
 mod wasm_pyinstaller;

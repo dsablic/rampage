@@ -1103,8 +1103,15 @@ pub(crate) struct XrefsArgs {
 #[derive(Args)]
 pub(crate) struct DecompileArgs {
     pub(crate) file: PathBuf,
-    #[arg(long)]
-    pub(crate) at: String,
+    #[arg(long, required_unless_present = "all")]
+    pub(crate) at: Option<String>,
+    /// Every function of the program, in address order, decompiled in several worker processes at once; a function
+    /// that fails is named with its error
+    #[arg(long, conflicts_with_all = ["at", "isolated", "exact_entry", "explore_encrypted", "view", "page"])]
+    pub(crate) all: bool,
+    /// With --all, worker processes at once (default: half the processors)
+    #[arg(long, requires = "all", value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub(crate) jobs: Option<u16>,
     /// Override the format-selected Ghidra compiler ID (gcc, windows, apcs, macosx, ...)
     #[arg(long)]
     pub(crate) compiler: Option<String>,

@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::sync::atomic::AtomicBool;
 
 use rampage_decompiler::DecompilerOptions;
@@ -17,7 +16,8 @@ struct TypeInspection<'a> {
     declarations: &'a [(String, Option<u32>)],
     extra_operations: &'a [rampage_decompiler::worker::WorkerOperation],
     hint_context: Option<&'a std::collections::BTreeSet<u64>>,
-    batch: Option<rampage_decompiler::worker::WorkerBatch>,
+    /// And whether its functions' text and tokens are wanted.
+    batch: Option<(rampage_decompiler::worker::WorkerBatch, bool)>,
 }
 
 /// Whether `error` says the worker cannot run any request (missing, from another build or protocol, or no
@@ -37,7 +37,8 @@ pub(crate) fn worker_refused(error: &ApiError) -> bool {
 }
 
 /// Decompiles `functions` (entry, name) in one worker process, each limited to `limit`, for their structured
-/// results only: no tokens, cache or lazily derived context.
+/// results, and with `tokens` their text and tokens: no cache or lazily derived context. Also the language they were
+/// decompiled as.
 pub(crate) fn decompile_batch(
     project: &Project,
     annotations: &Annotations,
@@ -45,7 +46,8 @@ pub(crate) fn decompile_batch(
     config: &WorkerConfig,
     functions: &[(u64, String)],
     limit: std::time::Duration,
-) -> Result<Vec<rampage_decompiler::worker::WorkerBatchResult>, ApiError> {
+    tokens: bool,
+) -> Result<(Vec<rampage_decompiler::worker::WorkerBatchResult>, String), ApiError> {
     let binary = &project.binary;
     let functions = functions
         .iter()
@@ -72,10 +74,11 @@ pub(crate) fn decompile_batch(
             declarations: &[],
             extra_operations: &[],
             hint_context: None,
-            batch: Some(rampage_decompiler::worker::WorkerBatch { functions, time_limit_ms }),
+            batch: Some((rampage_decompiler::worker::WorkerBatch { functions, time_limit_ms }, tokens)),
         },
     )?;
-    output.batch.ok_or_else(|| ApiError::Unavailable("worker omitted batch results".to_owned()))
+    let results = output.batch.ok_or_else(|| ApiError::Unavailable("worker omitted batch results".to_owned()))?;
+    Ok((results, output.language_id))
 }
 
 pub(super) fn decompile(
@@ -164,6 +167,34 @@ pub(crate) fn query_types_cancellable(
     )
 }
 
+/// The language and data organization the worker decompiles the program's code as, which import prototypes depend on.
+/// It takes a worker of its own to tell; only the architecture, the options and the worker decide it, so it is asked
+/// once for them.
+fn import_context(
+    project: &Project,
+    annotations: &Annotations,
+    options: &DecompilerOptions,
+    config: &WorkerConfig,
+    cancellation: &AtomicBool,
+) -> Result<(String, rampage_decompiler::DataOrganization), ApiError> {
+    let key = format!("{options:?}\0{}", crate::decompile_cache::worker_stamp(config));
+    let known = || project.import_context.lock().unwrap_or_else(|poison| poison.into_inner());
+    // Another specification directory can come and go unseen.
+    let kept = std::env::var_os("GHIDRA_INSTALL_DIR").is_none();
+    if let Some((_, language_id, organization)) = known().as_ref().filter(|(known, ..)| kept && *known == key) {
+        return Ok((language_id.clone(), *organization));
+    }
+    let query = rampage_decompiler::worker::TypeQuery::Inventory;
+    let context = query_types_cancellable(project, annotations, options, config, query, &[], cancellation)?;
+    let organization = rampage_decompiler::DataOrganization {
+        pointer: context.data_organization.pointer,
+        int: context.data_organization.int,
+        long: context.data_organization.long,
+    };
+    *known() = Some((key, context.language_id.clone(), organization));
+    Ok((context.language_id, organization))
+}
+
 fn run(
     project: &Project,
     annotations: &Annotations,
@@ -198,11 +229,9 @@ fn run(
         .map(|region| {
             check()?;
             let mut hex_bytes = String::with_capacity(region.bytes.len() * 2);
-            for (index, byte) in region.bytes.iter().enumerate() {
-                if index.is_multiple_of(4096) {
-                    check()?;
-                }
-                write!(hex_bytes, "{byte:02x}").expect("write hex");
+            for part in region.bytes.chunks(1 << 20) {
+                check()?;
+                rampage_arch::hex::push_bytes(&mut hex_bytes, part);
             }
             Ok::<_, ApiError>(WorkerMapping {
                 base: region.base,
@@ -224,26 +253,8 @@ fn run(
     crate::debug_layout_import::validate_replay_source(project, annotations)?;
     let mut operations = symbols::plan(project, annotations)?;
     if type_query.is_none() && symbols::requires_import_context(&operations) {
-        let context = query_types_cancellable(
-            project,
-            annotations,
-            options,
-            config,
-            rampage_decompiler::worker::TypeQuery::Inventory,
-            &[],
-            cancellation,
-        )?;
-        symbols::specialize_imports(
-            annotations,
-            options,
-            &context.language_id,
-            rampage_decompiler::DataOrganization {
-                pointer: context.data_organization.pointer,
-                int: context.data_organization.int,
-                long: context.data_organization.long,
-            },
-            &mut operations,
-        )?;
+        let (language_id, organization) = import_context(project, annotations, options, config, cancellation)?;
+        symbols::specialize_imports(annotations, options, &language_id, organization, &mut operations)?;
     } else if type_query.is_some() {
         // A model-only child query must not install an OS-specific fallback before its context is known.
         operations.retain(|operation| {
@@ -263,7 +274,7 @@ fn run(
         crate::propagation::hint_operations(project, options, annotations, single.then_some(address))?
     });
     let decompiled: Vec<u64> = match &batch {
-        Some(batch) => batch.functions.iter().map(|function| function.address).collect(),
+        Some((batch, _)) => batch.functions.iter().map(|function| function.address).collect(),
         None if single => vec![address],
         None => Vec::new(),
     };
@@ -296,10 +307,10 @@ fn run(
         code_modes: modes.into_iter().map(|(address, thumb)| WorkerCodeMode { address, thumb }).collect(),
         operations,
         decompile: WorkerFunction { address, name: name.clone(), thumb },
-        tokens: batch.is_none(),
+        tokens: batch.as_ref().is_none_or(|(_, tokens)| *tokens),
         validate_only,
         type_query,
-        batch,
+        batch: batch.map(|(batch, _)| batch),
     };
     check()?;
     let mut remaining = config.clone();
@@ -364,6 +375,27 @@ pub(super) fn finish_output(
         structure,
         variables,
     })
+}
+
+/// One function's decompilation out of a batch that asked for tokens; `None` where it failed, or another run with more
+/// time may give a better one.
+pub(super) fn finish_batched(
+    result: rampage_decompiler::worker::WorkerBatchResult,
+    name: &str,
+    language_id: &str,
+) -> Option<Decompilation> {
+    let text = result.text.filter(|text| !text.starts_with(rampage_decompiler::ARGUMENT_SEARCH_UNFINISHED))?;
+    let output = rampage_decompiler::worker::WorkerOutput {
+        type_declarations: None,
+        type_inventory: None,
+        text,
+        language_id: language_id.to_owned(),
+        data_organization: rampage_decompiler::worker::WorkerDataOrganization { pointer: 0, int: 0, long: 0 },
+        tokens: Some(result.tokens?),
+        structure: Some(result.structure?),
+        batch: None,
+    };
+    finish_output(output, result.address, name.to_owned(), false).ok()
 }
 
 #[cfg(test)]

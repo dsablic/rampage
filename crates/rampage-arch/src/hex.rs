@@ -32,10 +32,24 @@ pub fn deserialize_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result
 
 /// Lowercase hex digits for `bytes`, without separators.
 pub fn bytes(bytes: &[u8]) -> String {
-    use std::fmt::Write;
     let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(text, "{byte:02x}");
-    }
+    push_bytes(&mut text, bytes);
     text
+}
+
+/// Appends lowercase hex digits for `bytes` to `text`: a digit at a time from a table, for whole images.
+pub fn push_bytes(text: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    text.extend(
+        bytes.iter().flat_map(|byte| [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]]).map(char::from),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bytes_are_two_lowercase_digits_each() {
+        let every: Vec<u8> = (0..=u8::MAX).collect();
+        assert_eq!(super::bytes(&every), every.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    }
 }

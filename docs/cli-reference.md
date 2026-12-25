@@ -87,6 +87,7 @@ rampage binary analyze module.dylib --all-architectures --workflow triage-report
 | `function list FILE [--name TEXT] [--symbols-only]` | `funcs` | Recursive-descent functions, or symbols only |
 | `function disassemble FILE [--at ADDRESS] [--count N]` | `disasm` | Instructions; defaults to the entry point |
 | `function decompile FILE --at ADDRESS [--isolated]` | `decompile` | Embedded Ghidra C and recovery diagnostics |
+| `function decompile FILE --all [--jobs N]` | `decompile` | The C of every function in address order, or JSON rows (`address`, `name`, `code`, `recovery_status`, or `error`); N worker processes at once, by default half the processors |
 | `function summarize FILE --at ADDRESS` | `summarize` | Structural CFG/reference summary, not recovered source |
 | `function pseudocode FILE --at ADDRESS [--structured]` | `pseudocode` | Partial ARM64 SSA with explicit unknowns |
 | `function xrefs FILE --to ADDRESS` (or `--at`) or `--from ADDRESS` | `xrefs` | Code/data references; exactly one direction. A field reached through a base register shows `[read 1B at base 0x20000100+0xb, base from ADDRESS]` |

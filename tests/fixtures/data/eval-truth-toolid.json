@@ -601,6 +601,7 @@
     "../bin/out-args-thumb.elf": "an ARMv7 Thumb-2 executable of assembly routines that pass a call the address of a local just stored through, built with clang and lld without a libc (build-out-args.sh)",
     "../bin/pop-return-arm.elf": "an ARMv7 ARM-mode executable of assembly routines that return by loading the saved return address into pc, built with clang and lld without a libc (build-pop-return.sh)",
     "../bin/pop-return-thumb.elf": "an ARMv7 Thumb-2 executable of assembly routines that return by loading the saved return address into pc, built with clang and lld without a libc (build-pop-return.sh)",
+    "../bin/slow-functions-x64.elf": "a freestanding x86-64 C executable for functions that are slow to decompile, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/stack-args-arm.elf": "a hard-float A32 C executable for what lies at the bottom of a caller's frame, argument or not, built with clang and lld without a libc (build-stack-args.sh)",
     "../bin/stack-args-mips.elf": "a big-endian MIPS32 C executable for what lies at the bottom of a caller's frame, argument or not, built with clang and lld without a libc (build-stack-args.sh)",
     "../bin/stack-args-thumb.elf": "a Cortex-M4 C executable for what lies at the bottom of a caller's frame, argument or not, built with clang and lld without a libc (build-stack-args.sh)",

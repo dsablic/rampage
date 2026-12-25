@@ -153,6 +153,15 @@ fn automatic_specification_gate(
     )))
 }
 
+/// Whether the user gave types that reach a function through those it calls or is called by ([`lazy_context`]).
+pub(crate) fn types_propagate(annotations: &Annotations) -> bool {
+    !(annotations.signatures().is_empty()
+        && annotations.local_types().is_empty()
+        && annotations.globals().is_empty()
+        && annotations.data_types().is_empty()
+        && annotations.type_hints().is_empty())
+}
+
 pub(crate) fn lazy_context(
     project: &Project,
     state: &mut crate::decompile::DecompilerState,
@@ -191,12 +200,7 @@ fn lazy_context_with_fingerprint(
     cancellation: &std::sync::atomic::AtomicBool,
     fingerprint: impl FnOnce() -> Result<FingerprintAvailability, ApiError>,
 ) -> Result<(Annotations, Vec<String>), ApiError> {
-    if annotations.signatures().is_empty()
-        && annotations.local_types().is_empty()
-        && annotations.globals().is_empty()
-        && annotations.data_types().is_empty()
-        && annotations.type_hints().is_empty()
-    {
+    if !types_propagate(annotations) {
         return Ok((annotations.snapshot(), Vec::new()));
     }
     let fingerprint = match fingerprint()? {

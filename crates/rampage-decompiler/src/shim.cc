@@ -2672,8 +2672,10 @@ bool resultStorage(const FuncProto &proto, VarnodeData &storage) {
     return true;
 }
 
-// How many functions, one jumping to the next, the result of a jump is looked for through.
+// How many functions, one jumping to the next, the result of a jump is looked for through, and the raw p-code
+// operations of the largest one decompiled for it.
 constexpr size_t jumpedFunctions = 16;
+constexpr size_t resultOperations = 16384;
 
 // Whether the functions reached from `entry` by jumps alone are few and none leads back to one before it: only then is
 // what each returns the same whichever of them is asked about first.
@@ -2688,7 +2690,7 @@ bool jumpsEnd(Handle *handle, uintb entry, std::set<uintb> &above, size_t &budge
 }
 
 // Where the function at `entry` returns a value: as its given prototype says, else as its own decompilation shows.
-// False where it returns none, or that is not known.
+// False where it returns none, or that is not known (tooLargeForResult).
 bool ownResult(Handle *handle, uintb entry, VarnodeData &storage) {
     Architecture *arch = handle->arch;
     Funcdata *function =
@@ -2697,12 +2699,34 @@ bool ownResult(Handle *handle, uintb entry, VarnodeData &storage) {
     if (function->getFuncProto().isOutputLocked()) return resultStorage(function->getFuncProto(), storage);
     std::set<uintb> above;
     size_t budget = jumpedFunctions;
-    if (!jumpsEnd(handle, entry, above, budget)) return false;
+    if (flowFacts(handle, entry).operations > resultOperations || !jumpsEnd(handle, entry, above, budget)) return false;
     consumedParameters(handle, entry);
     auto found = handle->ownResults.find(entry);
     if (found == handle->ownResults.end()) return false;
     storage = found->second;
     return true;
+}
+
+// Whether what the function at `entry` returns depends on one, reached from it by jumps alone, too large to be
+// decompiled for its result (ownResult).
+bool tooLargeForResult(Handle *handle, uintb entry) {
+    Architecture *arch = handle->arch;
+    Scope *global = arch->symboltab->getGlobalScope();
+    std::set<uintb> visited{entry};
+    std::vector<uintb> pending{entry};
+    while (!pending.empty() && visited.size() <= jumpedFunctions) {
+        const std::vector<uintb> jumped = flowFacts(handle, pending.back()).jumped;
+        pending.pop_back();
+        for (uintb target : jumped) {
+            const Funcdata *function = global->queryFunction(Address(arch->getDefaultCodeSpace(), target));
+            if (function == nullptr || function->getFuncProto().isNoReturn()
+                || function->getFuncProto().isOutputLocked() || !visited.insert(target).second)
+                continue;
+            if (flowFacts(handle, target).operations > resultOperations) return true;
+            pending.push_back(target);
+        }
+    }
+    return false;
 }
 
 // The results of the functions the one at `entry` calls by a jump, which are its own. Takes derived locks off
@@ -4895,6 +4919,8 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         rampage::verifyCalleeTypeHints(fd, hintContext);
         fd->setInferenceHint(nullptr, nullptr);
         if (!handle->preparingTypeHintContext) recordCalls(handle, fd);
+        if (!fd->getFuncProto().isOutputLocked() && tooLargeForResult(handle, addr))
+            fd->warningHeader("A function this one ends with a jump to is too large to look for its result");
         LimitedOutput buffer;
         std::ostream out(&buffer);
         out.exceptions(std::ios::badbit | std::ios::failbit);

@@ -53,6 +53,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   limit left the search undone (batch results, which carry no text, do not). A static executable or firmware does not
   say which system it is for, so `open` there may show a mode its flags do not call for, and a static `open` or `fcntl`
   known only by its symbol, not identified as the library's, may show leftover registers as optional arguments.
+  Whether a function that a jump at the end leads to returns something is not looked for in one of more than 16,384
+  operations either: the jumping function shows as `void`, with a `WARNING`.
   Decompiling a function whose calls miss arguments takes about twice as long, since it is done again with them. A
   parameter its function never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
   ([type propagation](type-propagation.md#parameter-types-from-callees)).
@@ -134,8 +136,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   addresses the function references (a string built from immediates is not one), and as `constants` only
   immediates of at least 0x100 that are no address in the image, so small flags and masks are left out; `notable`
   instructions are chosen by mnemonic. `decompile` with a list of addresses (at most 16 a call) decompiles up to
-  four at once when each runs in its own supervised worker process (each worker under its own memory limit, so
-  four take up to four times one's memory), one after another in-process (one engine);
+  four functions in each of up to four supervised worker processes at once (each worker under its own memory limit,
+  so four take up to four times one's memory), one after another in-process (one engine);
   functions decompiled past the result budget are not returned (the next call finds them in the store). After 60
   seconds it starts no further function and names the rest in `next`, but a function already being decompiled runs
   to its own limit, and cancelling the MCP request does not stop it. `declarations: false` drops only the block of

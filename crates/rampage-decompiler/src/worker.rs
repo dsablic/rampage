@@ -35,8 +35,11 @@ pub const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
+/// The error of a batch's functions left out because the ones before them filled its output. Only a batch with tokens
+/// leaves any out: their size is not bounded by their number.
+pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -148,7 +151,7 @@ pub struct WorkerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_query: Option<TypeQuery>,
     /// Decompiles these functions in place of `decompile`, each under its own time limit, returning each one's
-    /// structured result (no text or tokens) in [`WorkerOutput::batch`].
+    /// structured result, and with `tokens` its text and tokens, in [`WorkerOutput::batch`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<WorkerBatch>,
 }
@@ -167,6 +170,10 @@ pub struct WorkerBatchResult {
     pub address: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<crate::StructuredResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Vec<WorkerToken>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1413,8 +1420,29 @@ fn validate_layout_operations(
 }
 
 /// Decompiles the functions of `batch`, each within its limit.
-fn decompile_batch(engine: &mut Decompiler, batch: &WorkerBatch) -> Result<Vec<WorkerBatchResult>, String> {
+fn worker_tokens(engine: &Decompiler) -> Vec<WorkerToken> {
+    let tokens = engine.tokens().into_iter();
+    tokens
+        .map(|token| WorkerToken { text: token.text, kind: token.kind, address: token.address, span: token.span })
+        .collect()
+}
+
+/// With `shown_bytes`, text and tokens too, and no further function once the serialized results are over half of it.
+fn decompile_batch(
+    engine: &mut Decompiler,
+    batch: &WorkerBatch,
+    shown_bytes: Option<usize>,
+) -> Result<Vec<WorkerBatchResult>, String> {
     let mut results: Vec<WorkerBatchResult> = Vec::with_capacity(batch.functions.len());
+    let failed = |address, error: String| WorkerBatchResult {
+        address,
+        structure: None,
+        text: None,
+        tokens: None,
+        error: Some(error),
+    };
+    let mut bytes = 0;
+    let most = shown_bytes.map_or(usize::MAX, |bytes| bytes / 2);
     let limit = std::time::Duration::from_millis(batch.time_limit_ms);
     for function in &batch.functions {
         // A function can break the engine and still have its result. Every later one would fail: fail the batch, which
@@ -1423,27 +1451,45 @@ fn decompile_batch(engine: &mut Decompiler, batch: &WorkerBatch) -> Result<Vec<W
             let before = results.last().map_or(0, |result| result.address);
             return Err(format!("the decompiler became unusable at {before:#x}"));
         }
+        if bytes > most {
+            results.push(failed(function.address, BATCH_FULL.to_owned()));
+            continue;
+        }
         if function.name.contains('\0') || function.address > engine.address_highest() {
-            results.push(WorkerBatchResult {
-                address: function.address,
-                structure: None,
-                error: Some("invalid function".to_owned()),
-            });
+            results.push(failed(function.address, "invalid function".to_owned()));
             continue;
         }
         let mut decompile = || {
-            engine.decompile(function.address, &function.name, function.thumb)?;
-            engine.structured_result()
+            let text = engine.decompile(function.address, &function.name, function.thumb)?;
+            let structure = engine.structured_result()?;
+            Ok::<_, crate::Error>((structure, shown_bytes.map(|_| (text, worker_tokens(engine)))))
         };
         let outcome = if batch.time_limit_ms == 0 { decompile() } else { crate::with_time_limit(limit, decompile) };
         if outcome.is_err() && !engine.usable() {
             return Err(format!("the decompiler became unusable at {:#x}", function.address));
         }
         results.push(match outcome {
-            Ok(structure) => WorkerBatchResult { address: function.address, structure: Some(structure), error: None },
-            Err(error) => {
-                WorkerBatchResult { address: function.address, structure: None, error: Some(error.to_string()) }
+            Ok((structure, None)) => WorkerBatchResult {
+                address: function.address,
+                structure: Some(structure),
+                text: None,
+                tokens: None,
+                error: None,
+            },
+            Ok((structure, Some((text, tokens)))) => {
+                let result = WorkerBatchResult {
+                    address: function.address,
+                    structure: Some(structure),
+                    text: Some(text),
+                    tokens: Some(tokens),
+                    error: None,
+                };
+                let size = serialize_bounded(&result, most).map(|text| text.len());
+                bytes += *size.as_ref().unwrap_or(&0);
+                // One this large needs an output of its own.
+                if size.is_ok() { result } else { failed(function.address, "output too large for a batch".to_owned()) }
             }
+            Err(error) => failed(function.address, error.to_string()),
         });
     }
     Ok(results)
@@ -1645,7 +1691,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
         if batch.functions.len() > MAX_BATCH_FUNCTIONS {
             return Err(format!("a batch decompiles at most {MAX_BATCH_FUNCTIONS} functions"));
         }
-        let results = decompile_batch(&mut engine, batch)?;
+        let results = decompile_batch(&mut engine, batch, request.tokens.then_some(MAX_STDOUT_BYTES))?;
         let organization = engine.data_organization();
         return Ok(WorkerOutput {
             batch: Some(results),
@@ -1675,13 +1721,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             .decompile(request.decompile.address, &request.decompile.name, request.decompile.thumb)
             .map_err(|error| error.to_string())?
     };
-    let tokens = request.tokens.then(|| {
-        engine
-            .tokens()
-            .into_iter()
-            .map(|token| WorkerToken { text: token.text, kind: token.kind, address: token.address, span: token.span })
-            .collect()
-    });
+    let tokens = request.tokens.then(|| worker_tokens(&engine));
     let organization = engine.data_organization();
     let structure = if request.validate_only || query_only {
         None
@@ -5210,11 +5250,41 @@ mod tests {
             time_limit_ms: 0,
         };
         // The second would fail for the first one's fault: the caller splits the batch.
-        let error = decompile_batch(&mut engine(), &batch(&[0x1020, 0x1030])).unwrap_err();
+        let error = decompile_batch(&mut engine(), &batch(&[0x1020, 0x1030]), None).unwrap_err();
         assert!(error.contains("unusable at 0x1020"), "{error}");
         let mut alone = engine();
-        let results = decompile_batch(&mut alone, &batch(&[0x1020])).unwrap();
+        let results = decompile_batch(&mut alone, &batch(&[0x1020]), None).unwrap();
         assert!(results[0].structure.is_some() && results[0].error.is_none() && !alone.usable());
+    }
+
+    #[test]
+    fn a_batch_with_tokens_leaves_out_what_its_output_has_no_room_for() {
+        // Three functions that return their argument: `mov eax, edi; ret`.
+        let mut code = [0xcc; 48];
+        for start in [0, 16, 32] {
+            code[start..start + 3].copy_from_slice(&[0x89, 0xf8, 0xc3]);
+        }
+        let batch = WorkerBatch {
+            functions: [0x1000, 0x1010, 0x1020]
+                .map(|address| WorkerFunction { address, name: format!("f_{address:x}"), thumb: false })
+                .into(),
+            time_limit_ms: 0,
+        };
+        let run = |shown_bytes| {
+            let segments = [crate::Segment { base: 0x1000, bytes: &code, writable: false }];
+            let mut engine = Decompiler::open(Arch::X86_64, false, &segments).unwrap();
+            decompile_batch(&mut engine, &batch, shown_bytes).unwrap()
+        };
+        let all = run(Some(MAX_STDOUT_BYTES));
+        assert!(all.iter().all(|result| result.text.is_some() && result.tokens.is_some() && result.error.is_none()));
+        assert!(run(None).iter().all(|result| result.structure.is_some() && result.text.is_none()));
+        let size = serde_json::to_string(&all[0]).unwrap().len();
+        // Room for one and a half: the second goes over it, and the third is left for another batch.
+        let errors: Vec<_> = run(Some(size * 3)).into_iter().map(|result| result.error).collect();
+        assert_eq!(errors, [None, None, Some(BATCH_FULL.to_owned())]);
+        // One larger than the room is refused, and the next one still tried.
+        let errors: Vec<_> = run(Some(size)).into_iter().map(|result| result.error).collect();
+        assert!(errors.iter().all(|error| error.as_deref().is_some_and(|error| error.contains("too large"))));
     }
 
     #[test]

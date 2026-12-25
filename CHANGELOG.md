@@ -8,6 +8,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 ### Changes
 
+- `rampage function decompile --all FILE` writes the C of every function in address order (`--json`: an array), several
+  worker processes at a time (`--jobs`), each decompiling many functions. A Mach-O of 8,232 functions takes 43 s on a
+  14-core machine.
+- `decompile` with a list of addresses is faster: a worker decompiles up to four functions, then the callees whose
+  parameters say what a constant structure holds, and the program's language is asked of a worker once. 39 functions
+  of the same Mach-O in three calls take 3.4 s in place of 13.4 s.
+- Decompiling a function that steps back from an indexed pointer into a stack buffer (`run[i - 1]` in an insertion
+  sort) ends. Ghidra moved the buffer's start lower in each round of its analysis, without end.
+- Decompiling a function that ends with a jump to a very large one no longer decompiles that one, of more than 16,384
+  p-code operations, to see whether it returns something; a `WARNING` comment says so.
 - Functions that only a Cortex-M ELF's data names are found without symbols: the handlers of command tables, arrays of
   function pointers, device records, callbacks in literal pools and the `.init_array` and `.fini_array` entries. Nothing
   calls them directly, and in an image linked at 0 a table's address was not taken for a reference, so a stripped image
@@ -53,8 +63,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the lookup's index for the switch value and followed table entries that the bounds check excludes: such a function
   was refused with "Unavailable instruction".
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 28 and the worker
-  protocol 28, so stored results are redone.
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 29 and the worker
+  protocol 29, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional

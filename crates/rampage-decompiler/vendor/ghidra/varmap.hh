@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: AliasChecker::gatherIndexed and gatherStep.
 /// \file varmap.hh
 /// \brief Classes for keeping track of local variables and reconstructing stack layout
 
@@ -162,6 +163,8 @@ public:
   const vector<AddBase> &getAddBase(void) const { return addBase; }	///< Get the collection of pointer Varnodes
   const vector<uintb> &getAlias(void) const { return alias; }		///< Get the list of alias starting offsets
   static void gatherAdditiveBase(Varnode *startvn,vector<AddBase> &addbase);
+  static intb gatherIndexed(Varnode *vn);
+  static uintb gatherStep(Varnode *vn,uintb val);
   static uintb gatherOffset(Varnode *vn);
 };
 

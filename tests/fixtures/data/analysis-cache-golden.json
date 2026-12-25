@@ -115,6 +115,7 @@
     "bin/pop-return-thumb.elf": "1920824c586e14b5f6844422116b063064d9c3d8419e3d93ebf48b45a9725460",
     "bin/pyinstaller-27.macho": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
     "bin/pyinstaller-312.elf": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
+    "bin/slow-functions-x64.elf": "b29a31127f73313d733caeea1f68052eb4111c00862ac1645cf8c6c0f8b28788",
     "bin/stack-args-arm.elf": "06a240a9be4c995070fdc18f542a5cbf5b2b8a81c244b3d958d5a4cbca5ed1d0",
     "bin/stack-args-mips.elf": "3d71e7ed3005af3bc79bd83619a554ea9b7c3c3141e481d9bb34b4bf88487ecd",
     "bin/stack-args-thumb.elf": "d5d49ffa35001ffec12f90ae7251f5032421e6f337258ba1ee60455d53e1b740",

@@ -2408,7 +2408,7 @@ const DECOMPILE_LIST_TIME: std::time::Duration = std::time::Duration::from_secs(
 
 fn decompile_tool(project: &Project, args: DecompileToolArgs) -> Result<Value, ApiError> {
     match &args.at {
-        DecompileAt::One(at) => decompile_one(project, at, &args),
+        DecompileAt::One(at) => decompile_one(&crate::decompile::Ready::new(project), at, &args),
         DecompileAt::Several(list) => decompile_several(project, list, &args),
     }
 }
@@ -2489,9 +2489,10 @@ fn decompile_several(project: &Project, list: &[String], args: &DecompileToolArg
     Ok(result)
 }
 
-/// Functions a decompile list decompiles at once when each runs in its own supervised worker process. In-process
+/// Supervised worker processes a decompile list decompiles in at once, and functions each does. In-process
 /// decompilation shares one engine (behind the project's decompiler lock), so it runs one at a time.
 const DECOMPILE_LIST_THREADS: usize = 4;
+const DECOMPILE_LIST_BATCH: usize = 4;
 
 /// Each target's list row (its code view without variables and structure rows, or its error), in order; `None` for
 /// one not started: past the time budget, or once the rows done already fill a result. True when the time budget
@@ -2503,9 +2504,10 @@ fn decompile_rows(
     started: std::time::Instant,
 ) -> (Vec<Option<Value>>, bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let ready = crate::decompile::Ready::new(project);
     let row = |at: &str, resolved: &Result<u64, String>| {
         let mut row = match resolved {
-            Ok(_) => decompile_one(project, at, args)
+            Ok(_) => decompile_one(&ready, at, args)
                 .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() })),
             Err(error) => serde_json::json!({ "error": error }),
         };
@@ -2525,6 +2527,20 @@ fn decompile_rows(
     } else {
         1
     };
+    // One batch a thread where the list is short.
+    let batch = targets.len().div_ceil(threads).clamp(1, DECOMPILE_LIST_BATCH);
+    let batches: Vec<_> = targets.chunks(batch).collect();
+    // A batch's functions, then what their C shows the constant arguments of, each in one worker.
+    let prepare = |batch: &[(&String, Result<u64, String>)]| {
+        if threads == 1 || args.exact_entry || args.explore_encrypted {
+            return;
+        }
+        let addresses: Vec<u64> = batch.iter().filter_map(|(_, resolved)| resolved.clone().ok()).collect();
+        ready.prepare(addresses.iter().copied());
+        let made = addresses.iter().filter_map(|&address| ready.made(address));
+        ready
+            .prepare(made.flat_map(|made| crate::constant_data::callees(project, &made.structure)).collect::<Vec<_>>());
+    };
     let next = AtomicUsize::new(0);
     let bytes = AtomicUsize::new(0);
     let out_of_time = AtomicBool::new(false);
@@ -2534,24 +2550,36 @@ fn decompile_rows(
     let work = || {
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= targets.len() || bytes.load(Ordering::Relaxed) > DECOMPILE_LIST_BYTES {
+            let Some(targets) = batches.get(index) else { break };
+            if bytes.load(Ordering::Relaxed) > DECOMPILE_LIST_BYTES {
                 break;
             }
             if started.elapsed() >= DECOMPILE_LIST_TIME {
                 out_of_time.store(true, Ordering::Relaxed);
                 break;
             }
-            let (at, resolved) = &targets[index];
-            let value = row(at, resolved);
-            // A function left for a call of its own takes no room in this result.
-            let size = value.to_string().len();
-            let paged = value.get("code_page").is_some_and(|page| page["pages"] != 1);
-            let entry = value.get("address").and_then(Value::as_str).map_or_else(|| format!("#{index}"), str::to_owned);
-            let first = counted.lock().unwrap_or_else(|poison| poison.into_inner()).insert(entry);
-            if first && !paged && size <= DECOMPILE_LIST_BYTES {
-                bytes.fetch_add(size, Ordering::Relaxed);
+            prepare(targets);
+            for (index, (at, resolved)) in
+                targets.iter().enumerate().map(|(place, target)| (index * batch + place, target))
+            {
+                // One the batch left out is decompiled alone now, unless time ran out meanwhile.
+                let left_out = resolved.as_ref().is_ok_and(|&address| ready.made(address).is_none());
+                if left_out && started.elapsed() >= DECOMPILE_LIST_TIME {
+                    out_of_time.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let value = row(at, resolved);
+                // A function left for a call of its own takes no room in this result.
+                let size = value.to_string().len();
+                let paged = value.get("code_page").is_some_and(|page| page["pages"] != 1);
+                let entry =
+                    value.get("address").and_then(Value::as_str).map_or_else(|| format!("#{index}"), str::to_owned);
+                let first = counted.lock().unwrap_or_else(|poison| poison.into_inner()).insert(entry);
+                if first && !paged && size <= DECOMPILE_LIST_BYTES {
+                    bytes.fetch_add(size, Ordering::Relaxed);
+                }
+                *rows[index].lock().unwrap_or_else(|poison| poison.into_inner()) = Some(value);
             }
-            *rows[index].lock().unwrap_or_else(|poison| poison.into_inner()) = Some(value);
         }
     };
     if threads == 1 {
@@ -2660,9 +2688,10 @@ fn decompile_list_result(
     result
 }
 
-fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Result<Value, ApiError> {
+fn decompile_one(ready: &crate::decompile::Ready, at: &str, args: &DecompileToolArgs) -> Result<Value, ApiError> {
+    let project = ready.project();
     let (address, thumb_note) = project.thumb_code_address(project.resolve(at)?);
-    let mut structure = None;
+    let mut made = None;
     let value = if args.exact_entry {
         serde_json::to_value(project.decompile_entry(&crate::DecompileEntryRequest {
             address,
@@ -2671,9 +2700,9 @@ fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Resul
     } else if args.explore_encrypted {
         serde_json::to_value(project.decompile_encrypted(address)?)
     } else {
-        let result = project.decompile(address)?;
-        let value = serde_json::to_value(&result);
-        structure = Some(result.structure);
+        let result = ready.decompile(address)?;
+        let value = serde_json::to_value(&*result);
+        made = Some(result);
         value
     };
     let mut value = value.map_err(|error| ApiError::Invalid(format!("decompilation serialization: {error}")))?;
@@ -2681,8 +2710,8 @@ fn decompile_one(project: &Project, at: &str, args: &DecompileToolArgs) -> Resul
     crate::unreachable_blocks::collapse(&mut value);
     crate::inline_strings::annotate(&mut value, project.binary.target().data_big_endian);
     // An exact entry's C stays within its bounded context, which other functions are outside of.
-    if let Some(structure) = &structure {
-        crate::constant_data::annotate(project, structure, &mut value)?;
+    if let Some(made) = &made {
+        crate::constant_data::annotate(ready, &made.structure, &mut value)?;
     }
     if args.declarations == Some(false) {
         drop_declarations(&mut value);

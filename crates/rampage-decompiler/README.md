@@ -39,6 +39,9 @@ an argument register for a use other than the call where the storing instruction
 stores a word at exactly the address of a local.
 Switch values: `jumptable.cc` (`findSmallestNormal`) keeps a value a guard bounds, not the index of what it was loaded
 from, though that has fewer values: the guard may turn some of what is loaded away.
+Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherIndexed`, `gatherStep`) take a step back from a pointer for
+one below a stack array only as far as its index has not added it; the array's start moved lower in each round of the
+analysis otherwise, without end.
 Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can
 be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.

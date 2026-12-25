@@ -213,6 +213,8 @@ pub struct Project {
     /// The embedded decompiler, built once over the executable segments on first use. Behind a mutex because
     /// Ghidra's decompiler is not thread-safe and a project is shared across threads.
     pub(crate) decompiler: std::sync::Mutex<crate::decompile::DecompilerState>,
+    /// What the decompiler worker said its language and data organization are, and for which options and worker.
+    pub(crate) import_context: std::sync::Mutex<Option<(String, String, rampage_decompiler::DataOrganization)>>,
     /// Data packs layered over the bundled heuristic databases.
     packs: RwLock<Arc<Packs>>,
     /// Go register-ABI prototypes, derived once on first decompilation.
@@ -535,6 +537,7 @@ impl Project {
             analysis_store_status: OnceLock::new(),
             analysis_store_pending: std::sync::Mutex::new(None),
             decompile_counts: Default::default(),
+            import_context: Default::default(),
             parameter_evidence: std::sync::atomic::AtomicBool::new(true),
             mmio_accesses: OnceLock::new(),
             code_data_accesses: OnceLock::new(),

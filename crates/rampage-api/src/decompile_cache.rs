@@ -28,7 +28,7 @@ use crate::{AnalysisStore, Project};
 /// Bump whenever the decompilation pipeline (the engine, the symbol, type and propagation plans, or the result
 /// shape) changes for the same key inputs. `decompile_cache_golden` (tests/integration) records digests of the
 /// decompiled C per fixture function and OS under this version and fails when they change but the version did not.
-pub const DECOMPILE_CACHE_VERSION: u32 = 28;
+pub const DECOMPILE_CACHE_VERSION: u32 = 29;
 
 /// A stored decompilation as kept in the store: everything [`Decompilation`] holds except what is recomputed from
 /// it (`recovery_status` and `variables`, both functions of `structure`).
@@ -220,7 +220,7 @@ fn decode(body: &[u8], address: u64) -> Option<Decompilation> {
 
 /// The worker executable the supervisor would start for `config` (as `rampage_decompiler::worker` resolves it),
 /// by path, size and modification time, so another worker build never reads this one's results.
-fn worker_stamp(config: &rampage_decompiler::worker::WorkerConfig) -> String {
+pub(crate) fn worker_stamp(config: &rampage_decompiler::worker::WorkerConfig) -> String {
     let executable = match &config.executable {
         Some(path) => Some(path.clone()),
         None => match std::env::var_os("RAMPAGE_WORKER") {

@@ -12,6 +12,7 @@ use rampage_decompiler::results::{ArgumentStorage, CallArgument, CallValueStatus
 use rampage_loaders::Details;
 use serde_json::Value;
 
+use crate::decompile::Ready;
 use crate::{ApiError, Project};
 
 /// Functions decompiled for the fields of their parameters, for one function's C.
@@ -37,6 +38,7 @@ struct Parameter {
 
 struct Reader<'a> {
     project: &'a Project,
+    ready: &'a Ready<'a>,
     started: Instant,
     /// The parameters of each callee looked at.
     callees: BTreeMap<u64, Vec<Parameter>>,
@@ -44,37 +46,35 @@ struct Reader<'a> {
     skipped: BTreeSet<u64>,
 }
 
-impl Reader<'_> {
-    /// Whether `address` can hold `fields`: file-backed data nothing writes once the program runs, outside every
-    /// discovered function and the file's own headers and tables, where each field is aligned. A null pointer, a
-    /// marker (1, 2) and a count passed in an address's place are no addresses.
-    fn constant(&self, address: u64, fields: &[PointeeField]) -> Result<bool, ApiError> {
-        let binary = &self.project.binary;
-        let Some(segment) = binary.segment_containing(address).filter(|segment| segment.perms.read) else {
-            return Ok(false);
-        };
-        let section = binary
-            .sections
-            .iter()
-            .find(|section| section.address <= address && address - section.address < section.size);
-        // Written by the loader only, then made read-only.
-        let sealed = section.is_some_and(|section| match &binary.details {
-            Details::Elf(elf) => elf.relro != "none" && section.name.starts_with(".data.rel.ro"),
-            _ => matches!(segment.name.as_str(), "__DATA_CONST" | "__AUTH_CONST") && section.name == "__const",
-        });
-        let aligned = fields.iter().all(|field| {
-            let size = u64::from(field.size.clamp(1, 8)).next_power_of_two();
-            address.wrapping_add(u64::from(field.offset)).is_multiple_of(size)
-        });
-        Ok(address != 0
-            && aligned
-            && (sealed || !segment.perms.write)
-            && !binary.is_synthetic(segment)
-            && (section.is_some() || binary.sections.is_empty())
-            && !self.project.loaded_pointers().metadata.iter().any(|range| range.contains(&address))
-            && self.project.function_containing(address)?.is_none())
-    }
+/// Whether `address` can hold `fields`: file-backed data nothing writes once the program runs, outside every
+/// discovered function and the file's own headers and tables, where each field is aligned. A null pointer, a
+/// marker (1, 2) and a count passed in an address's place are no addresses.
+fn constant(project: &Project, address: u64, fields: &[PointeeField]) -> Result<bool, ApiError> {
+    let binary = &project.binary;
+    let Some(segment) = binary.segment_containing(address).filter(|segment| segment.perms.read) else {
+        return Ok(false);
+    };
+    let section =
+        binary.sections.iter().find(|section| section.address <= address && address - section.address < section.size);
+    // Written by the loader only, then made read-only.
+    let sealed = section.is_some_and(|section| match &binary.details {
+        Details::Elf(elf) => elf.relro != "none" && section.name.starts_with(".data.rel.ro"),
+        _ => matches!(segment.name.as_str(), "__DATA_CONST" | "__AUTH_CONST") && section.name == "__const",
+    });
+    let aligned = fields.iter().all(|field| {
+        let size = u64::from(field.size.clamp(1, 8)).next_power_of_two();
+        address.wrapping_add(u64::from(field.offset)).is_multiple_of(size)
+    });
+    Ok(address != 0
+        && aligned
+        && (sealed || !segment.perms.write)
+        && !binary.is_synthetic(segment)
+        && (section.is_some() || binary.sections.is_empty())
+        && !project.loaded_pointers().metadata.iter().any(|range| range.contains(&address))
+        && project.function_containing(address)?.is_none())
+}
 
+impl Reader<'_> {
     fn parameters(&mut self, callee: u64) -> &[Parameter] {
         if !self.callees.contains_key(&callee) {
             if self.callees.len() >= MAX_CALLEES || self.started.elapsed() >= MAX_TIME {
@@ -82,7 +82,7 @@ impl Reader<'_> {
                 return &[];
             }
             // One that does not decompile leaves the C as it is.
-            let found = self.project.decompile(callee).ok().filter(|result| result.address == callee);
+            let found = self.ready.decompile(callee).ok().filter(|result| result.address == callee);
             let parameters = found.map_or_else(Vec::new, |result| parameters(&result.structure));
             self.callees.insert(callee, parameters);
         }
@@ -161,7 +161,7 @@ impl Reader<'_> {
                 .map(|parameter| parameter.fields.clone())
                 .unwrap_or_default();
             if !fields.is_empty()
-                && self.constant(value, &fields)?
+                && constant(self.project, value, &fields)?
                 && let Some(values) = self.values(value, &fields, true)?
             {
                 return Ok(format!("{label} {values}"));
@@ -259,22 +259,25 @@ fn call_extent(code: &str, from: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Adds the values of the constant structures `value`, the JSON of a decompilation with `structure`, passes by
-/// address, each once.
-pub(crate) fn annotate(project: &Project, structure: &StructuredResult, value: &mut Value) -> Result<(), ApiError> {
+/// One of the `count` arguments of a direct call to `callee`: the address of data that can be a constant structure.
+struct Passed<'a> {
+    callee: u64,
+    argument: &'a CallArgument,
+    count: usize,
+    address: u64,
+}
+
+fn passed_constants<'a>(project: &Project, structure: &'a StructuredResult) -> Result<Vec<Passed<'a>>, ApiError> {
+    let mut found = Vec::new();
     if project.binary.format == rampage_loaders::Format::Snapshot {
-        return Ok(());
+        return Ok(found);
     }
-    let mut reader = Reader { project, started: Instant::now(), callees: BTreeMap::new(), skipped: BTreeSet::new() };
     let stubs = std::cell::OnceCell::new();
     // An import's stub reads nothing itself.
     let stub = |callee: u64| {
         let names = stubs.get_or_init(|| rampage_analysis::functions::stub_names(&project.binary));
         names.iter().any(|(address, _)| *address == callee)
     };
-    let mut seen = BTreeSet::new();
-    let mut inserted: Vec<(usize, String)> = Vec::new();
-    let mut omitted = 0;
     for call in &structure.calls {
         let (Some(callee), false) = (call.target, call.indirect) else { continue };
         // A callee discovery did not reach is a function by this call.
@@ -286,33 +289,68 @@ pub(crate) fn annotate(project: &Project, structure: &StructuredResult, value: &
         for argument in arguments {
             let Some(address) = passed_address(argument) else { continue };
             // A string shows as one already.
-            let shown =
-                seen.contains(&(address, callee)) || crate::listing::string_at(&project.binary, address).is_some();
-            // Before the callee is decompiled for its fields.
-            if shown || !reader.constant(address, &[])? || stub(callee) {
-                continue;
+            if crate::listing::string_at(&project.binary, address).is_none()
+                && constant(project, address, &[])?
+                && !stub(callee)
+            {
+                found.push(Passed { callee, argument, count: arguments.len(), address });
             }
-            let fields = reader.fields(callee, argument, arguments.len());
-            if fields.is_empty() || !reader.constant(address, &fields)? {
-                continue;
-            }
-            seen.insert((address, callee));
-            if inserted.len() >= MAX_STRUCTURES {
-                omitted += 1;
-                continue;
-            }
-            let at = value["code"].as_str().zip(value["tokens"].as_array());
-            let spellings: Vec<String> =
-                [format!("{address:#x}"), address.to_string()].into_iter().chain(project.name_at(address)).collect();
-            let Some(at) = at.and_then(|(code, tokens)| statement_end(code, tokens, callee, &spellings)) else {
-                continue;
-            };
-            if let Some(values) = reader.values(address, &fields, false)? {
-                let label = project.pointer_label(address, true)?.unwrap_or_else(|| format!("{address:#x}"));
-                let comment = (at, format!(" /* {label}: {values} */"));
-                if !inserted.iter().any(|(_, text)| *text == comment.1) {
-                    inserted.push(comment);
-                }
+        }
+    }
+    Ok(found)
+}
+
+/// The functions decompiled for the values [`annotate`] shows in the C of `structure`'s function, those they pass a
+/// pointer on to left out.
+pub(crate) fn callees(project: &Project, structure: &StructuredResult) -> Vec<u64> {
+    distinct(&passed_constants(project, structure).unwrap_or_default())
+}
+
+fn distinct(passed: &[Passed]) -> Vec<u64> {
+    let mut callees = Vec::new();
+    for passed in passed {
+        if callees.len() < MAX_CALLEES && !callees.contains(&passed.callee) {
+            callees.push(passed.callee);
+        }
+    }
+    callees
+}
+
+/// Adds the values of the constant structures `value`, the JSON of a decompilation with `structure`, passes by
+/// address, each once. The callees' decompilations are taken from `ready`.
+pub(crate) fn annotate(ready: &Ready, structure: &StructuredResult, value: &mut Value) -> Result<(), ApiError> {
+    let project = ready.project();
+    let passed = passed_constants(project, structure)?;
+    ready.prepare(distinct(&passed));
+    let mut reader =
+        Reader { project, ready, started: Instant::now(), callees: BTreeMap::new(), skipped: BTreeSet::new() };
+    let mut seen = BTreeSet::new();
+    let mut inserted: Vec<(usize, String)> = Vec::new();
+    let mut omitted = 0;
+    for Passed { callee, argument, count, address } in passed {
+        if seen.contains(&(address, callee)) {
+            continue;
+        }
+        let fields = reader.fields(callee, argument, count);
+        if fields.is_empty() || !constant(project, address, &fields)? {
+            continue;
+        }
+        seen.insert((address, callee));
+        if inserted.len() >= MAX_STRUCTURES {
+            omitted += 1;
+            continue;
+        }
+        let at = value["code"].as_str().zip(value["tokens"].as_array());
+        let spellings: Vec<String> =
+            [format!("{address:#x}"), address.to_string()].into_iter().chain(project.name_at(address)).collect();
+        let Some(at) = at.and_then(|(code, tokens)| statement_end(code, tokens, callee, &spellings)) else {
+            continue;
+        };
+        if let Some(values) = reader.values(address, &fields, false)? {
+            let label = project.pointer_label(address, true)?.unwrap_or_else(|| format!("{address:#x}"));
+            let comment = (at, format!(" /* {label}: {values} */"));
+            if !inserted.iter().any(|(_, text)| *text == comment.1) {
+                inserted.push(comment);
             }
         }
     }
