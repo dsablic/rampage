@@ -198,10 +198,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   after a direct call reads `s0` or `d0` before writing it or passes it on to a function that takes it; that of a
   function called only through pointers, and two floats in `s0` and `s1` (`float _Complex`), still read as `void`. So
   does, without such a caller, a call's result returned after other work (`x = f(p); p->n = 1; return x;`). If no
-  caller reads the second of two floats, the result shows as the first; a structure of two doubles always does. A
-  `double` parameter shows as `in_d0`, and is missing from calls. Where a function uses both `s0` and the wider register
-  over it, a call's result can show as `extraout_s0` or `in_d0`. A callee that ignores one of its float registers still
-  lists it (s4 among s0-s6).
+  caller reads the second of two floats, the result shows as the first; a structure of two doubles always does. Of
+  the `double` parameters in float registers, one that the code only reads half of shows as a float, one whose halves
+  are used apart (under a condition, on an FPU without doubles) as two, and a ninth on the stack is missing from calls.
+  Where a function uses both `s0` and the wider register over it, a call's result can show as `extraout_s0`. A callee
+  that ignores one of its float registers still lists it (s4 among s0-s6).
 - `search` field mode's `class` visits the vtable's slot targets and the functions referencing the vtable: a
   constructor inlined into another function, and methods reached only through a base class's table, are not visited.
   `list_strings` `refs` counts references to a string's first byte; references into it are `tail_references`, and

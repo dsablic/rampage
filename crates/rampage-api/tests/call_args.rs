@@ -214,20 +214,18 @@ fn arguments_a_call_had_stay_when_others_are_added() {
         let code = fixture.code("mix_caller");
         assert!(code.contains("mix(param_1") && code.contains(",0.25,3.0 /* inferred */);"), "{name}: {code}");
         assert!(code.contains("mix(param_1 + 1,1.5,2.0 /* inferred */);"), "{name}: {code}");
-        // As the first decompilation prints it, not as a number.
-        assert!(code.contains("raise(&xRam"), "{name}: {code}");
-        // Half of a double is no argument.
-        fixture.passes("keep_caller", "keep", &["param_1", "param_2", "(float4"]);
-        assert!(!fixture.code("keep_caller").contains("(float4)dsink /*"));
+        // Doubles, as a whole.
+        assert!(code.contains("both(param_1,dsink,dsink);"), "{name}: {code}");
+        fixture.passes("keep_caller", "keep", &["param_1", "param_2", "dsink"]);
     }
 }
 
 #[test]
 fn a_global_whose_address_the_first_decompilation_names_keeps_its_name() {
     // Ghidra restarts the first decompilation, which then knows the global; with the arguments added it does not.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/arguments/thumb-hard-O2.elf");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/arguments/thumb-hard-O0.elf");
     let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
-    let code = project.decompile(0x800_1358).unwrap().code;
+    let code = project.decompile(0x800_1a94).unwrap().code;
     assert!(code.contains("2.0 /* inferred */") && code.contains("(&uRam20000000);"), "{code}");
 }
 

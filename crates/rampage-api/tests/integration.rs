@@ -52,6 +52,7 @@ mod derived_cache;
 mod detect;
 mod diagnostics;
 mod dotnet;
+mod double_args;
 mod embedded;
 mod endpoints;
 mod ergonomics;

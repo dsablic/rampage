@@ -61,7 +61,7 @@ own function out of `b`'s reach (`far_jumps`), and one to a switch helper of lib
 (`nameFunction`) and answers what the classes below ask.
 
 In `src/extensions.hh`, `ExtendedArchitecture` puts these in the place of Ghidra's when it builds its printer, p-code
-operations and actions, and refuses to start if an action it replaces is not there exactly once:
+operations and actions, and refuses to start if an action it replaces is not there as often as expected:
 
 - `Printer` prints comments before and after arguments (`argumentComments`), and names volatile accesses without a
   symbol as the global scope does.
@@ -80,8 +80,13 @@ pass, one the first did not have and the callee does not read.
 - `RecoverResult` keeps a return value the function also stores where callers read it (`callersReadResult`), the result
   of a function it ends with a jump to (`jumpResult`), and, of two return registers that hold one value (`vmov r0,s0` at
   the end), the one it was moved to. It also returns a double as a whole, whose low half only Ghidra takes for the
-  result (`joinDouble`); `RecoverCallResults` does the same for the result of a call. `NameResult` has a function name
-  the register its callers read (`callersResult`) where no instruction does: Ghidra considers no other for a result.
+  result (`joinDouble`); `RecoverCallResults` does the same for the result of a call. `NameRegisters` has a function
+  name the register its callers read (`callersResult`) where no instruction does (Ghidra considers no other for a
+  result), and the doubles it reads by halves (`readsDoubles`), which keeps them whole.
+- `RecoverParameters` finds the function's own parameters, and `RecoverArguments` a call's arguments, as Ghidra does,
+  and doubles in float registers too: the hard-float ARM conventions list the registers of their halves only. Both hand
+  Ghidra the halves, then join what it accepted. `MarkParameters` marks such a double as a value the program sets, as
+  Ghidra marks inputs that may be parameters.
 - `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
   known string's address (`integerPointerArgument`).
 

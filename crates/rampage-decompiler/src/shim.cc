@@ -519,6 +519,18 @@ public:
         return resultWanted && oneFloatResult.count(entry.getOffset()) != 0;
     }
 
+    // The doubles that the function being decompiled and those it calls take in pairs of float registers, by entry
+    // (doublesTaken).
+    std::map<uintb, std::set<std::pair<const AddrSpace *, uintb>>> doubleInputs;
+    std::vector<Address> readsDoubles(const Address &entry) const override {
+        std::vector<Address> doubles;
+        auto found = doubleInputs.find(entry.getOffset());
+        if (found == doubleInputs.end()) return doubles;
+        for (const auto &storage : found->second)
+            doubles.emplace_back(const_cast<AddrSpace *>(storage.first), storage.second);
+        return doubles;
+    }
+
     // Entries of functions a jump from another function calls (rampage_decomp_called_functions), in order.
     std::vector<uintb> calledFunctions;
     bool jumpCallsFunction(const Address &entry) const override {
@@ -688,6 +700,8 @@ struct Handle {
     std::set<uintb> effectsApplied;
     std::map<uintb, std::vector<EffectRecord>> effectOverrides;
     std::map<uintb, FlowFacts> flowFacts;
+    // The doubles each function takes, by entry and how many more functions were looked at (doublesTaken).
+    std::map<std::pair<uintb, int4>, std::set<std::pair<const AddrSpace *, uintb>>> doublesTaken;
     // Every byte of the default convention's argument registers, and the parameters each function was found to read
     // (consumedParameters).
     std::map<std::pair<AddrSpace *, uintb>, size_t> argumentBytes;
@@ -701,6 +715,7 @@ struct Handle {
     // The convention's argument registers in the order it fills them, integer ones and float ones, and the size a
     // variadic function saves a float one in.
     std::vector<ArgumentBytes> argumentOrder[2];
+    std::vector<std::pair<const AddrSpace *, uintb>> floatStorage;  // Of the float ones
     // The same registers of both kinds in the order a call lists its arguments; empty where one takes another's place
     // (Windows x64).
     std::vector<std::pair<ArgumentBytes, std::string>> argumentList;
@@ -1411,6 +1426,7 @@ void indexArgumentBytes(Handle *handle) {
             });
             if (bytes.none() || integer) break;
             handle->argumentOrder[kind].push_back(bytes);
+            if (kind == 1) handle->floatStorage.emplace_back(storage.space, storage.offset);
             order[kind].push_back(storage);
         }
     }
@@ -1503,6 +1519,7 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
         // What may still be the entry's; what on every path is, or was made from it; what some path has not read.
         ArgumentBytes held, own, unread;
         std::set<Storage> frame;  // registers and temporaries holding an address in the frame
+        std::map<Storage, ArgumentBytes> halves;  // callee-saved registers holding what one float register did
         bool seen = false;
     };
     // The blocks of flow just followed have no index of their own yet.
@@ -1525,6 +1542,9 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
     auto walk = [&](const BlockBasic *block, State &now, bool record) {
         // Temporaries holding a copy of an argument register, and the register bytes others are made from.
         std::map<Storage, ArgumentBytes> copies, origins;
+        // What the instruction at hand moves out of float registers one at a time.
+        Address instruction;
+        ArgumentBytes moved;
         auto look = [&](const std::map<Storage, ArgumentBytes> &temporaries, const Varnode *value,
                         const ArgumentBytes &registers) {
             if (value->getSpace()->getType() != IPTR_INTERNAL) return argumentBytes(handle, value) & registers;
@@ -1551,6 +1571,16 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
             const PcodeOp *op = *iter;
             const Varnode *out = op->getOut();
             OpCode code = op->code();
+            // `vmov r0, r1, d0` is one read of a double as well, though it names a half at a time.
+            if (op->getAddr() != instruction) moved.reset();
+            instruction = op->getAddr();
+            if (record && code == CPUI_COPY && op->getIn(0)->getSize() == 4) {
+                moved |= look(origins, op->getIn(0), now.own);
+                const std::vector<ArgumentBytes> &floats = handle->argumentOrder[1];
+                for (size_t i = 0; i + 1 < floats.size(); i += 2)
+                    if (floats[i].count() == 4 && ((floats[i] | floats[i + 1]) & ~moved).none())
+                        facts.wide.insert(handle->floatStorage[i]);
+            }
             if (code == CPUI_CALL || code == CPUI_CALLIND) {
                 Address target = code == CPUI_CALL ? callTarget(scratch, op) : Address();
                 // The registers a call through a pointer reads to find its target.
@@ -1568,6 +1598,18 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
                 copies.clear();
                 origins.clear();
                 continue;
+            }
+            // A read of two registers as one that hold the halves of a double.
+            for (int4 slot = 0; slot < op->numInput() && record && !now.halves.empty(); ++slot) {
+                const Varnode *in = op->getIn(slot);
+                if (in->getSize() != 8 || in->getSpace()->getType() != IPTR_PROCESSOR) continue;
+                auto low = now.halves.find(storageOf(in));
+                auto high = now.halves.find(Storage(in->getSpace(), in->getOffset() + 4));
+                if (low == now.halves.end() || high == now.halves.end()) continue;
+                const std::vector<ArgumentBytes> &floats = handle->argumentOrder[1];
+                for (size_t i = 0; i + 1 < floats.size(); i += 2)
+                    if (low->second == floats[i] && high->second == floats[i + 1])
+                        facts.wide.insert(handle->floatStorage[i]);
             }
             // Ghidra puts `r0 = r0` at an ARM indirect call.
             if (code == CPUI_COPY && storageOf(op->getIn(0)) == storageOf(out)) continue;
@@ -1614,6 +1656,17 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
             if (record && (written & now.unread).any()) facts.unread[noCallee] |= written & now.unread;
             now.held &= ~written;
             now.unread &= ~written;
+            const uintb end = out->getOffset() + uintb(out->getSize());
+            for (auto half = now.halves.begin(); half != now.halves.end();) {
+                const bool lost = half->first.first == out->getSpace() && half->first.second < end
+                    && out->getOffset() < half->first.second + 4;
+                half = lost ? now.halves.erase(half) : std::next(half);
+            }
+            // `vmov s16, s2`, `vmov s17, s3` keep a double over a call.
+            if (code == CPUI_COPY && out->getSize() == 4 && out->getSpace()->getType() == IPTR_PROCESSOR
+                && handle->arch->defaultfp->hasEffect(out->getAddr(), 4) == ghidra::EffectRecord::unaffected)
+                for (const ArgumentBytes &floats : handle->argumentOrder[1])
+                    if (floats.count() == 4 && origin == floats) now.halves[storageOf(out)] = floats;
             if ((written & origin).none()) now.own &= ~written;
             // `or $fp, $sp, $zero`
             bool address = frame
@@ -1646,9 +1699,14 @@ void argumentFlow(Handle *handle, const Funcdata &scratch, FlowFacts &facts) {
                 merged.unread |= now.unread;
                 for (auto iter = merged.frame.begin(); iter != merged.frame.end();)
                     iter = now.frame.count(*iter) == 0 ? merged.frame.erase(iter) : std::next(iter);
+                for (auto iter = merged.halves.begin(); iter != merged.halves.end();) {
+                    auto same = now.halves.find(iter->first);
+                    const bool kept = same != now.halves.end() && same->second == iter->second;
+                    iter = kept ? std::next(iter) : merged.halves.erase(iter);
+                }
             }
             if (before.seen && before.held == merged.held && before.own == merged.own
-                && before.unread == merged.unread && before.frame == merged.frame)
+                && before.unread == merged.unread && before.frame == merged.frame && before.halves == merged.halves)
                 continue;
             queue.push_back(next);
         }
@@ -1777,6 +1835,46 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
         if (target != entry && std::find(facts.callees.begin(), facts.callees.end(), target) == facts.callees.end())
             facts.callees.push_back(target);
     return handle->flowFacts.emplace(entry, std::move(facts)).first->second;
+}
+
+// How many functions, one calling the next, are searched for the one that reads a double they pass on.
+constexpr int4 passedDoubleDepth = 4;
+
+// The doubles the function at `entry` takes in pairs of float registers: those it reads (FlowFacts::wide), and those it
+// passes on, in the registers it got them in, to a function that takes them. `depth` more functions are looked at.
+const std::set<std::pair<const AddrSpace *, uintb>> &doublesTaken(Handle *handle, uintb entry, int4 depth) {
+    const auto key = std::make_pair(entry, depth);
+    auto known = handle->doublesTaken.find(key);
+    if (known != handle->doublesTaken.end()) return known->second;
+    std::set<std::pair<const AddrSpace *, uintb>> taken;
+    if (handle->arch->backedCode(entry)) {
+        const FlowFacts &facts = flowFacts(handle, entry);
+        taken = facts.wide;
+        const std::map<uintb, ArgumentBytes> passed = facts.passed;
+        const std::vector<ArgumentBytes> &floats = handle->argumentOrder[1];
+        for (const auto &[callee, bytes] : passed)
+            for (size_t i = 0; depth > 0 && i + 1 < floats.size(); i += 2)
+                if (((floats[i] | floats[i + 1]) & ~bytes).none()
+                    && doublesTaken(handle, callee, depth - 1).count(handle->floatStorage[i]) != 0)
+                    taken.insert(handle->floatStorage[i]);
+    }
+    return handle->doublesTaken.emplace(key, std::move(taken)).first->second;
+}
+
+// MemArchitecture::doubleInputs for the function at `entry`, where the conventions have no register for a double. Of
+// its own, those it only passes on are left out: that they are arguments is inferred (addMissingArguments), and shown
+// so.
+std::map<uintb, std::set<std::pair<const AddrSpace *, uintb>>> doubleInputs(Handle *handle, uintb entry) {
+    std::map<uintb, std::set<std::pair<const AddrSpace *, uintb>>> inputs;
+    const FlowFacts &facts = flowFacts(handle, entry);
+    const std::vector<ArgumentBytes> &floats = handle->argumentOrder[1];
+    if (floats.empty() || floats[0].count() != 4) return inputs;
+    for (uintb callee : facts.callees) {
+        const auto &taken = doublesTaken(handle, callee, passedDoubleDepth);
+        if (!taken.empty()) inputs[callee] = taken;
+    }
+    inputs[entry] = facts.wide;
+    return inputs;
 }
 
 // How many functions, one calling the next, are searched for a double by oneFloatResult.
@@ -2427,6 +2525,7 @@ void resetCalleeInference(Handle *handle) {
     handle->unknownWrites.clear();
     handle->limitedWrites.clear();
     handle->flowFacts.clear();
+    handle->doublesTaken.clear();
     handle->consumedParameters.clear();
     handle->ownResults.clear();
     handle->consumedStack.clear();
@@ -2497,8 +2596,8 @@ constexpr size_t consumedBudget = 32768;
 constexpr size_t argumentOperations = 16384;
 constexpr int4 argumentRounds = 3;
 
-// Removes the float parameters that are halves of a double the function reads whole: the conventions list the registers
-// of ARM's hard-float ABI one by one, so a double has no place among a call's arguments, and half of one is no value.
+// Removes the float parameters that are halves of a double the function reads whole, where the decompiler did not make
+// them one (RecoverParameters): half of a double is no value to pass.
 void dropHalves(const Handle *handle, const FlowFacts &facts, std::vector<VarnodeData> &parameters) {
     for (const auto &[space, offset] : facts.wide) {
         auto half = [&, space = space, offset = offset](const VarnodeData &storage) {
@@ -2587,19 +2686,23 @@ std::map<uintb, VarnodeData> jumpResults(Handle *handle, uintb entry) {
     return results;
 }
 
-// Lets the function at `entry`, and no other, see `results` while in scope.
-struct JumpResultsScope {
+// Lets the function at `entry`, and no other, see `results` and its doubleInputs while in scope.
+struct CallerFactsScope {
     MemArchitecture *arch;
     std::map<uintb, VarnodeData> results;
     uintb wanted;
-    JumpResultsScope(MemArchitecture *arch, uintb entry, const std::map<uintb, VarnodeData> &now)
-        : arch(arch), results(arch->jumpResults), wanted(arch->jumpResultsWanted) {
+    std::map<uintb, std::set<std::pair<const AddrSpace *, uintb>>> doubles;
+    CallerFactsScope(Handle *handle, uintb entry, const std::map<uintb, VarnodeData> &now)
+        : arch(handle->arch), results(arch->jumpResults), wanted(arch->jumpResultsWanted),
+          doubles(doubleInputs(handle, entry)) {
         arch->jumpResults = now;
         arch->jumpResultsWanted = entry;
+        arch->doubleInputs.swap(doubles);
     }
-    ~JumpResultsScope() {
+    ~CallerFactsScope() {
         arch->jumpResults.swap(results);
         arch->jumpResultsWanted = wanted;
+        arch->doubleInputs.swap(doubles);
     }
 };
 
@@ -2623,7 +2726,7 @@ const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) 
             Funcdata *callee = global->queryFunction(Address(code, target));
             if (callee != nullptr) setAside(handle, callee);
         }
-        JumpResultsScope wanted(handle->arch, entry, results);
+        CallerFactsScope wanted(handle, entry, results);
         try {
             arch->clearAnalysis(function);
             function->followFlow(Address(code, 0), Address(code, code->getHighest()));
@@ -2778,7 +2881,8 @@ bool leftoverValue(const Funcdata *function, const Varnode *value) {
         pending.pop_back();
         if (!visited.insert(current).second) continue;
         if (current->isInput()) {
-            if (current->getSpace()->getType() != IPTR_PROCESSOR) continue;
+            // A global variable's value is none, though Ghidra has it as an input too.
+            if (current->getSpace()->getType() != IPTR_PROCESSOR || current->isPersist()) continue;
             const FuncProto &proto = function->getFuncProto();
             bool parameter = false;
             for (int4 i = 0; i < proto.numParams() && !parameter; ++i) {
@@ -2795,9 +2899,13 @@ bool leftoverValue(const Funcdata *function, const Varnode *value) {
             if (def->isIndirectCreation()) return true;
             pending.push_back(def->getIn(0));
             break;
+        case CPUI_SUBPIECE: {
+            const Varnode *half = rampage::writtenHalf(const_cast<Varnode *>(current));
+            pending.push_back(half == current ? def->getIn(0) : half);
+            break;
+        }
         case CPUI_COPY:
         case CPUI_CAST:
-        case CPUI_SUBPIECE:
         case CPUI_INT_ZEXT:
         case CPUI_INT_SEXT:
             pending.push_back(def->getIn(0));
@@ -3018,8 +3126,10 @@ std::vector<rampage::ConsumedArgument> callArguments(const Handle *handle, const
         if ((bytes & given).none()) arguments.push_back(argument);
     }
     if (arguments.empty()) return arguments;
-    for (const VarnodeData &storage : call.arguments)
-        if (storage.space->getType() == IPTR_PROCESSOR) arguments.push_back({storage, false, false});
+    // One that holds a value of the caller's is an argument again, whatever else the value turns out to be used for.
+    for (size_t i = 0; i < call.arguments.size(); ++i)
+        if (call.arguments[i].space->getType() == IPTR_PROCESSOR)
+            arguments.push_back({call.arguments[i], !call.leftover[i], !call.leftover[i]});
     return arguments;
 }
 
@@ -4627,7 +4737,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         const std::map<uintb, VarnodeData> results = jumpResults(handle, addr);
         if (!handle->preparingTypeHintContext) arch->oneFloatResult = oneFloatResults(handle, addr);
         relockAside(handle);
-        JumpResultsScope jumps(arch, addr, results);
+        CallerFactsScope jumps(handle, addr, results);
         arch->clearAnalysis(fd);
         fd->followFlow(low, high);
         if (handle->inferCalleeEffects) inferCalleeEffects(handle, fd);

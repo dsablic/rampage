@@ -62,8 +62,8 @@ struct Gate {
 const GATES: [Gate; 4] = [
     Gate { build: "x86_64-O2", invented: 10, leftover: 0, scored: 425, right_constants: 66 },
     Gate { build: "aarch64-O2", invented: 6, leftover: 0, scored: 425, right_constants: 67 },
-    Gate { build: "arm-hard-O2", invented: 16, leftover: 1, scored: 417, right_constants: 63 },
-    Gate { build: "thumb-hard-O2", invented: 17, leftover: 1, scored: 425, right_constants: 69 },
+    Gate { build: "arm-hard-O2", invented: 13, leftover: 0, scored: 417, right_constants: 71 },
+    Gate { build: "thumb-hard-O2", invented: 13, leftover: 0, scored: 426, right_constants: 73 },
 ];
 
 /// Everything in which a build is worse than its gate allows, with the cases; empty when it passes.

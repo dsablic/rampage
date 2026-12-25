@@ -357,14 +357,22 @@ next wave:
   recovers `d0` as `s0` only. `widen` and `widened` in `float-results-arm.elf`.
   Done: `RecoverResult` joins the halves where the function writes `d0` as one, `RecoverCallResults` where a caller
   reads both (`extensions.hh`), and `float_results.rs` tells the decompiler of functions whose callers read `d0`. Left:
-  the result of a tail call through an ARM veneer (`ldr pc, [pc, #-4]`), a structure of two doubles, which shows as its
-  first, and `double` parameters (below).
+  the result of a tail call through an ARM veneer (`ldr pc, [pc, #-4]`), and a structure of two doubles, which shows as
+  its first. `double` parameters are done too (below).
 - [x] **Wrong C: a call's result returned after other work is lost** on hard-float ARM: `float x = arith(p); p->n = 1;
   return x;`, or with a `double`, is `void`, since no instruction of the function names `s0` or `d0` after the call,
   also where its callers read the result (`float_results.rs` knows).
   Done: `NameResult` (`extensions.hh`) copies the register callers read to itself before each return, and
   `RecoverResult` gives the call a double it left (`settleCalls`). Without a caller that reads the result it stays
   `void`.
+- [x] **`double` parameters of hard-float ARM functions** show as `in_d0` or two floats, and calls leave them out or
+  pass halves: Ghidra's conventions list `s0` to `s15` only.
+  Done: `RecoverParameters` and `RecoverArguments` (`extensions.hh`) hand Ghidra the halves and join what it accepts,
+  and drop a register left empty before a double; `argumentFlow` (`shim.cc`) finds doubles that code for a Cortex-M4F
+  moves by halves, and `doublesTaken` those only passed on. Fixture double-args.cpp. The argument corpus, six
+  hard-float builds: calls missing an argument 122 to 23, functions missing a parameter 100 to 23, leftovers passed
+  7 to 0, invented parameters 48 to 33. Left: halves used apart under a condition on a Cortex-M4F, and doubles on the
+  stack (`in_stack_…`).
 - [x] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
   to it, has no result (exception return restores r0), and takes no arguments either.
   Done: `decompile/handlers.rs` gives each `void (void)` before any library, debug or analyst signature. Of 43 handlers
@@ -407,8 +415,8 @@ wrong C below was reproduced against the disassembly.
   and follows the stack pointer so that a jump with the frame still in place stays inside the function. Scoring: calls
   scored 2860 to 3016, right 2595 to 2743, `tail_call_not_shown` 258 to 106, invented parameters 156 to 144; no
   constant wrong. Left: functions only ever jumped to in stripped images; a stack pointer restored from memory; 8 more
-  calls miss an argument, all newly scored (a `double` in `d0` on hard-float ARM). A callee that only saves `r0` to its
-  frame reads as variadic, so its calls lose their arguments (`dead_store()`); older than this.
+  calls miss an argument, all newly scored (a `double` in `d0` on hard-float ARM; done since). A callee that only saves
+  `r0` to its frame reads as variadic, so its calls lose their arguments (`dead_store()`); older than this.
 - [x] **Pieces of one large Thumb-1 function are taken for functions** where GCC reaches them with `bl` before their code
   is explored; jumps between them now show as calls (`sub_800b572()` in `embedded-libs-m0.elf`), before as repeated
   bodies. Decide it in discovery: such a piece uses the frame and registers of its caller.
@@ -533,9 +541,8 @@ and hand-tallied. A new question (how the firmware talks to an external chip) to
   Fixture passed-args.cpp; float-args.cpp's `setup_mix` now passes all nine. Left: stack arguments the callee only
   passes on; images with MSVC vtables; registers saved to the frame the way a variadic function does (its optional
   arguments, a last pointer parameter kept in memory); calls whose callee skips a register; functions over 16,384 raw
-  p-code operations; a `double` in a hard-float ARM register (Ghidra's convention has 4-byte float slots only, so a half
-  shows at most); parameters a callee reads only where another path set the register; about twice the time where one is
-  missing; `extraout_s0`/`in_d0` where a function mixes `s0` and `d0`.
+  p-code operations; parameters a callee reads only where another path set the register; about twice the time where one
+  is missing; `extraout_s0`/`in_d0` where a function mixes `s0` and `d0`.
 - [x] **Wrong C: a function returning in `s0` is `void`**: a filter step ends with its result in `s0`, stores it too,
   and callers use it. Its C returns nothing.
   Done: evidence from the callers, hard-float ARM ELF only: `s0` read after a direct call before anything writes it
