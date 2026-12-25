@@ -1,5 +1,5 @@
 {
-  "version": 22,
+  "version": 23,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
@@ -79,6 +79,8 @@
     "bin/math-args-x86.elf": "057f8f96227293499e2cf356e08e3117b78c127e2b30918a211ff1889eb4b308",
     "bin/musl-static-aarch64.elf": "93f94a9faac1f647a8d935e918fc2a4b17ff5e6aed7486efbac2fe2b11234f06",
     "bin/musl-static-x86_64.elf": "358e63c548b2e884d7fe382274060e156b8f051ea6e9f65ae609468359e0ab74",
+    "bin/no-return-arm.elf": "d49099652b2e8d55d76b65bc7861b9d8235c33788dbe2657299727ec2c9d1fd9",
+    "bin/no-return-thumb.elf": "5a0278b3fa4e012c8f93eec13abfcfd559019dde8c48bdc4b90d88df07be0903",
     "bin/objc-arm64-stripped.macho": "42fa7a7be090482b6e1466e91d6568c2cd2578c30c9d44099327196fab87b99c",
     "bin/objc-arm64.macho": "42fa7a7be090482b6e1466e91d6568c2cd2578c30c9d44099327196fab87b99c",
     "bin/objc-arm64e-stripped.macho": "7e834ec3b82cac477b57db3f652722d3653a01c4b56cb34ff335036b2afc937d",

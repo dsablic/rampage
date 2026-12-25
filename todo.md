@@ -392,8 +392,10 @@ wrong C below was reproduced against the disassembly.
   Done, by the float convention each file declares; AArch64 and x86-64 left them out too. Left: soft-float MIPS,
   PowerPC and RISC-V, and raw ARM images, get no float prototypes; x86 shows a truncated double result as
   `extraout_ST0`.
-- [ ] **A loop is invented after a call that does not return** (`__cxa_end_cleanup`): the code after it, another
+- [x] **A loop is invented after a call that does not return** (`__cxa_end_cleanup`): the code after it, another
   function or a landing pad, shows as `do { ... } while (true)`.
+  Done: the name is known, identified names count, and a call followed by a literal or, with the frame still there, by
+  another function ends the path. Left: in a stripped image, a landing pad behind a call of an unidentified callee.
 - [x] **`xrefs` finds nothing for a function whose address only stands in data** (a factory pointer in `.data`), while a
   byte search finds the word. Index aligned words of data sections that hold a function entry, as data references.
   Done: `xrefs` `data_references`, the brief's `data_references`, and a reason in `import_summary`. Relocations decide

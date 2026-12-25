@@ -65,6 +65,7 @@ mod math_args;
 mod mips;
 mod mips16;
 mod module_references;
+mod no_return;
 mod objects;
 mod out_args;
 mod packs;

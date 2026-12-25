@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 // Modified for rampage: a jump to another function is a call and a return where the architecture says so.
+// Modified for rampage: a call that would return into a literal or, on the caller's frame, into another function does not.
 // Modified for rampage: a jump to the return address is not warned about where the architecture calls it ordinary.
 #include "flow.hh"
 
@@ -536,6 +537,55 @@ void FlowInfo::callJumpedFunctions(list<PcodeOp *>::const_iterator oiter,const A
   if (!skipped.empty() && !seenInstruction(nextaddr))
     frames.insert(pair<const Address,Frames>(nextaddr,skipped));
 }
+/// \brief rampage: whether an instruction ends the path: what follows the call it makes, or only nops part from it, is no
+/// code the call can return to
+///
+/// That is a literal the function loads, or the start of another function (Architecture::startsSeparateFunction) while
+/// this one's frame is still there: the callee does not return, though nothing else says so.
+/// \param oiter points at the instruction's first p-code op, the last ones in the raw p-code list
+/// \param curaddr is the address of the instruction
+/// \param nextaddr is the address of the instruction after it
+bool FlowInfo::endsAfterCall(list<PcodeOp *>::const_iterator oiter,const Address &curaddr,const Address &nextaddr)
+
+{
+  bool nop = true;
+  bool calls = false;
+  bool branches = false;
+  for(;oiter!=obank.endDead();++oiter) {
+    const PcodeOp *op = *oiter;
+    OpCode opc = op->code();
+    if (opc == CPUI_COPY && op->getOut()->getAddr() == op->getIn(0)->getAddr()) continue;	// mov r8,r8
+    nop = false;
+    if (opc == CPUI_CALL || opc == CPUI_CALLIND)
+      calls = true;
+    else if (opc == CPUI_BRANCH || opc == CPUI_CBRANCH || opc == CPUI_BRANCHIND || opc == CPUI_RETURN)
+      branches = true;
+    else if (opc == CPUI_LOAD && op->getIn(1)->isConstant())
+      literals.insert(Address(op->getIn(0)->getSpaceFromConst(),op->getIn(1)->getOffset()));
+    // The first input of a call or a branch is where it goes
+    int4 first = (opc == CPUI_CALL || opc == CPUI_BRANCH || opc == CPUI_CBRANCH) ? 1 : 0;
+    for(int4 i=first;i<op->numInput();++i) {
+      if (op->getIn(i)->getSpace() == curaddr.getSpace())
+	literals.insert(op->getIn(i)->getAddr());
+    }
+  }
+  if (calls)
+    calledFrom = curaddr;
+  else if (!nop || calledTo.isInvalid() || curaddr != calledTo) {
+    calledTo = Address();
+    return false;
+  }
+  calledTo = nextaddr;
+  if (branches) {		// A call on a condition: the path goes on where it is not made
+    calledTo = Address();
+    return false;
+  }
+  if (nextaddr == data.getAddress()) return false;
+  if (calls && literals.find(nextaddr) != literals.end()) return true;
+  if (!glb->startsSeparateFunction(nextaddr)) return false;
+  map<Address,Frames>::const_iterator iter = frames.find(nextaddr);
+  return iter != frames.end() && !(*iter).second.empty() && !isFrameGone((*iter).second);
+}
 
 /// \brief Generate p-code for a single machine instruction and process discovered flow information
 ///
@@ -637,14 +687,32 @@ bool FlowInfo::processInstruction(const Address &curaddr,bool &startbasic)
   if (oiter != obank.endDead()) {
     stat.seqnum = (*oiter)->getSeqNum();
     data.opMarkStartInstruction(*oiter); // Mark the first op in the instruction
+    bool ends = false;
     if (flowoverride != Override::NONE)
       data.overrideFlow(curaddr,flowoverride);
-    else if (glb->jumpsCallFunctions())
+    else if (glb->jumpsCallFunctions()) {
       callJumpedFunctions(oiter,curaddr,curaddr+step);
+      ends = endsAfterCall(oiter,curaddr,curaddr+step);
+    }
     xrefControlFlow(oiter,startbasic,isfallthru,(FuncCallSpecs *)0);
+    if (ends && isfallthru) {	// Not where the callee is known not to return
+      artificialHalt(curaddr,PcodeOp::noreturn);
+      data.warning("Subroutine does not return",calledFrom);
+      startbasic = true;
+      isfallthru = false;
+    }
   }
-  else if (glb->jumpsCallFunctions())
+  else if (glb->jumpsCallFunctions()) {
     callJumpedFunctions(oiter,curaddr,curaddr+step);	// rampage: a nop keeps the frame
+    if (endsAfterCall(oiter,curaddr,curaddr+step)) {
+      PcodeOp *haltop = artificialHalt(curaddr,PcodeOp::noreturn);
+      stat.seqnum = haltop->getSeqNum();
+      data.opMarkStartInstruction(haltop);
+      data.warning("Subroutine does not return",calledFrom);
+      startbasic = true;
+      isfallthru = false;
+    }
+  }
 
   if (isfallthru)
     addrlist.push_back(curaddr+step);

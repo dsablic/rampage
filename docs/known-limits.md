@@ -93,6 +93,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   call site alone decides there, and can leave an argument out. Functions called `exp`, `log`, `logb`, `logf`,
   `remainder`, `round` or `trunc` get theirs only when known to be the library's (an import, for one), as programs use
   these names for functions of their own.
+- **A call that does not return can still show what lies behind it.** In a stripped image a callee that leaves through a
+  saved context (`_Unwind_Resume`, `longjmp`) is not proven to never return. Decompiled C ends at a call of one that
+  identification named, or behind which a loaded constant or the certain start of another function (a name, or a
+  prologue that saves the return address) lies; at a call with more of the caller's own code behind it, such as a second
+  landing pad, it goes on, and that can read as a loop. Discovery and the call graphs do not use what a single call shows.
 - **Library prototypes need identification applied.** A stripped binary's `strlen` gets its prototype only after
   `identify_functions` with `apply` names it; decompiling never identifies on its own
   ([type propagation](type-propagation.md#library-prototypes-from-identification)).

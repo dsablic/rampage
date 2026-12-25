@@ -14,8 +14,8 @@ use crate::language::demangle;
 /// (`runtime.gopanic.func1`) return normally.
 ///
 /// Every entry is documented never to return to its caller: C11/POSIX (`exit`, `_Exit`, `abort`, `quick_exit`,
-/// `longjmp`, `pthread_exit`), glibc/musl/Apple `<assert.h>` and fortify/stack-protector handlers, the Itanium C++
-/// ABI and libunwind, Microsoft's Win32/CRT docs (`ExitProcess`, `ExitThread`, `FreeLibraryAndExitThread`,
+/// `longjmp`, `pthread_exit`), glibc/musl/Apple/newlib/Bionic `<assert.h>` and fortify/stack-protector handlers, the
+/// Itanium C++ ABI, its ARM variant (`__cxa_end_cleanup` ends a landing pad there) and libunwind, Microsoft's Win32/CRT docs (`ExitProcess`, `ExitThread`, `FreeLibraryAndExitThread`,
 /// `_CxxThrowException`, `__report_gsfailure`, `_invalid_parameter_noinfo_noreturn`), Objective-C
 /// `objc_exception_throw`, Rust's panic entry points, and the Go runtime functions that `throw`, `panic` or end the
 /// goroutine. Ghidra's `*FunctionsThatDoNotReturn` lists served as a cross-check; entries that can return are left
@@ -40,6 +40,8 @@ const NORETURN: &[&str] = &[
     "__assert_fail",
     "__assert_perror_fail",
     "__assert_rtn",
+    "__assert_func",
+    "__assert2",
     "__stack_chk_fail",
     "__stack_chk_fail_local",
     "__fortify_fail",
@@ -54,7 +56,12 @@ const NORETURN: &[&str] = &[
     "__cxa_pure_virtual",
     "__cxa_deleted_virtual",
     "__cxa_call_unexpected",
+    "__cxa_throw_bad_array_length",
+    "__cxa_call_terminate",
+    "__clang_call_terminate",
+    "__cxa_end_cleanup",
     "_Unwind_Resume",
+    "_Unwind_SjLj_Resume",
     "objc_exception_throw",
     "objc_exception_rethrow",
     // Windows API and the Microsoft CRT.
@@ -223,6 +230,9 @@ mod tests {
             "__assert_fail",
             "__cxa_throw",
             "_Unwind_Resume",
+            "__cxa_end_cleanup@plt",
+            "__clang_call_terminate",
+            "__assert_func",
             "_CxxThrowException",
             "?terminate@@YAXXZ",
             "_ZSt9terminatev",

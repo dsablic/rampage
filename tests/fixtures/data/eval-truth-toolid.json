@@ -582,6 +582,8 @@
     "../bin/math-args-mips-soft.elf": "a soft-float MIPS32 C executable that calls the math functions of a shared library, built with clang and lld without a libc (build-math-args.sh)",
     "../bin/math-args-x64.elf": "an x86-64 C executable that calls the math functions of a shared library, built with clang and lld without a libc (build-math-args.sh)",
     "../bin/math-args-x86.elf": "a 32-bit x86 C executable that calls the math functions of a shared library, built with clang and lld without a libc (build-math-args.sh)",
+    "../bin/no-return-arm.elf": "an ARMv7 ARM-mode executable of assembly routines with calls that do not return, built with clang and lld without a libc (build-no-return.sh)",
+    "../bin/no-return-thumb.elf": "an ARMv7 Thumb-2 executable of assembly routines with calls that do not return, built with clang and lld without a libc (build-no-return.sh)",
     "../bin/out-args-arm.elf": "an ARMv7 ARM-mode executable of assembly routines that pass a call the address of a local just stored through, built with clang and lld without a libc (build-out-args.sh)",
     "../bin/out-args-thumb.elf": "an ARMv7 Thumb-2 executable of assembly routines that pass a call the address of a local just stored through, built with clang and lld without a libc (build-out-args.sh)",
     "../bin/pop-return-arm.elf": "an ARMv7 ARM-mode executable of assembly routines that return by loading the saved return address into pc, built with clang and lld without a libc (build-pop-return.sh)",

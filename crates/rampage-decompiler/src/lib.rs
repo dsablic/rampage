@@ -554,6 +554,7 @@ unsafe extern "C" {
     fn rampage_decomp_noreturn(handle: *mut Opaque, addr: u64, indirect: u8) -> *const c_char;
     fn rampage_decomp_tail_call(handle: *mut Opaque, site: u64) -> *const c_char;
     fn rampage_decomp_called_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
+    fn rampage_decomp_separate_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
         handle: *mut Opaque,
@@ -942,6 +943,15 @@ impl Decompiler {
         // SAFETY: valid serialized handle; `entries` holds `entries.len()` live addresses for the call; the native side
         // checks them; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_called_functions(self.handle, entries.as_ptr(), entries.len()) })
+    }
+
+    /// Says which entries are certain to start a function of their own, in ascending order: a call right before one, made
+    /// while the caller's frame is still there, does not return, so the caller's code ends at it. Takes effect with
+    /// [`Self::set_called_functions`]. Replaces the entries given before.
+    pub fn set_separate_functions(&mut self, entries: &[u64]) -> Result<(), Error> {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: as in `set_called_functions`.
+        ffi_result(unsafe { rampage_decomp_separate_functions(self.handle, entries.as_ptr(), entries.len()) })
     }
 
     /// Names the global at a data address that has no typed symbol, so its uses print `name` rather than Ghidra's

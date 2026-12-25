@@ -95,6 +95,9 @@ private:
   vector<PcodeOp *> injectlist;		///< List of p-code ops that need injection
   map<Address,VisitStat> visited;	///< Map of machine instructions that have been visited so far
   map<Address,Frames> frames;		///< rampage: Frames at addresses still to visit, and after indirect jumps
+  set<Address> literals;		///< rampage: Constant addresses instructions so far load from
+  Address calledFrom;			///< rampage: The last call instruction, while only nops have followed it
+  Address calledTo;			///< rampage: The address after that call and the nops
   list<PcodeOp *> block_edge1;		///< Source p-code op (Edges between basic blocks)
   list<PcodeOp *> block_edge2;		///< Destination p-code op (Edges between basic blocks)
   uint4 insn_count;			///< Number of instructions flowed through
@@ -121,6 +124,7 @@ private:
   bool isFrameGone(const Frames &now) const;		///< rampage: May the stack pointer be what it was at the entry
   void updateFrame(Frame &frame,const PcodeOp *op) const;	///< rampage: Follow one op's effect on a frame
   void callJumpedFunctions(list<PcodeOp *>::const_iterator oiter,const Address &curaddr,const Address &nextaddr);	///< rampage: Make jumps to other functions calls
+  bool endsAfterCall(list<PcodeOp *>::const_iterator oiter,const Address &curaddr,const Address &nextaddr);	///< rampage: Does what follows a call show that it does not return
   bool processInstruction(const Address &curaddr,bool &startbasic);
   void fallthru(void);					///< Process (the next) sequence of instructions in fall-thru order
   PcodeOp *findRelTarget(PcodeOp *op,Address &res) const;

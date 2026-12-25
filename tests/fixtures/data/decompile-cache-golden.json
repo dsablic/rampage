@@ -1,5 +1,5 @@
 {
-  "version": 17,
+  "version": 18,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
@@ -16,7 +16,7 @@
       "bin/hello-mips.elf@0x203f0": "e4f7d618b2e3c14c2606717a0ed88798dc44ff75b6c2feff7837cc6c84a02633",
       "bin/hello-mips.elf@0x20450": "a2c1b99230515933ce1f7b50788b7e144140fa0b19e1e6281a43c5c1de0b73cd",
       "bin/hello-mips.elf@0x20478": "de5d4869c6ea0ee732255971b63ff8bd29957c8d0e771fc8fb7aa3878a8aecbc",
-      "bin/hello-thumb.elf@0x20378": "16037bcaf428dd1a1ab4c052f948f219a2758ab3f751c16774b41154b11ffb69",
+      "bin/hello-thumb.elf@0x20378": "87ab43905e9c180ee490b100bb86c5d0b154a0066f4a14aad028d31f417be57d",
       "bin/hello-thumb.elf@0x20576": "35db7606960aa6aa31bc40f69f456cfcffbd7251a6854a7a41171916a42bfccc",
       "bin/hello-thumb.elf@0x20804": "76803d3da2b8d57114efc6fad020c790430579aa1f4948adb53e46cdb3747e2b",
       "bin/hello-thumb.elf@0x20b14": "eef8cadcdeba347178ba0999b34fc97946f0c8ebea17c8be6297af7a2e9f5b46",

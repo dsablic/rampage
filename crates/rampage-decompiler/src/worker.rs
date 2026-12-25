@@ -36,7 +36,7 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -487,6 +487,11 @@ pub enum WorkerOperation {
     /// The functions a jump from another function calls (see `Decompiler::set_called_functions`), packed by
     /// [`pack_addresses`]; since protocol 23.
     CalledFunctions {
+        packed: Vec<u64>,
+    },
+    /// The entries certain to start a function of their own (see `Decompiler::set_separate_functions`), packed by
+    /// [`pack_addresses`]; since protocol 25.
+    SeparateFunctions {
         packed: Vec<u64>,
     },
     /// Name the untyped global at a data address (see `Decompiler::set_data_name`).
@@ -1574,6 +1579,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::NoReturn { address, indirect } => engine.set_noreturn(address, indirect),
             WorkerOperation::TailCall { site } => engine.add_tail_call(site),
             WorkerOperation::CalledFunctions { packed } => engine.set_called_functions(&unpack_addresses(&packed)),
+            WorkerOperation::SeparateFunctions { packed } => engine.set_separate_functions(&unpack_addresses(&packed)),
             WorkerOperation::DataName { address, name } => engine.set_data_name(address, &name),
             WorkerOperation::DataRegion { first, last, prefix } => engine.add_data_region(first, last, &prefix),
             WorkerOperation::Strings { packed, integer_floor } => {

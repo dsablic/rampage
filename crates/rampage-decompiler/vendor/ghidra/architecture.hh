@@ -15,8 +15,8 @@
  */
 // Modified for rampage: integerPointerArgument, which ActionConstantPtr asks about constants passed as integers;
 // derivedCalleePrototype, which call-argument float typing asks about undefined parameter types; jumpCallsFunction,
-// jumpsCallFunctions and jumpResult, which FlowInfo asks about jumps to other functions; plainReturnJumps, for jumps to
-// the return address.
+// jumpsCallFunctions and jumpResult, which FlowInfo asks about jumps to other functions; startsSeparateFunction, which it
+// asks about what follows a call; plainReturnJumps, for jumps to the return address.
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -283,6 +283,9 @@ public:
   virtual bool jumpCallsFunction(const Address &entry) const { return false; }
   /// \brief rampage: whether jumpCallsFunction holds for any address. If not, FlowInfo does not follow frames.
   virtual bool jumpsCallFunctions(void) const { return false; }
+  /// \brief rampage: whether \b entry is certain to start a function of its own, which no code before it runs into on its
+  /// frame: a call right before it did not return. Never by default.
+  virtual bool startsSeparateFunction(const Address &entry) const { return false; }
   /// \brief rampage: where the function at \b entry, which the one at \b caller calls by such a jump, returns its
   /// value, which is then the caller's too; null where it returns none or that is not known. Null by default.
   virtual const VarnodeData *jumpResult(const Address &caller,const Address &entry) const { return (const VarnodeData *)0; }

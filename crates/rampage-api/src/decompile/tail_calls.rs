@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_analysis::discover::{Program, XrefKind};
+use rampage_arch::Arch;
 use rampage_loaders::{Binary, SymbolKind};
 
 /// The functions a direct jump from another function calls, in address order: those something calls, and those the
@@ -26,6 +27,44 @@ pub(super) fn called_functions(binary: &Binary, program: &Program, named: &BTree
         })
         .map(|(&address, _)| address)
         .collect()
+}
+
+/// Those of `called` that certainly start a function of their own, which the code before them does not run into: the
+/// image names them as a function, an import's stub or an extern, or their code starts as functions do. A call alone is
+/// not enough: GCC reaches far labels of a large Thumb-1 function with `bl`.
+pub(super) fn separate_functions(binary: &Binary, called: &[u64], named: &BTreeMap<u64, String>) -> Vec<u64> {
+    let is_named = |address: &u64| named.get(address).is_some_and(|name| !name.is_empty());
+    called.iter().copied().filter(|address| is_named(address) || starts_with_prologue(binary, *address)).collect()
+}
+
+/// Whether the first instruction at `address` makes a frame or saves the return address, as only a function's first
+/// ones do.
+fn starts_with_prologue(binary: &Binary, address: u64) -> bool {
+    let word = || {
+        let bytes = *binary.read(address, 4)?.first_chunk::<4>()?;
+        Some(if binary.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+    };
+    let half = || {
+        let bytes = *binary.read(address, 2)?.first_chunk::<2>()?;
+        Some(if binary.big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
+    };
+    match binary.arch {
+        // push {..., lr}: T16, T32 (whose first halfword comes first), A32, and str lr, [sp, #-4]!
+        Arch::Arm => {
+            half().is_some_and(|half| half & 0xff00 == 0xb500)
+                || half() == Some(0xe92d) && word().is_some_and(|word| word >> 16 & 0x4000 != 0)
+                || word().is_some_and(|word| word & 0xffff_4000 == 0xe92d_4000 || word == 0xe52d_e004)
+        }
+        // paciasp, or stp x29, x30, [sp, #-n]!
+        Arch::Aarch64 => word().is_some_and(|word| word == 0xd503_233f || word & 0xffe0_7fff == 0xa9a0_7bfd),
+        // addiu $sp, $sp, -n
+        Arch::Mips => word().is_some_and(|word| word & 0xffff_8000 == 0x27bd_8000),
+        // stwu r1, -n(r1)
+        Arch::PowerPc => word().is_some_and(|word| word & 0xffff_8000 == 0x9421_8000),
+        // endbr64, endbr32
+        Arch::X86 | Arch::X86_64 => word().is_some_and(|word| matches!(word, 0xfa1e_0ff3 | 0xfb1e_0ff3)),
+        _ => false,
+    }
 }
 
 /// Whether a symbol's name is that of a function, not of code that belongs to the functions that jump to it: the cold

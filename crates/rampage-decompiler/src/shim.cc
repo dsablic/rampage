@@ -437,6 +437,13 @@ public:
             && std::binary_search(calledFunctions.begin(), calledFunctions.end(), entry.getOffset());
     }
 
+    // Entries certain to start a function of their own (rampage_decomp_separate_functions), in order.
+    std::vector<uintb> separateFunctions;
+    bool startsSeparateFunction(const Address &entry) const override {
+        return entry.getSpace() == getDefaultCodeSpace()
+            && std::binary_search(separateFunctions.begin(), separateFunctions.end(), entry.getOffset());
+    }
+
     bool jumpsCallFunctions() const override {
         const AddrSpace *stack = getStackSpace();
         return !calledFunctions.empty() && stack != nullptr && stack->numSpacebase() == 1;
@@ -3810,16 +3817,29 @@ const char *rampage_decomp_tail_call(void *h, uint64_t site) noexcept {
 // Says which functions, `count` entries in ascending order, a direct jump from another function calls: such a jump,
 // conditional or not, reads as a call followed by a return rather than as flow into the function's code. Replaces the
 // entries given before.
+static void checkEntries(Handle *handle, const uint64_t *entries, size_t count) {
+    if (count != 0 && entries == nullptr) throw LowlevelError("Missing function list");
+    uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
+    for (size_t index = 0; index < count; ++index)
+        if (entries[index] > highest || (index != 0 && entries[index] <= entries[index - 1]))
+            throw LowlevelError("Functions exceed the code space or are not in ascending order");
+}
+
 const char *rampage_decomp_called_functions(void *h, const uint64_t *entries, size_t count) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     return mutate(handle, [&](bool &nativeMutation) {
-        if (count != 0 && entries == nullptr) throw LowlevelError("Missing called function list");
-        uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
-        for (size_t index = 0; index < count; ++index)
-            if (entries[index] > highest || (index != 0 && entries[index] <= entries[index - 1]))
-                throw LowlevelError("Called functions exceed the code space or are not in ascending order");
+        checkEntries(handle, entries, count);
         nativeMutation = true;
         handle->arch->calledFunctions.assign(entries, entries + count);
+    });
+}
+
+const char *rampage_decomp_separate_functions(void *h, const uint64_t *entries, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        checkEntries(handle, entries, count);
+        nativeMutation = true;
+        handle->arch->separateFunctions.assign(entries, entries + count);
     });
 }
 

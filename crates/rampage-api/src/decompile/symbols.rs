@@ -154,7 +154,10 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         }
     }
     let called = super::tail_calls::called_functions(binary, &analysis.program, &identities);
+    let separate = super::tail_calls::separate_functions(binary, &called, &identities);
     operations.push(WorkerOperation::CalledFunctions { packed: rampage_decompiler::worker::pack_addresses(&called) });
+    operations
+        .push(WorkerOperation::SeparateFunctions { packed: rampage_decompiler::worker::pack_addresses(&separate) });
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
         // A function with no loader name takes the prototype of the library function identification matched it to,
@@ -195,7 +198,18 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     }
     // Listed and inferred noreturn callees, so decompiled callers stop at calls to them as discovery does.
     let slots: std::collections::BTreeSet<_> = binary.import_slots.iter().map(|slot| slot.address).collect();
-    for &address in &project.analysis()?.program.noreturn {
+    // Functions without a loader name that identification matched to a listed one, as for prototypes above.
+    let identified = identities.iter().filter(|&(&address, identity)| {
+        identity.is_empty()
+            && annotations.identity(address).is_some_and(|name| {
+                let display = project.function_name_in(annotations, address);
+                rampage_analysis::noreturn::is_noreturn_name(name)
+                    && (display == name || given_name(&display, address) == Some(name))
+            })
+    });
+    let noreturn: std::collections::BTreeSet<u64> =
+        analysis.program.noreturn.iter().copied().chain(identified.map(|(&address, _)| address)).collect();
+    for address in noreturn {
         let indirect = slots.contains(&address);
         if indirect || identities.contains_key(&address) {
             operations.push(WorkerOperation::NoReturn { address, indirect });
@@ -1201,6 +1215,10 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
                 let entries = rampage_decompiler::worker::unpack_addresses(&packed);
                 engine.set_called_functions(&entries).map_err(|error| failure(0, "set called functions", error))?
             }
+            WorkerOperation::SeparateFunctions { packed } => {
+                let entries = rampage_decompiler::worker::unpack_addresses(&packed);
+                engine.set_separate_functions(&entries).map_err(|error| failure(0, "set separate functions", error))?
+            }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?
             }
@@ -1616,6 +1634,31 @@ mod given_name_tests {
         assert_eq!(given_name("a@b", 0x1020), Some("a@b"));
         assert_eq!(given_name("strlen@", 0x1020), Some("strlen@"));
         assert_eq!(given_name("sub_1020", 0x1020), None);
+    }
+
+    /// A stripped callee identified as a library function that never returns ends its callers' code; the same name
+    /// given by an analyst says nothing about that.
+    #[test]
+    fn a_callee_identified_as_never_returning_ends_the_path() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/no-return-arm.elf");
+        let open = || {
+            let mut binary = rampage_loaders::Binary::open(path).unwrap();
+            let address = |name: &str| binary.symbols.iter().find(|symbol| symbol.name == name).unwrap().address;
+            let (caller, callee) = (address("two_pads_resume"), address("resume"));
+            binary.symbols.retain(|symbol| symbol.name != "resume");
+            binary.exports.retain(|export| export.name != "resume");
+            (Project::new(binary), caller, callee)
+        };
+        let code = |project: &Project, caller| project.decompile(caller).unwrap().code.clone();
+        let (project, caller, callee) = open();
+        assert!(code(&project, caller).contains("while( true )"), "nothing else says it");
+        assert!(project.rename_identified(callee, "_Unwind_Resume", "_Unwind_Resume").unwrap());
+        let ended = code(&project, caller);
+        assert!(ended.contains("_Unwind_Resume(param_1);") && !ended.contains("while"), "{ended}");
+
+        let (project, caller, callee) = open();
+        project.rename(callee, Some("_Unwind_Resume")).unwrap();
+        assert!(code(&project, caller).contains("while( true )"));
     }
 
     /// A stripped callee identified as `strlen` (`identify_functions` with `apply`) types the argument its caller
