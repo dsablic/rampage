@@ -13,8 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: preserve unlocked type-hint inference without analyst locks.
-// Modified for rampage: hard-float ARM inputs in float argument registers are floats.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -5072,8 +5070,7 @@ void ActionInferTypes::buildLocaltypes(Funcdata &data)
     if ((!vn->isWritten())&&(vn->hasNoDescend())) continue;
     bool needsBlock = false;
     SymbolEntry *entry = vn->getSymbolEntry();
-    if (entry != (SymbolEntry *)0 && !vn->isTypeLock() && entry->getSymbol()->isTypeLocked()
-        && !entry->getSymbol()->isSizeTypeLocked()) {
+    if (entry != (SymbolEntry *)0 && !vn->isTypeLock() && entry->getSymbol()->isTypeLocked()) {
       int4 curOff = (vn->getAddr().getOffset() - entry->getAddr().getOffset()) + entry->getOffset();
       ct = typegrp->getExactPiece(entry->getSymbol()->getType(), curOff, vn->getSize());
       if (ct == (Datatype *)0 || ct->getMetatype() == TYPE_UNKNOWN)	// If we can't resolve, or resolve to UNKNOWN
@@ -5081,18 +5078,6 @@ void ActionInferTypes::buildLocaltypes(Funcdata &data)
     }
     else
       ct = vn->getLocalType(needsBlock);
-    // rampage: an input in a hard-float VFP argument register that nothing types (only copied or passed on) is a
-    // float of its size, as the calling convention passes there; any more specific use still wins.
-    if (vn->isInput() && !vn->isTypeLock() && ct->getMetatype() == TYPE_UNKNOWN
-        && data.getFuncProto().isFloatRegisterInput(vn->getAddr(),vn->getSize()))
-      ct = typegrp->getBase(vn->getSize(),TYPE_FLOAT);
-    // A seed participates in the ordinary native specificity order; it never creates a lock.
-    if (!vn->isTypeLock() && (entry == nullptr || !entry->getSymbol()->isTypeLocked()
-        || entry->getSymbol()->isSizeTypeLocked())) {
-      Datatype *hint = data.getInferenceHint(vn);
-      if (hint != nullptr && hint->getSize() == vn->getSize() && hint->typeOrder(*ct) < 0)
-        ct = hint;
-    }
     if (needsBlock)
       vn->setStopUpPropagation();
 #ifdef TYPEPROP_DEBUG

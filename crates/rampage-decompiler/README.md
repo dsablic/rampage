@@ -19,17 +19,7 @@ before each analysis on Cortex-M handles, whose output must not depend on an ear
 `prettyprint.hh` allows an address-aware token emitter. Default
 loader hooks preserve upstream behavior; `modelrules.hh` and `modelrules.cc` add optional aligned stack-slot assignment
 for Darwin.
-`fspec.hh`, `fspec.cc` and `marshal.cc` add an opt-in bounded integer input-extension window; `fspec.hh` also
-lets a prototype take and drop per-function effect overrides without a decode round trip, and `fspec.hh`/`fspec.cc`
-add an opt-in reorder of recovered inputs (core registers, then float registers, then stack) that the shim sets for
-every 32-bit ARM model, since Ghidra's sections list s0-s15 before r0-r3.
-`coreaction.cc` (`buildLocaltypes`) and `funcdata.hh` (`getInferenceHint`) keep unlocked type-hint inference without
-analyst locks.
-Hard-float float typing, opt-in per model (`setFloatRegisterTyping`, which the shim sets only when the ELF header
-declares the hard-float ABI): `fspec.hh`/`fspec.cc` (`isFloatRegisterInput`) say whether storage is exactly a
-float-class argument register; `buildInputFromTrials` types such a recovered input that nothing else types as a
-float and keeps each call's recovered argument storage (`recoveredArgs`, used while the call's inputs are still
-those); `coreaction.cc` (`buildLocaltypes`) types such a function input as a float.
+`funcdata.hh` (`setInferenceHint`) holds the callback that `InferTypes` asks for unlocked evidence of a type.
 A second analysis: `override.hh` adds `clearIndirect` and `clearDeadcodeDelay`, so that one starts from neither the
 indirect calls the first one resolved nor the delays it was restarted for, and `hasDeadcodeDelays`, so that one gets the
 second turn the first one had.
@@ -72,6 +62,13 @@ compiler's `int`, and bounds literals, arrays and sizes. `src/declared_types.hh`
 `DeclaredTypes` places fields at given offsets by having Ghidra decode the structure (`defineAggregate`), and
 `DeclaredFunction` keeps a function type as declared, before the calling convention lowers it.
 
+`src/prototypes.hh` asks and changes what Ghidra keeps private about prototypes, through explicit template
+instantiations (`Reach`), which may name private members: one that a later Ghidra renames fails the build. It sets and
+drops what calls of one function do to registers (`overrideEffects`, `clearEffectOverrides`), tells float argument
+registers (`hasFloatRegister`), puts recovered parameters in core registers before those in float registers, and those
+before the stack (`sortCoreBeforeFloat`, for 32-bit ARM, whose conventions in Ghidra list s0-s15 before r0-r3), and
+reads where a call's recovered arguments were from the trials Ghidra leaves (`recoveredArguments`).
+
 In `src/extensions.hh`, `ExtendedArchitecture` puts these in the place of Ghidra's when it builds its printer, p-code
 operations and actions, and refuses to start if an action it replaces is not there as often as expected:
 
@@ -99,6 +96,11 @@ pass, one the first did not have and the callee does not read.
   and doubles in float registers too: the hard-float ARM conventions list the registers of their halves only. Both hand
   Ghidra the halves, then join what it accepted. `MarkParameters` marks such a double as a value the program sets, as
   Ghidra marks inputs that may be parameters.
+- `InferTypes` starts type inference from two more things (`seed`): a value entered with in a hard-float argument
+  register that nothing types is a float, and evidence from elsewhere (`getInferenceHint`) counts as the value's own
+  uses do. `floatRegisterTyping` is set only when the ELF header declares the hard-float ABI. Its `apply` repeats
+  Ghidra's, so compare the two when updating.
+- `NameRegisters` also cuts the extension of narrow parameters to what a caller guarantees (`extendedArgumentBytes`).
 - `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
   known string's address (`integerPointerArgument`).
 
@@ -184,8 +186,8 @@ The legacy free `c_prototype` helper remains LP64-only and is not used by the pr
 These defaults do not establish full ABI parity. Darwin ARM64 selects `apple`, with byte-packed fixed stack
 arguments, consecutive integer register allocation, reserved x18 preservation and explicit unnamed-argument
 eight-byte stack slots. Bundled Apple rules extend signed/unsigned fixed register inputs smaller than 32 bits
-according to their declared integer type only through bit 31; upper register bits remain unknown. External
-specifications must supply the corresponding `extension_size` rule. This does not infer missing source types,
+according to their declared integer type only through bit 31 (`NameRegisters`, for every AArch64 `apple` specification);
+upper register bits remain unknown. This does not infer missing source types,
 change return rules or establish general variadic-call recovery. Other models retain their existing extension rules.
 Compiler overrides such as Go or Swift disable automatic C runtime declarations rather than assigning C
 signatures to functions using another calling convention.

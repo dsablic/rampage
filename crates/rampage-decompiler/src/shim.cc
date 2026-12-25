@@ -1467,6 +1467,7 @@ void indexArgumentBytes(Handle *handle) {
             listed.getTrial(listed.getNumTrials() - 1).markActive();
         }
     model->deriveInputMap(&listed);
+    if (handle->arch->coreRegistersFirst) rampage::sortCoreBeforeFloat(listed);
     for (int4 i = 0; i < listed.getNumTrials(); ++i) {
         const ghidra::ParamTrial &trial = listed.getTrial(i);
         if (!trial.isUsed()) {
@@ -2054,7 +2055,7 @@ void inferCalleeEffects(Handle *handle, Funcdata *function) {
             if (!written) preserved.emplace_back(candidate, EffectRecord::unaffected);
         }
         if (preserved.empty()) continue;
-        callee->getFuncProto().overrideEffects(preserved);
+        rampage::overrideEffects(callee->getFuncProto(), preserved);
         handle->effectOverrides[target.getOffset()] = std::move(preserved);
     }
 }
@@ -2072,12 +2073,12 @@ public:
         auto found = handle->effectOverrides.find(function->getAddress().getOffset());
         if (found == handle->effectOverrides.end()) return;
         overrides = &found->second;
-        function->getFuncProto().clearEffectOverrides();
+        rampage::clearEffectOverrides(function->getFuncProto());
     }
     ~OwnEffectsLifted() {
         if (overrides == nullptr) return;
         try {
-            function->getFuncProto().overrideEffects(*overrides);
+            rampage::overrideEffects(function->getFuncProto(), *overrides);
         } catch (...) {
             handle->unsafeCleanup = true;
         }
@@ -2469,9 +2470,9 @@ void restoreDerived(Handle *handle, Funcdata *function, const PrototypePieces *l
         proto.setPieces(*lock);
         proto.setOutputLock(false);
     }
-    proto.clearEffectOverrides();
+    rampage::clearEffectOverrides(proto);
     auto effects = handle->effectOverrides.find(entry);
-    if (effects != handle->effectOverrides.end()) proto.overrideEffects(effects->second);
+    if (effects != handle->effectOverrides.end()) rampage::overrideEffects(proto, effects->second);
 }
 
 // Takes the derived lock off `function` until relockAside, if it has one.
@@ -2546,7 +2547,7 @@ void resetCalleeInference(Handle *handle) {
     }
     for (auto &[entry, records] : handle->effectOverrides) {
         Funcdata *function = global->queryFunction(Address(code, entry));
-        if (function != nullptr) function->getFuncProto().clearEffectOverrides();
+        if (function != nullptr) rampage::clearEffectOverrides(function->getFuncProto());
     }
     handle->derivedRestore.clear();
     handle->effectOverrides.clear();
@@ -3080,7 +3081,7 @@ void recordCalls(Handle *handle, const Funcdata *function) {
         if (op->code() == CPUI_CALL && !target.isInvalid() && target.getSpace() == code
             && target != function->getAddress() && !call->isInputLocked() && !call->isDotdotdot())
             record.target = target.getOffset();
-        record.arguments = call->getRecoveredArguments();
+        record.arguments = rampage::recoveredArguments(*call);
         auto first = handle->firstCalls.find(op->getAddr().getOffset());
         if (int4(record.arguments.size()) == op->numInput() - 1)
             for (int4 slot = 1; slot < op->numInput(); ++slot) {
@@ -3132,7 +3133,7 @@ void commentArguments(const Handle *handle, const ghidra::FuncCallSpecs &call, s
                       std::vector<std::string> &after) {
     auto first = handle->firstCalls.find(call.getOp()->getAddr().getOffset());
     if (first == handle->firstCalls.end() || first->second.target == noCallee || call.isInputLocked()) return;
-    const std::vector<VarnodeData> &arguments = call.getRecoveredArguments();
+    const std::vector<VarnodeData> arguments = rampage::recoveredArguments(call);
     // An argument split or dropped since: not known which is which.
     if (arguments.size() != after.size()) {
         for (const VarnodeData &argument : arguments)
@@ -3968,7 +3969,7 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         // first), so a hard-float method's `this` stays its first parameter. Soft-float code passes nothing in VFP
         // registers, so its prototypes are unchanged.
         if (std::strncmp(langid, "ARM:", 4) == 0) {
-            for (auto &model : arch->protoModels) model.second->setCoreBeforeFloat(true);
+            arch->coreRegistersFirst = true;
             // The ARM specs name no return address, so a jump to the saved one (`ldrls pc, [sp], #4`, how a lone
             // `push {lr}` is popped) reads as an indirect jump instead of a return. Set after init: named in the
             // spec, it would also join every prototype model's effects.
@@ -4381,12 +4382,10 @@ const char *rampage_decomp_core_register_floats(void *h) noexcept {
 }
 
 // Whether an input or argument in a float-class argument register that nothing else types is a float: only for a
-// hard-float ABI the caller established (ParamListStandard::isFloatRegisterInput).
+// hard-float ABI the caller established (ExtendedArchitecture::floatRegisterTyping).
 const char *rampage_decomp_float_registers(void *h, uint8_t enabled) noexcept {
     Handle *handle = static_cast<Handle *>(h);
-    return mutate(handle, [&](bool &) {
-        for (auto &model : handle->arch->protoModels) model.second->setFloatRegisterTyping(enabled != 0);
-    });
+    return mutate(handle, [&](bool &) { handle->arch->floatRegisterTyping = enabled != 0; });
 }
 
 // Records that callers of the function at `entry` read `name` after the call before anything writes it: it holds the

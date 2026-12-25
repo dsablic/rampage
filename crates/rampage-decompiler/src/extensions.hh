@@ -8,6 +8,7 @@
 #include "flow_walk.hh"
 #include "funcdata.hh"
 #include "printc.hh"
+#include "prototypes.hh"
 #include "sleigh_arch.hh"
 #include "typeop.hh"
 
@@ -134,6 +135,21 @@ public:
     // Whether what the function at `entry` leaves in its first float register is known to be no half of a wider value.
     virtual bool returnsOneFloatRegister(const ghidra::Address &entry) const = 0;
 
+    // Whether functions pass floats in the float registers of their calling convention (hard-float ARM). Under a
+    // soft-float ABI a value found in one is only scratch.
+    bool floatRegisterTyping = false;
+    // Whether the parameters found in core registers come before those in float registers. Ghidra's conventions for
+    // 32-bit ARM list float registers first, which would make `this` of a method that takes floats a later parameter.
+    bool coreRegistersFirst = false;
+    // How many bytes of an argument register a caller extends a narrower integer to, or 0 where it is what the
+    // compiler specification says, which can name whole registers only. On Darwin the upper half is undefined.
+    ghidra::int4 extendedArgumentBytes() const {
+        static const std::string darwin = ":apple";
+        const bool isDarwin = archid.compare(0, 8, "AARCH64:") == 0 && archid.size() > darwin.size()
+            && archid.compare(archid.size() - darwin.size(), darwin.size(), darwin) == 0;
+        return isDarwin ? 4 : 0;
+    }
+
     // The functions found to return a value in a float register that nothing locks, by entry (RecoverResult).
     std::set<ghidra::Address> floatResults;
 
@@ -181,12 +197,24 @@ public:
     }
 };
 
+// Whether a value a function of this prototype takes in this storage is a float unless something says otherwise.
+inline bool isFloatRegisterInput(const ghidra::FuncProto &prototype, const ghidra::Address &loc, ghidra::int4 size) {
+    return (size == 4 || size == 8) && prototype.hasModel() && extended(prototype.getArch()).floatRegisterTyping
+        && hasFloatRegister(prototype, loc, size);
+}
+
+// Derives the parameters from the trials as the calling convention does, in rampage's order.
+inline void deriveInputMap(const ghidra::FuncProto &prototype, ghidra::ParamActive &active) {
+    prototype.deriveInputMap(&active);
+    if (extended(prototype.getArch()).coreRegistersFirst) sortCoreBeforeFloat(active);
+}
+
 // Whether a function of this prototype takes a double in the float register at `low` and the next one, which the
 // conventions of hard-float ARM list one by one (`d0` is `s0` and `s1`).
 inline bool passesDouble(const ghidra::FuncProto &prototype, const ghidra::Address &low) {
     return !low.isInvalid() && !low.isBigEndian() && low.getOffset() % 8 == 0
-        && prototype.isFloatRegisterInput(low, 4) && prototype.isFloatRegisterInput(low + 4, 4)
-        && !prototype.isFloatRegisterInput(low, 8);
+        && isFloatRegisterInput(prototype, low, 4) && isFloatRegisterInput(prototype, low + 4, 4)
+        && !isFloatRegisterInput(prototype, low, 8);
 }
 
 // The value `vn` is where it is a half of two that were joined, however often; else `vn`.
@@ -306,7 +334,7 @@ public:
             const Datatype *type = param->getType();
             if (type->getMetatype() == TYPE_UNKNOWN && type->getSize() == size
                 && extended(tlst->getArch()).derivedCalleePrototype(call->getEntryAddress())
-                && call->isFloatRegisterInput(param->getAddress(), param->getSize()))
+                && isFloatRegisterInput(*call, param->getAddress(), param->getSize()))
                 return tlst->getBase(size, TYPE_FLOAT);
             return TypeOpCall::getInputLocal(op, slot);
         }
@@ -318,10 +346,14 @@ public:
         }
         // An unlocked argument recovered from a hard-float VFP argument register is a float of its size (a constant
         // argument then prints as one); any more specific use of the value still wins.
-        if (call->isFloatRegisterArgument(slot, size, op->numInput())) return tlst->getBase(size, TYPE_FLOAT);
-        const std::vector<VarnodeData> &arguments = call->getRecoveredArguments();
-        if (size == 8 && int4(arguments.size()) == op->numInput() - 1 && arguments[slot - 1].size == 8
-            && passesDouble(*call, arguments[slot - 1].getAddr())) return tlst->getBase(size, TYPE_FLOAT);
+        if ((size == 4 || size == 8) && extended(tlst->getArch()).floatRegisterTyping) {
+            const std::vector<VarnodeData> arguments = recoveredArguments(*call);
+            if (int4(arguments.size()) == op->numInput() - 1 && int4(arguments[slot - 1].size) == size) {
+                const Address storage = arguments[slot - 1].getAddr();
+                if (isFloatRegisterInput(*call, storage, size) || (size == 8 && passesDouble(*call, storage)))
+                    return tlst->getBase(size, TYPE_FLOAT);
+            }
+        }
         return TypeOpCall::getInputLocal(op, slot);
     }
 
@@ -375,7 +407,7 @@ class LinkCalls : public ghidra::ActionFuncLink {
     static bool returnDouble(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
         using namespace ghidra;
         const VarnodeData *result = extended(data.getArch()).jumpResult(data.getAddress(), call->getEntryAddress());
-        if (result == nullptr || result->size != 8 || !call->isFloatRegisterInput(result->getAddr(), 4)) return false;
+        if (result == nullptr || result->size != 8 || !isFloatRegisterInput(*call, result->getAddr(), 4)) return false;
         ParameterPieces output;
         output.addr = result->getAddr();
         output.type = data.getArch()->types->getBase(8, TYPE_FLOAT);
@@ -655,7 +687,7 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         using namespace ghidra;
         int4 most = call->isDotdotdot() && call->isInputLocked() ? arch.optionalArguments(*call, *active) : -1;
         const std::vector<Address> seen = activeTrials(active);
-        call->deriveInputMap(active);
+        deriveInputMap(*call, *active);
         if (most < 0 && call->isInputLocked()) return;
         bool refused = false;
         int4 count = 0;
@@ -733,8 +765,9 @@ public:
     }
 };
 
-// Finds the function's parameters as ActionInputPrototype does, and doubles in float registers as well: each is an
-// input that Ghidra finds no place for in the hard-float ARM conventions, which list the registers of its halves.
+// Finds the function's parameters as ActionInputPrototype does, in rampage's order, with those in float registers as
+// floats, and doubles in float registers as well: each is an input that Ghidra finds no place for in the hard-float ARM
+// conventions, which list the registers of its halves.
 class RecoverParameters : public ghidra::ActionInputPrototype {
     // Whether `op` reads half of a double; `reads` gets the operations that do, with the half they read.
     static bool readsHalf(ghidra::PcodeOp *op, std::vector<std::pair<ghidra::PcodeOp *, ghidra::int4>> &reads) {
@@ -801,9 +834,7 @@ public:
         const auto isDouble = [&](const Varnode *input) {
             return input->getSize() == 8 && passesDouble(proto, input->getAddr()) && !input->hasNoDescend();
         };
-        if (proto.isInputLocked()
-            || std::none_of(data.beginDef(Varnode::input), data.endDef(Varnode::input), isDouble))
-            return ActionInputPrototype::apply(data);
+        if (proto.isInputLocked()) return ActionInputPrototype::apply(data);
         data.getScopeLocal()->clearCategory(Symbol::fake_input);
         proto.clearUnlockedInput();
         ParamActive active(false);
@@ -825,7 +856,7 @@ public:
         }
         proto.resolveModel(&active);
         const std::vector<Address> seen = activeTrials(&active);
-        proto.deriveInputMap(&active);
+        deriveInputMap(proto, active);
         std::vector<Address> doubles;
         for (const Varnode *input : inputs)
             if (isDouble(input)) doubles.push_back(input->getAddr());
@@ -845,11 +876,15 @@ public:
         else proto.updateInputNoTypes(data, inputs, &active);
         for (int4 i = 0; data.isHighOn() && i < proto.numParams(); ++i) {
             const ProtoParameter *parameter = proto.getParam(i);
-            if (parameter->getSize() != 8 || parameter->getType()->getMetatype() != TYPE_UNKNOWN
-                || !passesDouble(proto, parameter->getAddress())) continue;
+            const Address storage = parameter->getAddress();
+            const int4 size = parameter->getSize();
+            // Read or not: a float that the function ignores keeps the later ones in place.
+            if (parameter->getType()->getMetatype() != TYPE_UNKNOWN
+                || !(isFloatRegisterInput(proto, storage, size) || (size == 8 && passesDouble(proto, storage))))
+                continue;
             ParameterPieces pieces;
-            pieces.addr = parameter->getAddress();
-            pieces.type = data.getArch()->types->getBase(8, TYPE_FLOAT);
+            pieces.addr = storage;
+            pieces.type = data.getArch()->types->getBase(size, TYPE_FLOAT);
             pieces.flags = 0;
             proto.setParam(i, "", pieces);
         }
@@ -861,6 +896,7 @@ public:
 // Names the register that callers read the function's result from where no instruction of the function does: what a
 // call left there, or the function was entered with. Ghidra looks for a result only in registers the function names.
 // Names those of a double parameter that the function reads by halves, too (`vmov r0, r1, d0`), so that they are one.
+// Extends narrow parameters only as far as the caller does.
 class NameRegisters : public ghidra::ActionPrototypeTypes {
     // Copies `size` bytes at `address` to themselves before `op`.
     static void name(ghidra::Funcdata &data, const ghidra::Address &address, ghidra::int4 size, ghidra::PcodeOp *op) {
@@ -871,6 +907,29 @@ class NameRegisters : public ghidra::ActionPrototypeTypes {
         data.opInsertBefore(copy, op);
     }
 
+    // Ghidra has the parameters of a locked prototype extended to the whole register at the function's start.
+    static void narrowExtensions(ghidra::Funcdata &data, ghidra::int4 width) {
+        using namespace ghidra;
+        const FuncProto &proto = data.getFuncProto();
+        if (width == 0 || !proto.isInputLocked()) return;
+        for (int4 i = 0; i < proto.numParams(); ++i) {
+            const ProtoParameter *parameter = proto.getParam(i);
+            const Varnode *input = data.findVarnodeInput(parameter->getSize(), parameter->getAddress());
+            PcodeOp *extension = input == nullptr ? nullptr : input->loneDescend();
+            if (extension == nullptr || (extension->code() != CPUI_INT_SEXT && extension->code() != CPUI_INT_ZEXT)
+                || extension->getOut()->getSize() <= width) continue;
+            if (parameter->getSize() >= width) {
+                data.opDestroy(extension);
+                continue;
+            }
+            Varnode *whole = extension->getOut();
+            const Address container = whole->getAddr();
+            data.opUnsetOutput(extension);
+            data.deleteVarnode(whole);
+            data.newVarnodeOut(width, container, extension);
+        }
+    }
+
 public:
     explicit NameRegisters(const std::string &group) : ActionPrototypeTypes(group) {}
     ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
@@ -879,6 +938,7 @@ public:
     ghidra::int4 apply(ghidra::Funcdata &data) override {
         using namespace ghidra;
         const int4 result = ActionPrototypeTypes::apply(data);
+        narrowExtensions(data, extended(data.getArch()).extendedArgumentBytes());
         const BlockGraph &blocks = data.getBasicBlocks();
         auto *start = blocks.getSize() == 0 ? nullptr : static_cast<BlockBasic *>(blocks.getStartBlock());
         if (start != nullptr && start->beginOp() != start->endOp() && !data.getFuncProto().isInputLocked())
@@ -919,7 +979,7 @@ public:
             for (const PcodeOp *op = call->getOp()->previousOp(); op != nullptr && op->code() == CPUI_INDIRECT;
                  op = op->previousOp()) {
                 const Varnode *left = op->getOut();
-                if (!op->isIndirectCreation() || !call->isFloatRegisterInput(left->getAddr(), left->getSize()))
+                if (!op->isIndirectCreation() || !isFloatRegisterInput(*call, left->getAddr(), left->getSize()))
                     continue;
                 floats += 1;
                 if (low == nullptr || left->getAddr() < low->getAddr()) std::swap(low, left);
@@ -937,7 +997,7 @@ private:
     // Whether the convention returns the low half of a double in the register at `low`, its first float one.
     static bool startsDouble(const ghidra::FuncCallSpecs *call, const ghidra::Address &low) {
         return call->possibleOutputParam(low, 4) && call->possibleOutputParam(low + 4, 4)
-            && !call->isFloatRegisterInput(low - 4, 4);
+            && !isFloatRegisterInput(*call, low - 4, 4);
     }
 };
 
@@ -1233,8 +1293,8 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
             const ParamTrial &trial = active->getTrial(i);
             const int4 slot = trial.getSlot();
             const Address low = trial.getAddress();
-            if (trial.getSize() != 4 || low.isBigEndian() || !data.getFuncProto().isFloatRegisterInput(low, 4)
-                || !data.getFuncProto().isFloatRegisterInput(low + 4, 4)) continue;
+            if (trial.getSize() != 4 || low.isBigEndian() || !isFloatRegisterInput(data.getFuncProto(), low, 4)
+                || !isFloatRegisterInput(data.getFuncProto(), low + 4, 4)) continue;
             std::vector<std::pair<PcodeOp *, Varnode *>> values;
             const bool read = extended(data.getArch()).callersReadResult(data.getAddress(), low, 8);
             bool found = true, written = false;
@@ -1259,7 +1319,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         for (int4 i = 0, count = active->getNumTrials(); i < count; ++i) {
             const ParamTrial whole = active->getTrial(i);
             const Address low = whole.getAddress();
-            if (whole.getSize() != 8 || !data.getFuncProto().isFloatRegisterInput(low, 4)) continue;
+            if (whole.getSize() != 8 || !isFloatRegisterInput(data.getFuncProto(), low, 4)) continue;
             active->registerTrial(low + 4, 4);
             ParamTrial &high = active->getTrial(count);
             active->getTrial(i) = ParamTrial(low, 4, whole.getSlot());
@@ -1357,7 +1417,7 @@ public:
         }
         std::set<Address> &floats = static_cast<ExtendedArchitecture *>(data.getArch())->floatResults;
         floats.erase(data.getAddress());
-        bool isFloat = actives.size() == 1 && data.getFuncProto().isFloatRegisterInput(actives[0].getAddress(), 4);
+        bool isFloat = actives.size() == 1 && isFloatRegisterInput(data.getFuncProto(), actives[0].getAddress(), 4);
         for (auto iter = data.beginOp(CPUI_RETURN); isFloat && iter != data.endOp(CPUI_RETURN); ++iter)
             if (actives[0].getSize() != 8 && !(*iter)->isDead() && (*iter)->getHaltType() == 0)
                 isFloat = actives[0].getSlot() < (*iter)->numInput()
@@ -1432,6 +1492,73 @@ public:
             }
         }
         return ActionConstantPtr::apply(data);
+    }
+};
+
+// Infers types as ActionInferTypes does, starting from two more things: a value the function is entered with in a float
+// argument register and that nothing types (only copied or passed on) is a float, and evidence from elsewhere
+// (Funcdata::getInferenceHint) counts as the value's own uses do, the most specific first. Neither locks a type.
+class InferTypes : public ghidra::ActionInferTypes {
+    ghidra::int4 passes = 0;
+
+    static void seed(ghidra::Funcdata &data) {
+        using namespace ghidra;
+        for (auto iter = data.beginLoc(); iter != data.endLoc(); ++iter) {
+            Varnode *vn = *iter;
+            if (vn->isAnnotation() || vn->isTypeLock() || (!vn->isWritten() && vn->hasNoDescend())) continue;
+            Datatype *type = vn->getTempType();
+            const SymbolEntry *entry = vn->getSymbolEntry();
+            const Symbol *symbol = entry == nullptr ? nullptr : entry->getSymbol();
+            // Where only the size of the variable is given, its type is still to be found.
+            if (symbol != nullptr && symbol->isTypeLocked() && symbol->isSizeTypeLocked()) {
+                bool blocks = false;
+                type = vn->getLocalType(blocks);
+                if (blocks) vn->setStopUpPropagation();
+            }
+            if (vn->isInput() && type->getMetatype() == TYPE_UNKNOWN
+                && isFloatRegisterInput(data.getFuncProto(), vn->getAddr(), vn->getSize()))
+                type = data.getArch()->types->getBase(vn->getSize(), TYPE_FLOAT);
+            if (symbol == nullptr || !symbol->isTypeLocked() || symbol->isSizeTypeLocked()) {
+                Datatype *hint = data.getInferenceHint(vn);
+                if (hint != nullptr && hint->getSize() == vn->getSize() && hint->typeOrder(*type) < 0) type = hint;
+            }
+            vn->setTempType(type);
+        }
+    }
+
+public:
+    explicit InferTypes(const std::string &group) : ActionInferTypes(group) {}
+    void reset(ghidra::Funcdata &data) override {
+        passes = 0;
+        ActionInferTypes::reset(data);
+    }
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new InferTypes(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        if (!data.hasTypeRecoveryStarted()) return 0;
+        if (passes >= 7) {  // Ghidra's limit
+            if (passes == 7) {
+                data.warningHeader("Type propagation algorithm not settling");
+                data.setTypeRecoveryExceeded();
+                passes += 1;
+            }
+            return 0;
+        }
+        data.getScopeLocal()->applyTypeRecommendations();
+        reach(BuildLocalTypes())(data);
+        seed(data);
+        for (auto iter = data.beginLoc(); iter != data.endLoc(); ++iter) {
+            Varnode *vn = *iter;
+            if (vn->isAnnotation() || (!vn->isWritten() && vn->hasNoDescend())) continue;
+            reach(PropagateType())(data.getArch()->types, vn);
+        }
+        reach(PropagateReturns())(data);
+        Varnode *stack = data.findSpacebaseInput(data.getScopeLocal()->getSpaceId());
+        if (stack != nullptr) reach(PropagateStack())(data, stack);
+        if (reach(WriteTypes())(data)) passes += 1;
+        return 0;
     }
 };
 
@@ -1557,6 +1684,7 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || replaceAction<ActionDirectWrite, MarkParameters>(all) != 4
         || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
         || replaceAction<ActionActiveReturn, RecoverCallResults>(all) != 1
+        || replaceAction<ActionInferTypes, InferTypes>(all) != 1
         || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
         || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");

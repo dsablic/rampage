@@ -380,14 +380,17 @@ next wave:
   callback. `decompile_entry`, which reads no whole program, does not know that nothing calls a handler. Also fixed:
   the reset handler of `raw-cortex-m-tables.elf` was refused, for the wrong `switch` value (`jumptable.cc`).
 - [ ] **Move older Ghidra patches out of the vendored sources** where nothing in Ghidra has to change, to make updates
-  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 27 files differ from 12.1.4, by
-  487 lines added and 40 removed. Done: far jumps, switch helpers and default names (`shim.cc`); what the printer, the
+  from upstream easier (rule and commands in `crates/rampage-decompiler/README.md`). 23 files differ from 12.1.4, by
+  320 lines added and 37 removed. Done: far jumps, switch helpers and default names (`shim.cc`); what the printer, the
   p-code operations and the call, result and string-argument actions do differently (`src/extensions.hh`); tail calls
   and calls that do not return (`src/flow_walk.hh`: the translator changes each instruction's p-code while Ghidra
   follows the flow, so nothing has to be walked before), after which `flow.cc`, `flow.hh` and `architecture.hh` are
   Ghidra's own; type libraries and all other C declarations (a parser and type factory of our own,
   `src/declarations.hh` and `src/declared_types.hh`), after which `grammar.cc`, `grammar.hh`, `type.cc` and `type.hh`
-  are too. Next: the parameter order and float typing of hard-float ARM in `fspec.cc`/`fspec.hh`. Patches
+  are too; the parameter order and float typing of hard-float ARM, effect overrides, type evidence and Darwin's narrow
+  arguments (`src/prototypes.hh`, `src/extensions.hh`), after which `fspec.cc`, `fspec.hh`, `coreaction.cc` and
+  `marshal.cc` are too. Next: the aligned stack slots of Darwin in `modelrules.cc`/`modelrules.hh`, and the small
+  additions to headers that `Reach` (`src/prototypes.hh`) makes needless (`override.hh`, `varnode.hh`). Patches
   that fix a Ghidra bug stay, and could be offered upstream (`emulateutil.cc`, `jumptable.cc`, `varmap.cc`).
 - [x] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
   took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the

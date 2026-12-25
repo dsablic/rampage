@@ -13,8 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: bounded integer extension (extension_size); core registers before float ones, and arguments in
-// float registers, of hard-float ARM; effect overrides; the storage of the arguments a call was given.
 /// \file fspec.hh
 /// \brief Definitions for specifying functions prototypes
 
@@ -32,7 +30,6 @@ class JoinRecord;
 extern AttributeId ATTRIB_CUSTOM;	///< Marshaling attribute "custom"
 extern AttributeId ATTRIB_DOTDOTDOT;	///< Marshaling attribute "dotdotdot"
 extern AttributeId ATTRIB_EXTENSION;	///< Marshaling attribute "extension"
-extern AttributeId ATTRIB_EXTENSION_SIZE;	///< Marshaling attribute "extension_size" (guaranteed extension bytes)
 extern AttributeId ATTRIB_HASTHIS;	///< Marshaling attribute "hasthis"
 extern AttributeId ATTRIB_INLINE;	///< Marshaling attribute "inline"
 extern AttributeId ATTRIB_KILLEDBYCALL;	///< Marshaling attribute "killedbycall"
@@ -115,7 +112,6 @@ private:
   int4 size;			///< Size of the range in bytes
   int4 minsize;			///< Minimum bytes allowed for the logical value
   int4 alignment;		///< How much alignment (0 means only 1 logical value is allowed)
-  int4 extensionSize;		///< Integer extension window in bytes (0 means the full container)
   int4 numslots;		///< (Maximum) number of slots that can store separate parameters
   JoinRecord *joinrec;		///< Non-null if this is logical variable from joined pieces
   static const ParamEntry *findEntryByStorage(const list<ParamEntry> &entryList,const VarnodeData &vn);
@@ -126,14 +122,13 @@ private:
   /// \brief Is the logical value left-justified within its container
   bool isLeftJustified(void) const { return (((flags&force_left_justify)!=0)||(!spaceid->isBigEndian())); }
 public:
-  ParamEntry(int4 grp) : extensionSize(0) { groupSet.push_back(grp); }	///< Constructor for use with decode
+  ParamEntry(int4 grp) { groupSet.push_back(grp); }	///< Constructor for use with decode
   int4 getGroup(void) const { return groupSet[0]; }	///< Get the group id \b this belongs to
   const vector<int4> &getAllGroups(void) const { return groupSet; }	///< Get all group numbers \b this overlaps
   bool groupOverlap(const ParamEntry &op2) const;	///< Check if \b this and op2 occupy any of the same groups
   int4 getSize(void) const { return size; }		///< Get the size of the memory range in bytes.
   int4 getMinSize(void) const { return minsize; }	///< Get the minimum size of a logical value contained in \b this
   int4 getAlign(void) const { return alignment; }	///< Get the alignment of \b this entry
-  bool isExtensionBounded(void) const { return extensionSize != 0; }	///< Is the integer input extension bounded
   JoinRecord *getJoinRecord(void) const { return joinrec; }	///< Get record describing joined pieces (or null if only 1 piece)
   type_class getType(void) const { return type; }	///< Get the data-type class associated with \b this
   bool isExclusion(void) const { return (alignment==0); }	///< Return \b true if this holds a single parameter exclusively
@@ -321,7 +316,6 @@ public:
   void sortTrials(void) { sort(trial.begin(),trial.end()); }	///< Sort the trials in formal parameter order
   void sortFixedPosition(void) {sort(trial.begin(),trial.end(),ParamTrial::fixedPositionCompare);}  ///< sort the trials by fixed position then <
   void deleteUnusedTrials(void);				///< Remove trials that were found not to be parameters
-  void sortCoreBeforeFloat(void);				///< rampage: core registers, then float registers, then stack
   void splitTrial(int4 i,int4 sz);				///< Split the given trial in two
   void joinTrial(int4 slot,const Address &addr,int4 sz);	///< Join adjacent parameter trials
   int4 getNumUsed(void) const;					///< Get number of trials marked as formal parameters
@@ -581,14 +575,6 @@ public:
   virtual void decode(Decoder &decoder,vector<EffectRecord> &effectlist,bool normalstack)=0;
 
   virtual ParamList *clone(void) const=0;	///< Clone this parameter list model
-
-  /// rampage: list recovered core-register inputs before floating-point register inputs (see ParamListStandard)
-  virtual void setCoreBeforeFloat(bool val) {}
-  virtual void setFloatRegisterTyping(bool val) {}	///< rampage: see isFloatRegisterInput
-
-  /// rampage: whether an input at the given storage is in a floating-point register of a model that orders core
-  /// registers first (hard-float 32-bit ARM), so an input there with no other type is a float
-  virtual bool isFloatRegisterInput(const Address &loc,int4 size) const { return false; }
 };
 
 /// \brief A standard model for parameters as an ordered list of storage resources
@@ -606,8 +592,6 @@ protected:
   int4 maxdelay;			///< Maximum heritage delay across all parameters
   bool thisbeforeret;			///< Does a \b this parameter come before a hidden return parameter
   bool autoKilledByCall;		///< Are storage locations in \b this list automatically \e killed \e by \e call
-  bool coreBeforeFloat = false;		///< rampage: order recovered core-register inputs before float ones
-  bool floatRegisterTyping = false;	///< rampage: float-class register inputs are floats (hard-float ABI only)
   vector<int4> resourceStart;		///< The starting group for each resource section
   list<ParamEntry> entry;		///< The ordered list of parameter entries
   vector<ParamEntryResolver *> resolverMap;	///< Map from space id to resolver
@@ -656,9 +640,6 @@ public:
   virtual bool isThisBeforeRetPointer(void) const { return thisbeforeret; }
   virtual void getRangeList(AddrSpace *spc,RangeList &res) const;
   virtual int4 getMaxDelay(void) const { return maxdelay; }
-  virtual void setCoreBeforeFloat(bool val) { coreBeforeFloat = val; }
-  virtual void setFloatRegisterTyping(bool val) { floatRegisterTyping = val; }
-  virtual bool isFloatRegisterInput(const Address &loc,int4 size) const;
   virtual bool isAutoKilledByCall(void) const { return autoKilledByCall; }
   virtual void decode(Decoder &decoder,vector<EffectRecord> &effectlist,bool normalstack);
   virtual ParamList *clone(void) const;
@@ -809,13 +790,6 @@ public:
   /// \param active is the collection of Varnode input trials
   void deriveInputMap(ParamActive *active) const {
     input->fillinMap(active); }
-
-  /// rampage: list recovered core-register inputs before floating-point register inputs
-  void setCoreBeforeFloat(bool val) { input->setCoreBeforeFloat(val); }
-  void setFloatRegisterTyping(bool val) { input->setFloatRegisterTyping(val); }
-
-  /// rampage: see ParamList::isFloatRegisterInput
-  bool isFloatRegisterInput(const Address &loc,int4 size) const { return input->isFloatRegisterInput(loc,size); }
 
   /// \brief Given a list of output \e trials, derive the most likely output prototype
   ///
@@ -1407,23 +1381,12 @@ public:
   Architecture *getArch(void) const { return model->getArch(); }	///< Get the Architecture owning \b this
   void copy(const FuncProto &op2);					///< Copy another function prototype
   void copyFlowEffects(const FuncProto &op2);	 			///< Copy properties that affect data-flow
-  /// rampage: merge per-function effect overrides, as a decoded \<prototype> with \<unaffected> children would
-  void overrideEffects(const vector<EffectRecord> &records) {
-    if (records.empty()) return;
-    effectlist.insert(effectlist.end(),records.begin(),records.end());
-    decodeEffect();
-  }
-  /// rampage: drop every effect override, so the prototype model's effects apply again
-  void clearEffectOverrides(void) { effectlist.clear(); }
   void getPieces(PrototypePieces &pieces) const;			///< Get the raw pieces of the prototype
   void setPieces(const PrototypePieces &pieces);			///< Set \b this prototype based on raw pieces
   void setScope(Scope *s,const Address &startpoint);			///< Set a backing symbol Scope for \b this
   void setInternal(ProtoModel *m,Datatype *vt);				///< Set internal backing storage for \b this
   void setModel(ProtoModel *m);						///< Set the prototype model for \b this
   bool hasModel(void) const { return (model != (ProtoModel *)0); }	///< Does \b this prototype have a model
-  /// rampage: see ParamList::isFloatRegisterInput
-  bool isFloatRegisterInput(const Address &loc,int4 size) const {
-    return model != (ProtoModel *)0 && model->isFloatRegisterInput(loc,size); }
 
   bool hasMatchingModel(const ProtoModel *op2) const { return (model == op2); }	///< Does \b this use the given model
   const string &getModelName(void) const { return model->getName(); }	///< Get the prototype model name
@@ -1696,7 +1659,6 @@ class FuncCallSpecs : public FuncProto {
   bool isoutputactive;		///< Are we actively trying to recover output parameters
   bool isbadjumptable;		///< Was the call originally a jump-table we couldn't recover
   bool isstackoutputlock;	///< Do we have a locked output on the stack
-  vector<VarnodeData> recoveredArgs;	///< rampage: each recovered argument's storage, in input slot order
   Varnode *getSpacebaseRelative(void) const;	///< Get the active stack-pointer Varnode at \b this call site
   Varnode *buildParam(Funcdata &data,Varnode *vn,ProtoParameter *param,Varnode *stackref);
   int4 transferLockedInputParam(ProtoParameter *param);
@@ -1756,16 +1718,6 @@ public:
   void checkInputTrialUse(Funcdata &data,AliasChecker &aliascheck);
   void checkOutputTrialUse(Funcdata &data,vector<Varnode *> &trialvn);
   void buildInputFromTrials(Funcdata &data);
-  const vector<VarnodeData> &getRecoveredArguments(void) const { return recoveredArgs; }	///< rampage: storage of each recovered argument
-  /// rampage: whether the recovered (unlocked) argument at input slot \b slot of the call was passed in a hard-float
-  /// VFP argument register, from the storage its trial had (a constant argument keeps no storage of its own). Only
-  /// while the call still has the inputs recovery gave it (\b numInputs counts the call target too): once they
-  /// change, slots no longer line up with the recovered storage.
-  bool isFloatRegisterArgument(int4 slot,int4 size,int4 numInputs) const {
-    if (numInputs != (int4)recoveredArgs.size() + 1) return false;
-    if (slot < 1 || slot > (int4)recoveredArgs.size()) return false;
-    const VarnodeData &storage(recoveredArgs[slot-1]);
-    return (int4)storage.size == size && isFloatRegisterInput(storage.getAddr(),size); }
   void buildOutputFromTrials(Funcdata &data,vector<Varnode *> &trialvn);
   int4 getInputBytesConsumed(int4 slot) const;
   bool setInputBytesConsumed(int4 slot,int4 val) const;
