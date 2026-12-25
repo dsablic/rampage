@@ -17,7 +17,9 @@ const TAG_CPU_RAW_NAME: u64 = 4;
 const TAG_CPU_NAME: u64 = 5;
 const TAG_CPU_ARCH: u64 = 6;
 const TAG_CPU_ARCH_PROFILE: u64 = 7;
+const TAG_ABI_VFP_ARGS: u64 = 28;
 const TAG_COMPATIBILITY: u64 = 32;
+const TAG_GNU_ABI_FP: u64 = 4;
 
 /// `Tag_CPU_arch` values of the M-profile architectures: v6-M, v6S-M, v7E-M, v8-M.baseline, v8-M.mainline and
 /// v8.1-M.mainline. ARMv7-M shares value 10 (v7) with A and R and is told apart only by the profile tag.
@@ -57,6 +59,61 @@ impl std::fmt::Display for AttributesError {
 /// Reads the CPU attributes from a `.ARM.attributes` section's bytes, `big_endian` as the ELF's data. Subsections
 /// of other vendors and non-file scopes are skipped by their lengths.
 pub fn parse(bytes: &[u8], big_endian: bool) -> Result<CpuAttributes, AttributesError> {
+    let mut found = CpuAttributes::default();
+    file_scopes(bytes, big_endian, b"aeabi", |scope| read_file_scope(scope, &mut found))?;
+    Ok(found)
+}
+
+/// Whether the file-scope `Tag_ABI_VFP_args` says that floats are passed in VFP registers; `None` without the tag,
+/// which stands for the base standard (core registers).
+pub fn vfp_arguments(bytes: &[u8], big_endian: bool) -> Result<Option<u64>, AttributesError> {
+    integer_attribute(bytes, big_endian, b"aeabi", TAG_ABI_VFP_ARGS)
+}
+
+/// `Tag_GNU_MIPS_ABI_FP` or `Tag_GNU_Power_ABI_FP`, both 4, of a `.gnu.attributes` section, which has the same layout.
+pub fn gnu_float_abi(bytes: &[u8], big_endian: bool) -> Result<Option<u64>, AttributesError> {
+    integer_attribute(bytes, big_endian, b"gnu", TAG_GNU_ABI_FP)
+}
+
+fn integer_attribute(
+    bytes: &[u8],
+    big_endian: bool,
+    vendor: &[u8],
+    wanted: u64,
+) -> Result<Option<u64>, AttributesError> {
+    let named = vendor == b"aeabi";
+    let mut found = None;
+    file_scopes(bytes, big_endian, vendor, |mut scope| {
+        while !scope.is_empty() {
+            let tag = uleb128(&mut scope)?;
+            match tag {
+                TAG_CPU_RAW_NAME | TAG_CPU_NAME if named => string(&mut scope)?,
+                TAG_COMPATIBILITY => {
+                    uleb128(&mut scope)?;
+                    string(&mut scope)?;
+                }
+                // The generic rule: in a vendor's own list every odd tag is a string, in `aeabi` those from 32 on.
+                tag if tag % 2 == 1 && (tag >= 32 || !named) => string(&mut scope)?,
+                tag => {
+                    let value = uleb128(&mut scope)?;
+                    if tag == wanted {
+                        found = Some(value);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Calls `read` with each file scope of the subsections of `vendor`.
+fn file_scopes(
+    bytes: &[u8],
+    big_endian: bool,
+    vendor: &[u8],
+    mut read: impl FnMut(&[u8]) -> Result<(), AttributesError>,
+) -> Result<(), AttributesError> {
     if bytes.len() > MAX_ATTRIBUTES_BYTES {
         return Err(AttributesError("attributes section is larger than any toolchain writes"));
     }
@@ -64,13 +121,12 @@ pub fn parse(bytes: &[u8], big_endian: bool) -> Result<CpuAttributes, Attributes
     if version != FORMAT_VERSION {
         return Err(AttributesError("unknown attributes format version"));
     }
-    let mut found = CpuAttributes::default();
     while !rest.is_empty() {
         let (subsection, after) = sized(rest, 0, big_endian)?;
         rest = after;
         let name_end =
             subsection.iter().position(|&byte| byte == 0).ok_or(AttributesError("vendor name is not terminated"))?;
-        if &subsection[..name_end] != b"aeabi" {
+        if &subsection[..name_end] != vendor {
             continue;
         }
         let mut scopes = &subsection[name_end + 1..];
@@ -79,11 +135,11 @@ pub fn parse(bytes: &[u8], big_endian: bool) -> Result<CpuAttributes, Attributes
             let (scope, after) = sized(scopes, 1, big_endian)?;
             scopes = after;
             if tag == TAG_FILE {
-                read_file_scope(scope, &mut found)?;
+                read(scope)?;
             }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// Splits a length-prefixed record off `bytes`: `prefix` bytes, a `u32` length counting the prefix and itself,
@@ -277,5 +333,19 @@ mod tests {
         let attributes =
             parse(&section(&[6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), false).unwrap();
         assert_eq!(attributes.arch, Some(u64::MAX));
+    }
+
+    #[test]
+    fn float_abi_tags() {
+        let hard = section(&[5, b'x', 0, 6, 10, 27, 3, 28, 1]);
+        assert_eq!(vfp_arguments(&hard, false), Ok(Some(1)));
+        assert_eq!(vfp_arguments(&cortex_m3(), false), Ok(None));
+        assert_eq!(gnu_float_abi(&hard, false), Ok(None));
+        // `A`, one `gnu` subsection of 15 bytes, one file scope of 7: Tag_GNU_MIPS_ABI_FP is 3, soft float.
+        let gnu = [b'A', 0, 0, 0, 15, b'g', b'n', b'u', 0, 1, 0, 0, 0, 7, 4, 3];
+        assert_eq!(gnu_float_abi(&gnu, true), Ok(Some(3)));
+        for end in 1..gnu.len() {
+            assert!(gnu_float_abi(&gnu[..end], true).is_err() || end == 1, "{end}");
+        }
     }
 }

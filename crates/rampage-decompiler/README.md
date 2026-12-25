@@ -56,6 +56,8 @@ from the first one refused on. The shim refuses, in the second pass, one the fir
 read (`passesOnStack`).
 A result callers read: `architecture.hh` (`callersReadResult`) lets `coreaction.cc` (`ActionReturnRecovery`) keep a
 return value the function also stores. Without answers from the shim, all of these behave as upstream.
+A result moved between registers: `coreaction.cc` (`movedToReturn`, `returnedElsewhere`, in `ActionReturnRecovery`)
+takes, of two return registers that hold one value (`vmov r0,s0` at the end), the one it was moved to.
 Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `onlyOpUse`) no longer takes a STORE through
 an argument register for a use other than the call where the storing instruction also makes the address, or where it
 stores a word at exactly the address of a local.

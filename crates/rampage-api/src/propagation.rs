@@ -1047,33 +1047,37 @@ impl Project {
             }
         }
         for (&function, structure) in &structures {
-            let builtin =
-                if let (Some(name), Some((language, organization))) = (import_stubs.get(&function), &native_context) {
-                    let name = name.strip_suffix("@plt").or_else(|| name.strip_suffix("@got")).unwrap_or(name);
-                    let posix = crate::decompile::posix_context(&explicit, options, language)?;
-                    if let Some(prototype) =
-                        crate::import_types::import_prototype(name, options.platform, language, *organization, posix)
-                    {
-                        Some(format!(
-                            "target-model builtin import prototype {}; {}",
-                            prototype.canonical_name, prototype.context
-                        ))
-                    } else if !matches!(name.trim_start_matches('_'), "recv" | "CreateFileW")
-                        && !name.starts_with("_recv@")
-                        && !name.starts_with("_CreateFileW@")
-                        && rampage_decompiler::c_prototype(name).is_some()
-                        && matches!(
-                            language.rsplit(':').next(),
-                            Some("default" | "gcc" | "macosx" | "apcs" | "apple" | "windows" | "clangwindows")
-                        )
-                    {
-                        Some(format!("selected native runtime import prototype {name}; {language}"))
-                    } else {
-                        None
-                    }
+            let builtin = if let (Some(name), Some((language, organization))) =
+                (import_stubs.get(&function), &native_context)
+            {
+                let name = name.strip_suffix("@plt").or_else(|| name.strip_suffix("@got")).unwrap_or(name);
+                let posix = crate::decompile::posix_context(&explicit, options, language)?;
+                if let Some(prototype) =
+                    crate::import_types::import_prototype(name, options.platform, language, *organization, posix)
+                {
+                    Some(format!(
+                        "target-model builtin import prototype {}; {}",
+                        prototype.canonical_name, prototype.context
+                    ))
+                } else if !matches!(name.trim_start_matches('_'), "recv" | "CreateFileW")
+                    && !name.starts_with("_recv@")
+                    && !name.starts_with("_CreateFileW@")
+                    && rampage_decompiler::c_prototype(name).is_some_and(|prototype| {
+                        !prototype.contains("float")
+                            || crate::decompile::float_abi::of(&self.binary) != rampage_decompiler::FloatAbi::Unknown
+                    })
+                    && matches!(
+                        language.rsplit(':').next(),
+                        Some("default" | "gcc" | "macosx" | "apcs" | "apple" | "windows" | "clangwindows")
+                    )
+                {
+                    Some(format!("selected native runtime import prototype {name}; {language}"))
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
             seed_function(
                 &mut graph,
                 &explicit,

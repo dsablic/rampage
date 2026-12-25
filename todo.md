@@ -387,8 +387,11 @@ wrong C below was reproduced against the disassembly.
   Done: every A32 pop of one register into `pc` was, conditional or not, as Ghidra's ARM specifications name no return
   address; the shim names `lr`. Left: Thumb reads `push {r1}; pop {pc}` as a return; a callee without a symbol and with
   more than 1,024 p-code operations is still read the old way when its callers' arguments are derived.
-- [ ] **Float arguments of imported math functions are left out**: `log10f()` and `ceilf()` where `s0` holds the value;
+- [x] **Float arguments of imported math functions are left out**: `log10f()` and `ceilf()` where `s0` holds the value;
   `powf(a, b)` is right. Give the C math functions their prototypes.
+  Done, by the float convention each file declares; AArch64 and x86-64 left them out too. Left: soft-float MIPS,
+  PowerPC and RISC-V, and raw ARM images, get no float prototypes; x86 shows a truncated double result as
+  `extraout_ST0`.
 - [ ] **A loop is invented after a call that does not return** (`__cxa_end_cleanup`): the code after it, another
   function or a landing pad, shows as `do { ... } while (true)`.
 - [x] **`xrefs` finds nothing for a function whose address only stands in data** (a factory pointer in `.data`), while a

@@ -61,6 +61,7 @@ mod firmware_integrity;
 mod go_types;
 mod jumptable;
 mod lock_mechanisms;
+mod math_args;
 mod mips;
 mod mips16;
 mod module_references;

@@ -88,6 +88,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   and only where the image's constants may be addresses (not in one based at zero, a PIE or a shared library
   among them, where `usleep(5000)` could equal a string's address); a prototype you or a library gave keeps the
   integer.
+- **Float prototypes need a known float convention.** C library functions that take or return floats get no prototype in
+  soft-float MIPS, PowerPC and RISC-V files, in MIPS files that do not say which they are, and in raw ARM images; the
+  call site alone decides there, and can leave an argument out. Functions called `exp`, `log`, `logb`, `logf`,
+  `remainder`, `round` or `trunc` get theirs only when known to be the library's (an import, for one), as programs use
+  these names for functions of their own.
 - **Library prototypes need identification applied.** A stripped binary's `strlen` gets its prototype only after
   `identify_functions` with `apply` names it; decompiling never identifies on its own
   ([type propagation](type-propagation.md#library-prototypes-from-identification)).
@@ -179,8 +184,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `calls_slots` reads the first 12 instructions of each slot.
 - Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before VFP
   ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the code, so
-  a function taking a float before an integer shows the float later. Soft-float ELFs keep the default model; their float
-  values travel in core registers and are recovered as integers. In an ELF whose header declares the hard-float ABI, a
+  a function taking a float before an integer shows the float later. ELFs whose floats
+  travel in core registers get Ghidra's model for that; such values are recovered as integers unless a prototype types
+  them. In an ELF whose header declares the hard-float ABI, a
   parameter or argument in a VFP argument register that nothing else types is shown as a float, though the code may pass
   a vector or an integer's bits there; softfp code (no such flag, s-registers only scratch) and raw images (Cortex-M
   firmware with an FPU included: nothing says which ABI it was built for) keep those values untyped. A float result a

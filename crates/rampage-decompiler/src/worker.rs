@@ -36,7 +36,7 @@ pub const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Functions one batch request may decompile.
 pub const MAX_BATCH_FUNCTIONS: usize = 256;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -535,6 +535,10 @@ pub enum WorkerOperation {
     /// Type float-register parameters as floats (see `Decompiler::set_float_register_typing`).
     FloatRegisters {
         enabled: bool,
+    },
+    /// How the image passes floating-point values, for the runtime prototypes after (see `Decompiler::set_float_abi`).
+    FloatAbi {
+        abi: crate::FloatAbi,
     },
     /// The flags with which `open` takes a mode (see `Decompiler::set_mode_flags`).
     ModeFlags {
@@ -1560,7 +1564,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
                 engine.set_code_modes(&modes)
             }
             WorkerOperation::RuntimePrototype { address, indirect, name, optional, library } => {
-                match engine.c_prototype(&name) {
+                match engine.runtime_prototype(&name, library) {
                     Some(declaration) if library => engine.apply_runtime_prototype(address, indirect, &declaration),
                     Some(declaration) => engine.apply_prototype(address, indirect, &declaration),
                     None if optional => Ok(()),
@@ -1586,6 +1590,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::FoldReadOnly { enabled } => engine.set_read_only_folding(enabled),
             WorkerOperation::ParameterEvidence { enabled } => engine.set_parameter_evidence(enabled),
             WorkerOperation::FloatRegisters { enabled } => engine.set_float_register_typing(enabled),
+            WorkerOperation::FloatAbi { abi } => engine.set_float_abi(abi),
             WorkerOperation::ModeFlags { flags } => {
                 engine.set_mode_flags(flags);
                 Ok(())

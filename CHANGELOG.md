@@ -13,7 +13,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   where that is an empty stub, so that a `switch` logging a message per case read `return "message";`. Conditional
   jumps are included. What counts as another function: one that something calls, or that has a name other than a split
   part's (`parse.cold`). A jump made while the caller's frame is still in place stays inside the function. Worker
-  protocol 23; `DECOMPILE_CACHE_VERSION` is 16, so stored decompilations are redone.
+  protocol 24; `DECOMPILE_CACHE_VERSION` is 17, so stored decompilations are redone.
+- Decompiled calls of the C library's math functions (`log10f`, `ceilf`, `powf`, `ldexpf`, `frexpf`, `fmod`, ...) have
+  their prototypes, so that float arguments show: `log10f()` is `log10f(param_1)`. The prototypes follow how the file
+  says it passes floats: ARM code with floats in core registers is decompiled with that convention. A program's own
+  `logf("level %d", n)` is not taken for the library's.
+- Decompiled hard-float ARM functions that compute an integer in a float register and move it to `r0` at the end
+  (`return (int)floor(x)`) return it; some read as `void`.
 - Decompiled calls keep the address of a local the caller has just stored through (`str r3, [r2, #-4]!`, or a word
   stored at `[r2]`), whatever is known of the callee. Without it `v = -1; get(&v)` lost its argument, nothing seemed to
   write `v`, and a loop waiting for it became `while( true )`.

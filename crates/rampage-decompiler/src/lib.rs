@@ -213,6 +213,106 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
     ("ceil", "float8 ceil(float8 x)"),
     ("sin", "float8 sin(float8 x)"),
     ("cos", "float8 cos(float8 x)"),
+    ("powf", "float4 powf(float4 x, float4 y)"),
+    ("sqrtf", "float4 sqrtf(float4 x)"),
+    ("fabsf", "float4 fabsf(float4 x)"),
+    ("floorf", "float4 floorf(float4 x)"),
+    ("ceilf", "float4 ceilf(float4 x)"),
+    ("sinf", "float4 sinf(float4 x)"),
+    ("cosf", "float4 cosf(float4 x)"),
+    ("tan", "float8 tan(float8 x)"),
+    ("tanf", "float4 tanf(float4 x)"),
+    ("asin", "float8 asin(float8 x)"),
+    ("asinf", "float4 asinf(float4 x)"),
+    ("acos", "float8 acos(float8 x)"),
+    ("acosf", "float4 acosf(float4 x)"),
+    ("atan", "float8 atan(float8 x)"),
+    ("atanf", "float4 atanf(float4 x)"),
+    ("sinh", "float8 sinh(float8 x)"),
+    ("sinhf", "float4 sinhf(float4 x)"),
+    ("cosh", "float8 cosh(float8 x)"),
+    ("coshf", "float4 coshf(float4 x)"),
+    ("tanh", "float8 tanh(float8 x)"),
+    ("tanhf", "float4 tanhf(float4 x)"),
+    ("asinh", "float8 asinh(float8 x)"),
+    ("asinhf", "float4 asinhf(float4 x)"),
+    ("acosh", "float8 acosh(float8 x)"),
+    ("acoshf", "float4 acoshf(float4 x)"),
+    ("atanh", "float8 atanh(float8 x)"),
+    ("atanhf", "float4 atanhf(float4 x)"),
+    ("exp", "float8 exp(float8 x)"),
+    ("expf", "float4 expf(float4 x)"),
+    ("exp2", "float8 exp2(float8 x)"),
+    ("exp2f", "float4 exp2f(float4 x)"),
+    ("expm1", "float8 expm1(float8 x)"),
+    ("expm1f", "float4 expm1f(float4 x)"),
+    ("log", "float8 log(float8 x)"),
+    ("logf", "float4 logf(float4 x)"),
+    ("log2", "float8 log2(float8 x)"),
+    ("log2f", "float4 log2f(float4 x)"),
+    ("log10", "float8 log10(float8 x)"),
+    ("log10f", "float4 log10f(float4 x)"),
+    ("log1p", "float8 log1p(float8 x)"),
+    ("log1pf", "float4 log1pf(float4 x)"),
+    ("logb", "float8 logb(float8 x)"),
+    ("logbf", "float4 logbf(float4 x)"),
+    ("cbrt", "float8 cbrt(float8 x)"),
+    ("cbrtf", "float4 cbrtf(float4 x)"),
+    ("round", "float8 round(float8 x)"),
+    ("roundf", "float4 roundf(float4 x)"),
+    ("trunc", "float8 trunc(float8 x)"),
+    ("truncf", "float4 truncf(float4 x)"),
+    ("rint", "float8 rint(float8 x)"),
+    ("rintf", "float4 rintf(float4 x)"),
+    ("nearbyint", "float8 nearbyint(float8 x)"),
+    ("nearbyintf", "float4 nearbyintf(float4 x)"),
+    ("erf", "float8 erf(float8 x)"),
+    ("erff", "float4 erff(float4 x)"),
+    ("erfc", "float8 erfc(float8 x)"),
+    ("erfcf", "float4 erfcf(float4 x)"),
+    ("tgamma", "float8 tgamma(float8 x)"),
+    ("tgammaf", "float4 tgammaf(float4 x)"),
+    ("lgamma", "float8 lgamma(float8 x)"),
+    ("lgammaf", "float4 lgammaf(float4 x)"),
+    ("atan2", "float8 atan2(float8 x, float8 y)"),
+    ("atan2f", "float4 atan2f(float4 x, float4 y)"),
+    ("fmod", "float8 fmod(float8 x, float8 y)"),
+    ("fmodf", "float4 fmodf(float4 x, float4 y)"),
+    ("remainder", "float8 remainder(float8 x, float8 y)"),
+    ("remainderf", "float4 remainderf(float4 x, float4 y)"),
+    ("hypot", "float8 hypot(float8 x, float8 y)"),
+    ("hypotf", "float4 hypotf(float4 x, float4 y)"),
+    ("copysign", "float8 copysign(float8 x, float8 y)"),
+    ("copysignf", "float4 copysignf(float4 x, float4 y)"),
+    ("fdim", "float8 fdim(float8 x, float8 y)"),
+    ("fdimf", "float4 fdimf(float4 x, float4 y)"),
+    ("fmax", "float8 fmax(float8 x, float8 y)"),
+    ("fmaxf", "float4 fmaxf(float4 x, float4 y)"),
+    ("fmin", "float8 fmin(float8 x, float8 y)"),
+    ("fminf", "float4 fminf(float4 x, float4 y)"),
+    ("nextafter", "float8 nextafter(float8 x, float8 y)"),
+    ("nextafterf", "float4 nextafterf(float4 x, float4 y)"),
+    ("fma", "float8 fma(float8 x, float8 y, float8 z)"),
+    ("ldexp", "float8 ldexp(float8 x, int4 exponent)"),
+    ("scalbn", "float8 scalbn(float8 x, int4 exponent)"),
+    ("frexp", "float8 frexp(float8 x, int4 *exponent)"),
+    ("modf", "float8 modf(float8 x, float8 *whole)"),
+    ("sincos", "void sincos(float8 x, float8 *sine, float8 *cosine)"),
+    ("lround", "{long} lround(float8 x)"),
+    ("lrint", "{long} lrint(float8 x)"),
+    ("llround", "int8 llround(float8 x)"),
+    ("llrint", "int8 llrint(float8 x)"),
+    ("fmaf", "float4 fmaf(float4 x, float4 y, float4 z)"),
+    ("ldexpf", "float4 ldexpf(float4 x, int4 exponent)"),
+    ("scalbnf", "float4 scalbnf(float4 x, int4 exponent)"),
+    ("frexpf", "float4 frexpf(float4 x, int4 *exponent)"),
+    ("modff", "float4 modff(float4 x, float4 *whole)"),
+    ("sincosf", "void sincosf(float4 x, float4 *sine, float4 *cosine)"),
+    ("lroundf", "{long} lroundf(float4 x)"),
+    ("lrintf", "{long} lrintf(float4 x)"),
+    ("llroundf", "int8 llroundf(float4 x)"),
+    ("llrintf", "int8 llrintf(float4 x)"),
+    ("strtof", "float4 strtof(char *s, char **end)"),
     // pthread (basics)
     ("pthread_create", "int4 pthread_create(void *thread, void *attr, void *start, void *arg)"),
     ("pthread_mutex_lock", "int4 pthread_mutex_lock(void *mutex)"),
@@ -328,6 +428,24 @@ const C_PROTOTYPES: &[(&str, &str)] = &[
     ("ExitProcess", "void ExitProcess(uint4 exit_code)"),
     ("MessageBoxA", "int4 MessageBoxA(void *wnd, char *text, char *caption, uint4 type)"),
 ];
+
+/// Library functions whose names are ordinary words that programs give functions of their own (`logf("level %d", n)`):
+/// their prototypes are for functions known to be the library's only.
+const COMMON_NAMES: &[&str] = &["exp", "log", "logb", "logf", "remainder", "round", "trunc"];
+
+/// How the image's code passes floating-point values to functions, which its architecture alone does not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatAbi {
+    /// As the selected compiler specification has it: in float registers where there are any for it.
+    #[default]
+    Specification,
+    /// In core registers (soft-float 32-bit ARM, and `softfp`).
+    CoreRegisters,
+    /// Not known, or in a way the specification has no model for: a prototype with a float would name the wrong
+    /// registers, so none is given and the call site decides.
+    Unknown,
+}
 
 /// The C prototype for a well-known library function, spelled with `name` as the function's name so it binds to
 /// a symbol registered under that exact name. `None` when the name is not one rampage carries a prototype for, or
@@ -458,6 +576,7 @@ unsafe extern "C" {
     fn rampage_decomp_fold_read_only(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_parameter_evidence(handle: *mut Opaque, enabled: u8) -> *const c_char;
     fn rampage_decomp_float_registers(handle: *mut Opaque, enabled: u8) -> *const c_char;
+    fn rampage_decomp_core_register_floats(handle: *mut Opaque) -> *const c_char;
     fn rampage_decomp_mode_flags(handle: *mut Opaque, flags: u32);
     fn rampage_decomp_result_register(handle: *mut Opaque, entry: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_class_parameter(
@@ -602,6 +721,7 @@ pub struct Decompiler {
     data_organization: DataOrganization,
     language_id: String,
     address_highest: u64,
+    float_abi: FloatAbi,
 }
 
 /// An MSVC vftable, for naming and typing virtual calls (see [`Decompiler::add_virtual_table`]).
@@ -1208,7 +1328,7 @@ impl Decompiler {
                 return Err(error);
             }
         };
-        Ok(Decompiler { handle, arch, data_organization, language_id, address_highest })
+        Ok(Decompiler { handle, arch, data_organization, language_id, address_highest, float_abi: FloatAbi::default() })
     }
 
     pub fn data_organization(&self) -> DataOrganization {
@@ -1233,7 +1353,33 @@ impl Decompiler {
         {
             return None;
         }
-        render_prototype(name, self.data_organization, cdecl, abi::is_darwin(compiler))
+        let prototype = render_prototype(name, self.data_organization, cdecl, abi::is_darwin(compiler))?;
+        (self.float_abi != FloatAbi::Unknown || !prototype.contains("float")).then_some(prototype)
+    }
+
+    /// [`Self::c_prototype`] for the function `name` of an image: one that is not known to be the library's
+    /// (`library`) gets none where the name is one programs use for functions of their own.
+    pub fn runtime_prototype(&self, name: &str, library: bool) -> Option<String> {
+        if !library && COMMON_NAMES.contains(&name.trim_start_matches('_')) {
+            return None;
+        }
+        self.c_prototype(name)
+    }
+
+    /// Says how the image passes floating-point values, for the functions registered and the prototypes given after.
+    /// Where the selected specification has no model for core registers, that counts as unknown.
+    pub fn set_float_abi(&mut self, float_abi: FloatAbi) -> Result<(), Error> {
+        self.float_abi = float_abi;
+        if float_abi != FloatAbi::CoreRegisters {
+            return Ok(());
+        }
+        if self.arch != Arch::Arm || !self.language_id.ends_with(":default") {
+            self.float_abi = FloatAbi::Unknown;
+            return Ok(());
+        }
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle; the returned error belongs to the handle.
+        ffi_result(unsafe { rampage_decomp_core_register_floats(self.handle) })
     }
 
     /// Registers a known function address with a name, so calls to it render by name. Call before decompiling

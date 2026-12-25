@@ -4014,6 +4014,18 @@ const char *rampage_decomp_callee_inference(void *h, uint8_t effects, uint8_t pr
     });
 }
 
+// Makes the ARM specification's model for soft-float code, whose floats go in core registers, the default. Only before
+// any function is registered: each takes the default model of its time.
+const char *rampage_decomp_core_register_floats(void *h) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        auto model = handle->arch->protoModels.find("__stdcall_softfp");
+        if (model == handle->arch->protoModels.end()) throw LowlevelError("No model for floats in core registers");
+        nativeMutation = true;
+        handle->arch->setDefaultModel(model->second);
+    });
+}
+
 // Whether an input or argument in a float-class argument register that nothing else types is a float: only for a
 // hard-float ABI the caller established (ParamListStandard::isFloatRegisterInput).
 const char *rampage_decomp_float_registers(void *h, uint8_t enabled) noexcept {

@@ -1046,7 +1046,7 @@ pub(super) fn prepare(
         context.symbol(address, identity, false, &mut counts, &mut omissions)?;
     }
     check("entry symbol operations")?;
-    let mut operations = Vec::new();
+    let mut operations: Vec<_> = super::float_abi::operation(binary).into_iter().collect();
     for (&address, identity) in &context.symbols {
         check("entry symbol operation")?;
         let name = symbol_name(binary, entries, annotations, address, *identity);

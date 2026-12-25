@@ -17,6 +17,7 @@
 // Modified for rampage: a constant passed as a locked integer parameter may still be a known string's address.
 // Modified for rampage: hard-float ARM inputs and call arguments in float argument registers are floats.
 // Modified for rampage: the result of a function jumped to at the end is the function's own.
+// Modified for rampage: of two return registers with one value, the one it was moved to returns it.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -1982,6 +1983,54 @@ static bool returnsJumpResult(const Funcdata &data,const PcodeOp *retop,const Pa
   return false;
 }
 
+/// \brief rampage: whether \b vn, in the register of trial \b slot at \b retop, was made there and is in the register of
+/// another trial as well
+static bool madeInReturnRegister(ParamActive *active,const PcodeOp *retop,const Varnode *vn,int4 slot)
+
+{
+  if (!vn->isWritten()) return false;
+  for(int4 i=0;i<active->getNumTrials();++i) {
+    const ParamTrial &other(active->getTrial(i));
+    if (other.getSlot() != slot && other.getSlot() < retop->numInput() && retop->getIn(other.getSlot()) == vn
+	&& other.getAddress() == vn->getAddr())
+      return true;
+  }
+  return false;
+}
+
+/// \brief rampage: whether the value in \b trial's register at \b retop was moved there from the register of another trial
+///
+/// `vmov r0,s0` ends a function that computes an integer in a float register. Both registers then hold what the function
+/// may return, and each seems to have a use besides; the one the value was moved to returns it.
+static bool movedToReturn(ParamActive *active,const PcodeOp *retop,const ParamTrial &trial)
+
+{
+  const Varnode *vn = retop->getIn(trial.getSlot());
+  if (vn->getAddr() != trial.getAddress())	// The move is gone, its source is in both
+    return madeInReturnRegister(active,retop,vn,trial.getSlot());
+  if (vn->loneDescend() != retop) return false;
+  while(vn->isWritten() && vn->getDef()->code() == CPUI_COPY) {
+    vn = vn->getDef()->getIn(0);
+    if (madeInReturnRegister(active,retop,vn,trial.getSlot())) return true;
+  }
+  return false;
+}
+
+/// \brief rampage: whether another trial returns what \b trial's register holds at \b retop (movedToReturn)
+static bool returnedElsewhere(ParamActive *active,const PcodeOp *retop,const ParamTrial &trial)
+
+{
+  const Varnode *vn = retop->getIn(trial.getSlot());
+  if (!vn->isWritten() || vn->getAddr() != trial.getAddress()) return false;
+  for(int4 i=0;i<active->getNumTrials();++i) {
+    const ParamTrial &other(active->getTrial(i));
+    if (other.getSlot() != trial.getSlot() && other.getSlot() < retop->numInput()
+	&& retop->getIn(other.getSlot()) == vn && other.getAddress() != vn->getAddr())
+      return true;
+  }
+  return false;
+}
+
 int4 ActionReturnRecovery::apply(Funcdata &data)
 
 {
@@ -2030,11 +2079,16 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
 	if (trial.isChecked()) continue; // Already checked
 	int4 slot = trial.getSlot();
 	vn = op->getIn(slot);
+	if (returnedElsewhere(active,op,trial)) {
+	  count += 1;
+	  continue;
+	}
 	if (data.hasDirectCallReturnEvidence(op,slot) || returnsJumpResult(data,op,trial))
 	  trial.markActive();
 	else if (ancestorReal.execute(op,slot,&trial,false)) {
 	  // rampage: a value callers read after the call is the result, also where the function stores it as well
-	  if (data.getArch()->callersReadResult(data.getAddress(),trial.getAddress(),trial.getSize()))
+	  if (data.getArch()->callersReadResult(data.getAddress(),trial.getAddress(),trial.getSize())
+	      || movedToReturn(active,op,trial))
 	    trial.markActive();
 	  else if (data.ancestorOpUse(maxancestor,vn,op,trial,0,0))
 	    trial.markActive(); // This varnode sees active use as a parameter

@@ -97,6 +97,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     if hard_float {
         operations.push(WorkerOperation::FloatRegisters { enabled: true });
     }
+    operations.extend(super::float_abi::operation(&project.binary));
     if let Some(flags) = mode_flags(&project.binary) {
         operations.push(WorkerOperation::ModeFlags { flags });
     }
@@ -1136,7 +1137,7 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
                 engine.add_import(slot, target, &name).map_err(|error| failure(slot, "register import", error))?
             }
             WorkerOperation::RuntimePrototype { address, indirect, name, library, .. } => {
-                if let Some(prototype) = engine.c_prototype(&name) {
+                if let Some(prototype) = engine.runtime_prototype(&name, library) {
                     let applied = if library {
                         engine.apply_runtime_prototype(address, indirect, &prototype)
                     } else {
@@ -1231,6 +1232,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::ParameterEvidence { enabled } => engine
                 .set_parameter_evidence(enabled)
                 .map_err(|error| ApiError::Unavailable(format!("parameter evidence: {error}")))?,
+            WorkerOperation::FloatAbi { abi } => engine
+                .set_float_abi(abi)
+                .map_err(|error| ApiError::Unavailable(format!("float convention: {error}")))?,
             WorkerOperation::ModeFlags { flags } => engine.set_mode_flags(flags),
             WorkerOperation::ResultRegister { address, register } => engine
                 .set_result_register(address, &register)
