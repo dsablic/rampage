@@ -543,6 +543,8 @@
     "../bin/call-copies-arm.elf": "a stripped hard-float A32 C executable for call arguments copied across branches and VFP register halves, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/call-copies-mips.elf": "a stripped big-endian MIPS32 C executable for call arguments copied in call delay slots and across branches, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/float-args-arm.elf": "a stripped hard-float A32 C++ executable for call arguments copied from callee-saved registers, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
+    "../bin/float-results-arm.elf": "a hard-float A32 C++ executable for float results that callers only pass on to another call, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
+    "../bin/float-results-thumb.elf": "a hard-float Thumb-2 C++ executable for float results that callers only pass on to another call, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/call-args-arm.elf": "a hard-float A32 C executable for what a callee's code says of a call's arguments, built with clang and lld without a libc (build-call-args.sh)",
     "../bin/call-args-arm64.elf": "an AArch64 C executable for what a callee's code says of a call's arguments, built with clang and lld without a libc (build-call-args.sh)",
     "../bin/call-args-mips.elf": "a big-endian MIPS32 C executable for what a callee's code says of a call's arguments, built with clang and lld without a libc (build-call-args.sh)",

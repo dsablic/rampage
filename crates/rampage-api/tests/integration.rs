@@ -59,6 +59,7 @@ mod field_refs;
 mod findings;
 mod firmware_diff;
 mod firmware_integrity;
+mod float_results;
 mod go_types;
 mod handler_tables;
 mod jumptable;

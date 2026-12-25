@@ -31,11 +31,15 @@ see the [stability policy](docs/stability.md) for what the version promises.
   code calls has only the processor for a caller, but what it left in `r0` read as its result, and what it found in the
   argument registers could show as an argument of the calls it makes. A signature from a library, debug information or
   the analyst still counts.
+- Hard-float ARM ELF: a function that stores its float result and leaves it in `s0` too returns `float4` also where its
+  callers only pass the result on, as in `set_pwm(0, pid_step(&pid, error))`; it read as `void`. The function called next,
+  by a call or a tail call, has to take a float in `s0`: its own code reads the register first or passes it on to one
+  that does, or it is an import whose C library prototype says so.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took
   the lookup's index for the switch value and followed table entries that the bounds check excludes: such a function
   was refused with "Unavailable instruction".
 - A jump target counts as a function of its own while two functions jump to it. Some were kept with one jumper left, so
-  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 22 and the worker
+  pieces of a function were listed as functions. `ANALYSIS_VERSION` is 26, `DECOMPILE_CACHE_VERSION` 23 and the worker
   protocol 27, so stored results are redone.
 - Decompiled C shows a jump to another function at a function's end (a tail call: `pop {r4, lr}; b log`) as a call and
   a return, with its arguments and its result. It showed what the other function does in place of the call, or nothing

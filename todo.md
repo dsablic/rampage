@@ -335,9 +335,16 @@ next wave:
   wrong constant. Left, on demand: GCC-built code, values that are not constants, types and widths, parameter order
   across register banks, calls the C hides behind a followed tail call (259 of 862 unscored), and running recompiled C
   against the original code, a larger step that by itself misses dropped and invented arguments.
-- [ ] **A float result only passed on to another call** counts as no evidence of a result, so the function stays `void`
+- [x] **A float result only passed on to another call** counts as no evidence of a result, so the function stays `void`
   (`h(f(x))` leaves `s0` untouched between the calls). Count it where the second callee is known to read `s0` as a
   parameter.
+  Done: `decompile/float_results.rs` reads the next callee's code (through up to four that pass the value on) or its C
+  library prototype. In a small control program, built by GCC 8 five ways, wrong return types went from 22 to 11 of 75.
+  The 634 functions of the repository's other hard-float programs did not change.
+- [ ] **Return types of hard-float functions still wrong** in that program: a result that only comes from another call
+  (`return to_radians(x)`) shows as `xunknown4`, though what comes back in `s0` and nothing else types is a float (as
+  float-register inputs are typed already), and a function that ends by storing a call's result (`s->w = sinf(x)`) returns
+  it, though no caller reads `s0`.
 - [x] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
   to it, has no result (exception return restores r0), and takes no arguments either.
   Done: `decompile/handlers.rs` gives each `void (void)` before any library, debug or analyst signature. Of 43 handlers

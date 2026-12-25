@@ -41,6 +41,8 @@
     "bin/eval-types-sym-x86_64.elf": "28bbfe38f30ab3b6616be5e66b401923c542908a963b5fd0d78f569818c0fdc4",
     "bin/eval-types-x86_64.elf": "28bbfe38f30ab3b6616be5e66b401923c542908a963b5fd0d78f569818c0fdc4",
     "bin/float-args-arm.elf": "2ff609ae4fa60c58f6a74ddede023bb063c3d9b309ae3dd20c25a79e3081b8ca",
+    "bin/float-results-arm.elf": "59c110e3592dfb3cff8d29f26265e8b04868d60979eaaee6b4a52bc0a363be1e",
+    "bin/float-results-thumb.elf": "4609887a12f4aa3ec485f0366b93dfad4e1fd6f0a80403ed4d68c0455d21be68",
     "bin/frame-args-arm.elf": "6381c42ce6057160024874af566fb95ad8ce2c00dfccbe9dbabcc3d63cb0ea48",
     "bin/frame-args-arm64.elf": "543bf726494062cecaf0ad6739bd96ea59e9a33cc76d84797601218c4fce03f9",
     "bin/frame-args-mips.elf": "9493708b1a8952b98bc97d1be9cdc43ee5aa083df21c9e5e463525a647572fb9",
