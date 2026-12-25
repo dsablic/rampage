@@ -80,6 +80,20 @@ fn a_double_is_returned_as_a_whole() {
 }
 
 #[test]
+fn a_call_result_returned_after_other_work_is_returned() {
+    for set in ["arm", "thumb"] {
+        let project = open(set);
+        for (name, size) in [("counted", 4), ("wide_counted", 8), ("either", 8)] {
+            let function = code(&project, name);
+            assert!(function.contains(&format!("float{size} {name}(")), "{set}: {function}");
+            assert!(function.contains("return fVar1;") && !function.contains("CONCAT"), "{set}: {function}");
+        }
+        let function = code(&project, "discarded");
+        assert!(function.contains("void discarded(") && function.contains("double_result("), "{set}: {function}");
+    }
+}
+
+#[test]
 fn two_doubles_a_call_returns_are_not_one_value() {
     for set in ["arm", "thumb"] {
         let caller = code(&open(set), "wide_paired");

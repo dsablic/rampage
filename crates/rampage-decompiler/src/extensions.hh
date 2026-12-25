@@ -114,9 +114,12 @@ public:
     virtual ghidra::int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const = 0;
     // Whether a function returns a value of one register in the given storage.
     virtual bool isResultRegister(const ghidra::Address &loc, ghidra::int4 size) const = 0;
-    // Whether callers of the function at `entry` read all of the given storage as its result.
-    virtual bool callersReadResult(const ghidra::Address &entry, const ghidra::Address &loc,
-                                   ghidra::int4 size) const = 0;
+    // The register callers of the function at `entry` read as its result, where that is known.
+    virtual const ghidra::VarnodeData *callersResult(const ghidra::Address &entry) const = 0;
+    bool callersReadResult(const ghidra::Address &entry, const ghidra::Address &loc, ghidra::int4 size) const {
+        const ghidra::VarnodeData *result = callersResult(entry);
+        return result != nullptr && result->getAddr() == loc && result->size == ghidra::uint4(size);
+    }
     // Whether every caller of the function at `entry` is known and none reads what it leaves in the given storage.
     virtual bool callersIgnoreResult(const ghidra::Address &entry, const ghidra::Address &loc,
                                      ghidra::int4 size) const = 0;
@@ -450,6 +453,35 @@ public:
     }
 };
 
+// Names the register that callers read the function's result from where no instruction of the function does: what a
+// call left there, or the function was entered with. Ghidra looks for a result only in registers the function names.
+class NameResult : public ghidra::ActionPrototypeTypes {
+public:
+    explicit NameResult(const std::string &group) : ActionPrototypeTypes(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new NameResult(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        const int4 result = ActionPrototypeTypes::apply(data);
+        const VarnodeData *storage = extended(data.getArch()).callersResult(data.getAddress());
+        if (storage == nullptr || data.getFuncProto().isOutputLocked()) return result;
+        for (auto iter = data.beginLoc(storage->space); iter != data.endLoc(storage->space); ++iter)
+            if ((*iter)->getOffset() < storage->offset + storage->size
+                && storage->offset < (*iter)->getOffset() + (*iter)->getSize()) return result;
+        for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
+            PcodeOp *ret = *iter;
+            if (ret->isDead() || ret->getHaltType() != 0) continue;
+            PcodeOp *copy = data.newOp(1, ret->getAddr());
+            data.opSetOpcode(copy, CPUI_COPY);
+            data.newVarnodeOut(storage->size, storage->getAddr(), copy);
+            data.opSetInput(copy, data.newVarnode(storage->size, storage->getAddr()), 0);
+            data.opInsertBefore(copy, ret);
+        }
+        return result;
+    }
+};
+
 // Takes a double a hard-float call returns as a whole. Where the caller reads both registers as one, Ghidra looks for
 // the result in the first alone, and the second is something else the call left there. What nothing reads is gone by
 // now.
@@ -694,9 +726,64 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         return extended(data.getArch()).returnsOneFloatRegister(data.getAddress());
     }
 
+    // The call that left the halves `piece` joins in their two registers, if its result is still to be found.
+    static ghidra::FuncCallSpecs *leftByCall(const ghidra::Funcdata &data, const ghidra::PcodeOp *piece) {
+        using namespace ghidra;
+        const PcodeOp *calls[2];
+        for (int4 i = 0; i < 2; ++i) {
+            const Varnode *half = piece->getIn(i);
+            if (half->getSize() != 4 || !half->isWritten() || !half->getDef()->isIndirectCreation()
+                || half->getDef()->getIn(1)->getSpace()->getType() != IPTR_IOP) return nullptr;
+            calls[i] = PcodeOp::getOpFromConst(half->getDef()->getIn(1)->getAddr());
+        }
+        if (calls[0] != calls[1] || calls[0]->getOut() != nullptr
+            || piece->getIn(0)->getAddr() != piece->getIn(1)->getAddr() + 4) return nullptr;
+        FuncCallSpecs *call = data.getCallSpecs(calls[0]);
+        return call != nullptr && call->isOutputActive() ? call : nullptr;
+    }
+
+    // Gives the calls that left `vn`, a double the function returns, that double as their result. Until a call has one,
+    // Ghidra knows no bits of what it left, and drops the high half.
+    static void settleCalls(ghidra::Funcdata &data, ghidra::Varnode *vn) {
+        using namespace ghidra;
+        std::set<const Varnode *> visited{vn};
+        std::vector<Varnode *> pending{vn};
+        while (!pending.empty() && visited.size() <= 256) {
+            PcodeOp *def = pending.back()->getDef();
+            pending.pop_back();
+            if (def == nullptr) continue;
+            if (def->code() == CPUI_COPY || def->code() == CPUI_MULTIEQUAL) {
+                for (int4 i = 0; i < def->numInput(); ++i)
+                    if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+                continue;
+            }
+            FuncCallSpecs *call = def->code() == CPUI_PIECE ? leftByCall(data, def) : nullptr;
+            if (call == nullptr) continue;
+            PcodeOp *op = call->getOp();
+            Varnode *halves[] = {def->getIn(1), def->getIn(0)};
+            Varnode *whole = data.newVarnode(8, halves[0]->getAddr());
+            data.opSetOutput(op, whole);
+            for (int4 i = 0; i < 2; ++i) {
+                PcodeOp *left = halves[i]->getDef();
+                PcodeOp *half = data.newOp(2, op->getAddr());
+                data.opSetOpcode(half, CPUI_SUBPIECE);
+                data.opSetInput(half, whole, 0);
+                data.opSetInput(half, data.newConstant(4, 4 * i), 1);
+                data.opSetOutput(half, halves[i]);
+                data.opInsertAfter(half, op);
+                Varnode *inputs[] = {left->getIn(0), left->getIn(1)};
+                data.opDestroy(left);
+                for (Varnode *input : inputs)
+                    if (input != nullptr) data.deleteVarnode(input);
+            }
+            call->clearActiveOutput();
+        }
+    }
+
     // Whether `vn`, two float registers a function ends with (`d0`), is not two values on any path; `written` is set
-    // where it was written as one on some. `vcvt.f32.f64 s0,d0` leaves a float beside half of what was there before.
-    static bool isDouble(const ghidra::Varnode *vn, bool &written) {
+    // where it was written as one on some, or left by a call and callers read it as one (`read`). `vcvt.f32.f64 s0,d0`
+    // leaves a float beside half of what was there before.
+    static bool isDouble(const ghidra::Funcdata &data, const ghidra::Varnode *vn, bool read, bool &written) {
         using namespace ghidra;
         std::set<const Varnode *> visited{vn};
         std::vector<const Varnode *> pending{vn};
@@ -707,8 +794,11 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
             if (!value->isWritten()) continue;  // As the function was entered with it
             const PcodeOp *def = value->getDef();
             switch (def->code()) {
-            case CPUI_INDIRECT:
-            case CPUI_PIECE: return false;
+            case CPUI_INDIRECT: return false;
+            case CPUI_PIECE:
+                if (!read || leftByCall(data, def) == nullptr) return false;
+                written = true;
+                break;
             case CPUI_MULTIEQUAL:
                 for (int4 i = 0; i < def->numInput(); ++i)
                     if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
@@ -730,6 +820,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
             if (trial.getSize() != 4 || low.isBigEndian() || !data.getFuncProto().isFloatRegisterInput(low, 4)
                 || !data.getFuncProto().isFloatRegisterInput(low + 4, 4)) continue;
             std::vector<std::pair<PcodeOp *, Varnode *>> values;
+            const bool read = extended(data.getArch()).callersReadResult(data.getAddress(), low, 8);
             bool found = true, written = false;
             for (auto iter = data.beginOp(CPUI_RETURN); found && iter != data.endOp(CPUI_RETURN); ++iter) {
                 PcodeOp *ret = *iter;
@@ -737,7 +828,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
                 PcodeOp *half = slot < ret->numInput() ? ret->getIn(slot)->getDef() : nullptr;
                 found = half != nullptr && half->code() == CPUI_SUBPIECE && half->getIn(1)->getOffset() == 0
                     && half->getIn(0)->getSize() == 8 && half->getIn(0)->getAddr() == low
-                    && isDouble(half->getIn(0), written);
+                    && isDouble(data, half->getIn(0), read, written);
                 if (found) values.emplace_back(ret, half->getIn(0));
             }
             if (!found || !written) continue;
@@ -767,6 +858,7 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
                 PcodeOp *ret = *iter;
                 if (ret->isDead() || ret->getHaltType() != 0) continue;
                 Varnode *value = ret->getIn(whole.getSlot());
+                if (whole.isActive()) settleCalls(data, value);
                 for (int4 offset : {0, 4}) {
                     PcodeOp *half = data.newOp(2, ret->getAddr());
                     data.opSetOpcode(half, CPUI_SUBPIECE);
@@ -1041,7 +1133,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     Architecture::buildAction(store);
     // Every other set of actions is made from this one.
     Action *all = allacts.setCurrent("universal");
-    if (replaceAction<ActionFuncLink, LinkCalls>(all) != 1
+    if (replaceAction<ActionPrototypeTypes, NameResult>(all) != 1
+        || replaceAction<ActionFuncLink, LinkCalls>(all) != 1
         || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1
         || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
         || replaceAction<ActionActiveReturn, RecoverCallResults>(all) != 1

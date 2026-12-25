@@ -359,9 +359,12 @@ next wave:
   reads both (`extensions.hh`), and `float_results.rs` tells the decompiler of functions whose callers read `d0`. Left:
   the result of a tail call through an ARM veneer (`ldr pc, [pc, #-4]`), a structure of two doubles, which shows as its
   first, and `double` parameters (below).
-- [ ] **Wrong C: a call's result returned after other work is lost** on hard-float ARM: `float x = arith(p); p->n = 1;
+- [x] **Wrong C: a call's result returned after other work is lost** on hard-float ARM: `float x = arith(p); p->n = 1;
   return x;`, or with a `double`, is `void`, since no instruction of the function names `s0` or `d0` after the call,
   also where its callers read the result (`float_results.rs` knows).
+  Done: `NameResult` (`extensions.hh`) copies the register callers read to itself before each return, and
+  `RecoverResult` gives the call a double it left (`settleCalls`). Without a caller that reads the result it stays
+  `void`.
 - [x] **Cortex-M exception handlers return nothing**: a function named only by vector table slots, with no call or jump
   to it, has no result (exception return restores r0), and takes no arguments either.
   Done: `decompile/handlers.rs` gives each `void (void)` before any library, debug or analyst signature. Of 43 handlers

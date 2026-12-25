@@ -196,8 +196,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   scratch) and raw images (Cortex-M firmware with an FPU included: nothing says which ABI it was built for) keep those
   values untyped. A float or double result a function also stores is returned (`float4`, `float8`) only when the code
   after a direct call reads `s0` or `d0` before writing it or passes it on to a function that takes it; that of a
-  function called only through pointers, and two floats in `s0` and `s1` (`float _Complex`), still read as `void`, and
-  so does a call's result that a function returns after doing something else (`x = f(p); p->n = 1; return x;`). If no
+  function called only through pointers, and two floats in `s0` and `s1` (`float _Complex`), still read as `void`. So
+  does, without such a caller, a call's result returned after other work (`x = f(p); p->n = 1; return x;`). If no
   caller reads the second of two floats, the result shows as the first; a structure of two doubles always does. A
   `double` parameter shows as `in_d0`, and is missing from calls. Where a function uses both `s0` and the wider register
   over it, a call's result can show as `extraout_s0` or `in_d0`. A callee that ignores one of its float registers still

@@ -496,12 +496,10 @@ public:
     std::map<uintb, VarnodeData> results;
     uintb resultEntry = 0;
     bool resultWanted = false;
-    bool callersReadResult(const Address &entry, const Address &loc, int4 size) const override {
-        if (!resultWanted || entry.getOffset() != resultEntry) return false;
+    const VarnodeData *callersResult(const Address &entry) const override {
+        if (!resultWanted || entry.getOffset() != resultEntry) return nullptr;
         auto found = results.find(resultEntry);
-        if (found == results.end() || found->second.space != loc.getSpace()) return false;
-        const VarnodeData &result = found->second;
-        return loc.getOffset() == result.offset && uint4(size) == result.size;
+        return found == results.end() ? nullptr : &found->second;
     }
 
     // The registers every known caller leaves unread after the call, by entry; likewise for that function only.

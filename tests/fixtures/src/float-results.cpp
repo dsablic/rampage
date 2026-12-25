@@ -104,6 +104,27 @@ NOINLINE double chosen(Unit *unit, int index) { return index ? unit->wide * unit
 NOINLINE double raised(double value, int up) { return up ? value + value : value; }
 // A float, made in half of the register a call left a double in.
 NOINLINE float narrowed(Unit *unit) { return (float)widen(unit); }
+// Return a call's result after other work, which names no float register: a float, a double, and one of two calls'.
+NOINLINE float counted(Unit *unit) {
+    float value = converted(unit + 1);
+    unit->gain = 0;
+    return value;
+}
+NOINLINE double wide_counted(Unit *unit) {
+    double value = widen(unit + 1);
+    unit->gain = 0;
+    return value;
+}
+NOINLINE double either(Unit *unit, int index) {
+    double value = index ? widen(unit) : width(unit + 1);
+    unit->gain = 0;
+    return value;
+}
+// Does not return what the call leaves; its caller reads no result.
+NOINLINE void discarded(Unit *unit) {
+    double_result(unit + 1);
+    unit->gain = 0;
+}
 // Two doubles, which no one value is.
 NOINLINE WidePair wide_pair(Unit *unit) {
     WidePair pair = {unit->wide * 0.25, unit->wide + 1.0};
@@ -149,6 +170,11 @@ void _start() {
     dsink = chosen(units, 1);
     dsink = raised(2.0, 1);
     fsink = narrowed(units);
+    fsink = counted(units);
+    dsink = wide_counted(units);
+    dsink = either(units, 1);
+    discarded(units);
+    refresh(units);
     wide_paired(units);
     forward(units);
     pointed(units);
