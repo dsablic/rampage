@@ -1966,9 +1966,12 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-26) MIPS position-independent tail calls (`lw $t9, …($gp); jr $t9`) lost arguments and result in the C:
       zlib's `adler32` read `void adler32(void)` and called `adler32_z()`. So did every call of a function the library
       exports itself, on x86-64, ARM, AArch64 and RISC-V through its PLT stub.
-- [ ] A jump straight to an import (MIPS `jr $t9`, x86 `jmp [slot]`) still loses the import's result (zlib's `zcalloc`
-      reads `void` and calls `malloc`) and shows "Could not recover jumptable" and "Treating indirect jump as call"
-      warnings, though the call has its name.
+- [x] (2026-12-26) A jump straight to an import (MIPS `jr $t9`, x86 `jmp [slot]`, AArch64 `br x16`) lost the import's
+      result (zlib's `zcalloc` read `void` and called `malloc`) and showed "Could not recover jumptable" and "Treating
+      indirect jump as call" warnings, though the call had its name. 599 fixture functions had them, 104 do now: their
+      jumps go where the code does not say.
+- [ ] PLT stubs of i386 and RISC-V whose slot is not read as an import keep these warnings: `math-args-x86.elf`'s
+      `log@plt` jumps through `unaff_EBX + 0x24`, `hello-riscv64.elf`'s `puts@plt` through `puts & ~1`.
 - [ ] Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1: 90.7%
       against a 95% bar). Constructors done 2026-11-21 (M1 now 95.3%); pointers in relocated data remain.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call

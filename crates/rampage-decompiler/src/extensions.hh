@@ -108,6 +108,8 @@ public:
     // Whether the locked prototype of the function at `callee` was derived from its own use (callee inference) rather
     // than given by an analyst or a library.
     virtual bool derivedCalleePrototype(const ghidra::Address &callee) const = 0;
+    // Whether the prototype of the function at `callee` is that of a known library function.
+    virtual bool libraryPrototype(const ghidra::Address &callee) const = 0;
     // The argument registers of the direct call at `site`, where its own recovery left out some the callee is known to
     // read as parameters; null where it did not.
     virtual const std::vector<ConsumedArgument> *consumedArguments(const ghidra::Address &site) const = 0;
@@ -160,6 +162,15 @@ public:
 
     // The argument registers that indirect calls go through, by function and call (RecoverArguments).
     std::map<ghidra::Address, std::map<ghidra::Address, ghidra::Address>> callRegisters;
+
+    // Where the indirect jumps of a function being decompiled go, by its entry and theirs (ResolveCalls).
+    std::map<ghidra::Address, std::map<ghidra::Address, ghidra::Address>> resolvedJumps;
+    const ghidra::Address *resolvedJump(const ghidra::Address &caller, const ghidra::Address &site) const override {
+        const auto jumps = resolvedJumps.find(caller);
+        if (jumps == resolvedJumps.end()) return nullptr;
+        const auto found = jumps->second.find(site);
+        return found == jumps->second.end() ? nullptr : &found->second;
+    }
     const ghidra::Address *callRegister(const ghidra::Address &function, const ghidra::Address &site) const {
         const auto calls = callRegisters.find(function);
         if (calls == callRegisters.end()) return nullptr;
@@ -227,6 +238,37 @@ public:
     ghidra::int4 apply(ghidra::Funcdata &data) override {
         ghidra::int4 result = 0;
         walkFlow(data, [&]() { result = ActionStart::apply(data); });
+        return result;
+    }
+};
+
+// Starts the analysis over when an indirect jump turns out to go to a function, such as an import through its slot, so
+// that the jump is a call followed by a return from the start (FlowWalk). Ghidra makes one it finds no switch for a
+// call too, but with a warning, and without the result the callee leaves to this function's caller.
+class ResolveCalls : public ghidra::ActionDeindirect {
+public:
+    explicit ResolveCalls(const std::string &group) : ActionDeindirect(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new ResolveCalls(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        std::vector<const FuncCallSpecs *> jumps;
+        for (int4 i = 0; arch.jumpsCallFunctions() && !data.isJumptableRecoveryOn() && i < data.numCalls(); ++i) {
+            const FuncCallSpecs *call = data.getCallSpecs(i);
+            if (call->isBadJumpTable() && call->getOp()->code() == CPUI_CALLIND) jumps.push_back(call);
+        }
+        const int4 result = ActionDeindirect::apply(data);
+        for (const FuncCallSpecs *call : jumps) {
+            if (call->getOp()->code() != CPUI_CALL || call->getEntryAddress() == data.getAddress()) continue;
+            static_cast<ExtendedArchitecture *>(data.getArch())
+                ->resolvedJumps[data.getAddress()][call->getOp()->getAddr()] = call->getEntryAddress();
+            // The calls it found to be direct are to be found again: from the start, one through a saved register would
+            // no longer count as a use of it.
+            clearIndirectCalls(data.getOverride());
+            data.setRestartPending(true);
+        }
         return result;
     }
 };
@@ -1218,6 +1260,78 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         return false;
     }
 
+    // Whether the function reads, as it was entered with it, the register that passes nothing but the address of a
+    // structure to return (AArch64 `x8`).
+    static bool returnsThroughPointer(const ghidra::Funcdata &data) {
+        using namespace ghidra;
+        const FuncProto &prototype = data.getFuncProto();
+        if (!prototype.hasModel()) return false;
+        TypeFactory *types = data.getArch()->types;
+        const auto storage = [&](Datatype *result) {
+            PrototypePieces pieces;
+            pieces.model = data.getArch()->getModel(prototype.getModelName());
+            pieces.firstVarArgSlot = -1;
+            pieces.outtype = result;
+            pieces.intypes.push_back(types->getBase(types->getSizeOfPointer(), TYPE_UINT));
+            std::vector<ParameterPieces> assigned;
+            if (pieces.model != nullptr) pieces.model->assignParameterStorage(pieces, assigned, true);
+            return assigned.size() > 1 ? assigned[1] : ParameterPieces();
+        };
+        Address pointer;
+        try {
+            const ParameterPieces hidden = storage(types->getTypeArray(64, types->getBase(1, TYPE_UNKNOWN)));
+            if ((hidden.flags & ParameterPieces::hiddenretparm) == 0
+                || hidden.addr == storage(types->getTypeVoid()).addr) return false;
+            pointer = hidden.addr;
+        } catch (const LowlevelError &) {
+            return false;
+        }
+        const Varnode *input = data.findVarnodeInput(types->getSizeOfPointer(), pointer);
+        if (input == nullptr) return false;
+        std::set<const Varnode *> visited{input};
+        std::vector<const Varnode *> pending{input};
+        while (!pending.empty() && visited.size() <= 256) {
+            const Varnode *value = pending.back();
+            pending.pop_back();
+            for (auto iter = value->beginDescend(); iter != value->endDescend(); ++iter) {
+                const PcodeOp *op = *iter;
+                switch (op->code()) {
+                case CPUI_COPY:
+                case CPUI_INDIRECT:
+                case CPUI_MULTIEQUAL:
+                    if (visited.insert(op->getOut()).second) pending.push_back(op->getOut());
+                    break;
+                case CPUI_CALL:
+                case CPUI_CALLIND:
+                case CPUI_RETURN: break;
+                default: return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether what a function that ends in a jump leaves in `trial`'s register is no result of its own, though the
+    // function it jumps to has one: it returns a structure through a pointer, or another path ends with what a library
+    // function that returns nothing left there. Any other prototype may say so only for want of a known result (Go).
+    static bool leavesNoResult(const ghidra::Funcdata &data, const ghidra::ParamTrial &trial) {
+        using namespace ghidra;
+        for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
+            const PcodeOp *ret = *iter;
+            if (ret->isDead() || ret->getHaltType() != 0 || trial.getSlot() >= ret->numInput()) continue;
+            const Varnode *value = ret->getIn(trial.getSlot());
+            for (int4 depth = 0; depth < 16 && value->isWritten() && value->getDef()->code() == CPUI_COPY; ++depth)
+                value = value->getDef()->getIn(0);
+            const PcodeOp *left = value->getDef();
+            if (left == nullptr || left->code() != CPUI_INDIRECT || !left->isIndirectCreation()
+                || left->getIn(1)->getSpace()->getType() != IPTR_IOP) continue;
+            const FuncCallSpecs *call = data.getCallSpecs(PcodeOp::getOpFromConst(left->getIn(1)->getAddr()));
+            if (call != nullptr && call->isOutputLocked() && call->getOutputType()->getMetatype() == TYPE_VOID
+                && extended(data.getArch()).libraryPrototype(call->getEntryAddress())) return true;
+        }
+        return returnsThroughPointer(data);
+    }
+
     // Whether `vn`, in the register of the trial at `slot`, was made there and is in the register of another trial too.
     static bool madeInReturnRegister(ghidra::ParamActive *active, const ghidra::PcodeOp *ret,
                                      const ghidra::Varnode *vn, ghidra::int4 slot) {
@@ -1463,8 +1577,11 @@ protected:
         for (int4 i = 0; i < active->getNumTrials(); ++i)
             if (isRead(active->getTrial(i))) return true;
         if (returnedElsewhere(active, ret, trial)) return true;
+        const bool jumps = returnsJumpResult(data, ret, trial);
+        if (jumps && !arch.callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
+            && leavesNoResult(data, trial)) return true;
         // `s->w = sinf(x);` and `sinf(x);` leave the result where `return sinf(x);` does: the callers tell them apart.
-        if (returnsCall(data, ret, trial.getSlot()) || returnsJumpResult(data, ret, trial)) {
+        if (returnsCall(data, ret, trial.getSlot()) || jumps) {
             if (!arch.callersIgnoreResult(data.getAddress(), trial.getAddress(), trial.getSize())) trial.markActive();
             return true;
         }
@@ -1805,6 +1922,7 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     Action *all = allacts.setCurrent("universal");
     auto *restarts = dynamic_cast<ActionRestartGroup *>(all);
     if (restarts == nullptr || replaceAction<ActionStart, StartAnalysis>(all) != 1
+        || replaceAction<ActionDeindirect, ResolveCalls>(all) != 1
         || replaceAction<ActionVarnodeProps, FoldTableEntries>(all) != 1
         || replaceAction<ActionPrototypeTypes, NameRegisters>(all) != 1
         || replaceAction<ActionFuncLink, LinkCalls>(all) != 1
@@ -1818,8 +1936,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || addRule<FollowGlobalPointer>(all, "oppool1", "analysis") != 1
         || addRule<FollowCalledAddress>(all, "oppool1", "analysis") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
-    // Once is Ghidra's limit. A call that turns out to be direct, dead code to remove later and a switch with more
-    // cases than there were at first each start the analysis over, but not twice.
+    // Once is Ghidra's limit. A call or a jump that turns out to be direct, dead code to remove later and a switch with
+    // more cases than there were at first each start the analysis over, but not twice.
     setMaximumRestarts(*restarts, 4);
     allacts.resetDefaults();
 }

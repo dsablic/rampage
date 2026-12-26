@@ -55,7 +55,10 @@ method. The translator hands it each instruction's p-code before Ghidra gets it 
 - Tail calls (`callJumpedFunctions`): a direct jump to an entry of which `jumpCallsFunction` says so becomes a CALL and
   a RETURN, a conditional one a branch over them. The walk follows the stack pointer from the entry (`frames`), and a
   jump made while the frame may still be there stays flow into the function's own code. `jumpResult` names where the
-  callee leaves its result.
+  callee leaves its result. An indirect jump that the analysis finds to go to a function (an import through its slot)
+  becomes the same: `ResolveCalls` notes it (`resolvedJumps`) and starts the analysis over. The callee's result is not
+  the function's where the code speaks against one (`leavesNoResult`): it reads `x8` on AArch64, which passes only the
+  address of a structure to return, or another path ends in a library function that returns nothing.
 - Calls that do not return (`endsAfterCall`): the path ends at a call, or at the nops behind it, with a literal behind
   it that the function loads or, while the frame is still there, an entry of which `startsSeparateFunction` says that a
   function certainly starts there.

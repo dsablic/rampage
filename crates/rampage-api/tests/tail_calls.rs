@@ -96,3 +96,14 @@ fn a_callee_read_for_its_result_alone_is_not_held_to_hints() {
     let code = project.decompile(0x1019e40).unwrap().code;
     assert!(code.contains("return"), "{code}");
 }
+
+/// Go's `memhash` returns a hash from both of its paths. That the function one of them calls returns nothing is only
+/// inferred, from callers that seem to read no result, and says nothing against one.
+#[test]
+fn a_result_counts_beside_a_call_that_only_seems_to_return_nothing() {
+    let path = format!("{}/../../tests/fixtures/bin/gotypes-go1.20-x64.elf", env!("CARGO_MANIFEST_DIR"));
+    let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+    let code = project.decompile(0x455f60).unwrap().code;
+    assert!(code.contains("= aeshashbody(param_1,param_2,param_3);"), "{code}");
+    assert!(!code.contains("void runtime.memhash("), "{code}");
+}

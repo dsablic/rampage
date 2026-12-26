@@ -1,5 +1,5 @@
 {
-  "version": 29,
+  "version": 30,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
@@ -11,8 +11,8 @@
       "bin/hello-arm64.elf@0x10104e0": "4cdc798fe7671309d24d13adfa666c786cd1c7c88471b251b189f59f98b74d5a",
       "bin/hello-arm64.elf@0x1010520": "534a40be65ce72f94225be045aa3693fafba8ce2da91a7c2a093064216207af6",
       "bin/hello-arm64.elf@0x10105b4": "90cdd5058f1a7d1a8c51ad522f48f01f911df51078dafccf62d76779e873795e",
-      "bin/hello-arm64.elf@0x10105e0": "8316f3edcfd5db00ed9823a2cb5abbd853d164ab95dffa6dc93c20299d2540f3",
-      "bin/hello-arm64.elf@0x1010600": "3dad43b3c763a60f2a5b3e387e9667480559ecc97a2e9ac6ba18592c02246e4f",
+      "bin/hello-arm64.elf@0x10105e0": "c2e836ed605d7a12ffebbd75a9b3a2a18c7e05bf94dd8cbb8014f4b10cd3b3a1",
+      "bin/hello-arm64.elf@0x1010600": "28422aa94e14eb3e9278a4df7f2f6a53a1957fd41993e7e77c996fe4533a04df",
       "bin/hello-mips.elf@0x203f0": "e4f7d618b2e3c14c2606717a0ed88798dc44ff75b6c2feff7837cc6c84a02633",
       "bin/hello-mips.elf@0x20450": "a2c1b99230515933ce1f7b50788b7e144140fa0b19e1e6281a43c5c1de0b73cd",
       "bin/hello-mips.elf@0x20478": "de5d4869c6ea0ee732255971b63ff8bd29957c8d0e771fc8fb7aa3878a8aecbc",
@@ -25,7 +25,7 @@
       "bin/hello-x64-dyn.elf@0x10014e0": "d2d2d8fe04656303f03bc7be42cf3c7f3684b7dcefd6d360e573c50855d441c4",
       "bin/hello-x64-dyn.elf@0x1001520": "534a40be65ce72f94225be045aa3693fafba8ce2da91a7c2a093064216207af6",
       "bin/hello-x64-dyn.elf@0x10015b0": "90cdd5058f1a7d1a8c51ad522f48f01f911df51078dafccf62d76779e873795e",
-      "bin/hello-x64-dyn.elf@0x10015d0": "28d5cd57cef61ee2c7d9394aa171f4d3a88d122cd15b22ff6d4e1ea1f8703b61",
+      "bin/hello-x64-dyn.elf@0x10015d0": "28422aa94e14eb3e9278a4df7f2f6a53a1957fd41993e7e77c996fe4533a04df",
       "bin/vcall-classes-arm.elf@0x20314": "9558282b07864501bc1d94bd55320e28d3c8b53eca8eeac34533a33606abc50f",
       "bin/vcall-classes-arm.elf@0x20358": "b6f03662960ed1c4154cad5669cdab771e3ae78a59c973db5140681573031113",
       "bin/vcall-classes-arm.elf@0x20438": "c0a9eec2216f2742c03c28b63bfcde19944dea49c9b392d0f835bb9b26bac686",

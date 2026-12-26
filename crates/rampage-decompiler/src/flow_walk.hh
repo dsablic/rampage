@@ -29,6 +29,8 @@ struct FunctionEntries {
     // the caller's too; null where it returns none or that is not known.
     virtual const ghidra::VarnodeData *jumpResult(const ghidra::Address &caller,
                                                   const ghidra::Address &entry) const = 0;
+    // Where the indirect jump at `site` in the function at `caller` was found to go, to a function; null if not known.
+    virtual const ghidra::Address *resolvedJump(const ghidra::Address &caller, const ghidra::Address &site) const = 0;
 };
 
 // One p-code operation as the translator emits it.
@@ -158,6 +160,17 @@ class FlowWalk {
         }
     }
 
+    // Adds what a jump to the function at `target` does.
+    void callAndReturn(std::vector<RawOperation> &result, const ghidra::Address &address,
+                       const ghidra::VarnodeData &target) const {
+        using namespace ghidra;
+        result.push_back({address, CPUI_CALL, false, VarnodeData(), {target}});
+        // Names the result's storage, which nothing else in the function may do.
+        const VarnodeData *returned = entries.jumpResult(data.getAddress(), target.getAddr());
+        if (returned != nullptr) result.push_back({address, CPUI_COPY, true, *returned, {*returned}});
+        result.push_back({address, CPUI_RETURN, false, VarnodeData(), {{arch.getConstantSpace(), 0, 1}}});
+    }
+
     // Makes the jumps to other functions calls, and notes the frames of the addresses the instruction leads to.
     std::vector<RawOperation> callJumpedFunctions(std::vector<RawOperation> &operations, const ghidra::Address &address,
                                                   const ghidra::Address &next) {
@@ -175,7 +188,14 @@ class FlowWalk {
         for (size_t i = 0; i < operations.size(); ++i) {
             RawOperation &op = operations[i];
             const bool conditional = op.code == CPUI_CBRANCH;
-            if (op.code == CPUI_BRANCHIND) frames[address] = now;
+            if (op.code == CPUI_BRANCHIND) {
+                if (const Address *found = entries.resolvedJump(data.getAddress(), address)) {
+                    const uint4 size = uint4(found->getAddrSize());
+                    callAndReturn(result, address, {found->getSpace(), found->getOffset(), size});
+                    continue;
+                }
+                frames[address] = now;
+            }
             if (!conditional && op.code != CPUI_BRANCH) {
                 for (Frame &frame : now) update(frame, op);
                 result.push_back(std::move(op));
@@ -202,11 +222,7 @@ class FlowWalk {
                 result.push_back({address, CPUI_BOOL_NEGATE, true, opposite, {op.inputs[1]}});
                 result.push_back({address, CPUI_CBRANCH, false, VarnodeData(), {behind, opposite}});
             }
-            result.push_back({address, CPUI_CALL, false, VarnodeData(), {target}});
-            // Names the result's storage, which nothing else in the function may do.
-            const VarnodeData *returned = entries.jumpResult(data.getAddress(), entry);
-            if (returned != nullptr) result.push_back({address, CPUI_COPY, true, *returned, {*returned}});
-            result.push_back({address, CPUI_RETURN, false, VarnodeData(), {{arch.getConstantSpace(), 0, 1}}});
+            callAndReturn(result, address, target);
         }
         // What the instruction did holds after it unless it ended in a jump or a return; what was before holds where it
         // was skipped.

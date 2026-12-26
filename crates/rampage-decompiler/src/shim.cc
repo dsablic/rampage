@@ -406,6 +406,18 @@ private:
     }
 };
 
+// Where a function with this prototype returns its value; false where it returns none in one register.
+bool resultStorage(const FuncProto &proto, VarnodeData &storage) {
+    const ProtoParameter *output = proto.getOutput();
+    if (output->getType()->getMetatype() == TYPE_VOID || output->isHiddenReturn()) return false;
+    const Address &address = output->getAddress();
+    if (address.isInvalid() || address.getSpace()->getType() != IPTR_PROCESSOR) return false;
+    storage.space = address.getSpace();
+    storage.offset = address.getOffset();
+    storage.size = uint4(output->getSize());
+    return true;
+}
+
 // Mirrors RawBinaryArchitecture, but takes its bytes from a MemImage we own until init hands it over.
 class MemArchitecture : public rampage::ExtendedArchitecture {
     MemImage *image;
@@ -524,6 +536,7 @@ public:
     uintb modeFlags = 0;
     // Functions with the C library's prototype for their name, not one somebody gave.
     std::set<Address> runtimePrototypes;
+    bool libraryPrototype(const Address &callee) const override { return runtimePrototypes.count(callee) != 0; }
     int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const override;
 
     // Where the default convention returns a value one register holds.
@@ -611,12 +624,22 @@ public:
 
     // Where the functions the one at `jumpResultsWanted` calls by a jump return their values (ownResult), by entry. For
     // that function only: a derivation of another one's parameters never depends on which results were asked for.
-    std::map<uintb, VarnodeData> jumpResults;
+    // Those of functions its indirect jumps were found to go to are added as the analysis finds them, where given.
+    mutable std::map<uintb, VarnodeData> jumpResults;
     uintb jumpResultsWanted = ~uintb(0);
     const VarnodeData *jumpResult(const Address &caller, const Address &entry) const override {
         if (caller.getOffset() != jumpResultsWanted) return nullptr;
         auto found = jumpResults.find(entry.getOffset());
-        return found == jumpResults.end() ? nullptr : &found->second;
+        if (found != jumpResults.end()) return &found->second;
+        const auto resolved = resolvedJumps.find(caller);
+        if (resolved == resolvedJumps.end()
+            || std::none_of(resolved->second.begin(), resolved->second.end(),
+                            [&](const auto &jump) { return jump.second == entry; })) return nullptr;
+        const Funcdata *function = symboltab->getGlobalScope()->queryFunction(entry);
+        VarnodeData storage;
+        if (function == nullptr || function->getFuncProto().isNoReturn() || !function->getFuncProto().isOutputLocked()
+            || derivedCalleePrototype(entry) || !resultStorage(function->getFuncProto(), storage)) return nullptr;
+        return &jumpResults.emplace(entry.getOffset(), storage).first->second;
     }
 
     // Until buildLoader hands the image to `loader` (which the base destructor frees), we still own it. This
@@ -2679,18 +2702,6 @@ bool alwaysUsed(const Funcdata *function, const Varnode *input) {
 
 const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry);
 
-// Where a function with this prototype returns its value; false where it returns none in one register.
-bool resultStorage(const FuncProto &proto, VarnodeData &storage) {
-    const ProtoParameter *output = proto.getOutput();
-    if (output->getType()->getMetatype() == TYPE_VOID || output->isHiddenReturn()) return false;
-    const Address &address = output->getAddress();
-    if (address.isInvalid() || address.getSpace()->getType() != IPTR_PROCESSOR) return false;
-    storage.space = address.getSpace();
-    storage.offset = address.getOffset();
-    storage.size = uint4(output->getSize());
-    return true;
-}
-
 // How many functions, one jumping to the next, the result of a jump is looked for through, and the raw p-code
 // operations of the largest one decompiled for it.
 constexpr size_t jumpedFunctions = 16;
@@ -2760,6 +2771,17 @@ std::map<uintb, VarnodeData> jumpResults(Handle *handle, uintb entry) {
     return results;
 }
 
+// Keeps what is found of the indirect jumps of the function at `entry` to one decompilation of it: what other
+// functions' C takes from its code (flowFacts) must not depend on whether it was decompiled before.
+struct ResolvedJumpsScope {
+    MemArchitecture *arch;
+    Address entry;
+    ResolvedJumpsScope(MemArchitecture *arch, uintb entry) : arch(arch), entry(arch->getDefaultCodeSpace(), entry) {
+        arch->resolvedJumps.erase(this->entry);
+    }
+    ~ResolvedJumpsScope() { arch->resolvedJumps.erase(entry); }
+};
+
 // Lets the function at `entry`, and no other, see `results` and its doubleInputs while in scope.
 struct CallerFactsScope {
     MemArchitecture *arch;
@@ -2801,6 +2823,7 @@ const std::vector<VarnodeData> &consumedParameters(Handle *handle, uintb entry) 
             if (callee != nullptr) setAside(handle, callee);
         }
         CallerFactsScope wanted(handle, entry, results);
+        ResolvedJumpsScope resolved(handle->arch, entry);
         try {
             arch->clearAnalysis(function);
             rampage::followFlow(*function, Address(code, 0), Address(code, code->getHighest()));
@@ -4834,6 +4857,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         if (!handle->preparingTypeHintContext) arch->oneFloatResult = oneFloatResults(handle, addr);
         relockAside(handle);
         CallerFactsScope jumps(handle, addr, results);
+        ResolvedJumpsScope resolved(handle->arch, addr);
         arch->clearAnalysis(fd);
         rampage::followFlow(*fd, low, high);
         if (handle->inferCalleeEffects) inferCalleeEffects(handle, fd);

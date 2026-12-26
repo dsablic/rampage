@@ -29,6 +29,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of
   `sum@plt`, unless you named the stub or gave it a signature. A MIPS jump through `$t9` to a function of the image is
   a call without warnings.
+- A function that ends in a jump to an import returns what the import does: zlib's `zcalloc` read `void` and called
+  `malloc`. The warnings "Could not recover jumptable" and "Treating indirect jump as call" no longer appear where the
+  jump is known to go to a function, as in every import stub of a PE or Mach-O file.
+- A function that ends in a jump to another does not take that one's result where its code speaks against it: on
+  AArch64 when it returns a structure through `x8`, elsewhere when another path ends in a library function that returns
+  nothing, such as `free`.
 - Large Thumb-1 functions (Cortex-M0 and M0+, older ARM cores) stay whole. Their `b` reaches 2 KiB, so compilers jump
   further with `bl`, which discovery and the decompiler took for a call: newlib's printf fell into over a hundred
   invented functions that called one another in the C. A `bl` out of `b`'s reach is now a jump where the code it leads

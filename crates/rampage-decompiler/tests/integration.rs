@@ -10,6 +10,7 @@ mod darwin_abi;
 mod darwin_narrow;
 mod global_pointer;
 mod globals;
+mod import_jumps;
 mod initialization;
 mod layout;
 mod local_variables;
