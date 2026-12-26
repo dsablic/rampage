@@ -169,7 +169,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     }
     let resumes = analysis.program.functions.iter().flat_map(|function| &function.resumes);
     // Two functions may share the code.
-    let sites: BTreeMap<u64, u64> = resumes.map(|resume| (resume.site, resume.to)).collect();
+    let sites: std::collections::BTreeSet<_> = resumes.map(|resume| (resume.save, resume.site, resume.to)).collect();
     if !sites.is_empty() {
         operations.push(WorkerOperation::Resumes { sites: sites.into_iter().collect() });
     }

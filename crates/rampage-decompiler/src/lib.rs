@@ -989,13 +989,14 @@ impl Decompiler {
         })
     }
 
-    /// Says where each `__builtin_setjmp` resumes, as pairs of addresses in ascending order of the first: the call or
-    /// branch behind it, and the code a `__builtin_longjmp` enters. The instruction then starts with a branch there, or
-    /// has it behind its delay slot, if `__builtin_setjmp()` is not 0. Replaces the pairs given before.
-    pub fn set_resumes(&mut self, sites: &[(u64, u64)]) -> Result<(), Error> {
-        let words: Vec<u64> = sites.iter().flat_map(|&(site, to)| [site, to]).collect();
+    /// Says where each `__builtin_setjmp` resumes: the instruction that puts the stack pointer aside, the call or
+    /// branch behind it, to which no path leads but by the first, and the code a `__builtin_longjmp` enters. Behind the
+    /// last store between the first two, a branch there if `__builtin_setjmp()` is not 0 is added. Replaces those given
+    /// before.
+    pub fn set_resumes(&mut self, sites: &[(u64, u64, u64)]) -> Result<(), Error> {
+        let words: Vec<u64> = sites.iter().flat_map(|&(save, site, to)| [save, site, to]).collect();
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        // SAFETY: as in `set_call_targets`.
+        // SAFETY: as in `set_call_targets`, with three words for each.
         ffi_result(unsafe { rampage_decomp_resumes(self.handle, words.as_ptr(), sites.len()) })
     }
 

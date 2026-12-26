@@ -37,7 +37,7 @@ pub struct DiscoveredFunction {
     /// Register-indirect jumps resolved through bounded switch tables, sorted by jump address.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub switches: Vec<Switch>,
-    /// Where a `__builtin_setjmp` resumes, sorted by the instruction that enters it.
+    /// Where a `__builtin_setjmp` resumes, sorted by [`Resume::save`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resumes: Vec<Resume>,
 }
@@ -45,7 +45,10 @@ pub struct DiscoveredFunction {
 /// Code a function enters a second time through a `__builtin_longjmp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Resume {
-    /// The first call or branch once the stack pointer is put aside: what is stored before it holds at `to` too.
+    /// The instruction that puts the stack pointer aside, or the branch it is in the delay slot of.
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub save: u64,
+    /// The first call or branch from `save` on: what is stored before it holds at `to` too.
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub site: u64,
     #[serde(serialize_with = "rampage_arch::hex::address")]
@@ -1187,6 +1190,8 @@ fn explore(
     let mut resumes: BTreeSet<u64> = BTreeSet::new();
     // The instructions that put the stack pointer aside.
     let mut stack_saves: Vec<u64> = Vec::new();
+    // The ends of blocks that are not run past.
+    let mut path_ends: BTreeSet<u64> = BTreeSet::new();
     // A conditional branch's fall-through is explored next; it keeps the decoder state only when no branch joins
     // it there.
     let mut fall_through = None;
@@ -1232,6 +1237,7 @@ fn explore(
             continue;
         }
         let mut address = block_start;
+        let mut runs_on = false;
         loop {
             if is_other_function(address) || address != block_start && instructions.contains(&address) {
                 if is_other_function(address) {
@@ -1241,6 +1247,7 @@ fn explore(
                     mode_hints.push((block_start, address, thumb));
                 }
                 split_block(&mut blocks, address);
+                runs_on = true;
                 break;
             }
             let Some(bytes) = memory.code_from(address) else {
@@ -1508,6 +1515,9 @@ fn explore(
         }
         if address > block_start {
             blocks.insert(block_start, address);
+            if !runs_on && fall_through.is_none() {
+                path_ends.insert(address);
+            }
         }
     }
 
@@ -1518,7 +1528,8 @@ fn explore(
     jumps.sort_unstable();
     jumps.dedup();
     let blocks: Vec<Block> = blocks.into_iter().map(|(start, end)| Block { start, end }).collect();
-    let resumes_from = resume_sites(memory, decoder, &resumes, &stack_saves, &xrefs, &blocks);
+    let body = Body { start, blocks: &blocks, xrefs: &xrefs, path_ends: &path_ends };
+    let resumes_from = resume_sites(memory, decoder, &resumes, &stack_saves, &body);
     switches.sort_unstable_by_key(|switch: &Switch| switch.jump);
     let function = DiscoveredFunction {
         address: start,
@@ -1566,6 +1577,37 @@ fn saves_stack(decoder: &dyn Disassembler, bytes: &[u8], insn: &rampage_arch::In
     bytes.get(..usize::from(insn.len)).is_some_and(|bytes| decoder.saves_stack_pointer(bytes, insn.address))
 }
 
+/// The explored body of a function, to follow its paths.
+struct Body<'a> {
+    start: u64,
+    blocks: &'a [Block],
+    xrefs: &'a [Xref],
+    /// The block ends that are not run past.
+    path_ends: &'a BTreeSet<u64>,
+}
+
+impl Body<'_> {
+    fn block_of(&self, address: u64) -> Option<Block> {
+        let index = self.blocks.partition_point(|block| block.start <= address).checked_sub(1)?;
+        Some(self.blocks[index]).filter(|block| address < block.end)
+    }
+
+    /// The blocks that paths from the function's start or from `entries` reach without entering `avoided`.
+    fn reached_without(&self, avoided: Block, entries: impl Iterator<Item = u64>) -> BTreeSet<u64> {
+        let mut reached = BTreeSet::new();
+        let mut worklist: Vec<u64> = entries.chain([self.start]).collect();
+        while let Some(block) = worklist.pop().and_then(|address| self.block_of(address)) {
+            if block == avoided || !reached.insert(block.start) {
+                continue;
+            }
+            let jumps = self.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump);
+            worklist.extend(jumps.filter(|jump| (block.start..block.end).contains(&jump.from)).map(|jump| jump.to));
+            worklist.extend(Some(block.end).filter(|end| !self.path_ends.contains(end)));
+        }
+        reached
+    }
+}
+
 /// Each of `resumes` with the call or branch behind the one of `stack_saves` nearest to where the function forms its
 /// address: a `__builtin_setjmp` stores both together.
 fn resume_sites(
@@ -1573,37 +1615,54 @@ fn resume_sites(
     decoder: &mut dyn Disassembler,
     resumes: &BTreeSet<u64>,
     stack_saves: &[u64],
-    xrefs: &[Xref],
-    blocks: &[Block],
+    body: &Body,
 ) -> Vec<Resume> {
     let mut sites = BTreeMap::new();
     for &to in resumes {
-        let formed = xrefs.iter().filter(|xref| xref.to == to && xref.kind == XrefKind::Data).map(|xref| xref.from);
-        let nearest = formed.flat_map(|from| stack_saves.iter().map(move |&site| (site.abs_diff(from), site))).min();
+        let formed = body.xrefs.iter().filter(|xref| xref.to == to && xref.kind == XrefKind::Data);
+        let nearest =
+            formed.flat_map(|xref| stack_saves.iter().map(move |&site| (site.abs_diff(xref.from), site))).min();
         if let Some((_, save)) = nearest {
-            sites.entry(transfer_after(memory, decoder, save, blocks)).or_insert(to);
+            let others = resumes.iter().copied().filter(|&other| other != to);
+            sites.entry(save).or_insert_with(|| (transfer_after(memory, decoder, save, others, body), to));
         }
     }
-    sites.into_iter().map(|(site, to)| Resume { site, to }).collect()
+    sites.into_iter().map(|(save, (site, to))| Resume { save, site, to }).collect()
 }
 
-/// The first instruction from `save` on that calls, branches or moves the stack pointer, or the last of its block.
-fn transfer_after(memory: &impl Memory, decoder: &mut dyn Disassembler, save: u64, blocks: &[Block]) -> u64 {
-    let end = blocks.iter().find(|block| (block.start..block.end).contains(&save)).map_or(save, |block| block.end);
+/// The first instruction from `save` on that calls, branches or moves the stack pointer, or the last before one that a
+/// path without `save` reaches too, from the function's start or from `others`.
+fn transfer_after(
+    memory: &impl Memory,
+    decoder: &mut dyn Disassembler,
+    save: u64,
+    others: impl Iterator<Item = u64>,
+    body: &Body,
+) -> u64 {
+    let Some(mut block) = body.block_of(save) else { return save };
+    let elsewhere = body.reached_without(block, others);
     let mut address = save;
     decoder.reset();
-    while let Some(bytes) = memory.code_from(address) {
+    for _ in 0..MAX_RESUME_INSTRUCTIONS {
+        let Some(bytes) = memory.code_from(address) else { break };
         let insn = decoder.decode_with_memory(bytes, address, &|at, size| memory.read_pointer(at, size));
         let next = address.saturating_add(u64::from(insn.len));
-        if insn.flow != Flow::Next || next >= end || decoder.moves_stack_pointer(bytes, address) {
+        if insn.flow != Flow::Next || decoder.moves_stack_pointer(bytes, address) {
             break;
+        }
+        if next >= block.end {
+            let behind = body.block_of(next).filter(|_| !body.path_ends.contains(&next));
+            match behind.filter(|behind| !elsewhere.contains(&behind.start)) {
+                Some(behind) => block = behind,
+                None => break,
+            }
         }
         address = next;
     }
     address
 }
 
-/// Most instructions decoded to see whether an address a function forms is its own code.
+/// Most instructions decoded to see whether an address a function forms is its own code, or where a setjmp's call is.
 const MAX_RESUME_INSTRUCTIONS: usize = 512;
 
 /// Whether the code at `from`, whose address the function at `start` forms, runs into the middle of that function, one
@@ -2798,8 +2857,8 @@ mod tests {
             |bytes: &[u8]| -> Vec<u64> { run(bytes, &[0]).functions.iter().map(|function| function.address).collect() };
         assert_eq!(starts(&bytes), [0]);
         assert_eq!(blocks(&run(&bytes, &[0]), 0), [(0, 0x12), (0x12, 0x14), (0x14, 0x16), (0x18, 0x1c), (0x1c, 0x1e)]);
-        // The code there jumps to the call, which other paths then reach too: the edge comes before it.
-        assert_eq!(run(&bytes, &[0]).functions[0].resumes, [Resume { site: 0xd, to: 0x18 }]);
+        // The code there may jump to the call again, but all paths to it come by the setjmp.
+        assert_eq!(run(&bytes, &[0]).functions[0].resumes, [Resume { save: 0xd, site: 0x12, to: 0x18 }]);
         // With mov [rsp-8], rdi the address may be a callback's.
         bytes[0xf] = 0x7c;
         assert_eq!(starts(&bytes), [0, 0x18]);
@@ -2817,8 +2876,24 @@ mod tests {
             bytes.extend([push, 0xff, 0xd6, pop, 0xc3, 0xeb, 0xfd]);
             run(&bytes, &[0]).function_at(0).unwrap().resumes.clone()
         };
-        assert_eq!(site(0x90, 0x90), [Resume { site: 0x17, to: 0x1b }]);
-        assert_eq!(site(0x57, 0x5f), [Resume { site: 0x16, to: 0x1b }]);
+        assert_eq!(site(0x90, 0x90), [Resume { save: 0xc, site: 0x17, to: 0x1b }]);
+        assert_eq!(site(0x57, 0x5f), [Resume { save: 0xc, site: 0x16, to: 0x1b }]);
+    }
+
+    /// Where a path without the setjmp reaches the call too, no `longjmp` from there resumes on that path.
+    #[test]
+    fn a_setjmp_resumes_before_what_other_paths_reach() {
+        // 0: test edi, edi; je 0x15 or 0x17; 4: lea rax, [0x1a]; b: mov [rsp-0x10], rax; 10: mov [rsp-8], rsp;
+        // 15: nop; nop; 17: call rsi; 19: ret; 1a: jmp 0x17
+        let site = |distance: u8| {
+            let mut bytes = vec![0x85, 0xff, 0x74, distance, 0x48, 0x8d, 0x05, 0x0f, 0, 0, 0, 0x48, 0x89, 0x44, 0x24];
+            bytes.extend([0xf0, 0x48, 0x89, 0x64, 0x24, 0xf8, 0x90, 0x90, 0xff, 0xd6, 0xc3, 0xeb, 0xfb]);
+            run(&bytes, &[0]).function_at(0).unwrap().resumes.clone()
+        };
+        assert_eq!(site(0x11), [Resume { save: 0x10, site: 0x10, to: 0x1a }]);
+        assert_eq!(site(0x13), [Resume { save: 0x10, site: 0x16, to: 0x1a }]);
+        // je 0x19: past the call, which only the setjmp and what resumes then reach.
+        assert_eq!(site(0x15), [Resume { save: 0x10, site: 0x17, to: 0x1a }]);
     }
 
     /// The same in Thumb code, where the address is even: no pointer to a function.

@@ -301,6 +301,9 @@ public:
     }
 };
 
+// Most bytes between a setjmp and the call behind it; discovery stops well before.
+constexpr uintb maximumResumeDistance = 0x10000;
+
 // The translator, with calls that are jumps in truth emitted as the jump, and what a FlowWalk finds. The decompiler's
 // own code then needs to know nothing of them.
 class JumpSleigh : public Sleigh {
@@ -382,8 +385,19 @@ public:
     std::map<uintb, uint32_t> switchHelpers;
     // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
     std::map<uintb, uintb> stubTargets, knownTargets;
-    // Where a `__builtin_setjmp` resumes, by the call or branch behind it (rampage_decomp_resumes).
-    std::map<uintb, uintb> resumes;
+    // A `__builtin_setjmp`: the instruction that puts the stack pointer aside, the call or branch behind it, and where
+    // it resumes (rampage_decomp_resumes).
+    struct Resume {
+        uintb save, site, target;
+    };
+    // The instruction with the branch to where a setjmp resumes: at its start, or behind its delay slot.
+    struct ResumeEdge {
+        uintb address, target;
+        bool behindSlot;
+    };
+    // An edge is placed once an instruction is translated: the modes of the code are known by then.
+    mutable std::vector<Resume> unplaced;
+    mutable std::vector<ResumeEdge> edges;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
 
@@ -420,24 +434,60 @@ private:
         emit.dump(site, CPUI_CBRANCH, nullptr, branch, 2);
     }
 
-    // What the instruction at `address` does, with the calls replaced and the resume it is the site of.
+    using Operations = std::vector<rampage::RawOperation>;
+
+    // The operation that calls or branches; the end if none does.
+    static Operations::iterator transfer(Operations &operations) {
+        return std::find_if(operations.begin(), operations.end(), [](const rampage::RawOperation &operation) {
+            return operation.code >= CPUI_BRANCH && operation.code <= CPUI_RETURN
+                && operation.code != CPUI_CALLOTHER;
+        });
+    }
+
+    // Where `if (__builtin_setjmp() != 0)` goes: behind all that is stored before the call, which holds after the
+    // callee's longjmp too, but before the registers are loaded for it, which are not kept: Ghidra takes for arguments
+    // what is loaded right before the call.
+    ResumeEdge place(const Resume &resume) const {
+        const auto stores = [&](Operations::iterator first, Operations::iterator last) {
+            return std::any_of(first, last, [&](const rampage::RawOperation &operation) {
+                return operation.code == CPUI_STORE
+                    || (operation.hasOutput && operation.output.space == getDefaultDataSpace());
+            });
+        };
+        ResumeEdge edge{resume.save, resume.target, false};
+        try {
+            for (uintb address = resume.save; address < resume.site;) {
+                rampage::RawInstruction raw;
+                address += uintb(Sleigh::oneInstruction(raw, Address(getDefaultCodeSpace(), address)));
+                if (stores(raw.operations.begin(), raw.operations.end())) edge.address = address;
+            }
+            // What a delay slot stores holds in the callee. Without one the call itself may store: x86's does.
+            const Address site(getDefaultCodeSpace(), resume.site);
+            rampage::RawInstruction raw;
+            if (Sleigh::oneInstruction(raw, site) != instructionLength(site)
+                && stores(raw.operations.begin(), transfer(raw.operations)))
+                edge = {resume.site, resume.target, true};
+        } catch (const LowlevelError &) {  // Code that Ghidra does not decode
+            edge.address = resume.site;
+        }
+        return edge;
+    }
+
+    // What the instruction at `address` does, with the calls replaced and the edge to where a setjmp resumes.
     int4 translate(PcodeEmit &emit, const Address &address) const {
-        const auto found = resumes.find(address.getOffset());
-        if (found == resumes.end() || address.getSpace() != getDefaultCodeSpace()) return replaceCalls(emit, address);
+        for (; !unplaced.empty(); unplaced.pop_back()) edges.push_back(place(unplaced.back()));
+        const auto edge = std::find_if(edges.begin(), edges.end(), [&](const ResumeEdge &item) {
+            return item.address == address.getOffset() && address.getSpace() == getDefaultCodeSpace();
+        });
+        if (edge == edges.end()) return replaceCalls(emit, address);
         rampage::RawInstruction raw;
         const int4 length = replaceCalls(raw, address);
-        // What a delay slot stores holds in the callee, and so after its longjmp. An x86 call moves the stack pointer.
-        auto site = raw.operations.begin();
-        if (length != instructionLength(address))
-            site = std::find_if(site, raw.operations.end(), [](const rampage::RawOperation &operation) {
-                return operation.code >= CPUI_BRANCH && operation.code <= CPUI_RETURN
-                    && operation.code != CPUI_CALLOTHER;
-            });
+        const auto site = edge->behindSlot ? transfer(raw.operations) : raw.operations.begin();
         for (auto operation = raw.operations.begin(); operation != raw.operations.end(); ++operation) {
-            if (operation == site) resume(address, found->second, emit);
+            if (operation == site) resume(address, edge->target, emit);
             operation->emit(emit);
         }
-        if (site == raw.operations.end()) resume(address, found->second, emit);
+        if (site == raw.operations.end()) resume(address, edge->target, emit);
         return length;
     }
 
@@ -4275,23 +4325,25 @@ const char *rampage_decomp_call_targets(void *h, const uint64_t *stubs, size_t s
     });
 }
 
-// Says where each `__builtin_setjmp` resumes: `count` pairs of the call or branch behind it and the code a
-// `__builtin_longjmp` enters, in ascending order of the first. The instruction then starts with a branch there, or has
-// it behind its delay slot, if `__builtin_setjmp()` is not 0. Replaces those given before.
+// Says where each `__builtin_setjmp` resumes: `count` triples of the instruction that puts the stack pointer aside, the
+// call or branch behind it, to which no path leads but by the first, and the code a `__builtin_longjmp` enters. Between
+// the first two a branch there if `__builtin_setjmp()` is not 0 is added. Replaces those given before.
 const char *rampage_decomp_resumes(void *h, const uint64_t *sites, size_t count) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     return mutate(handle, [&](bool &nativeMutation) {
         const uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
-        std::map<uintb, uintb> resumes;
+        std::vector<JumpSleigh::Resume> resumes;
         for (size_t i = 0; i < count; ++i) {
-            const uintb site = sites[2 * i], target = sites[2 * i + 1];
-            if (site > highest || target > highest) throw LowlevelError("Resume address exceeds the code space");
-            if (!resumes.empty() && resumes.rbegin()->first >= site)
-                throw LowlevelError("Resume addresses are not in order");
-            resumes.emplace_hint(resumes.end(), site, target);
+            const JumpSleigh::Resume resume{sites[3 * i], sites[3 * i + 1], sites[3 * i + 2]};
+            if (resume.site > highest || resume.target > highest)
+                throw LowlevelError("Resume address exceeds the code space");
+            if (resume.save > resume.site || resume.site - resume.save > maximumResumeDistance)
+                throw LowlevelError("A resume's call is not behind its setjmp");
+            resumes.push_back(resume);
         }
         nativeMutation = true;
-        handle->arch->jumpSleigh().resumes = std::move(resumes);
+        handle->arch->jumpSleigh().unplaced = std::move(resumes);
+        handle->arch->jumpSleigh().edges.clear();
     });
 }
 

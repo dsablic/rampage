@@ -59,7 +59,8 @@ pub(crate) fn encode(key: &str, program: &Program) -> Vec<u8> {
         }
         out.uint(function.resumes.len() as u64);
         for resume in &function.resumes {
-            out.delta(base, resume.site);
+            out.delta(base, resume.save);
+            out.delta(resume.save, resume.site);
             out.delta(base, resume.to);
         }
     }
@@ -190,8 +191,9 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
             function.switches.push(Switch { jump, cases, table, guard, layout });
         }
         for _ in 0..input.count()? {
-            let resume = Resume { site: input.delta(address)?, to: input.delta(address)? };
-            if function.resumes.last().is_some_and(|last| last.site >= resume.site) {
+            let save = input.delta(address)?;
+            let resume = Resume { save, site: input.delta(save)?, to: input.delta(address)? };
+            if function.resumes.last().is_some_and(|last| last.save >= resume.save) {
                 return Err(Malformed("resumes out of order"));
             }
             function.resumes.push(resume);
@@ -516,7 +518,7 @@ mod tests {
                             isa_bit: true,
                         },
                     }],
-                    resumes: vec![Resume { site: 0x1002, to: 0x0ff4 }],
+                    resumes: vec![Resume { save: 0x1002, site: 0x1006, to: 0x0ff4 }],
                 },
                 DiscoveredFunction {
                     address: u64::MAX,

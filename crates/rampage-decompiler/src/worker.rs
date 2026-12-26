@@ -39,7 +39,7 @@ pub const MAX_BATCH_FUNCTIONS: usize = 256;
 /// leaves any out: their size is not bounded by their number.
 pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -517,9 +517,10 @@ pub enum WorkerOperation {
         stubs: Vec<(u64, u64)>,
         sites: Vec<(u64, u64)>,
     },
-    /// Where each `__builtin_setjmp` resumes (see `Decompiler::set_resumes`); since protocol 31.
+    /// Where each `__builtin_setjmp` resumes (see `Decompiler::set_resumes`); since protocol 31, as
+    /// here since 32.
     Resumes {
-        sites: Vec<(u64, u64)>,
+        sites: Vec<(u64, u64, u64)>,
     },
     /// Name the untyped global at a data address (see `Decompiler::set_data_name`).
     DataName {

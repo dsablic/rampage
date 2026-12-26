@@ -18,7 +18,7 @@ fn the_code_a_setjmp_resumes_at_is_decompiled() {
     let mut decompiler = open(Arch::X86_64, false, code);
     let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
     assert!(!code.contains("setjmp") && !code.contains('7'), "{code}");
-    decompiler.set_resumes(&[(0x1003, 0x100c)]).unwrap();
+    decompiler.set_resumes(&[(0x1003, 0x1003, 0x100c)]).unwrap();
     let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
     assert!(code.contains("= __builtin_setjmp();") && code.contains('7'), "{code}");
     assert!(!code.contains("WARNING"), "{code}");
@@ -44,18 +44,36 @@ fn a_resume_sees_what_the_delay_slot_of_the_call_stores() {
         0,
     ];
     let mut decompiler = open(Arch::Mips, true, words.iter().flat_map(|word| word.to_be_bytes()).collect());
-    decompiler.set_resumes(&[(0x1008, 0x1020)]).unwrap();
+    decompiler.set_resumes(&[(0x1008, 0x1008, 0x1020)]).unwrap();
     let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
     assert!(code.contains("= __builtin_setjmp();"), "{code}");
     // The second parameter, not an uninitialized variable.
     assert!(code.contains("param_2") && !code.contains("Stack"), "{code}");
 }
 
+/// The resumed code sees all that is stored before the call, whose arguments stay with it.
 #[test]
-fn resumes_out_of_order_or_out_of_range_are_refused() {
+fn a_resume_is_between_the_last_store_and_the_arguments_of_the_call() {
+    // 1000: sub rsp, 0x28; mov [rsp+0x10], rsp; mov [rsp+0x18], rsi; 100e: mov esi, 5; mov edx, 6; 1018: call rdi;
+    // 101a: add rsp, 0x28; ret; 101f: mov rax, [rsp+0x18]; jmp 0x101a
+    let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0x64, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18];
+    code.extend([0xbe, 5, 0, 0, 0, 0xba, 6, 0, 0, 0, 0xff, 0xd7, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    code.extend([0x48, 0x8b, 0x44, 0x24, 0x18, 0xeb, 0xf4]);
+    let mut decompiler = open(Arch::X86_64, false, code);
+    decompiler.set_resumes(&[(0x1004, 0x1018, 0x101f)]).unwrap();
+    let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    let body = code.split_once("= __builtin_setjmp();").expect("resumes").1;
+    assert!(body.contains(",5,6)"), "{code}");
+    assert!(body.contains("param_2"), "{code}");
+}
+
+#[test]
+fn resumes_out_of_range_are_refused() {
     let mut decompiler = open(Arch::X86, false, vec![0xc3; 16]);
-    for sites in [&[(0x1004, 0x1008), (0x1000, 0x1008)][..], &[(0x1000, 0x1008); 2], &[(0x1000, 1 << 32)]] {
-        assert!(decompiler.set_resumes(sites).is_err());
+    for sites in
+        [(0x1000, 0x1000, 1 << 32), (1 << 32, 1 << 32, 0x1000), (0x1004, 0x1000, 0x1008), (0x1000, 0x20000, 0x1008)]
+    {
+        assert!(decompiler.set_resumes(&[sites]).is_err());
     }
     assert!(decompiler.decompile(0x1000, "fixture", false).is_ok());
 }

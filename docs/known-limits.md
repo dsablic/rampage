@@ -325,10 +325,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   decoded as A32 (unless a `blx` calls it), but one that lands on an A32 instruction's first byte, or in code no
   function explored, can still seed a false Thumb function.
 - The code a `__builtin_setjmp` resumes at belongs to its function, and the C reaches it through
-  `if (__builtin_setjmp() != 0)`, on x86, ARM and MIPS. The C has the `if` at the first call or branch once the stack
-  pointer is stored, so that it sees what is stored until then. Where other code joins before that call, the `if` comes
-  before the join, and a variable stored behind it reads as never set or as its old value after resuming (`rb_protect`
-  of Debian's `mipsel` `libruby`, `vm_catch_protect` of the `amd64` one). The buffer is not shown as an argument.
+  `if (__builtin_setjmp() != 0)`, on x86, ARM and MIPS. The C has the `if` behind the last store before the next call or
+  branch, so that what is stored until then is there after resuming. Where a path without the setjmp also reaches that
+  call, the `if` comes before the two meet, and a variable stored behind it reads as never set or as its old value.
+  Where a MIPS call stores in its delay slot, arguments loaded before may be missing (`vm_catch_protect` of Debian's
+  `mipsel` `libruby`). The buffer is not shown as an argument.
 - Decompiling 32-bit ARM ELF folds loads from read-only mappings too, so a literal-pool float or address reads as
   its value; the same `mprotect` caveat applies.
 - Decompiling MIPS position-independent code folds loads from read-only mappings, as on Cortex-M, besides the

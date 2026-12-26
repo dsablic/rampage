@@ -2003,9 +2003,9 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       (`DiscoveredFunction::resumes`) and `JumpSleigh` emits `if (__builtin_setjmp() != 0) goto` there, with no patch
       to Ghidra. At the stack pointer's store three functions of `libruby-3.1` read old values after resuming, so the
       edge is at the next call or branch.
-- [ ] The edge of a `__builtin_setjmp` is before a join that comes before its call, so what is stored behind the join
-      is missing after resuming: `rb_protect` on mipsel, `vm_catch_protect` on amd64. Where every way to the join passes
-      the setjmp, the edge may be at the call.
+- [x] (2026-12-26) The edge of a `__builtin_setjmp` passes a join that only the setjmp and what resumes lead to, so
+      `rb_protect` on mipsel and `vm_catch_protect` on amd64 have what is stored behind it. It is behind the last store
+      before the call, not at the call: a branch between an argument's load and the call costs the argument.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call
       stubs unnamed in section-less programs (`find_main` low confidence on busybox); literal-pool words decompile
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy
