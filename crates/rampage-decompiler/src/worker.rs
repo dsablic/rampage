@@ -39,7 +39,7 @@ pub const MAX_BATCH_FUNCTIONS: usize = 256;
 /// leaves any out: their size is not bounded by their number.
 pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 33;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -598,6 +598,13 @@ pub enum WorkerOperation {
     /// Register values at every function's entry (see `Decompiler::set_entry_registers`).
     EntryRegisters {
         registers: crate::EntryRegisters,
+    },
+    /// A register's value in PLT stubs (see `Decompiler::set_stub_register`), whose addresses are packed by
+    /// [`pack_addresses`]; since protocol 33.
+    StubRegister {
+        register: String,
+        value: u64,
+        packed: Vec<u64>,
     },
     /// Type grouped parameters with their class's structure (see `Decompiler::add_class`).
     ClassParameters {
@@ -1680,6 +1687,9 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::ResultRegister { address, register } => engine.set_result_register(address, &register),
             WorkerOperation::IgnoredResult { address, register } => engine.set_ignored_result(address, &register),
             WorkerOperation::EntryRegisters { registers } => engine.set_entry_registers(&registers),
+            WorkerOperation::StubRegister { register, value, packed } => {
+                engine.set_stub_register(&register, value, &unpack_addresses(&packed))
+            }
             WorkerOperation::DefaultPrototype { model } => engine.set_default_prototype(&model),
             WorkerOperation::VirtualTables { tables, names } => engine.add_virtual_tables(&tables, &names),
             WorkerOperation::ClassParameters { classes } => {

@@ -67,7 +67,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   a call without warnings.
 - A function that ends in a jump to an import returns what the import does: zlib's `zcalloc` read `void` and called
   `malloc`. The warnings "Could not recover jumptable" and "Treating indirect jump as call" no longer appear where the
-  jump is known to go to a function, as in every import stub of a PE or Mach-O file.
+  jump is known to go to a function, as in every import stub of a PE or Mach-O file, and in those of
+  position-independent 32-bit x86 and of RISC-V code: `log@plt` jumped through `unaff_EBX + 0x24`.
+- RISC-V calls through a pointer no longer show the mask `jalr` applies: `(*pcVar1)()` in place of `(*(code
+  *)((uint8)pcVar1 & 0xfffffffffffffffe))()`.
+- Imports called through a `.plt.got` on x86 have their name. All but the first stub there had it on the padding before
+  them, and their callers called a `sub_…`: 316 stubs in Debian's `amd64` libraries, `rb_yield` of `libruby` among
+  them.
 - A function that ends in a jump to another does not take that one's result where its code speaks against it: on
   AArch64 when it returns a structure through `x8`, elsewhere when another path ends in a library function that returns
   nothing, such as `free`.

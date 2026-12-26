@@ -255,6 +255,13 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.extend(got_functions);
     operations.extend(cortex_m_operations(project));
     operations.extend(mips_pic_operations(&project.binary));
+    if let Some((value, entries)) = rampage_analysis::functions::i386_pic_stubs(binary, stubs.keys().copied()) {
+        operations.push(WorkerOperation::StubRegister {
+            register: "EBX".to_owned(),
+            value,
+            packed: rampage_decompiler::worker::pack_addresses(&entries),
+        });
+    }
     operations.extend(arm_elf_operations(&project.binary));
     // A relocatable object's read-only data holds its link-time values once relocations are applied (its GOT, literal
     // pools and pointer tables point at the layout's addresses), as a statically linked image's does: it folds. A
@@ -1308,6 +1315,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::EntryRegisters { registers } => engine
                 .set_entry_registers(&registers)
                 .map_err(|error| ApiError::Unavailable(format!("entry registers: {error}")))?,
+            WorkerOperation::StubRegister { register, value, packed } => engine
+                .set_stub_register(&register, value, &rampage_decompiler::worker::unpack_addresses(&packed))
+                .map_err(|error| ApiError::Unavailable(format!("stub register: {error}")))?,
             WorkerOperation::VirtualTables { tables, names } => engine
                 .add_virtual_tables(&tables, &names)
                 .map_err(|error| ApiError::Unavailable(format!("virtual tables: {error}")))?,

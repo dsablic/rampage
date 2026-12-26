@@ -27,6 +27,16 @@ fn a_plt_stub_of_an_own_function_reads_as_the_function() {
 }
 
 #[test]
+fn the_import_stubs_of_i386_and_riscv_read_as_the_import() {
+    for (file, stub, call) in
+        [("math-args-x86.elf", 0x1750, "= log(x);"), ("hello-riscv64.elf", 0x1001650, "= puts(s);")]
+    {
+        let code = code(&open(file), stub);
+        assert!(code.contains(call) && !code.contains("WARNING"), "{code}");
+    }
+}
+
+#[test]
 fn a_stub_the_analyst_named_keeps_its_name() {
     let project = open("own-calls-x64.so");
     assert_eq!(project.function_name(COMBINE_STUB), "combine@plt");

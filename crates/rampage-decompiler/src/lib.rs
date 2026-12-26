@@ -612,6 +612,13 @@ unsafe extern "C" {
         constant: *const c_char,
         value: u64,
     ) -> *const c_char;
+    fn rampage_decomp_stub_register(
+        handle: *mut Opaque,
+        name: *const c_char,
+        value: u64,
+        entries: *const u64,
+        count: usize,
+    ) -> *const c_char;
     fn rampage_decomp_virtual_table(
         handle: *mut Opaque,
         address: u64,
@@ -1246,6 +1253,18 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle and NUL-terminated names; the returned error belongs to the handle.
         ffi_result(unsafe { rampage_decomp_entry_registers(self.handle, address.as_ptr(), constant.as_ptr(), value) })
+    }
+
+    /// Says that `register` holds `value` in the functions at `entries`, in ascending order: `ebx`, which the callers
+    /// of a position-independent PLT stub of 32-bit x86 set to the offset table's address. Replaces those given
+    /// before.
+    pub fn set_stub_register(&mut self, register: &str, value: u64, entries: &[u64]) -> Result<(), Error> {
+        let register = CString::new(register).map_err(|_| Error::Ghidra("register name contains NUL".to_owned()))?;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: as in `set_called_functions`, with a NUL-terminated name.
+        ffi_result(unsafe {
+            rampage_decomp_stub_register(self.handle, register.as_ptr(), value, entries.as_ptr(), entries.len())
+        })
     }
 
     /// Registers a vftable. Once any is registered, each decompilation finds the calls through a vfptr whose object

@@ -51,6 +51,48 @@ fn a_jump_to_an_import_returns_its_result_without_a_warning() {
     assert!(!code.contains("WARNING"), "{code}");
 }
 
+/// The PLT stub of position-independent 32-bit x86 code: its caller has the offset table's address in `ebx`.
+#[test]
+fn a_jump_through_a_register_the_caller_set_is_followed() {
+    let region = |base, bytes: &'static [u8], executable: bool| MemoryRegion {
+        base,
+        bytes,
+        size: bytes.len() as u64,
+        readable: true,
+        writable: !executable,
+        executable,
+    };
+    let regions = [region(0x1000, &[0xff, 0xa3, 0x0c, 0, 0, 0], true), region(SLOTS, &[0; 32], false)]; // jmp [ebx+0xc]
+    let mut decompiler = Decompiler::open_regions(Arch::X86, false, &regions).unwrap();
+    decompiler.add_import(SLOTS + 0xc, None, "logarithm").unwrap();
+    decompiler.apply_runtime_prototype(SLOTS + 0xc, true, "float8 logarithm(float8 x);").unwrap();
+    decompiler.set_called_functions(&[0x1000]).unwrap();
+    let unknown = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    assert!(unknown.contains("unaff_EBX") && unknown.contains("WARNING"), "{unknown}");
+    decompiler.set_stub_register("EBX", SLOTS, &[0x1000]).unwrap();
+    let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    assert!(code.contains("= logarithm(") && !code.contains("WARNING") && !code.contains("EBX"), "{code}");
+    // Nothing is known in other functions.
+    decompiler.set_stub_register("EBX", SLOTS, &[0x1001]).unwrap();
+    assert!(decompiler.decompile(0x1000, "fixture", false).unwrap().contains("unaff_EBX"));
+    assert!(decompiler.set_stub_register("NONE", SLOTS, &[0x1000]).is_err());
+    assert!(decompiler.set_stub_register("EBX", SLOTS, &[0x1002, 0x1000]).is_err());
+}
+
+/// RISC-V's `jalr` clears the lowest bit of the address, which hid the import.
+#[test]
+fn a_riscv_jump_to_an_import_returns_its_result() {
+    let words: [u32; 3] = [
+        0x0000_2e17, // auipc t3, 0x2
+        0x000e_3e03, // ld t3, 0(t3)
+        0x000e_0367, // jalr t1, t3
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let code = decompile(Arch::Riscv64, &bytes, &[LOCK]);
+    assert!(code.contains("= unlock(param_1);") && code.contains("return iVar1;"), "{code}");
+    assert!(!code.contains("WARNING") && !code.contains("0xffff"), "{code}");
+}
+
 #[test]
 fn a_slot_read_before_the_jump_is_followed() {
     let code = aarch64(&[ADRP_X16_SLOTS, LDR_X16_FIRST, BR_X16], &[LOCK]);

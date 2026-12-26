@@ -318,10 +318,11 @@ fn ends_arm_plt_header(binary: &Binary, code: &[u8]) -> bool {
             .is_some_and(|&bytes| a32(bytes) || a32([bytes[3], bytes[2], bytes[1], bytes[0]]) || thumb(bytes))
 }
 
-/// Padding before a stub: a nop (s390x spells it `bcr 0, %r0`), or fill of one repeated byte (lld's 0xd4 traps on
-/// ARM, int3, zeros).
+/// Padding before a stub: a nop (s390x spells it `bcr 0, %r0`, x86 `xchg ax, ax` between the stubs of a `.plt.got`),
+/// or fill of one repeated byte (lld's 0xd4 traps on ARM, int3, zeros).
 fn is_padding(code: &[u8], text: &str) -> bool {
-    text.starts_with("nop") || text.starts_with("bcr 0,") || code.iter().all(|&byte| Some(&byte) == code.first())
+    ["nop", "bcr 0,", "xchg ax, ax"].iter().any(|nop| text.starts_with(nop))
+        || code.iter().all(|&byte| Some(&byte) == code.first())
 }
 
 /// Names the stubs in stub sections (Mach-O `__stubs`, ELF `.plt`) after the import whose slot each one jumps
@@ -451,6 +452,20 @@ fn ebx_relative_jump(code: &[u8], got_base: u64) -> Option<u64> {
         _ => return None,
     };
     Some(got_base.wrapping_add(displacement as u64) & 0xffff_ffff)
+}
+
+/// The value `ebx` holds in the PIC PLT stubs among `stubs` of a 32-bit x86 ELF, and those stubs. The caller sets it:
+/// nothing in a stub does.
+pub fn i386_pic_stubs(binary: &Binary, stubs: impl IntoIterator<Item = u64>) -> Option<(u64, Vec<u64>)> {
+    let base = i386_got_base(binary)?;
+    let is_pic = |&stub: &u64| {
+        binary.code_from(stub).is_some_and(|code| {
+            let code = code.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfb]).unwrap_or(code); // endbr32
+            [6, 3].iter().any(|&length| code.get(..length).is_some_and(|jump| ebx_relative_jump(jump, base).is_some()))
+        })
+    };
+    let stubs: Vec<u64> = stubs.into_iter().filter(is_pic).collect();
+    (!stubs.is_empty()).then_some((base, stubs))
 }
 
 /// Names PE import thunks outside stub sections after their import: `jmp [slot]` instructions in code
@@ -657,6 +672,53 @@ mod plt_tests {
         binary.import_slots =
             vec![slot(0x2101c, "a"), slot(0x21028, "b"), slot(0x2102c, "first"), slot(0x2181c, "last")];
         assert_eq!(stub_names(&binary), [(0x10014, "first@plt".to_owned()), (0x10020, "last@plt".to_owned())]);
+    }
+
+    fn x86_stubs(arch: &str, sections: &str) -> Binary {
+        let snapshot = format!(
+            r#"{{"format": "rampage-snapshot-v1", "arch": "{arch}", "big_endian": false,
+                "provenance": "owned synthetic PLT fixture", "regions": [{sections}]}}"#
+        );
+        let mut binary = Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap();
+        binary.format = Format::Elf;
+        binary
+    }
+
+    fn slots(slots: &[(u64, &str)]) -> Vec<rampage_loaders::ImportSlot> {
+        let slot = |&(address, name): &(u64, &str)| (address, name.to_owned());
+        slots
+            .iter()
+            .map(slot)
+            .map(|(address, name)| rampage_loaders::ImportSlot { address, name, library: None })
+            .collect()
+    }
+
+    /// GNU ld pads the stubs of a `.plt.got` with a two-byte nop. The stub after it had its name on the nop, and its
+    /// callers called a function without a name.
+    #[test]
+    fn a_stub_behind_a_two_byte_nop_starts_after_it() {
+        // 1000: jmp [rip+0x1ffa] (0x3000); xchg ax, ax; 1008: jmp [rip+0x1ffa] (0x3008); xchg ax, ax
+        let code = "ff25fa1f00006690ff25fa1f00006690";
+        let region = format!(r#"{{"name": ".plt.got", "address": "0x1000", "permissions": "r-x", "bytes": "{code}"}}"#);
+        let mut binary = x86_stubs("x86_64", &region);
+        binary.import_slots = slots(&[(0x3000, "first"), (0x3008, "second")]);
+        assert_eq!(stub_names(&binary), [(0x1000, "first@plt".to_owned()), (0x1008, "second@plt".to_owned())]);
+    }
+
+    #[test]
+    fn i386_stubs_that_need_the_offset_table_in_ebx_are_told_from_others() {
+        // 1000: jmp [ebx+0xc]; xchg ax, ax; 1008: endbr32; jmp [ebx+0x10]; 1012: jmp [0x300c]
+        let code = "ffa30c0000006690f30f1efbffa310000000ff250c300000";
+        let region = format!(
+            r#"{{"name": ".plt", "address": "0x1000", "permissions": "r-x", "bytes": "{code}"}},
+                {{"name": ".got.plt", "address": "0x3000", "permissions": "rw-", "bytes": "{}"}}"#,
+            "00".repeat(0x20)
+        );
+        let mut binary = x86_stubs("x86", &region);
+        assert_eq!(i386_pic_stubs(&binary, [0x1000, 0x1008, 0x1012]), Some((0x3000, vec![0x1000, 0x1008])));
+        assert_eq!(i386_pic_stubs(&binary, [0x1012]), None);
+        binary.arch = Arch::X86_64;
+        assert_eq!(i386_pic_stubs(&binary, [0x1000]), None);
     }
 
     /// The header of a PLT for a processor with Thumb alone ends with the same jump and word.

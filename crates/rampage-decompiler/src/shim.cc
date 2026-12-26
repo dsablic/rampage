@@ -565,6 +565,8 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
     void postSpecFile(void) override {
         Architecture::postSpecFile();
         image->attachToSpace(getDefaultCodeSpace());
+        // `jalr` clears the lowest bit of the address it goes to, which RISC-V's compiler specifications do not say.
+        if (archid.compare(0, 6, "RISCV:") == 0) funcptr_align = 1;
     }
 
 public:
@@ -937,6 +939,9 @@ struct Handle {
     // entry's own address (MIPS PIC `t9`); the one holding a constant (MIPS `gp`) is the architecture's
     // `globalPointerRegister`. An empty name tracks nothing.
     std::string entryAddressRegister;
+    // The constant a register holds at these entries alone, in order (see `rampage_decomp_stub_register`).
+    TrackedContext stubRegister;
+    std::vector<uintb> stubEntries;
     bool preparingTypeHintContext = false;
     bool poisoned = false;
     bool fallbackError = false;
@@ -4524,9 +4529,30 @@ const char *rampage_decomp_entry_registers(void *h, const char *address, const c
     });
 }
 
+// Says that `name` holds `value` in the functions at `entries`, `count` addresses in ascending order: the register a
+// PLT stub of 32-bit x86 reaches the offset table through, which its caller sets. Replaces those given before.
+const char *rampage_decomp_stub_register(void *h, const char *name, uint64_t value, const uint64_t *entries,
+                                         size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &) {
+        checkEntries(handle, entries, count);
+        TrackedContext tracked;
+        tracked.loc = handle->arch->translate->getRegister(name != nullptr ? name : "");
+        tracked.val = value & calc_mask(int4(tracked.loc.size));
+        for (const uintb entry : handle->stubEntries) {  // What a decompilation recorded there
+            const Address first(handle->arch->getDefaultCodeSpace(), entry);
+            handle->arch->context->createSet(first, first + 1);
+        }
+        handle->stubRegister = tracked;
+        handle->stubEntries.assign(entries, entries + count);
+    });
+}
+
 // Records the entry register values for the function at `entry`, before its flow is followed.
 void trackEntryRegisters(Handle *handle, const Address &entry) {
-    if (handle->entryAddressRegister.empty() && handle->arch->globalPointerRegister.space == nullptr) return;
+    const bool stub =
+        std::binary_search(handle->stubEntries.begin(), handle->stubEntries.end(), entry.getOffset());
+    if (handle->entryAddressRegister.empty() && handle->arch->globalPointerRegister.space == nullptr && !stub) return;
     Architecture *arch = handle->arch;
     Address end = entry + 1;
     TrackedSet &set = arch->context->createSet(entry, end);
@@ -4542,6 +4568,7 @@ void trackEntryRegisters(Handle *handle, const Address &entry) {
         tracked.val = handle->arch->globalPointer;
         set.push_back(tracked);
     }
+    if (stub) set.push_back(handle->stubRegister);
 }
 
 // Opts in to callee register-effect inference (inferCalleeEffects) and callee prototype derivation
