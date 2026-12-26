@@ -1659,43 +1659,46 @@ public:
     }
 };
 
+// The call that `op` says may change a value, or null: Ghidra does not know, and nothing else says so.
+inline const ghidra::PcodeOp *changingCall(const ghidra::PcodeOp *op) {
+    using namespace ghidra;
+    if (op->isIndirectCreation() || op->getOut()->isPersist() || op->getIn(1)->getSpace()->getType() != IPTR_IOP)
+        return nullptr;
+    const PcodeOp *cause = PcodeOp::getOpFromConst(op->getIn(1)->getAddr());
+    return cause->code() == CPUI_CALL || cause->code() == CPUI_CALLIND ? cause : nullptr;
+}
+
+// Whether `vn` is one constant on every path, if none of the calls that `keeps` accepts changes it.
+template <typename Keeps>
+bool constantThroughCalls(const ghidra::Varnode *vn, const Keeps &keeps, ghidra::uintb &constant) {
+    using namespace ghidra;
+    bool found = false;
+    std::set<const Varnode *> visited{vn};
+    std::vector<const Varnode *> pending{vn};
+    while (!pending.empty()) {
+        const Varnode *value = pending.back();
+        pending.pop_back();
+        if (visited.size() > 256) return false;
+        if (value->isConstant()) {
+            if (found && value->getOffset() != constant) return false;
+            constant = value->getOffset();
+            found = true;
+            continue;
+        }
+        if (!value->isWritten()) return false;
+        const PcodeOp *def = value->getDef();
+        int4 count = 1;
+        if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
+        else if (def->code() != CPUI_COPY && (def->code() != CPUI_INDIRECT || !keeps(def))) return false;
+        for (int4 i = 0; i < count; ++i)
+            if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+    }
+    return found;
+}
+
 // Follows the global pointer through calls. The compiler keeps it in a register that Ghidra takes a call to change
 // where it knows that the callee does not (`move $t2, $gp`), and reads the global table through it afterwards.
 class FollowGlobalPointer : public ghidra::Rule {
-    static bool isCallEffect(const ghidra::PcodeOp *op) {
-        using namespace ghidra;
-        if (op->isIndirectCreation() || op->getOut()->isPersist()
-            || op->getIn(1)->getSpace()->getType() != IPTR_IOP) return false;
-        const PcodeOp *cause = PcodeOp::getOpFromConst(op->getIn(1)->getAddr());
-        return cause->code() == CPUI_CALL || cause->code() == CPUI_CALLIND;
-    }
-
-    // Whether `vn` is the global pointer on every path, if no call changes it.
-    static bool isGlobalPointer(const ghidra::Varnode *vn, ghidra::uintb pointer) {
-        using namespace ghidra;
-        bool found = false;
-        std::set<const Varnode *> visited{vn};
-        std::vector<const Varnode *> pending{vn};
-        while (!pending.empty()) {
-            const Varnode *value = pending.back();
-            pending.pop_back();
-            if (visited.size() > 256) return false;
-            if (value->isConstant()) {
-                if (value->getOffset() != pointer) return false;
-                found = true;
-                continue;
-            }
-            if (!value->isWritten()) return false;
-            const PcodeOp *def = value->getDef();
-            int4 count = 1;
-            if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
-            else if (def->code() != CPUI_COPY && (def->code() != CPUI_INDIRECT || !isCallEffect(def))) return false;
-            for (int4 i = 0; i < count; ++i)
-                if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
-        }
-        return found;
-    }
-
 public:
     explicit FollowGlobalPointer(const std::string &group) : Rule(group, 0, "followglobalpointer") {}
     ghidra::Rule *clone(const ghidra::ActionGroupList &groups) const override {
@@ -1706,11 +1709,43 @@ public:
     }
     ghidra::int4 applyOp(ghidra::PcodeOp *op, ghidra::Funcdata &data) override {
         const ExtendedArchitecture &arch = extended(data.getArch());
+        ghidra::uintb constant = 0;
+        const auto keeps = [](const ghidra::PcodeOp *effect) { return changingCall(effect) != nullptr; };
         if (arch.globalPointerRegister.space == nullptr
-            || op->getOut()->getSize() != ghidra::int4(arch.globalPointerRegister.size) || !isCallEffect(op)
-            || !isGlobalPointer(op->getIn(0), arch.globalPointer)) return 0;
+            || op->getOut()->getSize() != ghidra::int4(arch.globalPointerRegister.size) || !keeps(op)
+            || !constantThroughCalls(op->getIn(0), keeps, constant) || constant != arch.globalPointer) return 0;
         data.totalReplaceConstant(op->getOut(), arch.globalPointer);
         data.opDestroy(op);
+        return 1;
+    }
+};
+
+// Follows the address a call goes to through earlier calls, such as the same one in a loop. Code that calls through a
+// register it has not written since relies on those calls to leave it alone, which the compiler knows of them. Not so
+// where they may put the next address: in a register that returns a value, or on the stack.
+class FollowCalledAddress : public ghidra::Rule {
+public:
+    explicit FollowCalledAddress(const std::string &group) : Rule(group, 0, "followcalledaddress") {}
+    ghidra::Rule *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new FollowCalledAddress(getGroup()) : nullptr;
+    }
+    void getOpList(std::vector<ghidra::uint4> &operations) const override {
+        operations.push_back(ghidra::CPUI_CALLIND);
+    }
+    ghidra::int4 applyOp(ghidra::PcodeOp *op, ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        const Varnode *target = op->getIn(0);
+        if (target->isConstant()) return 0;
+        const auto keeps = [&data](const PcodeOp *effect) {
+            const PcodeOp *cause = changingCall(effect);
+            const FuncCallSpecs *call = cause == nullptr ? nullptr : data.getCallSpecs(cause);
+            const Varnode *value = effect->getOut();
+            return call != nullptr && value->getSpace()->getType() == IPTR_PROCESSOR
+                && call->characterizeAsOutput(value->getAddr(), value->getSize()) == ParamEntry::no_containment;
+        };
+        uintb constant = 0;
+        if (!constantThroughCalls(target, keeps, constant)) return 0;
+        data.opSetInput(op, data.newConstant(target->getSize(), constant), 0);
         return 1;
     }
 };
@@ -1757,7 +1792,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || replaceAction<ActionActiveReturn, RecoverCallResults>(all) != 1
         || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
         || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1
-        || addRule<FollowGlobalPointer>(all, "oppool1", "analysis") != 1)
+        || addRule<FollowGlobalPointer>(all, "oppool1", "analysis") != 1
+        || addRule<FollowCalledAddress>(all, "oppool1", "analysis") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
     allacts.resetDefaults();
 }

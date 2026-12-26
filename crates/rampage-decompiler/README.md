@@ -102,7 +102,8 @@ pass, one the first did not have and the callee does not read.
 - `RecoverArguments` leaves out an argument register that holds only the address a call goes to (`jalr $a1`), which it
   records while the call is still indirect (`callRegisters`), or MIPS's global pointer, unless the callee reads it.
 - `FollowGlobalPointer` is a rule of ours that keeps a value known to be MIPS's global pointer on every path (from
-  `set_entry_registers`) known after a call that Ghidra takes to change its register.
+  `set_entry_registers`) known after a call that Ghidra takes to change its register. `FollowCalledAddress` does so for
+  the address an indirect call goes to, except in a register that returns a value or on the stack.
 - `NameRegisters` also cuts the extension of narrow parameters to what a caller guarantees (`extendedArgumentBytes`).
 - `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
   known string's address (`integerPointerArgument`).

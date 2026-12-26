@@ -187,6 +187,14 @@ fn what_a_call_is_made_through_is_no_argument() {
     assert!(main.contains("main(int4 param_1,xunknown1 *param_2)") && main.contains(",param_1);"), "{main}");
 }
 
+/// GCC keeps a function's address in `$t1` while a loop calls it: it knows that the function leaves the register alone.
+#[test]
+fn a_loop_that_calls_through_a_register_names_the_function() {
+    let name = "switch16-gnu-mips-sym.elf";
+    let main = open(name).decompile(address(&truth(name), "main")).unwrap().code;
+    assert!(main.contains("= dispatch((int4)*") && !main.contains("(*"), "{main}");
+}
+
 /// glibc's `__start` (MIPS32) passes main's GOT entry, an odd MIPS16e address, to `__libc_start_main`.
 #[test]
 fn find_main_reaches_a_mips16e_main() {

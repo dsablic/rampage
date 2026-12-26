@@ -62,6 +62,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `(**(code **)(v + -0x7f94))(...)`, mostly in MIPS16e programs, whose code cannot use `$gp` directly.
 - Calls no longer show the called function's own address, or MIPS's global pointer, as an argument
   (`handle_request(s,0xa91)`), where an argument register that the callee does not read held it only for the call.
+- A loop that calls one function through a register names it (`dispatch(c,argc)`) where the compiler loads the address
+  once and knows that the function leaves the register alone. It showed as `(*pcVar5)(c,argc)`.
 - 32-bit ARM: `ldr pc, [sp], #4`, how a lone `push {lr}` is popped, is a return also in a function that makes a call on
   one path only. It showed as a call through `UNRECOVERED_JUMPTABLE`, whose result the function returned.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took

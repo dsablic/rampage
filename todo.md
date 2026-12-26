@@ -411,8 +411,8 @@ next wave:
 - [x] (2026-12-26) **MIPS16e: calls get arguments that are none.** `router16-gnu-mips` `main`: `handle_request(s,0xa91)`
   and `crc32_update(0,s,uVar1,0x9f4)`, the callee's own address, in the argument register the call goes through
   (`jalr $a1`). `switch16-gnu-mips` `main`: the third argument of `dispatch` was `$gp`, reloaded through `$a2`.
-- [ ] MIPS16e: `switch16-gnu-mips` `main` calls `(*pcVar5)(...)` in its loop, `dispatch`'s address kept in `$t1` across
-  the call itself.
+- [x] (2026-12-26) MIPS16e: `switch16-gnu-mips` `main` calls `(*pcVar5)(...)` in its loop, `dispatch`'s address kept in
+  `$t1` across the call itself (`FollowCalledAddress`).
 
 ### Gaps from the fifteenth run: after the argument, import-search and vector waves (2026-12-23)
 
