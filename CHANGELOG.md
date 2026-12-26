@@ -37,8 +37,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   could change back and forth without end.
 - The unnamed code of a stripped ARM library between two Thumb functions it exports is taken for Thumb, and an even
   address in Thumb code for data unless A32 code opens there: a pointer to Thumb code is odd. The tables of such a
-  library's switches are no longer functions of a few bytes, and Debian's small Ruby converters (`gbk.so`), where not
-  one function was found, now have all but one.
+  library's switches are no longer functions of a few bytes.
+- The cases of more 32-bit ARM switches are followed: GCC's Thumb-2 tables of words (`adr r3, table; ldr.w r2, [r3, r0,
+  lsl #2]; add r3, r2; bx r3`, or a load into `pc`), Clang's A32 ones (`ldr r0, [r2, r0, lsl #2]; add pc, r2, r0`), a
+  `tbb` or `tbh` whose default only returns (`it hi; bxhi lr`), and one with other instructions between the comparison
+  and the jump. The cases were lost with what only they call, and Clang's tables became functions.
 - A shared library's calls of functions it exports itself keep the arguments a caller only passes on, and the result of
   a tail call. They go through a PLT stub or, on MIPS, through the global offset table, and the C showed neither: zlib's
   `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of

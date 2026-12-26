@@ -170,7 +170,7 @@ pub fn flow(decoded: &Decoded, address: u64) -> (Flow, bool) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Registers {
     values: [Option<Value>; 16],
-    /// What they hold on the way to a Thumb-1 switch dispatch.
+    /// What they hold on the way to a switch dispatch of several instructions.
     switch: super::switch::WordSwitch,
     /// The registers the instruction being decoded writes, as bits; none between instructions.
     written: u16,
@@ -686,28 +686,41 @@ impl Disassembler for Aarch32Disassembler {
         };
         let in_it = decoded.it.condition().is_some();
         self.table = self.guard.step(bytes, address, decoded.set != Set::A32, self.target.big_endian, in_it);
+        let (mut flow, mut conditional_transfer) = flow(&decoded, address);
+        // The condition under which the instruction returns or jumps away, when it may do otherwise.
+        let leaves = (conditional_transfer && !decoded.mnemonic().starts_with("BL")
+            || in_it && matches!(flow, Flow::ConditionalJump(_)))
+        .then(|| decoded.it.condition().unwrap_or((decoded.word >> 28) as u8));
         // A switch reads the registers as they were before the instruction changed them.
-        let before = (thumb && decoded.set == Set::T16 && !in_it).then_some(self.registers.values);
+        let before = self.registers.values;
         let switch = (thumb && !self.target.switch_helpers.is_empty()).then(|| self.registers.switch.clone());
         let found = self.track(&decoded, address, bytes, read);
         let written = std::mem::take(&mut self.registers.written);
-        match (before, self.halfword(bytes, 0)) {
-            (Some(before), Some(op)) => {
-                let value = |register: u8| before[usize::from(register)].map(|value| value.value);
-                let table = self.registers.switch.step(op, address, written, value);
-                self.table = self.table.or(table);
+        let value = |register: u8| before[usize::from(register)].map(|value| value.value);
+        // The base register of a 32-bit load or store, or the operand of an `add.w`, is in its first halfword's low
+        // bits, where a branch has part of its offset. SP is 13.
+        let word = decoded.word;
+        let stack = match decoded.set {
+            Set::T32 => word & 0xF800_8000 != 0xF000_8000 && u64::from(word >> 16 & 15) == SP,
+            _ => true,
+        };
+        let tracker = &mut self.registers.switch;
+        let table = match decoded.set {
+            Set::A32 => {
+                let table = tracker.step_a32(word, address, written, value);
+                if let Some(condition) = leaves {
+                    tracker.left(condition);
+                }
+                table
             }
-            // The base register of a 32-bit load or store, or the operand of an `add.w`, is in its low bits, where a
-            // branch has part of its offset. SP is 13.
-            (None, Some(first)) if thumb => {
-                let branch =
-                    first & 0xF800 == 0xF000 && self.halfword(bytes, 2).is_some_and(|second| second >> 15 == 1);
-                let stack = decoded.set == Set::T16 || !branch && u64::from(first & 15) == SP;
-                self.registers.switch.other(written, stack);
+            _ if in_it => {
+                tracker.step_in_it((decoded.set == Set::T16).then_some(word as u16), written, stack, leaves);
+                None
             }
-            _ => self.registers.switch = Default::default(),
-        }
-        let (mut flow, mut conditional_transfer) = flow(&decoded, address);
+            Set::T16 => tracker.step(word as u16, address, written, value),
+            Set::T32 => tracker.step_wide(word, address, written, stack, value),
+        };
+        self.table = self.table.or(table);
         if decoded.mnemonic() == "LDR"
             && register(&decoded, "Rt") == Some(PC)
             && let Some(pointer) = found.immediate

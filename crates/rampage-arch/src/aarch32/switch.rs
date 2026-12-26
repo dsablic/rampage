@@ -6,8 +6,9 @@
 //! `cmp Rm, #N` then `ldrls pc, [pc, Rm, lsl #2]` (or `addls pc, ...`), and `cmp Rm, #N; bhi default; tbb [pc, Rm]`.
 //! Anything else between them, or a dispatch on another register, leaves the table unbounded.
 //!
-//! Thumb-1 code has none of these: it scales the index, loads an entry and moves it, or adds it, to PC, with other
-//! instructions between; or it calls a helper that does so. [`WordSwitch`] follows that.
+//! Other dispatches take several instructions, with others between: they scale the index, load an entry and move it, or
+//! add it, to PC, or branch to it; or Thumb-1 code calls a helper that does so. [`WordSwitch`] follows those, and
+//! `tbb`/`tbh` past other instructions.
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, SwitchHelper, TargetWidth};
 
@@ -92,15 +93,19 @@ fn compare_immediate(bytes: &[u8], thumb: bool, big_endian: bool) -> Option<(u8,
         if first & 0xf800 == 0x2800 {
             return Some((((first >> 8) & 7) as u8, u64::from(first & 0xff)));
         }
-        let second = halfword(bytes, 2, big_endian)?;
-        if first & 0xfbf0 == 0xf1b0 && second & 0x8f00 == 0x0f00 {
-            let imm12 = u64::from(first >> 10 & 1) << 11 | u64::from(second >> 12 & 7) << 8 | u64::from(second & 0xff);
-            return Some(((first & 15) as u8, t32_expand_imm(imm12)));
-        }
-        return None;
+        return compare_wide(u32::from(first) << 16 | u32::from(halfword(bytes, 2, big_endian)?));
     }
-    let word = word(bytes, big_endian)?;
-    (word & 0xfff0_f000 == 0xe350_0000).then(|| (((word >> 16) & 15) as u8, a32_expand_imm(u64::from(word & 0xfff))))
+    compare_a32(word(bytes, big_endian)?)
+}
+
+/// `cmp.w Rn, #imm`, its first halfword in the high bits.
+fn compare_wide(word: u32) -> Option<(u8, u64)> {
+    let imm12 = (word >> 26 & 1) << 11 | (word >> 12 & 7) << 8 | word & 0xff;
+    (word & 0xfbf0_8f00 == 0xf1b0_0f00).then(|| ((word >> 16 & 15) as u8, t32_expand_imm(u64::from(imm12))))
+}
+
+fn compare_a32(word: u32) -> Option<(u8, u64)> {
+    (word & 0xfff0_f000 == 0xe350_0000).then(|| ((word >> 16 & 15) as u8, a32_expand_imm(u64::from(word & 0xfff))))
 }
 
 /// A conditional branch's condition.
@@ -110,11 +115,7 @@ fn branch_condition(bytes: &[u8], thumb: bool, big_endian: bool) -> Option<u8> {
         if first & 0xf000 == 0xd000 {
             ((first >> 8) & 15) as u8
         } else {
-            let second = halfword(bytes, 2, big_endian)?;
-            if first & 0xf800 != 0xf000 || second & 0xd000 != 0x8000 {
-                return None;
-            }
-            ((first >> 6) & 15) as u8
+            branch_wide(u32::from(first) << 16 | u32::from(halfword(bytes, 2, big_endian)?))?
         }
     } else {
         let word = word(bytes, big_endian)?;
@@ -124,6 +125,11 @@ fn branch_condition(bytes: &[u8], thumb: bool, big_endian: bool) -> Option<u8> {
         (word >> 28) as u8
     };
     (condition < ALWAYS).then_some(condition)
+}
+
+/// The condition of a `b.cond.w`, or 14 or 15 for the other instructions encoded as one.
+fn branch_wide(word: u32) -> Option<u8> {
+    (word & 0xf800_d000 == 0xf000_8000).then_some((word >> 22 & 15) as u8)
 }
 
 /// The bound a straight-line run proves for a dispatch's index.
@@ -185,7 +191,7 @@ struct Bound {
     guard: u64,
 }
 
-/// What a register holds on the way to a Thumb-1 dispatch.
+/// What a register holds on the way to a dispatch of several instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// A bounded index, shifted left by `scale`.
@@ -196,6 +202,45 @@ enum Step {
     Entry(JumpTable),
     /// An address the function had put aside on the stack.
     Address(u64),
+}
+
+/// The bound `compare` proves for its register where `condition` holds or, when the flag is unset, where it does not.
+fn bound(compare: Option<(u8, u64, u64)>, condition: u8) -> Option<(u8, Step, bool)> {
+    let (register, imm, guard) = compare?;
+    let (entries, holds) = match condition {
+        HI => (imm.checked_add(1)?, false),
+        HS => (imm, false),
+        LS => (imm.checked_add(1)?, true),
+        LO => (imm, true),
+        _ => return None,
+    };
+    (entries > 0).then_some((register, Step::Index { bound: Bound { entries, guard }, scale: 0 }, holds))
+}
+
+/// The entry `step`, an index of the words at `address`, selects.
+fn word_entry(address: Option<u64>, step: Option<Step>, shift: u8) -> Option<Step> {
+    match step? {
+        Step::Index { bound, scale } if scale + shift == 2 => Some(Step::Entry(table(address?, bound, 2, false))),
+        _ => None,
+    }
+}
+
+/// A word entry with `base` added, an offset from it.
+fn offset_entry(base: u64, step: Step) -> Option<Step> {
+    match step {
+        Step::Entry(table) if table.entry_size == 4 && table.base.is_none() => {
+            Some(Step::Entry(JumpTable { base: Some(base), signed: true, ..table }))
+        }
+        _ => None,
+    }
+}
+
+/// The table of a jump to the word entry `step`, whose bit 0 selects the instruction set.
+fn interworking(step: Option<Step>) -> Option<JumpTable> {
+    match step? {
+        Step::Entry(table) if table.entry_size == 4 && table.shift == 0 => Some(JumpTable { isa_bit: true, ..table }),
+        _ => None,
+    }
 }
 
 /// A table with entries of `1 << scale` bytes, not yet shifted or added to a base.
@@ -235,16 +280,21 @@ impl SwitchHelper {
 /// Stack slots remembered at a time.
 const MAX_SLOTS: usize = 32;
 
-/// Thumb-1 switch dispatches. All start from `cmp rI, #N` and a branch to the default. GCC then loads an address and
-/// moves it to PC (`lsls rO, rI, #2; ldr rT, [rB, rO]; mov pc, rT`) or, for size, calls a helper with the index in `r0`
-/// ([`SwitchHelper`]). Clang adds a byte or halfword from the table after the dispatch to PC (`add rI, pc;
-/// ldrb rI, [rI, #4]; lsls rI, rI, #1; add pc, rI`) or a word to the table's address. A table's address `rB` is a
-/// literal, often loaded long before in a loop's preheader and kept in a register or on the stack; and where the
+/// Switch dispatches of several instructions. All start from `cmp rI, #N` and a branch to the default. GCC then loads
+/// an address and moves it to PC (`lsls rO, rI, #2; ldr rT, [rB, rO]; mov pc, rT`) or, for size, calls a helper with
+/// the index in `r0` ([`SwitchHelper`]). Clang adds a byte or halfword from the table after the dispatch to PC (`add
+/// rI, pc; ldrb rI, [rI, #4]; lsls rI, rI, #1; add pc, rI`) or a word to the table's address. A table's address `rB`
+/// is a literal, often loaded long before in a loop's preheader and kept in a register or on the stack; and where the
 /// default is out of a conditional branch's reach, the compare is followed by `bls` over a jump to it, so the bound
 /// holds where that branch is taken.
+///
+/// Thumb-2 code with a table of words loads one and branches to it (`adr rB, table; ldr.w pc, [rB, rI, lsl #2]`), or
+/// in position-independent code first adds the table's address (`ldr.w rO, [rB, rI, lsl #2]; add rB, rO; bx rB`).
+/// Clang's A32 code does so too (`add rB, pc, #4; ldr rO, [rB, rI, lsl #2]; add pc, rB, rO`). A default that only
+/// returns is no branch: `it hi; bxhi lr`, after which the bound holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WordSwitch {
-    steps: [Option<Step>; 8],
+    steps: [Option<Step>; 16],
     /// Known addresses in stack slots, by offset from SP, sorted.
     slots: Vec<(u16, u64)>,
     /// The compare just decoded: register, immediate, address.
@@ -253,6 +303,9 @@ pub(crate) struct WordSwitch {
     taken: Option<(u8, Step)>,
     /// The compare whose bound the conditional branch just decoded proved for its fall-through path only.
     branched: Option<u64>,
+    /// After a compare, the condition of the instructions that leave when the index is out of bounds, and the bound
+    /// that holds once one has.
+    leaving: Option<(u8, u8, Step)>,
 }
 
 impl WordSwitch {
@@ -268,6 +321,7 @@ impl WordSwitch {
         let compare = self.compare.take();
         self.taken = None;
         self.branched = None;
+        self.leaving = None;
         let field = |shift: u16| (op >> shift & 7) as u8;
         let step = |register: u8| self.steps[usize::from(register)];
         let address = |register: u8| match step(register) {
@@ -292,11 +346,14 @@ impl WordSwitch {
             _ => None,
         };
         let offset = u64::from(op >> 6 & 31);
+        // The registers of the forms that reach r8 and up: the first is also the destination.
+        let (first, second) = ((op >> 4 & 8 | op & 7) as u8, (op >> 3 & 15) as u8);
         let mut dispatched = None;
         let mut result = None;
         match op {
             // movs rD, rM and mov rD, rM
-            _ if op & 0xFFC0 == 0 || op & 0xFFC0 == 0x4600 => result = step(field(3)).map(|step| (field(0), step)),
+            _ if op & 0xFFC0 == 0 => result = step(field(3)).map(|step| (field(0), step)),
+            _ if op & 0xFF00 == 0x4600 && first < 13 => result = step(second).map(|step| (first, step)),
             // lsls rD, rM, #1 or #2
             _ if op & 0xFF80 == 0x0080 || op & 0xFFC0 == 0x0040 => {
                 let by = (op >> 6 & 3) as u8;
@@ -311,19 +368,24 @@ impl WordSwitch {
             }
             // adds rD, rN, rM
             _ if op & 0xFE00 == 0x1800 => {
-                result = match sum() {
-                    Some((base, Step::Entry(table))) if table.entry_size == 4 && table.base.is_none() => {
-                        Some(Step::Entry(JumpTable { base: Some(base), signed: true, ..table }))
-                    }
-                    _ => summed(),
-                }
-                .map(|step| (field(0), step));
+                let added = sum().and_then(|(base, step)| offset_entry(base, step));
+                result = added.or_else(summed).map(|step| (field(0), step));
             }
             // add rD, pc
-            _ if op & 0xFFF8 == 0x4478 => {
-                if let Some(Step::Index { bound, scale }) = step(field(0)) {
-                    result = Some((field(0), Step::Slot { address: at + 4, bound, scale }));
+            _ if op & 0xFF78 == 0x4478 && first < 13 => {
+                result = match step(first) {
+                    Some(Step::Index { bound, scale }) => Some(Step::Slot { address: at + 4, bound, scale }),
+                    Some(entry) => offset_entry(at + 4, entry),
+                    None => None,
                 }
+                .map(|step| (first, step));
+            }
+            // add rD, rM
+            _ if op & 0xFF00 == 0x4400 && first < 13 => {
+                result = [(first, second), (second, first)]
+                    .into_iter()
+                    .find_map(|(base, other)| offset_entry(address(base)?, step(other)?))
+                    .map(|step| (first, step));
             }
             // ldr, ldrh, ldrb, ldrsh and ldrsb rT, [rN, rM]
             _ if op & 0xFE00 == 0x5800 => result = entry(summed(), 0, 2, false),
@@ -339,25 +401,10 @@ impl WordSwitch {
             _ if op & 0xF800 == 0x2800 => self.compare = Some((field(8), u64::from(op & 0xFF), at)),
             // b.cond
             _ if op & 0xF000 == 0xD000 => {
-                if let Some((register, imm, guard)) = compare {
-                    let (entries, taken) = match (op >> 8 & 15) as u8 {
-                        HI => (imm + 1, false),
-                        HS => (imm, false),
-                        LS => (imm + 1, true),
-                        LO => (imm, true),
-                        _ => (0, false),
-                    };
-                    let bound = (register, Step::Index { bound: Bound { entries, guard }, scale: 0 });
-                    match taken {
-                        _ if entries == 0 => {}
-                        true => self.taken = Some(bound),
-                        false => {
-                            self.branched = Some(guard);
-                            result = Some(bound);
-                        }
-                    }
-                }
+                result = self.branch(compare, (op >> 8 & 15) as u8);
             }
+            // it hi
+            _ if op & 0xFF00 == 0xBF00 && op & 15 != 0 => self.leave(compare, (op >> 4 & 15) as u8),
             // str rT, [sp, #imm]
             _ if op & 0xF800 == 0x9000 => {
                 let offset = op & 0xFF;
@@ -383,8 +430,10 @@ impl WordSwitch {
             _ if op & 0xFF00 == 0xB000 || op & 0xF600 == 0xB400 => self.slots.clear(),
             // mov sp, rM
             _ if op & 0xFF87 == 0x4685 => self.slots.clear(),
+            // bx rM
+            _ if op & 0xFF87 == 0x4700 => dispatched = interworking(step(second)),
             // mov pc, rM
-            _ if op & 0xFFC7 == 0x4687 => match step(field(3)) {
+            _ if op & 0xFF87 == 0x4687 => match step(second) {
                 Some(Step::Entry(table)) if table.entry_size == 4 && table.shift == 0 => dispatched = Some(table),
                 _ => {}
             },
@@ -404,6 +453,159 @@ impl WordSwitch {
         dispatched.filter(|table| table.entries <= MAX_JUMP_TABLE_ENTRIES)
     }
 
+    /// Steps the 32-bit Thumb instruction `word` at `at`, its first halfword in the high bits, outside an IT block; the
+    /// rest as for [`Self::step`], with `stack` as for [`Self::other`].
+    pub(crate) fn step_wide(
+        &mut self,
+        word: u32,
+        at: u64,
+        written: u16,
+        stack: bool,
+        value: impl Fn(u8) -> Option<u64>,
+    ) -> Option<JumpTable> {
+        let compare = self.compare;
+        let register = |shift: u32| (word >> shift & 15) as u8;
+        // ldr.w rT, [rN, rM, lsl #imm]
+        let entry = (word & 0xFFF0_0FC0 == 0xF850_0000)
+            .then(|| {
+                let step = self.steps[usize::from(register(0))];
+                word_entry(self.address(register(16), &value), step, (word >> 4 & 3) as u8)
+            })
+            .flatten();
+        // tbb [pc, rM] and tbh [pc, rM, lsl #1]
+        let offsets = match self.steps[usize::from(register(0))] {
+            Some(Step::Index { bound, scale: 0 }) if word & 0xFFFF_FFE0 == 0xE8DF_F000 => {
+                Some(JumpTable { base: Some(at + 4), shift: 1, ..table(at + 4, bound, (word >> 4 & 1) as u8, false) })
+            }
+            _ => None,
+        };
+        self.other(written, stack);
+        self.compare = compare_wide(word).map(|(register, imm)| (register, imm, at));
+        let bounded = branch_wide(word).and_then(|condition| self.branch(compare, condition));
+        self.settle(entry.map(|entry| (register(12), entry)).or(bounded), offsets)
+    }
+
+    /// Steps the A32 instruction `word` at `at`; the rest as for [`Self::step`].
+    pub(crate) fn step_a32(
+        &mut self,
+        word: u32,
+        at: u64,
+        written: u16,
+        value: impl Fn(u8) -> Option<u64>,
+    ) -> Option<JumpTable> {
+        let compare = self.compare;
+        let register = |shift: u32| (word >> shift & 15) as u8;
+        let step = |register: u8| self.steps[usize::from(register)];
+        let address = |register: u8| if register == 15 { Some(at + 8) } else { self.address(register, &value) };
+        let condition = (word >> 28) as u8;
+        let mut result = None;
+        let mut dispatched = None;
+        match word & 0x0FFF_FFFF {
+            _ if condition != ALWAYS => {}
+            // ldr rT, [rN, rM, lsl #0 or #2]
+            op if op & 0x0FF0_0EF0 == 0x0790_0000 => {
+                let entry = word_entry(address(register(16)), step(register(0)), (op >> 7 & 3) as u8);
+                result = entry.map(|entry| (register(12), entry));
+            }
+            // mov rD, rM and lsl rD, rM, #2
+            op if op & 0x0FFF_0EF0 == 0x01A0_0000 => {
+                result = match (step(register(0)), op >> 7 & 3) {
+                    (Some(step), 0) => Some((register(12), step)),
+                    (Some(Step::Index { bound, scale: 0 }), 2) => Some((register(12), Step::Index { bound, scale: 2 })),
+                    _ => None,
+                };
+            }
+            // add rD, rN, rM
+            op if op & 0x0FF0_0FF0 == 0x0080_0000 => {
+                let entry = [(16, 0), (0, 16)]
+                    .into_iter()
+                    .find_map(|(base, other)| offset_entry(address(register(base))?, step(register(other))?));
+                match entry {
+                    // The sum is a word-aligned address of A32 code.
+                    Some(Step::Entry(table)) if register(12) == 15 => {
+                        dispatched = Some(JumpTable { alignment: 4, ..table });
+                    }
+                    entry => result = entry.map(|entry| (register(12), entry)),
+                }
+            }
+            // bx rM
+            op if op & 0x0FFF_FFF0 == 0x012F_FF10 => dispatched = interworking(step(register(0))),
+            _ => {}
+        }
+        self.other(written, true);
+        self.compare = compare_a32(word).map(|(register, imm)| (register, imm, at));
+        if word & 0x0F00_0000 == 0x0A00_0000 {
+            result = self.branch(compare, condition);
+        } else {
+            self.leave(compare, condition);
+        }
+        self.settle(result, dispatched)
+    }
+
+    /// The address `register` holds, given what is known of the registers beside the steps.
+    fn address(&self, register: u8, value: impl Fn(u8) -> Option<u64>) -> Option<u64> {
+        match self.steps[usize::from(register)] {
+            Some(Step::Address(address)) => Some(address),
+            _ => value(register),
+        }
+    }
+
+    /// Records what an instruction left in a register; a word loaded into PC dispatches.
+    fn settle(&mut self, result: Option<(u8, Step)>, dispatched: Option<JumpTable>) -> Option<JumpTable> {
+        let mut dispatched = dispatched;
+        match result {
+            Some((15, step)) => dispatched = interworking(Some(step)),
+            Some((register, step)) => self.steps[usize::from(register)] = Some(step),
+            None => {}
+        }
+        dispatched.filter(|table| table.entries <= MAX_JUMP_TABLE_ENTRIES)
+    }
+
+    /// The bound a conditional branch right after `compare` proves for its fall-through; the one for where it is taken
+    /// is kept for [`Self::where_taken`].
+    fn branch(&mut self, compare: Option<(u8, u64, u64)>, condition: u8) -> Option<(u8, Step)> {
+        let (register, step, holds) = bound(compare, condition)?;
+        if holds {
+            self.taken = Some((register, step));
+            return None;
+        }
+        self.branched = compare.map(|(_, _, guard)| guard);
+        Some((register, step))
+    }
+
+    /// Notes that instructions right after `compare` run only under `condition`, so one of them may leave.
+    fn leave(&mut self, compare: Option<(u8, u64, u64)>, condition: u8) {
+        self.leaving = bound(compare, condition)
+            .filter(|&(.., holds)| !holds)
+            .map(|(register, step, _)| (condition, register, step));
+    }
+
+    /// The instruction just stepped returns or jumps away under `condition`: whatever follows has the other outcome.
+    pub(crate) fn left(&mut self, condition: u8) {
+        if let Some((_, register, step)) = self.leaving.take().filter(|&(leaving, ..)| leaving == condition) {
+            self.steps[usize::from(register)] = Some(step);
+            if let Step::Index { bound, .. } = step {
+                self.branched = Some(bound.guard);
+            }
+        }
+    }
+
+    /// Steps an instruction of an IT block, as [`Self::other`]. `op` is its encoding when it has 16 bits, and `leaves`
+    /// the condition under which it returns or jumps away, when it does.
+    pub(crate) fn step_in_it(&mut self, op: Option<u16>, written: u16, stack: bool, leaves: Option<u8>) {
+        let leaving = self.leaving.filter(|&(_, register, _)| written >> register & 1 == 0);
+        self.other(written, stack);
+        self.leaving = leaving;
+        if let Some(condition) = leaves {
+            self.left(condition);
+        } else if op.is_none_or(|op| {
+            // 16-bit instructions set no flags in an IT block, but for `cmp`, `cmn` and `tst`; 32-bit ones may.
+            op & 0xF800 == 0x2800 || op & 0xFF80 == 0x4280 || op & 0xFFC0 == 0x4200 || op & 0xFF00 == 0x4500
+        }) {
+            self.leaving = None;
+        }
+    }
+
     /// The table a call to `helper` that would return to `next` dispatches through, when `r0` holds a bounded index.
     pub(crate) fn helper_table(&self, helper: SwitchHelper, next: u64) -> Option<JumpTable> {
         match self.steps[0] {
@@ -420,6 +622,7 @@ impl WordSwitch {
         self.compare = None;
         self.taken = None;
         self.branched = None;
+        self.leaving = None;
         self.forget(written);
         if stack {
             self.slots.clear();
@@ -436,7 +639,7 @@ impl WordSwitch {
 
     /// What holds where the instruction just decoded falls through.
     pub(crate) fn fall_through(&self) -> Self {
-        Self { compare: None, taken: None, branched: None, ..self.clone() }
+        Self { compare: None, taken: None, branched: None, leaving: None, ..self.clone() }
     }
 
     /// What holds where the conditional branch just decoded is taken.
@@ -467,7 +670,7 @@ impl WordSwitch {
             *step = step.filter(|&step| Some(step) == other);
         }
         let slots = self.slots.iter().filter(|slot| other.slots.contains(slot)).copied().collect();
-        Self { steps, slots, compare: None, taken: None, branched: None }
+        Self { steps, slots, compare: None, taken: None, branched: None, leaving: None }
     }
 }
 
@@ -658,5 +861,118 @@ mod tests {
         assert_eq!(WordSwitch::default().helper_table(SwitchHelper::Bytes, 0x100A), None);
         run_words(&mut switch, &[(0x2001, 1)], 0x1004);
         assert_eq!(switch.helper_table(SwitchHelper::Bytes, 0x100A), None);
+    }
+
+    /// A 16-bit or 32-bit Thumb instruction with the registers it writes.
+    enum Op {
+        Half(u16, u16),
+        Wide(u32, u16),
+    }
+    use Op::{Half, Wide};
+
+    /// As `run_words`, with 32-bit instructions and `r3` holding 0x2000 too.
+    fn run_thumb2(switch: &mut WordSwitch, code: &[Op]) -> Option<JumpTable> {
+        let (mut at, mut table) = (0x1000, None);
+        for op in code {
+            let value = |register| matches!(register, 3 | 5).then_some(0x2000);
+            table = match *op {
+                Half(op, written) => switch.step(op, at, written, value),
+                Wide(op, written) => switch.step_wide(op, at, written, false, value),
+            };
+            at += if matches!(op, Half(..)) { 2 } else { 4 };
+        }
+        table
+    }
+
+    #[test]
+    fn a_thumb2_word_table_is_read_through_bx_and_into_pc() {
+        // cmp.w r12, #3; bhi.w default; ldr.w r12, [r3, r12, lsl #2]
+        let load = || vec![Wide(0xF1BC_0F03, 0), Wide(0xF200_8010, 0), Wide(0xF853_C02C, 1 << 12)];
+        // add r3, r12; bx r3
+        let mut code = load();
+        code.extend([Half(0x4463, 8), Half(0x4718, 0)]);
+        let table = run_thumb2(&mut WordSwitch::default(), &code).unwrap();
+        assert_eq!((table.table, table.base, table.entries, table.guard), (0x2000, Some(0x2000), 4, 0x1000));
+        // Bit 0 of the sum selects Thumb.
+        assert_eq!((table.target(0x11), table.target_mode(0x11)), (Some(0x2010), Some(true)));
+        assert_eq!(table.target(0xFFFF_FEF9), Some(0x1EF8));
+        // add r12, pc; bx r12: the entries are offsets from the `add` plus 4.
+        let mut code = load();
+        code.extend([Half(0x44FC, 1 << 12), Half(0x4760, 0)]);
+        assert_eq!(run_thumb2(&mut WordSwitch::default(), &code).unwrap().base, Some(0x1010));
+        // ldr.w pc, [r3, r12, lsl #2]: the entries are code pointers.
+        let code = [Wide(0xF1BC_0F03, 0), Wide(0xF200_8010, 0), Wide(0xF853_F02C, 0)];
+        let table = run_thumb2(&mut WordSwitch::default(), &code).unwrap();
+        assert_eq!((table.table, table.base, table.isa_bit), (0x2000, None, true));
+        // An index not scaled for words reads some other table: lsl #1.
+        let code = [Wide(0xF1BC_0F03, 0), Wide(0xF200_8010, 0), Wide(0xF853_F01C, 0)];
+        assert_eq!(run_thumb2(&mut WordSwitch::default(), &code), None);
+    }
+
+    #[test]
+    fn a_table_after_tbb_is_bounded_past_other_instructions() {
+        // cmp r0, #3; bhi default; movs r2, #1; tbb [pc, r0]
+        let code = |between| [Half(0x2803, 0), Half(0xD810, 0), between, Wide(0xE8DF_F000, 0)];
+        let table = run_thumb2(&mut WordSwitch::default(), &code(Half(0x2201, 4))).unwrap();
+        assert_eq!((table.table, table.entries, table.entry_size, table.guard), (0x100A, 4, 1, 0x1000));
+        // movs r0, #1 overwrites the index.
+        assert_eq!(run_thumb2(&mut WordSwitch::default(), &code(Half(0x2001, 1))), None);
+    }
+
+    #[test]
+    fn a_return_in_an_it_block_bounds_what_follows() {
+        // cmp r3, #3; itt hi
+        let start = |it| {
+            let mut switch = WordSwitch::default();
+            run_thumb2(&mut switch, &[Half(0x2B03, 0), Half(it, 0)]);
+            switch
+        };
+        // tbb [pc, r3]
+        let entries = |mut switch: WordSwitch| {
+            run_thumb2(&mut switch, &[Wide(0xE8DF_F003, 0)]).map(|table| (table.entries, table.guard))
+        };
+        // movhi r0, #0; bxhi lr
+        let mut switch = start(0xBF84);
+        switch.step_in_it(Some(0x2000), 1, true, None);
+        assert_eq!(entries(switch.clone()), None);
+        switch.step_in_it(Some(0x4770), 0, true, Some(HI));
+        assert_eq!(entries(switch), Some((4, 0x1000)));
+        // A compare in the block changes the flags, and a move the index.
+        for (op, written) in [(0x2A00, 0), (0x2300, 8)] {
+            let mut switch = start(0xBF84);
+            switch.step_in_it(Some(op), written, true, None);
+            switch.step_in_it(Some(0x4770), 0, true, Some(HI));
+            assert_eq!(entries(switch), None, "{op:#x}");
+        }
+        // `itt ls; ...; bxls lr` goes on with an index out of bounds, and the return under `ls` of `ite hi` too.
+        for (it, condition) in [(0xBF9C, LS), (0xBF8C, LS)] {
+            let mut switch = start(it);
+            switch.step_in_it(Some(0x2000), 1, true, None);
+            switch.step_in_it(Some(0x4770), 0, true, Some(condition));
+            assert_eq!(entries(switch), None, "{it:#x}");
+        }
+    }
+
+    #[test]
+    fn an_a32_word_table_is_read_where_its_address_is_added() {
+        let run = |code: &[(u32, u16)]| {
+            let (mut switch, mut table) = (WordSwitch::default(), None);
+            for (index, &(op, written)) in code.iter().enumerate() {
+                let value = |register| (register == 2).then_some(0x2000);
+                table = switch.step_a32(op, 0x1000 + 4 * index as u64, written, value);
+            }
+            table
+        };
+        // cmp r0, #3; bhi default; ldr r0, [r2, r0, lsl #2]; add pc, r2, r0
+        let code = [(0xE350_0003, 0), (0x8A00_0010, 0), (0xE792_0100, 1), (0xE082_F000, 0)];
+        let table = run(&code).unwrap();
+        assert_eq!((table.table, table.base, table.entries, table.guard), (0x2000, Some(0x2000), 4, 0x1000));
+        assert_eq!((table.target(0x10), table.target(0x12), table.isa_bit), (Some(0x2010), None, false));
+        // ldr pc, [r2, r0, lsl #2]: the entries are code pointers.
+        let table = run(&[code[0], code[1], (0xE792_F100, 0)]).unwrap();
+        assert_eq!((table.base, table.isa_bit), (None, true));
+        // `bls` falls through for an index above the bound, and `ldrne` may not load an entry.
+        assert_eq!(run(&[code[0], (0x9A00_0010, 0), code[2], code[3]]), None);
+        assert_eq!(run(&[code[0], code[1], (0x1792_0100, 1), code[3]]), None);
     }
 }

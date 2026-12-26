@@ -527,6 +527,7 @@
     "../../../crates/rampage-api/tests/fixtures/evaluate-variadic-arm64.macho": "an evaluate_function fixture built with zig cc for macOS; Mach-O toolchains are scored through hello-*.macho",
     "../../../crates/rampage-api/tests/fixtures/evaluate-models-x64.elf": "an evaluate_function fixture built with zig cc and stripped of the runtime's debug info, from which zig is identified; that toolchain is scored through decode-alloc-*",
     "../../../crates/rampage-api/tests/fixtures/endpoint-blocklists": "a directory of golden blocklist files for endpoint_blocklist, not a binary",
+    "../bin/arm-switches.elf": "one naked function per form of 32-bit ARM switch dispatch, built with clang and ld.lld without a libc (build-arm-switches.sh)",
     "../bin/ctor-classes-arm.elf": "a stripped A32 C++ executable for constructor discovery, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/constant-structures-arm64.elf": "a position-independent AArch64 C executable whose functions are given the addresses of constant structures, built with clang and lld without a libc (build-constant-structures.sh)",
     "../bin/constant-structures-mips.elf": "a big-endian MIPS32 C executable whose functions are given the addresses of constant structures, built with clang and lld without a libc (build-constant-structures.sh)",

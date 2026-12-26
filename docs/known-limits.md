@@ -316,11 +316,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `vector_table` finds one (a table built in RAM at run time is not listed), and groups only by handler address: a
   default handler is a shared `b .` loop, else a handler with 4 or more slots or a quarter of them, so distinct stubs
   that all call one crash routine name none.
-- 32-bit ARM switches are followed only in GCC's inline forms, bounded by the compare right before the dispatch:
-  A32 `cmp Rm, #N; ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` and Thumb `cmp Rm, #N; bhi`/`bhs default; tbb`/`tbh [pc, Rm]`
-  (an IT block between them resets the bound). Branch
-  tables (`addls pc, pc, Rm, lsl #2`), tables addressed through a register (`adr r1, table; ldr pc, [r1, Rm, lsl
-  #2]`, as Clang emits), and a bound with any instruction between it and the dispatch are not followed;
+- 32-bit ARM switches are followed in the forms GCC and Clang write, where a comparison bounds the index: `tbb`/`tbh
+  [pc, Rm]`, A32 `ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` right after the comparison, and a table of words whose entry is
+  loaded into `pc`, or added to the table's address and jumped to. Branch tables (`addls pc, pc, Rm, lsl #2`), which GCC
+  writes in position-independent A32 code, and tables of bytes or halfwords in A32 code are not followed;
   `inspect_jump_table` with a count still reads the inline ones. An odd literal names no Thumb function halfway into
   an instruction an explored function decoded as A32 (unless a `blx` calls it), but one that lands on an A32
   instruction's first byte, or in code no function explored, can still seed a false Thumb function.
