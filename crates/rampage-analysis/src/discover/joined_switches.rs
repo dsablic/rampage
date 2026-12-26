@@ -104,7 +104,8 @@ fn function_tables(
         .into_iter()
         .filter_map(|(jump, table)| {
             let table = table?;
-            switch_targets(memory, decoder, &table)?;
+            let own = result.instruction_modes.iter().find(|&&(at, _)| at == jump).map(|&(_, mode)| mode);
+            switch_targets(memory, decoder, &table, own)?;
             Some((jump, table))
         })
         .collect()

@@ -1972,8 +1972,15 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       jumps go where the code does not say.
 - [ ] PLT stubs of i386 and RISC-V whose slot is not read as an import keep these warnings: `math-args-x86.elf`'s
       `log@plt` jumps through `unaff_EBX + 0x24`, `hello-riscv64.elf`'s `puts@plt` through `puts & ~1`.
-- [ ] Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1: 90.7%
-      against a 95% bar). Constructors done 2026-11-21 (M1 now 95.3%); pointers in relocated data remain.
+- [x] (2026-12-26) Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1:
+      90.7% against a 95% bar). Constructors done 2026-11-21; pointers in relocated data now, on 32-bit ARM and MIPS32
+      (M1 99.2%, 128 of 129). Over 35 Debian libraries for MIPS and ARM with their symbols, every function a relocated
+      word names is found but 15, and no other address. A Thumb switch's cases are decoded as Thumb there too.
+- [ ] Discovery of some large stripped 32-bit ARM libraries takes minutes: Debian armhf's `libgobject-2.0.so` (over 5,
+      where MIPS takes 0.4 s), `libgio`, `libruby-3.1` and `libcrypto`. Rounds of `discover_round` repeat.
+- [ ] A Thumb PIC switch with a table of words (`adr r3, table; ldr.w r3, [r3, r2, lsl #2]; add r3, pc; bx r3`) stays
+      unresolved, and the table becomes a function of a few bytes (22 in Debian armhf's `libsqlite3`). Nor are the
+      `itt hi; bxhi lr` guard before a `tbb` and clang's A32 `ldr rN, [table]; add pc, …` read.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call
       stubs unnamed in section-less programs (`find_main` low confidence on busybox); literal-pool words decompile
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy

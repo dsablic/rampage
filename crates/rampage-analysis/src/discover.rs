@@ -1178,6 +1178,7 @@ fn explore(
             }
             jump_bases.extend(decoder.indirect_jump_base());
             let jump_table = decoder.jump_table();
+            let own_mode = decoder.instruction_mode();
             if let Some(helper) = decoder.switch_helper() {
                 xrefs.push(Xref { to: helper, from: address, kind: XrefKind::Call });
                 new_seeds.push(helper);
@@ -1254,7 +1255,7 @@ fn explore(
                     .filter(|table| all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins)));
                 let by_assumption = straight.is_none();
                 straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
-                    let entries = switch_targets(memory, decoder, &table)?;
+                    let entries = switch_targets(memory, decoder, &table, own_mode)?;
                     Some((table, entries, by_assumption))
                 })
             } else {
@@ -1270,7 +1271,7 @@ fn explore(
                     bytes: table_range(&dispatch),
                     assumed: by_assumption,
                 });
-                mode_hints.extend(switch_modes(memory, &dispatch).map(|(at, mode)| (address, at, mode)));
+                mode_hints.extend(switch_modes(memory, &dispatch, own_mode).map(|(at, mode)| (address, at, mode)));
                 let mut cases = table.clone();
                 cases.sort_unstable();
                 cases.dedup();
@@ -1498,15 +1499,21 @@ fn joins_after_guard(table: &JumpTable, jump: u64, joins: &[u64]) -> bool {
 
 /// The entry targets, in table order, of a switch that dispatches through `table`, or `None` to leave its jump
 /// unresolved. Every entry must be read from read-only image data and select an instruction in code. The modes the
-/// entries' ISA bits select are learned only once every entry is valid, so a rejected table teaches none.
-fn switch_targets(memory: &impl Memory, decoder: &mut dyn Disassembler, table: &JumpTable) -> Option<Vec<u64>> {
+/// entries' ISA bits select are learned only once every entry is valid, so a rejected table teaches none. An entry
+/// without one (a Thumb `tbb` table's) stays in `own`, the jump's mode.
+fn switch_targets(
+    memory: &impl Memory,
+    decoder: &mut dyn Disassembler,
+    table: &JumpTable,
+    own: Option<bool>,
+) -> Option<Vec<u64>> {
     if table.entries > MAX_JUMP_TABLE_ENTRIES {
         return None;
     }
     let entries = (0..table.entries)
         .map(|index| {
             let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
-            Some((table.target(raw)?, table.target_mode(raw)))
+            Some((table.target(raw)?, table.target_mode(raw).or(own)))
         })
         .collect::<Option<Vec<_>>>()?;
     for &(target, mode) in &entries {
@@ -1529,11 +1536,16 @@ fn switch_targets(memory: &impl Memory, decoder: &mut dyn Disassembler, table: &
     Some(entries.into_iter().map(|(target, _)| target).collect())
 }
 
-/// The instruction-set modes the entries of a table whose targets carry an ISA bit select, by target.
-fn switch_modes<'a>(memory: &'a impl Memory, table: &'a JumpTable) -> impl Iterator<Item = (u64, bool)> + 'a {
+/// The instruction-set modes a table's targets run in, by target: the one an entry's ISA bit selects, else the
+/// jump's `own`.
+fn switch_modes<'a>(
+    memory: &'a impl Memory,
+    table: &'a JumpTable,
+    own: Option<bool>,
+) -> impl Iterator<Item = (u64, bool)> + 'a {
     (0..table.entries).filter_map(move |index| {
         let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
-        Some((table.target(raw)?, table.target_mode(raw)?))
+        Some((table.target(raw)?, table.target_mode(raw).or(own)?))
     })
 }
 

@@ -393,6 +393,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   an entry that jumps to its C code, or a main called before further unconditional calls, is not found. `decompile`
   with `exact_entry` takes Raw Cortex-M Thumb code but refuses other ARM code (A32, Thumb in ELF, PE or Mach-O);
   plain `decompile` takes any code address there.
+- In a stripped ELF, functions only relocated data names are found on 32-bit ARM and MIPS32; other processors rely on
+  `.eh_frame`, so hand-written AArch64 code without it, reached only through the global offset table, is not found.
+  Neither are 64-bit MIPS ones, whose relocations are not read, MIPS16e ones, or a small function that jumps away
+  through a register when its pointer lies in an unbroken run with a computed `goto`'s labels. An image that is not
+  position-independent has no relocations to say which of its words are pointers.
 - Code that only a function pointer or a computed address reaches stays undiscovered on Raw Cortex-M unless a
   pointer table, data record or inferred CRC routine seeds it; `xrefs` to a function then finds no caller and its
   `notes` name any Thumb `bl` in undiscovered code that targets it. `lock_mechanisms` analyses only the functions

@@ -24,6 +24,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
   lost them all with everything only they call. A word in data counts when what it points at can begin a function: a
   `push {…, lr}` after the end of other code, or, for a leaf, code that saves what it uses, in a table of such pointers
   or at an address no small constant reaches. Case labels, strings and constants that reach into code do not.
+- Functions that only the relocated data of a 32-bit ARM or MIPS shared library names are found without symbols: the
+  methods in tables of operations, callbacks in structures, the handlers of `{name, function}` records, and what only
+  they call. Such libraries mostly have no unwind tables, so 1,065 of the 1,235 functions of Debian's MIPS `libcurl`
+  are found in place of 386, and 9,974 of the 10,540 of its `libcrypto` in place of 6,565. The labels of a computed
+  `goto`, which such tables also hold (the interpreters of Lua, Python and Ruby), are not taken for functions.
+- The cases of a Thumb `tbb` or `tbh` switch are decoded as Thumb in a stripped ARM library. They were read as A32 where
+  no symbol said otherwise, which lost the rest of the function and what it calls, and made up calls to nowhere: 240
+  of the 255 functions of Debian's ARM `libpcre2-8` are found in place of 133.
 - A shared library's calls of functions it exports itself keep the arguments a caller only passes on, and the result of
   a tail call. They go through a PLT stub or, on MIPS, through the global offset table, and the C showed neither: zlib's
   `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of

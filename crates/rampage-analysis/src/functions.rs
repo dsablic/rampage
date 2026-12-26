@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::code_integrity;
 use crate::discover::{Program, try_discover_extensible, try_discover_with_noreturn, try_extend};
 use crate::noreturn::return_facts_with_stub_names;
-use crate::{record_pointers, table_pointers};
+use crate::{record_pointers, relocated_pointers, table_pointers};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Function {
@@ -111,6 +111,16 @@ where
     // Code regions judged encrypted or packed are not explored: what they decode to is noise, not functions.
     let excluded = code_integrity::flagged_ranges(&code_integrity::assess(binary, &new_decoder));
     let memory = code_integrity::ExcludingMemory { inner: binary, excluded: &excluded };
+    // 32-bit ARM and MIPS: functions only relocated data names.
+    let relocated = relocated_pointers::applies(binary).then(|| relocated_pointers::RelocatedPass::new(binary));
+    if let Some(pass) = &relocated {
+        for (start, thumb) in pass.proven(binary, new_decoder()?.as_mut()) {
+            seeds.push(start);
+            if thumb && !target.is_thumb(start) {
+                facts.seed_modes.insert(start, true);
+            }
+        }
+    }
     let discover_with = |seeds: &[u64], facts: &crate::discover::ReturnFacts| {
         if excluded.is_empty() {
             try_discover_with_noreturn(binary, &new_decoder, seeds, facts)
@@ -118,9 +128,10 @@ where
             try_discover_with_noreturn(&memory, &new_decoder, seeds, facts)
         }
     };
-    // 32-bit ARM with vtables can seed constructors later, and an M-profile ELF the functions its data names; keep
-    // what extending the discovery needs.
-    let extensible = binary.arch == Arch::Arm && (!address_points.is_empty() || table_pointers::applies(binary));
+    // 32-bit ARM with vtables can seed constructors later, and an M-profile ELF or relocated data the functions the
+    // data names; keep what extending the discovery needs.
+    let extensible = binary.arch == Arch::Arm && (!address_points.is_empty() || table_pointers::applies(binary))
+        || relocated.is_some();
     let (mut program, base) = if !extensible {
         (discover_with(&seeds, &facts)?, None)
     } else if excluded.is_empty() {
@@ -233,6 +244,25 @@ where
             }
             seeds.extend(&found);
             added.extend(found);
+            program = extend_or_discover(&seeds, &added, &facts)?;
+        }
+    }
+    // The rest of the functions only relocated data names, a few rounds while each finds more.
+    if let Some(pass) = relocated {
+        let mut decoder = new_decoder()?;
+        for _ in 0..relocated_pointers::MAX_ROUNDS {
+            let mut found = pass.round(binary, &program, decoder.as_mut());
+            found.retain(|(start, _)| excluded.iter().all(|range| !range.contains(start)));
+            if found.is_empty() {
+                break;
+            }
+            for (start, thumb) in found {
+                seeds.push(start);
+                added.push(start);
+                if thumb && !target.is_thumb(start) {
+                    facts.seed_modes.insert(start, true);
+                }
+            }
             program = extend_or_discover(&seeds, &added, &facts)?;
         }
     }

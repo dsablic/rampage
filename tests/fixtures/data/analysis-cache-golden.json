@@ -1,5 +1,5 @@
 {
-  "version": 26,
+  "version": 27,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
@@ -117,6 +117,12 @@
     "bin/pop-return-thumb.elf": "1920824c586e14b5f6844422116b063064d9c3d8419e3d93ebf48b45a9725460",
     "bin/pyinstaller-27.macho": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
     "bin/pyinstaller-312.elf": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
+    "bin/relocated-tables-arm-symbols.so": "fefb19e67dfa9cc355fd2545a7a04e0dd28d7d634de95536c73fe6b207ae6e9b",
+    "bin/relocated-tables-arm.so": "fefb19e67dfa9cc355fd2545a7a04e0dd28d7d634de95536c73fe6b207ae6e9b",
+    "bin/relocated-tables-mips-symbols.so": "1d66dc0f535754cd7c4d957de6465bb227a3b5530d49c76d9734bf0d0080f704",
+    "bin/relocated-tables-mips.so": "1d66dc0f535754cd7c4d957de6465bb227a3b5530d49c76d9734bf0d0080f704",
+    "bin/relocated-tables-thumb-symbols.so": "94038b44e3c30f96e7794f80fe3fff6afc4634c34aad811827e6926304b99861",
+    "bin/relocated-tables-thumb.so": "cc19b90bd20c2e59283b84176552b19231c2bc93fb1f7b436716e58dd5b33c7e",
     "bin/slow-functions-x64.elf": "b29a31127f73313d733caeea1f68052eb4111c00862ac1645cf8c6c0f8b28788",
     "bin/stack-args-arm.elf": "06a240a9be4c995070fdc18f542a5cbf5b2b8a81c244b3d958d5a4cbca5ed1d0",
     "bin/stack-args-mips.elf": "3d71e7ed3005af3bc79bd83619a554ea9b7c3c3141e481d9bb34b4bf88487ecd",
