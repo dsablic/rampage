@@ -72,6 +72,7 @@ mod module_references;
 mod no_return;
 mod objects;
 mod out_args;
+mod own_calls;
 mod packs;
 mod passed_args;
 mod patch_frontends;

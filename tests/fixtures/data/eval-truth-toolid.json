@@ -557,6 +557,8 @@
     "../bin/optional-args-arm64.elf": "a dynamic AArch64 Linux executable for calls of open, fcntl and ioctl, built with clang and lld against a stub C library (build-optional-args.sh)",
     "../bin/optional-args-mips.elf": "a dynamic big-endian MIPS32 Linux executable for calls of open, fcntl and ioctl, built with clang and lld against a stub C library (build-optional-args.sh)",
     "../bin/optional-args-x64.elf": "a dynamic x86-64 Linux executable for calls of open, fcntl and ioctl, built with clang and lld against a stub C library (build-optional-args.sh)",
+    "../bin/own-calls-mips.so": "a stripped big-endian MIPS32 C library that calls functions it exports itself, built with clang and ld.lld without a libc (build-own-calls.sh)",
+    "../bin/own-calls-x64.so": "a stripped x86-64 C library that calls functions it exports itself, built with clang and ld.lld without a libc (build-own-calls.sh)",
     "../bin/passed-args-arm.elf": "a stripped hard-float A32 C++ executable for arguments passed on in place, a result left in s0 and a code pointer table, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/startup-init-thumb.elf": "a Thumb executable with .init_array constructors for find_main's startup view, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
     "../bin/startup-init-x64-pie.elf": "the x86-64 PIE build of startup-init-thumb.elf, whose .init_array slots are filled by relative relocations, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",

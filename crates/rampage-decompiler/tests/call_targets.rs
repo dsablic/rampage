@@ -1,0 +1,89 @@
+//! Calls and jumps that do not name their function, with the function given (`Decompiler::set_call_targets`).
+
+use rampage_arch::Arch;
+use rampage_decompiler::{Decompiler, MemoryRegion};
+
+fn region(base: u64, bytes: Vec<u8>) -> MemoryRegion<'static> {
+    let bytes: &'static [u8] = bytes.leak();
+    MemoryRegion { base, bytes, size: bytes.len() as u64, readable: true, writable: false, executable: true }
+}
+
+fn words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
+/// The C of `caller` at 0x1000, whose instruction at `site`, if given, is known to go to `sum` at 0x2000.
+fn mips(caller: &[u32], site: Option<u64>) -> String {
+    let sum = [
+        0x0085_1021, // addu $v0, $a0, $a1
+        0x03e0_0008, // jr $ra
+        0x0046_1021, // addu $v0, $v0, $a2
+    ];
+    let regions = [region(0x1000, words(caller)), region(0x2000, words(&sum))];
+    let mut decompiler = Decompiler::open_regions(Arch::Mips, true, &regions).unwrap();
+    decompiler.add_symbol(0x2000, "sum");
+    decompiler
+        .set_callee_inference(rampage_decompiler::CalleeInference { register_effects: false, prototypes: true })
+        .unwrap();
+    decompiler.set_called_functions(&[0x2000]).unwrap();
+    if let Some(site) = site {
+        decompiler.set_call_targets(&[], &[(site, 0x2000)]).unwrap();
+    }
+    decompiler.decompile(0x1000, "fixture", false).unwrap()
+}
+
+#[test]
+fn a_jump_through_a_register_becomes_a_call_with_arguments_and_result() {
+    let jump = [
+        0x8f19_0000, // lw $t9, 0($t8)
+        0x0320_0008, // jr $t9
+        0x0000_0000, // nop
+    ];
+    let code = mips(&jump, Some(0x1004));
+    assert!(code.contains("= sum(param_1,param_2,param_3);"), "{code}");
+    assert!(!code.contains("WARNING"), "{code}");
+    assert!(!mips(&jump, None).contains("sum("));
+}
+
+#[test]
+fn a_call_through_a_register_becomes_a_direct_one() {
+    let code = mips(
+        &[
+            0x8f19_0000, // lw $t9, 0($t8)
+            0x03e0_8025, // move $s0, $ra
+            0x0320_f809, // jalr $t9
+            0x0000_0000, // nop
+            0x0200_0008, // jr $s0
+            0x2442_0001, // addiu $v0, $v0, 1
+        ],
+        Some(0x1008),
+    );
+    assert!(code.contains("= sum(param_1,param_2,param_3);"), "{code}");
+}
+
+#[test]
+fn a_call_to_a_stub_becomes_one_to_its_function() {
+    let caller = vec![0xe8, 0xfb, 0x0f, 0, 0, 0xff, 0xc0, 0xc3]; // call 0x2000; inc eax; ret
+    let stub = vec![0xff, 0x25, 0xfa, 0x1f, 0, 0]; // jmp [rip+0x1ffa]
+    let sum = vec![0x8d, 0x04, 0x37, 0x01, 0xd0, 0xc3]; // lea eax, [rdi+rsi]; add eax, edx; ret
+    let regions = [region(0x1000, caller), region(0x2000, stub), region(0x3000, sum)];
+    let mut decompiler = Decompiler::open_regions(Arch::X86_64, false, &regions).unwrap();
+    decompiler.add_symbol(0x3000, "sum");
+    decompiler
+        .set_callee_inference(rampage_decompiler::CalleeInference { register_effects: false, prototypes: true })
+        .unwrap();
+    decompiler.set_call_targets(&[(0x2000, 0x3000)], &[]).unwrap();
+    let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    assert!(code.contains("= sum(param_1,param_2,param_3);"), "{code}");
+}
+
+#[test]
+fn targets_out_of_order_or_out_of_the_code_space_are_refused() {
+    let mut decompiler =
+        Decompiler::open_regions(Arch::Mips, true, &[region(0x1000, words(&[0x03e0_0008, 0]))]).unwrap();
+    for pairs in [[(0x1004, 0x1000), (0x1000, 0x1000)], [(0x1000, 0x1000), (0x1000, 0x1000)]] {
+        assert!(decompiler.set_call_targets(&pairs, &[]).is_err());
+        assert!(decompiler.set_call_targets(&[], &pairs).is_err());
+    }
+    assert!(decompiler.set_call_targets(&[], &[(0x1000, 1 << 32)]).is_err());
+}

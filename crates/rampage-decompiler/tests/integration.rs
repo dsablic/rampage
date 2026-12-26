@@ -4,6 +4,7 @@
 mod abi;
 mod argument_search;
 mod be8;
+mod call_targets;
 mod context;
 mod darwin_abi;
 mod darwin_narrow;

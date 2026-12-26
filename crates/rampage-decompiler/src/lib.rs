@@ -556,6 +556,13 @@ unsafe extern "C" {
     fn rampage_decomp_called_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_separate_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_switch_helper(handle: *mut Opaque, addr: u64, kind: u32) -> *const c_char;
+    fn rampage_decomp_call_targets(
+        handle: *mut Opaque,
+        stubs: *const u64,
+        stub_count: usize,
+        sites: *const u64,
+        site_count: usize,
+    ) -> *const c_char;
     fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
@@ -964,6 +971,21 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: as in `set_called_functions`.
         ffi_result(unsafe { rampage_decomp_far_jumps(self.handle, sites.as_ptr(), sites.len()) })
+    }
+
+    /// Says where calls and jumps go, as pairs of addresses in ascending order of the first: `stubs` with the function
+    /// each leads to (a PLT entry of a function the image itself defines), and `sites` of calls and jumps through a
+    /// register with the function each goes to. They then read as direct ones to that function. Replaces the pairs
+    /// given before.
+    pub fn set_call_targets(&mut self, stubs: &[(u64, u64)], sites: &[(u64, u64)]) -> Result<(), Error> {
+        let flat = |pairs: &[(u64, u64)]| pairs.iter().flat_map(|&(from, to)| [from, to]).collect::<Vec<u64>>();
+        let (stub_words, site_words) = (flat(stubs), flat(sites));
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: valid serialized handle, and each array holds twice as many words as pairs; the returned error
+        // belongs to the handle.
+        ffi_result(unsafe {
+            rampage_decomp_call_targets(self.handle, stub_words.as_ptr(), stubs.len(), site_words.as_ptr(), sites.len())
+        })
     }
 
     /// Says that the function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as

@@ -1,6 +1,7 @@
 //! C decompilation of a function, through the embedded Ghidra decompiler (`rampage-decompiler`). The decompiler
 //! is built once per project over its executable segments and reused for every function.
 
+mod call_targets;
 mod context;
 mod entry;
 mod entry_plan;

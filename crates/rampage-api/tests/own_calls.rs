@@ -1,0 +1,54 @@
+//! Calls of functions a shared library exports itself, through PLT stubs and the global offset table: the C names the
+//! function, with the arguments its callers only pass on and its result. Addresses are those
+//! tests/fixtures/build-own-calls.sh prints.
+
+use rampage_api::Project;
+
+const COMBINE_STUB: u64 = 0x1350;
+
+fn open(name: &str) -> Project {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin").join(name);
+    Project::new(rampage_loaders::Binary::open(path).unwrap())
+}
+
+fn code(project: &Project, address: u64) -> String {
+    project.decompile(address).unwrap().code
+}
+
+#[test]
+fn a_plt_stub_of_an_own_function_reads_as_the_function() {
+    let project = open("own-calls-x64.so");
+    let forward = code(&project, 0x1300);
+    assert!(forward.contains("= combine(param_1,param_2,param_3);"), "{forward}");
+    assert!(forward.contains("return xVar1;"), "{forward}");
+    let add = code(&project, 0x1310);
+    assert!(add.contains("= combine(param_1,param_2,param_3);"), "{add}");
+    assert!(add.contains("+ 1;"), "{add}");
+}
+
+#[test]
+fn a_stub_the_analyst_named_keeps_its_name() {
+    let project = open("own-calls-x64.so");
+    assert_eq!(project.function_name(COMBINE_STUB), "combine@plt");
+    project.rename(COMBINE_STUB, Some("replaceable_combine")).unwrap();
+    let forward = code(&project, 0x1300);
+    assert!(forward.contains("replaceable_combine("), "{forward}");
+}
+
+#[test]
+fn a_mips_call_through_the_offset_table_gets_what_its_caller_passes_on() {
+    let project = open("own-calls-mips.so");
+    for address in [0x1029c, 0x102c8] {
+        let code = code(&project, address);
+        assert!(code.contains("combine(param_1,param_2,param_3);"), "{code}");
+    }
+}
+
+#[test]
+fn a_mips_jump_through_the_offset_table_is_a_call_that_returns_its_result() {
+    let project = open("own-calls-mips.so");
+    let jump = code(&project, 0x10314);
+    assert!(jump.contains("= sub_102f8(param_1,param_2);"), "{jump}");
+    assert!(jump.contains("return ") && !jump.contains("void jump_to_hidden"), "{jump}");
+    assert!(!jump.contains("WARNING"), "{jump}");
+}

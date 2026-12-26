@@ -1,0 +1,126 @@
+//! Where calls that do not name their function go. A shared library calls the functions it exports as if they were
+//! another's, through a PLT stub or the global offset table, so that a program may put its own in their place. The
+//! decompiler then sees a call to a stub, or through a register, and learns nothing from the function's own code: which
+//! arguments a caller only passes on, and whether the function returns something.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rampage_analysis::discover::{Program, XrefKind};
+use rampage_analysis::functions::stub_names;
+use rampage_arch::Arch;
+use rampage_decompiler::worker::WorkerOperation;
+use rampage_loaders::Binary;
+
+use super::context;
+use crate::{Project, annotations::Annotations};
+
+/// Pairs of addresses, in order: stubs and calls, each with the function it leads to.
+pub(super) struct CallTargets {
+    stubs: Vec<(u64, u64)>,
+    sites: Vec<(u64, u64)>,
+}
+
+impl CallTargets {
+    /// The functions among them that something reaches through a register, which therefore are functions of their own,
+    /// not pieces of the one that jumps to them.
+    pub(super) fn through_registers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.sites.iter().map(|&(_, target)| target)
+    }
+
+    pub(super) fn operation(self) -> Option<WorkerOperation> {
+        let Self { stubs, sites } = self;
+        (!stubs.is_empty() || !sites.is_empty()).then_some(WorkerOperation::CallTargets { stubs, sites })
+    }
+}
+
+/// Where the program's calls through stubs and registers go. `functions` are those the decompiler has, by address.
+pub(super) fn known(
+    project: &Project,
+    annotations: &Annotations,
+    program: &Program,
+    functions: &BTreeMap<u64, String>,
+) -> CallTargets {
+    let binary = &project.binary;
+    // What the analyst says of a stub is about the calls to it, which must then stay calls to it.
+    let mut stubs = own_stubs(binary, functions);
+    stubs.retain(|(stub, _)| annotations.name(*stub).is_none() && !annotations.signatures().contains_key(stub));
+    CallTargets { stubs, sites: register_calls(binary, program, functions) }
+}
+
+/// The PLT stubs of functions the image itself exports, with the function, in address order.
+fn own_stubs(binary: &Binary, functions: &BTreeMap<u64, String>) -> Vec<(u64, u64)> {
+    let mut exports: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    for export in &binary.exports {
+        exports.entry(&export.name).or_default().insert(export.address);
+    }
+    let stubs: BTreeMap<u64, String> = stub_names(binary).into_iter().collect();
+    stubs
+        .iter()
+        .filter_map(|(&stub, name)| {
+            let targets = exports.get(name.strip_suffix("@plt")?)?;
+            let &target = targets.first().filter(|_| targets.len() == 1)?;
+            (functions.contains_key(&target) && !stubs.contains_key(&target)).then_some((stub, target))
+        })
+        .collect()
+}
+
+/// MIPS calls and jumps through the register that holds the callee's address in position-independent code, with the
+/// function discovery found each to go to, in address order.
+fn register_calls(binary: &Binary, program: &Program, functions: &BTreeMap<u64, String>) -> Vec<(u64, u64)> {
+    if binary.arch != Arch::Mips {
+        return Vec::new();
+    }
+    let mut targets: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    for xref in program.xrefs.iter().filter(|xref| matches!(xref.kind, XrefKind::Call | XrefKind::Jump)) {
+        // One with several targets has none that is known.
+        targets.entry(xref.from).and_modify(|to| *to = to.filter(|&to| to == xref.to)).or_insert(Some(xref.to));
+    }
+    let stubs: BTreeSet<u64> = stub_names(binary).into_iter().map(|(address, _)| address).collect();
+    let replaced = replaced_entries(binary);
+    let context_target = binary.target();
+    targets
+        .into_iter()
+        .filter_map(|(site, target)| Some((site, target?)))
+        .filter(|(site, target)| {
+            functions.contains_key(target)
+                && !stubs.contains(target)
+                && !replaced.contains(target)
+                && through_register(binary, *site, context::mode_at(&context_target, &program.code_modes, *site))
+        })
+        .collect()
+}
+
+/// What the global entries of a MIPS global offset table hold in the file, where their symbol is not that function. The
+/// dynamic linker fills these entries from their symbols, but discovery reads what the file stores, so where it found a
+/// call to go to one of these addresses, the call may go elsewhere.
+fn replaced_entries(binary: &Binary) -> BTreeSet<u64> {
+    let Some(got) = binary.target().got.filter(|_| binary.relocated().is_none()) else { return BTreeSet::new() };
+    let width = u64::from(binary.arch.default_pointer_size().unwrap_or(4));
+    let own: BTreeSet<(u64, u64)> = binary.got_functions.iter().map(|entry| (entry.slot, entry.address)).collect();
+    let slots = (got.address..).step_by(width as usize);
+    slots
+        .zip(got.entries.iter().copied())
+        .skip(got.local_entries)
+        .filter(|entry| !own.contains(entry))
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// Whether the instruction at `site` is `jalr $t9` or `jr $t9`, or one of MIPS16e's through a register that passes no
+/// argument: one that does would look like an argument of the call.
+fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
+    let bytes = |count| binary.read(site, count);
+    if mips16 {
+        let half = bytes(2).and_then(|bytes| bytes.first_chunk::<2>()).map(|&bytes| match binary.big_endian {
+            true => u16::from_be_bytes(bytes),
+            false => u16::from_le_bytes(bytes),
+        });
+        // RR format: 11101 rx nd l ra 00000; `ra` set names $ra in place of rx.
+        return half.is_some_and(|half| half & 0xf83f == 0xe800 && half >> 8 & 7 < 4);
+    }
+    let word = bytes(4).and_then(|bytes| bytes.first_chunk::<4>()).map(|&bytes| match binary.big_endian {
+        true => u32::from_be_bytes(bytes),
+        false => u32::from_le_bytes(bytes),
+    });
+    matches!(word, Some(0x0320_f809 | 0x0320_0008))
+}

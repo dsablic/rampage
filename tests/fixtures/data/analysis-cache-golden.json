@@ -108,6 +108,8 @@
     "bin/optional-args-x64.elf": "7e105da64eebbf4e1974c7d97cb657244d64068351fc1f16bd15215f6c8b82a0",
     "bin/out-args-arm.elf": "521442988ff3df329b8f3018fba9879ae681d29c48f9369b75a2752a17da6acf",
     "bin/out-args-thumb.elf": "d449369954d194a6131746c7592e03dbe422ea33a02907407e5c6579f4893cff",
+    "bin/own-calls-mips.so": "b6caa4f5e2a1dffd5a6c085eddfb01931b0a23b27f3b90857cd3738fd783b589",
+    "bin/own-calls-x64.so": "1dec4585afb61511517f2303b4d98b7f1ec5977d2462f0af47ed340a51db567c",
     "bin/passed-args-arm.elf": "01b2ce75bb2da25ed99d1e85fbeeeb124e769b098ab480d0a1f0c04d4c003d98",
     "bin/pe-metadata-x64.exe": "2ebdc5e5d5ea224608b1d94947dc9eee45bfd5b1c941e3eec23baef829d2192a",
     "bin/pe-metadata-x86.exe": "b087cc081d81ad0b4c29f6dd96d2313549d41b811b8423149bced6d775831258",

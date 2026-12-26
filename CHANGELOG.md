@@ -24,6 +24,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   lost them all with everything only they call. A word in data counts when what it points at can begin a function: a
   `push {…, lr}` after the end of other code, or, for a leaf, code that saves what it uses, in a table of such pointers
   or at an address no small constant reaches. Case labels, strings and constants that reach into code do not.
+- A shared library's calls of functions it exports itself keep the arguments a caller only passes on, and the result of
+  a tail call. They go through a PLT stub or, on MIPS, through the global offset table, and the C showed neither: zlib's
+  `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of
+  `sum@plt`, unless you named the stub or gave it a signature. A MIPS jump through `$t9` to a function of the image is
+  a call without warnings.
 - Large Thumb-1 functions (Cortex-M0 and M0+, older ARM cores) stay whole. Their `b` reaches 2 KiB, so compilers jump
   further with `bl`, which discovery and the decompiler took for a call: newlib's printf fell into over a hundred
   invented functions that called one another in the C. A `bl` out of `b`'s reach is now a jump where the code it leads

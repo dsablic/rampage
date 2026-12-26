@@ -312,6 +312,23 @@ class JumpSleigh : public Sleigh {
     public:
         JumpEmit(const JumpSleigh &translator, PcodeEmit &emit) : sleigh(translator), next(emit) {}
         void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+            VarnodeData target;
+            if ((opc == CPUI_CALLIND || opc == CPUI_BRANCHIND) && isize == 1) {
+                const auto known = sleigh.knownTargets.find(addr.getOffset());
+                if (known != sleigh.knownTargets.end()) {
+                    target = {sleigh.getDefaultCodeSpace(), known->second, sleigh.getDefaultCodeSpace()->getAddrSize()};
+                    next.dump(addr, opc == CPUI_CALLIND ? CPUI_CALL : CPUI_BRANCH, outvar, &target, 1);
+                    return;
+                }
+            }
+            if ((opc == CPUI_CALL || opc == CPUI_BRANCH) && isize == 1
+                && vars[0].space == sleigh.getDefaultCodeSpace()) {
+                const auto stub = sleigh.stubTargets.find(vars[0].offset);
+                if (stub != sleigh.stubTargets.end()) {
+                    target = {vars[0].space, stub->second, vars[0].size};
+                    vars = &target;
+                }
+            }
             if (opc == CPUI_CALL && isize == 1) {
                 if (std::binary_search(sleigh.farJumps.begin(), sleigh.farJumps.end(), addr.getOffset())) {
                     next.dump(addr, CPUI_BRANCH, outvar, vars, isize);
@@ -363,6 +380,8 @@ public:
     std::vector<uintb> farJumps;
     // Functions that dispatch a switch, with their kind (rampage_decomp_switch_helper).
     std::map<uintb, uint32_t> switchHelpers;
+    // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
+    std::map<uintb, uintb> stubTargets, knownTargets;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
 
@@ -379,7 +398,8 @@ public:
 
 private:
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
-        if ((farJumps.empty() && switchHelpers.empty()) || address.getSpace() != getDefaultCodeSpace())
+        const bool none = farJumps.empty() && switchHelpers.empty() && stubTargets.empty() && knownTargets.empty();
+        if (none || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
         JumpEmit jumps(*this, emit);
         return Sleigh::oneInstruction(jumps, address);
@@ -4159,6 +4179,32 @@ const char *rampage_decomp_far_jumps(void *h, const uint64_t *sites, size_t coun
         checkEntries(handle, sites, count);
         nativeMutation = true;
         handle->arch->jumpSleigh().farJumps.assign(sites, sites + count);
+    });
+}
+
+// Says where calls and jumps go: the function each of `stubCount` stubs leads to, for those to the stub, and the one
+// each of `siteCount` calls or jumps through a register goes to. Both are pairs of addresses, in ascending order of the
+// first. They then read as direct ones to that function. Replaces those given before.
+const char *rampage_decomp_call_targets(void *h, const uint64_t *stubs, size_t stubCount, const uint64_t *sites,
+                                        size_t siteCount) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        const uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
+        const auto read = [&](const uint64_t *pairs, size_t count) {
+            std::map<uintb, uintb> targets;
+            for (size_t i = 0; i < count; ++i) {
+                const uintb from = pairs[2 * i], to = pairs[2 * i + 1];
+                if (from > highest || to > highest) throw LowlevelError("Call target exceeds the code space");
+                if (!targets.empty() && targets.rbegin()->first >= from)
+                    throw LowlevelError("Call targets are not in order");
+                targets.emplace_hint(targets.end(), from, to);
+            }
+            return targets;
+        };
+        std::map<uintb, uintb> stubTargets = read(stubs, stubCount), knownTargets = read(sites, siteCount);
+        nativeMutation = true;
+        handle->arch->jumpSleigh().stubTargets = std::move(stubTargets);
+        handle->arch->jumpSleigh().knownTargets = std::move(knownTargets);
     });
 }
 

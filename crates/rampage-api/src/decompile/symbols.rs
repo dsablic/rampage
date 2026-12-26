@@ -153,7 +153,12 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
             operations.push(WorkerOperation::TailCall { site: item.address });
         }
     }
-    let called = super::tail_calls::called_functions(binary, &analysis.program, &identities);
+    let targets = super::call_targets::known(project, annotations, &analysis.program, &identities);
+    let mut called = super::tail_calls::called_functions(binary, &analysis.program, &identities);
+    called.extend(targets.through_registers());
+    called.sort_unstable();
+    called.dedup();
+    operations.extend(targets.operation());
     let separate = super::tail_calls::separate_functions(binary, &called, &identities);
     operations.push(WorkerOperation::CalledFunctions { packed: rampage_decompiler::worker::pack_addresses(&called) });
     operations
@@ -1241,6 +1246,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::SwitchHelper { address, helper } => engine
                 .set_switch_helper(address, helper)
                 .map_err(|error| failure(address, "mark a switch helper", error))?,
+            WorkerOperation::CallTargets { stubs, sites } => {
+                engine.set_call_targets(&stubs, &sites).map_err(|error| failure(0, "set call targets", error))?
+            }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?
             }

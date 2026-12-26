@@ -40,7 +40,11 @@ What needs no patch is done in our own code, by classes that derive from Ghidra'
 
 In `src/shim.cc`, `JumpSleigh` emits the p-code of two kinds of Thumb-1 `bl` as the jump each is: one to a label of its
 own function out of `b`'s reach (`far_jumps`), and one to a switch helper of libgcc, `__gnu_thumb1_case_*`
-(`switch_helper`), as the table lookup and an indirect jump. `MemArchitecture` names functions `sub_<address>`
+(`switch_helper`), as the table lookup and an indirect jump. Calls and jumps that do not name their function it emits
+as direct ones to it where it is given (`call_targets`): those to a stub, and those through a register at a known site.
+Everything that reads the callee's code (arguments passed on, results) then works as for any direct call. rampage gives
+the PLT stubs of functions the same image exports and MIPS calls through `$t9` that discovery resolved, not those to
+imports. `MemArchitecture` names functions `sub_<address>`
 (`nameFunction`) and answers what the classes below ask. It names `lr` as the return address of 32-bit ARM, so that
 Ghidra turns a jump to it into a return, and its comment database leaves out the warning about that.
 
