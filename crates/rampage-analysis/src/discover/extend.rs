@@ -12,14 +12,15 @@
 //! discovers everything again.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rampage_arch::Disassembler;
 
 use super::{
     Assumed, Discovery, Exits, Explored, Program, ReturnFacts, Round, assemble, explore_batch, field_flow, in_ranges,
-    joined_switches, mode_conflicting_starts, never_returning, settle_starts, stale_tails, table_ranges, tail_jumpers,
+    joined_switches, mode_conflicting_starts, never_returning, settle_starts, shared_tails, stale_tails, table_ranges,
+    tail_jumpers,
 };
 use crate::memory::Memory;
 
@@ -275,7 +276,6 @@ where
         let mut results = BTreeMap::new();
         let mut added = BTreeSet::new();
         let mut targets = branch_targets.clone();
-        let mut jump_owners = HashMap::new();
         let modes = Arc::new(code_modes.clone());
         let mut pointer_hints = Vec::new();
         for result in
@@ -284,16 +284,6 @@ where
             if result.function.blocks.is_empty() {
                 undecodable.insert(result.function.address);
                 continue;
-            }
-            for target in &result.jump_targets {
-                if let Some(owner) = jump_owners.insert(*target, result.function.address)
-                    && owner != result.function.address
-                    && !known.contains(target)
-                    && !undecodable.contains(target)
-                {
-                    added.insert(*target);
-                    tails.insert(*target);
-                }
             }
             code_modes.extend(result.instruction_modes.iter().copied());
             for &(_, at, thumb) in &result.mode_hints {
@@ -313,6 +303,9 @@ where
         for (_, at, thumb) in pointer_hints {
             code_modes.entry(at).or_insert(thumb);
         }
+        let shared = shared_tails(results.values(), &known, &undecodable);
+        added.extend(&shared);
+        tails.extend(&shared);
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();

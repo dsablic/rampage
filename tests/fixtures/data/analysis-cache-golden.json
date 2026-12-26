@@ -1,8 +1,8 @@
 {
-  "version": 29,
+  "version": 30,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
-    "bin/arm-switches.elf": "f9dee4edc5b5db412290ec50535999408f31aecc08e32b704c052db85f539c97",
+    "bin/arm-switches.elf": "f57c6be57baaaf7e1c43a8edcd604f2270f1de39ad2b0060559f767b376b3907",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
     "bin/auditable-x64.elf": "2ccbc1414c25b243be1c1f863d181fb5e2589bd0a6476fae8e41579150de438a",
     "bin/auditable-x64.exe": "a74471c5f33bd5383b546cef450b3e9cdd882856c60d36f6b39533bc91e537f2",

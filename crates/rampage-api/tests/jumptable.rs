@@ -126,6 +126,45 @@ fn arm_inline_switches_are_followed_from_their_compare() {
     }
 }
 
+/// The A32 switch GCC writes in position-independent code, `cmp r0, #1; addls pc, pc, r0, lsl #2; b default; b case0; b
+/// case1`, jumps to a branch for each case. The branches are code of the function, and `inspect_jump_table` gives where
+/// they lead. A row that is not all branches is no such table.
+#[test]
+fn an_arm_switch_into_branches_is_followed_through_them() {
+    let image = |second: u32| {
+        raw(
+            rampage_loaders::RawProfile::ArmA32,
+            &[
+                (0x100, &0xe350_0001u32.to_le_bytes()), // cmp r0, #1
+                (0x104, &0x908f_f100u32.to_le_bytes()), // addls pc, pc, r0, lsl #2
+                (0x108, &0xea00_003cu32.to_le_bytes()), // b 0x200
+                (0x10c, &0xea00_0003u32.to_le_bytes()), // b 0x120
+                (0x110, &second.to_le_bytes()),
+                (0x120, &[0x01, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1]), // mov r0, #1; bx lr
+                (0x128, &[0x02, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1]), // mov r0, #2; bx lr
+                (0x200, &0xe12f_ff1eu32.to_le_bytes()),
+            ],
+        )
+    };
+    // b 0x128
+    let project = image(0xea00_0004);
+    let program = rampage_analysis::functions::analyze(&project.binary).unwrap();
+    assert_eq!(program.functions.len(), 1);
+    let [switch] = &program.functions[0].switches[..] else { panic!("{:?}", program.functions[0]) };
+    assert_eq!((switch.jump, switch.guard, &switch.table[..]), (0x104, 0x100, &[0x10c, 0x110][..]));
+    assert!(switch.table_bytes().is_empty());
+    for address in [0x108, 0x10c, 0x110, 0x120, 0x128, 0x200] {
+        assert!(program.functions[0].contains(address), "{address:#x}");
+    }
+    let read = project.inspect_jump_table(0x104, None, None).unwrap();
+    assert_eq!((read.address, read.encoding.as_str()), (0x10c, "branch_instructions"));
+    let entries: Vec<_> = read.entries.iter().map(|entry| (entry.slot, entry.target)).collect();
+    assert_eq!(entries, [(0x10c, 0x120), (0x110, 0x128)]);
+    // mov r0, #1 in place of the second branch.
+    let program = rampage_analysis::functions::analyze(&image(0xe3a0_0001).binary).unwrap();
+    assert!(program.functions[0].switches.is_empty());
+}
+
 /// A start inside a switch table, not only at its first entry, is data: the A32 switch of
 /// `arm_inline_switches_are_followed_from_their_compare` with a seed at its second entry.
 #[test]

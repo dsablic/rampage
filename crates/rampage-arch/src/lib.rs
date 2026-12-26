@@ -418,6 +418,7 @@ pub struct JumpTable {
     /// The bounding comparison. The bound holds only if no other path joins between it and the jump.
     pub guard: u64,
     pub table: u64,
+    /// The bytes of an entry, or 0 when the table is code ([`JumpTable::is_code`]).
     pub entry_size: u8,
     /// The bound plus one, at most [`MAX_JUMP_TABLE_ENTRIES`].
     pub entries: u64,
@@ -438,9 +439,31 @@ pub struct JumpTable {
 }
 
 impl JumpTable {
+    /// Whether the jump goes into a row of branch instructions, one per case, from `table` (A32 `add pc, pc, Rm, lsl
+    /// #2`). There is nothing to read: a target is the address of such a branch, `index << shift` past `table`.
+    pub fn is_code(&self) -> bool {
+        self.entry_size == 0
+    }
+
     /// The address of entry `index`.
     pub fn slot(&self, index: u64) -> Option<u64> {
-        self.table.checked_add(index.checked_mul(u64::from(self.entry_size))?)
+        let offset = if self.is_code() {
+            index.checked_mul(1u64.checked_shl(self.shift.into())?)?
+        } else {
+            index.checked_mul(u64::from(self.entry_size))?
+        };
+        self.table.checked_add(offset)
+    }
+
+    /// The target entry `index` selects and the mode it says the target runs in, if it says, with table memory read
+    /// through `read` (address, size).
+    pub fn entry(&self, index: u64, read: impl FnOnce(u64, u8) -> Option<u64>) -> Option<(u64, Option<bool>)> {
+        let slot = self.slot(index)?;
+        if self.is_code() {
+            return Some((slot, None));
+        }
+        let raw = read(slot, self.entry_size)?;
+        Some((self.target(raw)?, self.target_mode(raw)))
     }
 
     /// The target an entry whose raw, zero-extended value is `raw` selects, if it is aligned.

@@ -318,8 +318,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   that all call one crash routine name none.
 - 32-bit ARM switches are followed in the forms GCC and Clang write, where a comparison bounds the index: `tbb`/`tbh
   [pc, Rm]`, A32 `ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` right after the comparison, and a table of words whose entry is
-  loaded into `pc`, or added to the table's address and jumped to. Branch tables (`addls pc, pc, Rm, lsl #2`), which GCC
-  writes in position-independent A32 code, and tables of bytes or halfwords in A32 code are not followed;
+  loaded into `pc`, or added to the table's address and jumped to. So is a jump into a row of branches, one per case
+  (`addls pc, pc, Rm, lsl #2`). Tables of bytes or halfwords in A32 code are not followed;
   `inspect_jump_table` with a count still reads the inline ones. An odd literal names no Thumb function halfway into
   an instruction an explored function decoded as A32 (unless a `blx` calls it), but one that lands on an A32
   instruction's first byte, or in code no function explored, can still seed a false Thumb function.

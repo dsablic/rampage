@@ -23,8 +23,6 @@ pub struct JumpTableEntry {
     pub target: u64,
 }
 
-use rampage_arch::aarch32::switch::Dispatch as ArmDispatch;
-
 impl Project {
     /// Validates a jump table's entries; does not invent the index range or branch xrefs. `at` is an explicit ARM64
     /// table (`count` entries, absolute or relative to `relative_base`), or a register-indirect jump: one whose
@@ -71,17 +69,12 @@ impl Project {
             let count = count.ok_or_else(|| {
                 ApiError::Invalid(format!("an ARM dispatch needs count: 1–{MAX_JUMP_TABLE_ENTRIES} entries"))
             })?;
-            let (table, encoding, entries) = match dispatch {
-                ArmDispatch::Table(table) => {
-                    let table = rampage_arch::JumpTable { entries: count as u64, ..table };
-                    (table.table, self::encoding(&table), self.validated_entries(&table)?)
-                }
-                ArmDispatch::Branches(table) => (table, "branch_instructions".to_owned(), self.branches(table, count)?),
-            };
+            let table = rampage_arch::JumpTable { entries: count as u64, ..dispatch };
+            let entries = self.validated_entries(&table)?;
             return Ok(JumpTable {
-                address: table,
+                address: table.table,
                 dispatch: Some(address),
-                encoding,
+                encoding: encoding(&table),
                 entries,
                 limitations: vec![
                     "The index range is supplied by the analyst; the dispatch instruction fixes the table and its \
@@ -180,19 +173,21 @@ impl Project {
 
     /// The inline table a 32-bit ARM dispatch instruction at `at` reads, if it is one (the recogniser discovery
     /// uses).
-    fn arm_dispatch(&self, at: u64) -> Result<Option<ArmDispatch>, ApiError> {
+    fn arm_dispatch(&self, at: u64) -> Result<Option<rampage_arch::JumpTable>, ApiError> {
         let thumb = self.mode_aware_decoder()?.code_mode_at(at).unwrap_or(false);
         let Some(bytes) = self.binary.read(at, 4) else { return Ok(None) };
         let big_endian = self.binary.target().big_endian;
-        Ok(rampage_arch::aarch32::switch::dispatch(bytes, at, thumb, big_endian).map(|found| found.dispatch))
+        Ok(rampage_arch::aarch32::switch::dispatch(bytes, at, thumb, big_endian).map(|found| found.table))
     }
 
-    /// The targets of `count` branch instructions from `table`, each a direct jump.
-    fn branches(&self, table: u64, count: usize) -> Result<Vec<JumpTableEntry>, ApiError> {
+    /// The targets of the branch instructions a dispatch into code selects from, each a direct jump.
+    fn branches(&self, table: &rampage_arch::JumpTable) -> Result<Vec<JumpTableEntry>, ApiError> {
         let mut decoder = self.mode_aware_decoder()?;
-        (0..count as u64)
+        (0..table.entries)
             .map(|index| {
-                let slot = table + index * 4;
+                let slot = table
+                    .slot(index)
+                    .ok_or_else(|| ApiError::Invalid("jump table overflows address space".to_owned()))?;
                 let bytes = self
                     .binary
                     .code_from(slot)
@@ -208,6 +203,9 @@ impl Project {
 
     /// Every entry of `table`, each read from immutable memory and selecting file-backed code that decodes.
     fn validated_entries(&self, table: &rampage_arch::JumpTable) -> Result<Vec<JumpTableEntry>, ApiError> {
+        if table.is_code() {
+            return self.branches(table);
+        }
         let mut decoder = self.mode_aware_decoder()?;
         (0..table.entries)
             .map(|index| {
@@ -246,8 +244,11 @@ impl Project {
 }
 
 /// How a table's entries encode targets: `absolute32`, `signed_relative16`, with `_shl1` for scaled offsets and
-/// `_isa_bit` when bit 0 selects the instruction set.
+/// `_isa_bit` when bit 0 selects the instruction set; `branch_instructions` for a row of branches.
 pub(crate) fn encoding(table: &rampage_arch::JumpTable) -> String {
+    if table.is_code() {
+        return "branch_instructions".to_owned();
+    }
     let kind = match table.base {
         Some(_) if table.signed => "signed_relative",
         Some(_) => "relative",

@@ -38,7 +38,12 @@ A32 a32_offsets_from_the_table(int which) {
             OFFSETS(0) CASES DEFAULT);
 }
 
+/* GCC's position-independent A32 switch: a branch for each case, the default's first. */
+A32 a32_branches(int which) {
+    __asm__("cmp r0, #3\n addls pc, pc, r0, lsl #2\n b 5f\n b 1f\n b 2f\n b 3f\n b 4f\n" CASES DEFAULT);
+}
+
 int _start(int which, int *output) {
     return offsets_from_the_table(which) + code_pointers(which) + default_in_an_it_block(which) +
-           scheduled(which, output) + a32_offsets_from_the_table(which);
+           scheduled(which, output) + a32_offsets_from_the_table(which) + a32_branches(which);
 }

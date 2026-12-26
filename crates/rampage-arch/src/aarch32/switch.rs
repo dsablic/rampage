@@ -21,19 +21,11 @@ const HI: u8 = 8;
 const LS: u8 = 9;
 const ALWAYS: u8 = 14;
 
-/// A dispatch instruction: where its table is and how it reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dispatch {
-    /// A table of entries; `entries` is 1 until a bound is known.
-    Table(JumpTable),
-    /// A branch instruction per entry, from this address.
-    Branches(u64),
-}
-
-/// A dispatch with the register that indexes it and its condition (14 for always).
+/// A dispatch instruction's table, whose `entries` is 1 until a bound is known, with the register that indexes it and
+/// its condition (14 for always).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recognised {
-    pub dispatch: Dispatch,
+    pub table: JumpTable,
     pub index: u8,
     pub condition: u8,
 }
@@ -69,21 +61,18 @@ pub fn dispatch(bytes: &[u8], at: u64, thumb: bool, big_endian: bool) -> Option<
             return None;
         }
         let size = if second & 0x10 != 0 { 2 } else { 1 };
-        let dispatch = Dispatch::Table(relative(size, at + 4));
-        return Some(Recognised { dispatch, index: (second & 15) as u8, condition: ALWAYS });
+        return Some(Recognised { table: relative(size, at + 4), index: (second & 15) as u8, condition: ALWAYS });
     }
     let word = word(bytes, big_endian)?;
     let condition = (word >> 28) as u8;
-    let dispatch = match word & 0x0fff_fff0 {
+    let table = match word & 0x0fff_fff0 {
         // LDR PC, [PC, Rm, LSL #2]: absolute words after the PC (this instruction plus 8); bit 0 selects Thumb.
-        0x079f_f100 => {
-            Dispatch::Table(JumpTable { base: None, shift: 0, entry_size: 4, isa_bit: true, ..relative(4, at + 8) })
-        }
+        0x079f_f100 => JumpTable { base: None, shift: 0, isa_bit: true, ..relative(4, at + 8) },
         // ADD PC, PC, Rm, LSL #2: a branch instruction per entry.
-        0x008f_f100 => Dispatch::Branches(at + 8),
+        0x008f_f100 => JumpTable { shift: 2, alignment: 4, ..relative(0, at + 8) },
         _ => return None,
     };
-    (condition < 15).then_some(Recognised { dispatch, index: (word & 15) as u8, condition })
+    (condition < 15).then_some(Recognised { table, index: (word & 15) as u8, condition })
 }
 
 /// `cmp Rn, #imm`, unconditional: the register and the immediate.
@@ -157,8 +146,7 @@ impl Guard {
             return None;
         }
         if let Some(recognised) = dispatch(bytes, at, thumb, big_endian) {
-            let Dispatch::Table(table) = recognised.dispatch else { return None };
-            let index = recognised.index;
+            let Recognised { table, index, .. } = recognised;
             let (entries, guard) = match (recognised.condition, compare, bounded) {
                 (LS, Some((register, imm, guard)), _) if register == index => (imm.checked_add(1)?, guard),
                 (LO, Some((register, imm, guard)), _) if register == index => (imm, guard),
@@ -502,6 +490,14 @@ impl WordSwitch {
         let mut dispatched = None;
         match word & 0x0FFF_FFFF {
             _ if condition != ALWAYS => {}
+            // add pc, pc, rM, lsl #2
+            op if op & 0x0FFF_FFF0 == 0x008F_F100 => {
+                if let Some(Step::Index { bound, scale: 0 }) = step(register(0)) {
+                    let (address, alignment) = (at + 8, 4);
+                    let code = table(address, bound, 0, false);
+                    dispatched = Some(JumpTable { base: Some(address), entry_size: 0, shift: 2, alignment, ..code });
+                }
+            }
             // ldr rT, [rN, rM, lsl #0 or #2]
             op if op & 0x0FF0_0EF0 == 0x0790_0000 => {
                 let entry = word_entry(address(register(16)), step(register(0)), (op >> 7 & 3) as u8);
@@ -974,5 +970,28 @@ mod tests {
         // `bls` falls through for an index above the bound, and `ldrne` may not load an entry.
         assert_eq!(run(&[code[0], (0x9A00_0010, 0), code[2], code[3]]), None);
         assert_eq!(run(&[code[0], code[1], (0x1792_0100, 1), code[3]]), None);
+    }
+
+    #[test]
+    fn a32_addls_pc_selects_a_branch() {
+        // cmp r0, #3; addls pc, pc, r0, lsl #2
+        let table = run(&[&0xe350_0003u32.to_le_bytes(), &0x908f_f100u32.to_le_bytes()], false).unwrap();
+        assert_eq!((table.table, table.entries, table.guard, table.is_code()), (0x100c, 4, 0x1000, true));
+        // Nothing is read: the entry is the address of the branch.
+        assert_eq!(table.entry(3, |_, _| panic!("a table of code is not read")), Some((0x1018, None)));
+        // The same past another instruction: cmp r0, #3; bhi default; mov r1, #0; add pc, pc, r0, lsl #2.
+        let run = |code: &[(u32, u16)]| {
+            let (mut switch, mut table) = (WordSwitch::default(), None);
+            for (index, &(op, written)) in code.iter().enumerate() {
+                table = switch.step_a32(op, 0x1000 + 4 * index as u64, written, |_| None);
+            }
+            table
+        };
+        let mut code = [(0xE350_0003, 0), (0x8A00_0010, 0), (0xE3A0_1000, 2), (0xE08F_F100, 0)];
+        let table = run(&code).unwrap();
+        assert_eq!((table.slot(3), table.entries, table.is_code()), (Some(0x1020), 4, true));
+        // mov r0, #0 overwrites the index.
+        code[2] = (0xE3A0_0000, 1);
+        assert_eq!(run(&code), None);
     }
 }

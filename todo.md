@@ -1982,8 +1982,10 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-26) A Thumb PIC switch with a table of words (`adr r3, table; ldr.w r2, [r3, r0, lsl #2]; add r3, r2;
       bx r3`), the `itt hi; bxhi lr` guard before a `tbb` and clang's A32 `ldr rN, [table]; add pc, …` are read. Over
       Debian's ARM libraries with their symbols: 66 more functions, 19 fewer that are none, none lost.
-- [ ] GCC's A32 PIC switch, a branch per case (`cmp rN, #M; addls pc, pc, rN, lsl #2`), is recognised but its cases are
-      not followed (`Dispatch::Branches`; `Guard::step` returns no table for it).
+- [x] (2026-12-26) GCC's A32 PIC switch, a branch per case (`cmp rN, #M; addls pc, pc, rN, lsl #2`): a `JumpTable`
+      whose `is_code`, so nothing is read. Debian armel's libraries with their symbols: 36,434 of 40,397 functions
+      found before, 37,533 now, and 21 fewer that are none. Jumps in code two functions both run through no longer
+      count towards a shared tail, which had split functions first reached by tail calls.
 - [ ] Debian armhf's `libruby-3.1` has 4,614 of its 6,908 functions found, a far smaller share than the other libraries
       (`libcrypto` 10,265 of 10,628). Find out what the missed ones have in common.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call

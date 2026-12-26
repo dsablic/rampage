@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rampage_analysis::functions;
+use rampage_analysis::{discover::XrefKind, functions};
 use rampage_loaders::Binary;
 
 /// Every form is read: four cases in order, each returning its own value, inside the function of the switch. No table
@@ -18,13 +18,21 @@ fn each_form_of_dispatch_leads_to_its_cases() {
         "default_in_an_it_block",
         "scheduled",
         "a32_offsets_from_the_table",
+        "a32_branches",
     ];
     for name in forms {
         let function = program.function_at(binary.symbol_by_name(name).unwrap().address).unwrap();
         assert_eq!(function.switches.len(), 1, "{name}: {function:?}");
         // The immediate is the first byte of both `movs r0, #N` encodings.
         let table = &function.switches[0].table;
-        let returned: Vec<u8> = table.iter().map(|&case| binary.read(case, 1).unwrap()[0]).collect();
+        let returned: Vec<u8> = table
+            .iter()
+            .map(|&case| {
+                // `a32_branches` jumps to a branch to the case.
+                let branch = program.xrefs.iter().find(|xref| xref.from == case && xref.kind == XrefKind::Jump);
+                binary.read(branch.map_or(case, |branch| branch.to), 1).unwrap()[0]
+            })
+            .collect();
         assert_eq!(returned, [1, 11, 21, 31], "{name}");
         assert!(table.iter().all(|&case| function.contains(case)), "{name}: {function:?}");
     }

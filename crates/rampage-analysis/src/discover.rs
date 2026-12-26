@@ -60,7 +60,7 @@ pub struct Switch {
 }
 
 impl Switch {
-    /// The bytes the table occupies: data, never code or a function start.
+    /// The bytes the table occupies: data, never code or a function start. Empty for a table of branches.
     pub fn table_bytes(&self) -> std::ops::Range<u64> {
         table_range(&self.layout)
     }
@@ -680,23 +680,12 @@ where
         let mut results = BTreeMap::new();
         let mut added = BTreeSet::new();
         let mut targets = branch_targets.clone();
-        let mut jump_owners = HashMap::new();
         let modes: Vec<_> = code_modes.iter().map(|(&at, &thumb)| (at, thumb)).collect();
         let mut pointer_hints = Vec::new();
         for result in explore_all(&starts, &known, Some(&branch_targets), &modes, &assumed)? {
             if result.function.blocks.is_empty() {
                 undecodable.insert(result.function.address);
                 continue;
-            }
-            for target in &result.jump_targets {
-                if let Some(owner) = jump_owners.insert(*target, result.function.address)
-                    && owner != result.function.address
-                    && !known.contains(target)
-                    && !undecodable.contains(target)
-                {
-                    added.insert(*target);
-                    tails.insert(*target);
-                }
             }
             code_modes.extend(result.instruction_modes.iter().copied());
             for &(_, at, thumb) in &result.mode_hints {
@@ -716,6 +705,9 @@ where
         for (_, at, thumb) in pointer_hints {
             code_modes.entry(at).or_insert(thumb);
         }
+        let shared = shared_tails(results.values(), &known, &undecodable);
+        added.extend(&shared);
+        tails.extend(&shared);
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
@@ -818,6 +810,34 @@ where
             },
         )
         .collect()
+}
+
+/// The addresses two functions among `results` jump to that are no starts yet. Only a jump in one function's code alone
+/// counts: two that run through a function nobody has called yet, each by its own tail call, both hold every jump
+/// inside it, and code shared through conditional branches stays in each function with what it jumps to.
+fn shared_tails<'a>(
+    results: impl Iterator<Item = &'a Explored>,
+    known: &BTreeSet<u64>,
+    undecodable: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    // The function a jump is in, or none when there are several.
+    let mut owners: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+    for result in results {
+        let owner = result.function.address;
+        for &jump in &result.jump_targets {
+            owners.entry(jump).and_modify(|owner| *owner = None).or_insert(Some(owner));
+        }
+    }
+    let mut first = HashMap::new();
+    let mut shared = BTreeSet::new();
+    for ((_, target), owner) in owners {
+        let Some(owner) = owner else { continue };
+        if *first.entry(target).or_insert(owner) != owner && !known.contains(&target) && !undecodable.contains(&target)
+        {
+            shared.insert(target);
+        }
+    }
+    shared
 }
 
 /// The functions among `results` that jump to each of `targets`, except the targets one of them names as a start by
@@ -964,11 +984,11 @@ struct Explored {
     xrefs: Vec<Xref>,
     field_refs: Vec<FieldRef>,
     new_seeds: Vec<u64>,
-    /// Targets of unconditional jumps to code outside this function's known starts; one reached from two
+    /// Unconditional jumps, each with its target, to code outside this function's known starts; one reached from two
     /// functions is a shared tail and becomes a function of its own. Code shared through conditional branches
     /// stays in each function that reaches it (as IDA's function chunks do): promoting it cascades, splitting the
     /// owner's own blocks into fragments.
-    jump_targets: Vec<u64>,
+    jump_targets: Vec<(u64, u64)>,
     /// Targets of every unconditional jump, other functions' starts included.
     jumps: Vec<u64>,
     /// Targets of every branch taken while exploring.
@@ -1298,7 +1318,9 @@ fn explore(
             if let Some((dispatch, table, by_assumption)) = switch {
                 let guard = dispatch.guard;
                 // The table is data, not a code address the function forms.
-                code_refs.accessed.push(memory.code_address(dispatch.table));
+                if !dispatch.is_code() {
+                    code_refs.accessed.push(memory.code_address(dispatch.table));
+                }
                 switch_tables.push(SwitchTable {
                     jump: address,
                     bytes: table_range(&dispatch),
@@ -1351,7 +1373,7 @@ fn explore(
                     branch_targets.push(target);
                     jumps.push(target);
                     worklist.push(target);
-                    jump_targets.push(target);
+                    jump_targets.push((address, target));
                     address = next;
                     break;
                 }
@@ -1407,7 +1429,7 @@ fn explore(
                         exits.leave_to(target, noreturn);
                     } else {
                         worklist.push(target);
-                        jump_targets.push(target);
+                        jump_targets.push((address, target));
                     }
                     address = next;
                     break;
@@ -1439,7 +1461,7 @@ fn explore(
         }
     }
 
-    jump_targets.retain(|target| *target != start);
+    jump_targets.retain(|&(_, target)| target != start);
     jump_targets.sort_unstable();
     jump_targets.dedup();
     jumps.retain(|target| *target != start);
@@ -1545,8 +1567,8 @@ fn switch_targets(
     }
     let entries = (0..table.entries)
         .map(|index| {
-            let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
-            Some((table.target(raw)?, table.target_mode(raw).or(own)))
+            let (target, mode) = table.entry(index, |slot, size| memory.read_constant(slot, size))?;
+            Some((target, mode.or(own)))
         })
         .collect::<Option<Vec<_>>>()?;
     for &(target, mode) in &entries {
@@ -1558,6 +1580,10 @@ fn switch_targets(
         };
         let gate = decoder.decode_gate();
         if gate.is_none() && instruction.flow == Flow::Invalid {
+            return None;
+        }
+        // Every entry of a table of code is a branch to its case.
+        if table.is_code() && !matches!(instruction.flow, Flow::Jump(_)) {
             return None;
         }
     }
@@ -1577,8 +1603,8 @@ fn switch_modes<'a>(
     own: Option<bool>,
 ) -> impl Iterator<Item = (u64, bool)> + 'a {
     (0..table.entries).filter_map(move |index| {
-        let raw = memory.read_constant(table.slot(index)?, table.entry_size)?;
-        Some((table.target(raw)?, table.target_mode(raw).or(own)?))
+        let (target, mode) = table.entry(index, |slot, size| memory.read_constant(slot, size))?;
+        Some((target, mode.or(own)?))
     })
 }
 
@@ -2600,6 +2626,27 @@ mod tests {
             &[0x1000],
         );
         assert!(program.function_at(0x1000).is_some());
+    }
+
+    /// Two functions only a switch leads to each end in a jump to a third. Both run through it before it is known, so
+    /// both hold the jumps to its two joins, which jump to each other: these are no shared tails.
+    #[test]
+    fn joins_of_a_function_two_others_run_through_are_no_shared_tails() {
+        #[rustfmt::skip]
+        let words = [
+            0xe350_0001, 0x908f_f100, // cmp r0, #1; addls pc, pc, r0, lsl #2
+            0xea00_0002, 0xea00_0000, 0xea00_0001, // b default; b c0; b c1
+            0xeb00_0002, 0xe12f_ff1e, // c0: bl a; default: bx lr
+            0xeb00_0001, 0xe12f_ff1e, // c1: bl b; bx lr
+            0xea00_0000, 0xeaff_ffff, // a: b x; b: b x
+            0xe351_0000, 0x0a00_0000, 0xea00_0000, 0xea00_0002, // x: cmp r1, #0; beq l; b t1; l: b t2
+            0xe251_1001, 0x012f_ff1e, 0xeaff_ffff, // t1: subs r1, r1, #1; bxeq lr; b t2
+            0xe251_1002, 0x012f_ff1e, 0xeaff_fff9, // t2: subs r1, r1, #2; bxeq lr; b t1
+        ];
+        let memory = FlatMemory { base: 0x1000, bytes: words.into_iter().flat_map(u32::to_le_bytes).collect() };
+        let program = discover(&memory, || decoder_for(Arch::Arm).unwrap(), &[0x1000]);
+        let starts: Vec<u64> = program.functions.iter().map(|function| function.address).collect();
+        assert_eq!(starts, [0x1000, 0x1024, 0x1028, 0x102c]);
     }
 
     /// A32 `bl` at the entry, whose low half is Thumb's `bx lr`, calls a function that calls the entry back in Thumb.

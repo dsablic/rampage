@@ -42,6 +42,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   lsl #2]; add r3, r2; bx r3`, or a load into `pc`), Clang's A32 ones (`ldr r0, [r2, r0, lsl #2]; add pc, r2, r0`), a
   `tbb` or `tbh` whose default only returns (`it hi; bxhi lr`), and one with other instructions between the comparison
   and the jump. The cases were lost with what only they call, and Clang's tables became functions.
+- So are those of the switch GCC writes in position-independent A32 code, a jump into a row of branches (`addls pc, pc,
+  r3, lsl #2`). In Debian's libraries for older ARM processors (`armel`) 1,099 more functions are found: 254 of the 265
+  of `libpcre2-8` in place of 96.
+- The joins inside a function that others only jump to are no longer split off as functions of their own.
 - A shared library's calls of functions it exports itself keep the arguments a caller only passes on, and the result of
   a tail call. They go through a PLT stub or, on MIPS, through the global offset table, and the C showed neither: zlib's
   `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of
