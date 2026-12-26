@@ -27,6 +27,8 @@ from, though that has fewer values: the guard may turn some of what is loaded aw
 Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherIndexed`, `gatherStep`) take a step back from a pointer for
 one below a stack array only as far as its index has not added it; the array's start moved lower in each round of the
 analysis otherwise, without end.
+Parameter order: `fspec.cc`/`fspec.hh` order two registers for the same parameter (`xmm0` and `rcx` on Windows) by
+their place in the specification (`ParamEntry::getPosition`), not in memory, which changed from run to run.
 Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.
 `funcdata.cc` gives a function without a symbol a scope id not yet in use, so that a scratch function's jump tables can
 be recovered; `funcdata_block.cc` recovers those only while the scratch function has at most 1,024 p-code operations.

@@ -388,9 +388,11 @@ next wave:
   arguments, parameters and results run Ghidra's own steps, with small hooks in `coreaction.cc`. `Printer::opCall`
   still repeats Ghidra's for calls with comments between their arguments: compare it on an update. Patches that fix a
   Ghidra bug stay, and could be offered upstream (`emulateutil.cc`, `jumptable.cc`, `varmap.cc`).
-- [ ] **C that differed once**: in one comparison of two builds under load, three functions of `hello-x64.exe`
-  (`0x140025250`, `0x140025f10`, `0x1400260b0`) had other C; which build's was not kept. Some 220 more runs of that
-  program, also under load, gave the same C each time. Keep the outputs if it happens again.
+- [x] (2026-12-26) **C that differed once**: in one comparison of two builds under load, three functions of
+  `hello-x64.exe` (`0x140025250`, `0x140025f10`, `0x1400260b0`) had other C; which build's was not kept. Seen again in
+  `tls-x64.exe`, in 8 of 23 runs of one build: `xmm0` and `rcx` are both the first Windows argument, and for a function
+  that reads both Ghidra took the one whose entry was lower in memory. Fixed by a patch of `fspec.cc` (entries compare
+  by their place in the specification), which could be offered upstream too.
 - [x] **Decompilation is slow for whole programs**: on an arm64 Mach-O of 7,733 functions, 39 functions in three calls
   took 9.6 s here, zword's export of all 7,733 took 5.0 s (same busy machine, one run each; ours includes starting the
   server and workers per call). Find where our time goes (worker start, image load, prototype derivation, Ghidra)

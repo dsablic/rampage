@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: trials in one group are ordered by their entries' place in the list, not in memory.
 #include "fspec.hh"
 #include "funcdata.hh"
 
@@ -1195,6 +1196,7 @@ void ParamListStandard::populateResolver(void)
   int4 position = 0;
   for(iter=entry.begin();iter!=entry.end();++iter) {
     ParamEntry *paramEntry = &(*iter);
+    paramEntry->setPosition(position);
     AddrSpace *spc = paramEntry->getSpace();
     if (spc->getType() == IPTR_JOIN) {
       JoinRecord *joinRec = paramEntry->getJoinRecord();
@@ -1899,8 +1901,8 @@ bool ParamTrial::operator<(const ParamTrial &b) const
   int4 grpb = b.entry->getGroup();
   if (grpa != grpb)
     return (grpa < grpb);
-  if (entry != b.entry)		// Compare entry pointers directly
-    return (entry < b.entry);
+  if (entry != b.entry)		// Compare places in the list (rampage), as entry pointers differ from run to run
+    return (entry->getPosition() < b.entry->getPosition());
   if (entry->isExclusion()) {
     return (offset < b.offset);
   }

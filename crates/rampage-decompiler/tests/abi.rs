@@ -234,3 +234,22 @@ fn clang_windows_alias_keeps_crt_types_strings_and_x86_cdecl() {
         x86.parse_c(&prototype).unwrap();
     }
 }
+
+/// `xmm0` and `rcx` are both the first argument of the Windows convention, and a function that reads both (such as one
+/// that passes on a `rcx` it was not given) takes the one the specification lists first. Ghidra compared where the two
+/// entries lie in memory, so now and then the same function got the other one: open engines on a well-worn heap.
+#[test]
+fn the_first_windows_argument_does_not_depend_on_the_heap() {
+    // addsd xmm0, xmm0; mov [rdx], rcx; ret
+    let bytes = [0xf2, 0x0f, 0x58, 0xc0, 0x48, 0x89, 0x0a, 0xc3];
+    let mut kept = Vec::new();
+    for round in 0..24 {
+        let mut engine = open(Arch::X86_64, &bytes, Platform::Windows);
+        let code = engine.decompile(0x1000, "both", false).unwrap();
+        assert!(code.contains("both(float8 param_1,") && code.contains("in_RCX"), "round {round}: {code}");
+        kept.push(engine);
+        if round % 3 == 2 {
+            kept.remove(round % kept.len());
+        }
+    }
+}

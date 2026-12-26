@@ -64,6 +64,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   (`handle_request(s,0xa91)`), where an argument register that the callee does not read held it only for the call.
 - A loop that calls one function through a register names it (`dispatch(c,argc)`) where the compiler loads the address
   once and knows that the function leaves the register alone. It showed as `(*pcVar5)(c,argc)`.
+- Windows x64: a function that reads both `xmm0` and `rcx`, each the place of a first argument, has the same C every
+  time. Which one was `param_1` depended on where the program's memory lay, so now and then a function's parameters
+  changed from one run to the next.
 - 32-bit ARM: `ldr pc, [sp], #4`, how a lone `push {lr}` is popped, is a return also in a function that makes a call on
   one path only. It showed as a call through `UNRECOVERED_JUMPTABLE`, whose result the function returned.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: a ParamEntry knows its place in the list.
 /// \file fspec.hh
 /// \brief Definitions for specifying functions prototypes
 
@@ -114,6 +115,7 @@ private:
   int4 alignment;		///< How much alignment (0 means only 1 logical value is allowed)
   int4 numslots;		///< (Maximum) number of slots that can store separate parameters
   JoinRecord *joinrec;		///< Non-null if this is logical variable from joined pieces
+  int4 position = 0;		///< Place in the list of its ParamListStandard, which orders entries (rampage)
   static const ParamEntry *findEntryByStorage(const list<ParamEntry> &entryList,const VarnodeData &vn);
   void resolveFirst(list<ParamEntry> &curList);	///< Mark if \b this is the first ParamEntry in its storage class
   void resolveJoin(list<ParamEntry> &curList); 	///< Make adjustments for a \e join ParamEntry
@@ -123,6 +125,8 @@ private:
   bool isLeftJustified(void) const { return (((flags&force_left_justify)!=0)||(!spaceid->isBigEndian())); }
 public:
   ParamEntry(int4 grp) { groupSet.push_back(grp); }	///< Constructor for use with decode
+  int4 getPosition(void) const { return position; }	///< Get the place in the list
+  void setPosition(int4 val) { position = val; }	///< Set the place in the list
   int4 getGroup(void) const { return groupSet[0]; }	///< Get the group id \b this belongs to
   const vector<int4> &getAllGroups(void) const { return groupSet; }	///< Get all group numbers \b this overlaps
   bool groupOverlap(const ParamEntry &op2) const;	///< Check if \b this and op2 occupy any of the same groups
