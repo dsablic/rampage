@@ -60,6 +60,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - MIPS: calls through the GOT keep their names in decompiled C after another call where the compiler kept `$gp` in a
   register that a call may change, as it does for a callee it knows leaves that one alone. They showed as
   `(**(code **)(v + -0x7f94))(...)`, mostly in MIPS16e programs, whose code cannot use `$gp` directly.
+- Calls no longer show the called function's own address, or MIPS's global pointer, as an argument
+  (`handle_request(s,0xa91)`), where an argument register that the callee does not read held it only for the call.
 - 32-bit ARM: `ldr pc, [sp], #4`, how a lone `push {lr}` is popped, is a return also in a function that makes a call on
   one path only. It showed as a call through `UNRECOVERED_JUMPTABLE`, whose result the function returned.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took

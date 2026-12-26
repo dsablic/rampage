@@ -4778,6 +4778,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         // the start, a call through a saved register would no longer count as a use of it, and what the function only
         // keeps in an argument register would read as an argument of the calls before.
         rampage::clearIndirectCalls(fd->getOverride());
+        arch->callRegisters.erase(fd->getAddress());
         // The entry is not a lower flow bound: cold blocks and tail targets can precede it.
         Address low(arch->getDefaultCodeSpace(), 0);
         Address high(arch->getDefaultCodeSpace(), arch->getDefaultCodeSpace()->getHighest());

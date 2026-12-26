@@ -1,4 +1,5 @@
-//! A MIPS function's global pointer, which the compiler keeps in a register or a stack slot across calls.
+//! A MIPS function's global pointer, which the compiler keeps in a register or a stack slot across calls, and calls
+//! through a register, which position-independent code makes with the callee's address from the table at it.
 
 use rampage_arch::Arch;
 use rampage_decompiler::{Decompiler, EntryRegisters, MemoryRegion};
@@ -75,4 +76,52 @@ fn a_register_with_another_value_on_one_path_is_not_the_global_pointer() {
         0x27bd_0020, // addiu $sp, $sp, 32
     ]);
     assert!(!code.contains("28010") && code.contains("param_2"), "{code}");
+}
+
+/// `lui`/`ori` stand for the load from the table.
+#[test]
+fn the_address_a_call_is_made_through_is_no_argument() {
+    let code = decompile(&[
+        0x27bd_ffe0, // addiu $sp, $sp, -32
+        0xafbf_001c, // sw $ra, 28($sp)
+        0x3405_2000, // ori $a1, $zero, 0x2000
+        0x00a0_f809, // jalr $a1
+        0x2404_0007, // li $a0, 7
+        0x8fbf_001c, // lw $ra, 28($sp)
+        0x03e0_0008, // jr $ra
+        0x27bd_0020, // addiu $sp, $sp, 32
+    ]);
+    assert!(code.contains("(7);"), "{code}");
+}
+
+/// The delay slot runs before the function called does, which then finds the argument there.
+#[test]
+fn the_register_of_a_call_passes_what_its_delay_slot_writes() {
+    let code = decompile(&[
+        0x27bd_ffe0, // addiu $sp, $sp, -32
+        0xafbf_001c, // sw $ra, 28($sp)
+        0x3404_2000, // ori $a0, $zero, 0x2000
+        0x0080_f809, // jalr $a0
+        0x2404_0007, // li $a0, 7
+        0x8fbf_001c, // lw $ra, 28($sp)
+        0x03e0_0008, // jr $ra
+        0x27bd_0020, // addiu $sp, $sp, 32
+    ]);
+    assert!(code.contains("(7);"), "{code}");
+}
+
+/// A direct call has no register to have come from: a number that is the callee's address is an argument like others.
+#[test]
+fn a_direct_call_may_pass_the_address_of_its_callee() {
+    let code = decompile(&[
+        0x27bd_ffe0, // addiu $sp, $sp, -32
+        0xafbf_001c, // sw $ra, 28($sp)
+        0x3405_2000, // ori $a1, $zero, 0x2000
+        0x0c00_0800, // jal 0x2000
+        0x2404_0007, // li $a0, 7
+        0x8fbf_001c, // lw $ra, 28($sp)
+        0x03e0_0008, // jr $ra
+        0x27bd_0020, // addiu $sp, $sp, 32
+    ]);
+    assert!(code.contains("(7,0x2000);"), "{code}");
 }

@@ -165,6 +165,28 @@ fn the_global_pointer_is_followed_across_calls() {
     }
 }
 
+/// MIPS16e code calls through any register it can load, also an argument register the callee does not read
+/// (`lw $a1, 48($sp); jalr $a1`), and reloads `$gp` through one: neither value is an argument.
+#[test]
+fn what_a_call_is_made_through_is_no_argument() {
+    for name in PROGRAMS {
+        let main = address(&truth(&format!("{name}-sym.elf")), "main");
+        let main = open(&format!("{name}-sym.elf")).decompile(main).unwrap().code;
+        for call in ["crc32_update(0,s,uVar1);", "handle_request(s);", "scale_twice(param_1);"] {
+            assert!(main.contains(call), "{name}: {call} in {main}");
+        }
+        // `$gp` is kept in the stack slot of a fifth argument.
+        let request = address(&truth(&format!("{name}-sym.elf")), "handle_request");
+        let request = open(&format!("{name}-sym.elf")).decompile(request).unwrap().code;
+        for text in ["handle_request(char *param_1)", "%s\\n\",param_1 + 9);", "%s\\n\",param_1);"] {
+            assert!(request.contains(text), "{name}: {text} in {request}");
+        }
+    }
+    let name = "switch16-gnu-mips-sym.elf";
+    let main = open(name).decompile(address(&truth(name), "main")).unwrap().code;
+    assert!(main.contains("main(int4 param_1,xunknown1 *param_2)") && main.contains(",param_1);"), "{main}");
+}
+
 /// glibc's `__start` (MIPS32) passes main's GOT entry, an odd MIPS16e address, to `__libc_start_main`.
 #[test]
 fn find_main_reaches_a_mips16e_main() {

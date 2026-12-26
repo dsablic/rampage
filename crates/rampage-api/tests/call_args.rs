@@ -279,3 +279,10 @@ fn a_second_decompilation_restarts_where_the_first_one_did() {
     assert!(code.contains("/* inferred */"), "decompiled once: {code}");
     assert!(code.contains("Restarted to delay deadcode elimination"), "{code}");
 }
+
+/// `ld a1, %lo(hook)(a1); jalr a1`: the compiler loads the function pointer into an argument register.
+#[test]
+fn a_function_pointer_is_no_argument_of_its_own_call() {
+    let code = fixture("frame-args", "riscv64").code("optional");
+    assert!(code.contains("(*hook)((int8)(int4)param_1);"), "{code}");
+}

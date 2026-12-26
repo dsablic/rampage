@@ -158,6 +158,15 @@ public:
     ghidra::VarnodeData globalPointerRegister{nullptr, 0, 0};
     ghidra::uintb globalPointer = 0;
 
+    // The argument registers that indirect calls go through, by function and call (RecoverArguments).
+    std::map<ghidra::Address, std::map<ghidra::Address, ghidra::Address>> callRegisters;
+    const ghidra::Address *callRegister(const ghidra::Address &function, const ghidra::Address &site) const {
+        const auto calls = callRegisters.find(function);
+        if (calls == callRegisters.end()) return nullptr;
+        const auto found = calls->second.find(site);
+        return found == calls->second.end() ? nullptr : &found->second;
+    }
+
     // The functions found to return a value in a float register that nothing locks, by entry (RecoverResult).
     std::set<ghidra::Address> floatResults;
 
@@ -703,6 +712,76 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         return false;
     }
 
+    // Whether `vn` is the global pointer on some path, also where calls came in between.
+    static bool mayBeGlobalPointer(const ghidra::Varnode *vn, ghidra::uintb pointer) {
+        using namespace ghidra;
+        std::set<const Varnode *> visited{vn};
+        std::vector<const Varnode *> pending{vn};
+        while (!pending.empty() && visited.size() <= 256) {
+            const Varnode *value = pending.back();
+            pending.pop_back();
+            if (value->isConstant() && value->getOffset() == pointer) return true;
+            if (!value->isWritten()) continue;
+            const PcodeOp *def = value->getDef();
+            int4 count = 0;
+            if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
+            else if (def->code() == CPUI_COPY) count = 1;
+            else if (def->code() == CPUI_INDIRECT && !def->isIndirectCreation()) count = 1;
+            for (int4 i = 0; i < count; ++i)
+                if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+        }
+        return false;
+    }
+
+    // Records the argument register that holds the address an indirect call goes to. Ghidra starts over once it knows
+    // the function called, and the address then looks like something the caller put there for it.
+    static void recordCallRegister(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
+        using namespace ghidra;
+        const PcodeOp *op = call->getOp();
+        if (op->isDead() || op->code() != CPUI_CALLIND) return;
+        const Varnode *target = op->getIn(0);
+        // The bit that names an instruction set masked off
+        while (target->isWritten() && (target->getDef()->code() == CPUI_COPY
+               || (target->getDef()->code() == CPUI_INT_AND && target->getDef()->getIn(1)->isConstant()))
+               && target->getSpace()->getType() == IPTR_INTERNAL)
+            target = target->getDef()->getIn(0);
+        ParamActive *active = call->getActiveInput();
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            const ParamTrial &trial = active->getTrial(i);
+            if (trial.isDefinitelyNotUsed() || op->getIn(trial.getSlot()) != target
+                || trial.getAddress().getSpace()->getType() == IPTR_SPACEBASE) continue;
+            static_cast<ExtendedArchitecture *>(data.getArch())
+                ->callRegisters[data.getAddress()][op->getAddr()] = trial.getAddress();
+        }
+    }
+
+    // Leaves out what an argument register holds only for a call to be made: the address of the function called, and
+    // the global pointer. MIPS16e code loads both into any register (`lw $a1, 48($sp); jalr $a1`), and keeps the
+    // pointer where an argument on the stack would be. A register that the function called is known to read keeps its
+    // argument.
+    static void dropCallRegister(ghidra::Funcdata &data, const ghidra::FuncCallSpecs *call,
+                                 ghidra::ParamActive *active) {
+        using namespace ghidra;
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        const PcodeOp *op = call->getOp();
+        if (call->isInputLocked() && !call->isDotdotdot()) return;
+        const Address *target = arch.callRegister(data.getAddress(), op->getAddr());
+        const bool hasPointer = arch.globalPointerRegister.space != nullptr;
+        if (target == nullptr && !hasPointer) return;
+        const std::vector<ConsumedArgument> *consumed = arch.consumedArguments(op->getAddr());
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            ParamTrial &trial = active->getTrial(i);
+            if (!trial.isActive() || (call->isInputLocked() && isFixed(call, trial))) continue;
+            if (!(target != nullptr && trial.getAddress() == *target)
+                && !(hasPointer && mayBeGlobalPointer(op->getIn(trial.getSlot()), arch.globalPointer))) continue;
+            const bool reads = consumed != nullptr
+                && std::any_of(consumed->begin(), consumed->end(), [&](const ConsumedArgument &known) {
+                       return known.reads && known.storage.getAddr() == trial.getAddress();
+                   });
+            if (!reads) trial.markInactive();
+        }
+    }
+
     // Derives the inputs from the trials as the model does. A callee that takes only so many arguments after its fixed
     // ones (optionalArguments) then keeps no more, none that is a float, and none at all where the first was filled in
     // for the sake of a later one. An unlocked call keeps the arguments on the stack up to the first one
@@ -739,6 +818,7 @@ class RecoverArguments : public ghidra::ActionActiveParam {
 
 protected:
     void checkArguments(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call, ghidra::AliasChecker &aliases) override {
+        recordCallRegister(data, call);
         traceMoves(data, call);
         joinDoubles(data, call);
         checkConsumed(data, call);
@@ -746,6 +826,7 @@ protected:
     }
     void deriveArguments(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) override {
         ghidra::ParamActive *active = call->getActiveInput();
+        dropCallRegister(data, call, active);
         joinHalves(data, call);
         const std::vector<ghidra::Address> doubles = splitDoubles(call, active);
         const std::vector<ghidra::Address> seen = activeTrials(active);
