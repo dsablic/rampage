@@ -106,6 +106,16 @@ impl Disassembler for X86Disassembler {
         self.jump_table
     }
 
+    fn saves_stack_pointer(&self, bytes: &[u8], _address: u64) -> bool {
+        // mov [mem], rsp (REX.W without REX.R in 64-bit code)
+        let opcode = match bytes {
+            [0x48..=0x4b, rest @ ..] if self.bitness == 64 => rest,
+            _ if self.bitness == 32 => bytes,
+            _ => return false,
+        };
+        matches!(opcode, [0x89, modrm, ..] if modrm >> 6 != 3 && modrm >> 3 & 7 == 4)
+    }
+
     fn facts(&self) -> Option<RegisterFacts> {
         Some(RegisterFacts(Facts::X86(Box::new(self.registers.fall_through()))))
     }

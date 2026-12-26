@@ -50,6 +50,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   (`movw r2, #781; cmp r3, r2`), as in the parsers Bison and Lemon write: `ruby_yyparse` of Debian's `armhf` `libruby`
   has 38,588 of its 42,380 bytes in place of 3,072. The bound may come from a literal pool, also one before the code,
   whose words were not read. 120 more functions are found in the `armhf` libraries and 568 in the `armel` ones.
+- The code a `__builtin_setjmp` resumes at, which only a stored address leads to, belongs to its function on x86, ARM
+  and MIPS. It was a function of its own that overlapped the first, or was missed in Thumb code: `rb_vm_exec` of
+  Debian's `libruby` was in up to nine pieces. The decompiled C still lacks it. A MIPS `teq $zero, $zero`
+  (`__builtin_trap`) ends its path.
 - The import stubs of a large 32-bit ARM library have the right names. With a global offset table of more than 4 KiB
   many took the name of another import: 1,934 of the 3,113 of Debian's `armhf` `libcrypto`. A call of a stub misnamed
   after a function that never returns ended the code there, and `libruby` lost all that its start-up calls: 6,557 of its

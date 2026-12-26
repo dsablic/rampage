@@ -712,6 +712,11 @@ pub trait Disassembler {
     fn conditional_dispatch(&self) -> bool {
         false
     }
+    /// Whether the instruction `bytes` at `address` puts the stack pointer aside, as `__builtin_setjmp` does beside the
+    /// address it resumes at: stores it or, on AArch64, copies it to be stored. x86, ARM and MIPS tell.
+    fn saves_stack_pointer(&self, _bytes: &[u8], _address: u64) -> bool {
+        false
+    }
     /// What the run has proven about registers on the fall-through path of the instruction just decoded, or `None`
     /// when this decoder cannot carry its facts across joins.
     fn facts(&self) -> Option<RegisterFacts> {

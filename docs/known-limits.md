@@ -320,11 +320,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   [pc, Rm]`, A32 `ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` right after the comparison, and a table of words whose entry is
   loaded into `pc`, or added to the table's address and jumped to. So is a jump into a row of branches, one per case
   (`addls pc, pc, Rm, lsl #2`). The comparison may be with a register that holds a constant (`movw r2, #781; cmp r3,
-  r2`). Tables of bytes or halfwords in A32 code are not followed. The code a `__builtin_setjmp` resumes at is not found
-  where only the address the function stores leads to it;
-  `inspect_jump_table` with a count still reads the inline ones. An odd literal names no Thumb function halfway into
-  an instruction an explored function decoded as A32 (unless a `blx` calls it), but one that lands on an A32
-  instruction's first byte, or in code no function explored, can still seed a false Thumb function.
+  r2`). Tables of bytes or halfwords in A32 code are not followed; `inspect_jump_table` with a count still reads the
+  inline ones. The code a `__builtin_setjmp` resumes at belongs to its function (on x86, ARM and MIPS), but the
+  decompiled C lacks it. An odd literal names no Thumb function halfway into an instruction an explored function
+  decoded as A32 (unless a `blx` calls it), but one that lands on an A32 instruction's first byte, or in code no
+  function explored, can still seed a false Thumb function.
 - Decompiling 32-bit ARM ELF folds loads from read-only mappings too, so a literal-pool float or address reads as
   its value; the same `mprotect` caveat applies.
 - Decompiling MIPS position-independent code folds loads from read-only mappings, as on Cortex-M, besides the

@@ -1994,8 +1994,14 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       r3, lsl #1]`): 27 in Debian's ARM libraries, mostly parsers. A dispatch under a condition (`addls pc`) is now also
       proven across blocks, and a literal before the code is read. 120 more functions over armhf, 568 over armel, none
       lost.
-- [ ] The code `__builtin_setjmp` resumes at (its address stored in the jump buffer, `ldr r2, [pc, #n]; add r2, pc; str
-      r2, [r7, #n]`) is not explored: `rb_protect`, `rb_iterate0` and `vm_catch_protect` of `libruby-3.1`.
+- [x] (2026-12-26) The code `__builtin_setjmp` resumes at is explored as its function's own: an address the function
+      forms, with its stack pointer stored, whose code runs back into the function's middle (`runs_back`). It was a
+      false function on most architectures, cutting `rb_vm_exec` of `libruby-3.1` in up to nine, and missed in Thumb.
+      Debian's libraries: 68 fewer false functions on amd64 and armel, 76 on arm64, 24 on mipsel. MIPS `teq $zero,
+      $zero` (`__builtin_trap`) now ends its path.
+- [ ] The C of a function with a `__builtin_setjmp` lacks the code it resumes at: Ghidra follows the flow from the entry
+      alone. `rb_protect` of `libruby-3.1` shows `*param_3 = 0` where an exception's state is stored. Give Ghidra an
+      edge to it, or say so in a `WARNING` comment.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call
       stubs unnamed in section-less programs (`find_main` low confidence on busybox); literal-pool words decompile
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy

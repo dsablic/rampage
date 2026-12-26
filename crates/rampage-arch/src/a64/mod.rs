@@ -182,6 +182,14 @@ impl Disassembler for A64Disassembler {
         self.jump_base
     }
 
+    fn saves_stack_pointer(&self, bytes: &[u8], _address: u64) -> bool {
+        // mov xN, sp, but for the frame pointer's
+        bytes.first_chunk().is_some_and(|&word| {
+            let word = u32::from_le_bytes(word);
+            word & 0xffff_ffe0 == 0x9100_03e0 && word & 31 != 29
+        })
+    }
+
     fn jump_table(&self) -> Option<JumpTable> {
         self.jump_table
     }

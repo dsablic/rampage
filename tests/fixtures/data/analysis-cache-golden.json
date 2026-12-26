@@ -1,5 +1,5 @@
 {
-  "version": 32,
+  "version": 33,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/arm-switches.elf": "46656cac2e39087c6e444cf122d2ac0e07379b45bdc26bd62f868c71e755ca1f",

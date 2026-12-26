@@ -198,6 +198,8 @@ fn mips() {
             ("10000002", Jump(0x100c)),            // b
             ("04910002", Call(0x100c)),            // bgezal $4
             ("0000000d", Next),                    // break
+            ("00000034", Halt),                    // teq $zero, $zero
+            ("008001f4", Next),                    // teq $4, $zero, 7 (a division by zero)
             ("08000402", Jump(0x1008)),            // j
             ("00800008", IndirectJump),            // jr $4
             ("74000402", IndirectCall),            // jalx 0x1008: MIPS16e or microMIPS, not followed
@@ -416,6 +418,31 @@ fn arm_literal_pool_offsets_become_addresses() {
     // A32: movw r0, #0x1234; movt r0, #0x5678
     let results = run(Target::new(Arch::Arm), "340201e3780645e3", &[4, 4]);
     assert_eq!(results[1].2, Some(0x5678_1234));
+}
+
+/// `__builtin_setjmp` stores the stack pointer; a prologue sets up the frame pointer or another register's slot.
+#[test]
+fn the_stack_pointer_put_aside_is_told_from_other_stores() {
+    let saves = |target: Target, code: &str| decoder(&target).unwrap().saves_stack_pointer(&bytes(code), AT);
+    for (target, saving, other) in [
+        // mov [rsp + 0x60], rsp; mov [rsp + 0x60], r12 and mov rbp, rsp
+        (Target::new(Arch::X86_64), "4889642460", ["4c89642460", "4889e5"]),
+        // mov [ebp - 8], esp; mov [ebp - 8], eax and mov ebp, esp
+        (Target::new(Arch::X86), "8965f8", ["8945f8", "89e5"]),
+        // mov x2, sp; mov x29, sp and add x2, sp, #16
+        (Target::new(Arch::Aarch64), "e2030091", ["fd030091", "e2430091"]),
+        // str.w sp, [r7, #52]; str.w r3, [r7, #52] and ldr.w sp, [r7, #52]
+        (thumb(), "c7f834d0", ["c7f83430", "d7f834d0"]),
+        // str sp, [r11, #-64]; str r3, [r11, #-64] and ldr sp, [r11, #-64]
+        (Target::new(Arch::Arm), "40d00be5", ["40300be5", "40d01be5"]),
+        // sw $sp, 84($sp); sw $gp, 84($sp) and lw $sp, 84($sp)
+        (big_endian(Arch::Mips), "afbd0054", ["afbc0054", "8fbd0054"]),
+    ] {
+        assert!(saves(target.clone(), saving), "{:?}", target.arch);
+        for code in other {
+            assert!(!saves(target.clone(), code), "{:?} {code}", target.arch);
+        }
+    }
 }
 
 #[test]

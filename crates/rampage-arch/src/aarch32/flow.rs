@@ -864,6 +864,18 @@ impl Disassembler for Aarch32Disassembler {
         self.conditional_dispatch
     }
 
+    fn saves_stack_pointer(&self, bytes: &[u8], address: u64) -> bool {
+        if self.is_thumb(address) {
+            // str.w sp, [rN, ...]
+            let half = |offset| crate::bytes::read_uint(bytes, offset, 2, self.target.big_endian);
+            let (Some(first), Some(second)) = (half(0), half(2)) else { return false };
+            return matches!(first & 0xfff0, 0xf840 | 0xf8c0) && second >> 12 == 13;
+        }
+        // str sp, [rN, ...]
+        read_u32(bytes, 0, self.target.big_endian)
+            .is_some_and(|word| word >> 28 != 15 && word & 0x0c50_f000 == 0x0400_d000)
+    }
+
     fn set_code_modes(&mut self, modes: &[(u64, bool)]) {
         self.modes.set(modes);
         self.switches.clear();

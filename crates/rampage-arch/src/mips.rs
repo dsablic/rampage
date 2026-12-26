@@ -319,6 +319,10 @@ impl Disassembler for MipsDisassembler {
         self.inner.jump_table()
     }
 
+    fn saves_stack_pointer(&self, bytes: &[u8], address: u64) -> bool {
+        !self.is_mips16(address) && self.inner.saves_stack_pointer(bytes, address)
+    }
+
     fn indirect_jump_base(&self) -> Option<u64> {
         self.jump_base
     }

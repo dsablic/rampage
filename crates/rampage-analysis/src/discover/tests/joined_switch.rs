@@ -191,6 +191,26 @@ fn a_branch_from_another_function_into_the_dispatch_path_keeps_the_switch_unreso
     assert_eq!(program.function_at(0).unwrap().switch_cases(jump), None);
 }
 
+/// The code a `__builtin_setjmp` resumes at enters the function with nothing known.
+#[test]
+fn a_resume_into_the_dispatch_path_keeps_the_switch_unresolved() {
+    let resolved = |target| {
+        // lea rax, [resume]; mov [rsp - 8], rsp
+        let saved = [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0x48, 0x89, 0x64, 0x24, 0xf8];
+        let mut asm = copied_index(&[NOP], &saved).label("resume").branch(&JMP, target);
+        asm.branches.push((asm.at("dispatch") as usize - 9, "resume"));
+        let (jump, resume) = (asm.at("dispatch"), asm.at("resume"));
+        let (code, labels) = asm.assemble();
+        let image = Image { code, rodata: absolute(&labels), data: vec![] };
+        let program = discover(&image, || decoder_for(Arch::X86_64).unwrap(), &[0]);
+        let function = program.function_at(0).unwrap();
+        assert!(function.contains(resume) && program.function_at(resume).is_none());
+        function.switch_cases(jump).is_some()
+    };
+    assert!(resolved("default"));
+    assert!(!resolved("dispatch"));
+}
+
 /// A table base loaded into r15 on each of two paths into a join, followed by a bounded relative dispatch.
 fn joined_base(second_table: u64) -> Asm {
     Asm::default()

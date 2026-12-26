@@ -98,7 +98,13 @@ pub(super) fn walk(
         }
     }
     let mut budget = blocks.len().saturating_mul(VISITS_PER_BLOCK);
-    while let Some(index) = worklist.pop_first() {
+    loop {
+        // A block no edge leads to is entered through its address (where `__builtin_setjmp` resumes), nothing known.
+        let unreached = || facts.iter().position(Option::is_none);
+        let Some(index) = worklist.pop_first().or_else(unreached) else { break };
+        if facts[index].is_none() {
+            facts[index] = Some(nothing.clone());
+        }
         let Some(budget_left) = budget.checked_sub(1) else { return false };
         budget = budget_left;
         let Some(start_facts) = facts[index].clone() else { continue };

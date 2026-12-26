@@ -1135,7 +1135,14 @@ fn explore(
             let code = memory.code_address(target);
             if Some(target) == accessed {
                 refs.accessed.push(code);
-            } else if memory.is_executable(code) && memory.may_point_to_code(target) {
+                continue;
+            }
+            if !memory.is_executable(code) {
+                continue;
+            }
+            if !memory.may_point_to_code(target) {
+                refs.doubtful.push(code);
+            } else {
                 refs.pointers.push(code);
                 if let Some(mode) = memory.code_pointer_mode(target) {
                     refs.modes.push((insn.address, code, mode));
@@ -1163,6 +1170,9 @@ fn explore(
     // Words the function's own instructions load (literal-pool entries among them), as they are decoded.
     let mut loaded: BTreeSet<u64> = BTreeSet::new();
     let mut worklist = vec![start];
+    // The addresses the function resumes at.
+    let mut resumes: BTreeSet<u64> = BTreeSet::new();
+    let mut saves_stack_pointer = false;
     // A conditional branch's fall-through is explored next; it keeps the decoder state only when no branch joins
     // it there.
     let mut fall_through = None;
@@ -1179,6 +1189,22 @@ fn explore(
                 next
             }
             None => {
+                if worklist.is_empty() && saves_stack_pointer {
+                    let formed: Vec<u64> = code_refs.pointers.iter().chain(&code_refs.doubtful).copied().collect();
+                    for from in formed {
+                        let settled = is_other_function(from)
+                            || instructions.contains(&from)
+                            || code_refs.accessed.contains(&from)
+                            || resumes.contains(&from);
+                        if !settled
+                            && runs_back(memory, decoder, from, start, &instructions, is_other_function, never_returns)
+                        {
+                            resumes.insert(from);
+                            branch_targets.push(from);
+                            worklist.push(from);
+                        }
+                    }
+                }
                 let Some(next) = worklist.pop() else { break };
                 decoder.reset();
                 next
@@ -1232,6 +1258,7 @@ fn explore(
             jump_bases.extend(decoder.indirect_jump_base());
             let jump_table = decoder.jump_table();
             let conditional_dispatch = decoder.conditional_dispatch();
+            saves_stack_pointer |= saves_stack(decoder, bytes, &insn);
             let own_mode = decoder.instruction_mode();
             if let Some(helper) = decoder.switch_helper() {
                 xrefs.push(Xref { to: helper, from: address, kind: XrefKind::Call });
@@ -1275,6 +1302,7 @@ fn explore(
                         break;
                     }
                     instructions.insert(next);
+                    saves_stack_pointer |= saves_stack(decoder, bytes, &slot);
                     // The delay slot runs in the branch's mode; record it, as a mode boundary may follow the branch.
                     if let Some(mode) = decoder.instruction_mode() {
                         instruction_modes.push((next, mode));
@@ -1479,14 +1507,15 @@ fn explore(
     // An address the function also loads from is data, such as a literal pool `adr` points at.
     let end = function.end();
     let is_local_jump_base = |target: u64| start < target && target <= end && jump_bases.contains(&target);
-    let CodeRefs { pointers, accessed, modes: pointer_mode_hints } = code_refs;
+    let CodeRefs { pointers, accessed, modes: pointer_mode_hints, .. } = code_refs;
     // A pointer into one of its own switch tables (the table's address, or an entry's) is data.
     let tables = table_ranges_of(&switch_tables);
-    new_seeds.extend(
-        pointers.into_iter().filter(|&target| {
-            !is_local_jump_base(target) && !accessed.contains(&target) && !in_ranges(&tables, target)
-        }),
-    );
+    new_seeds.extend(pointers.into_iter().filter(|&target| {
+        !is_local_jump_base(target)
+            && !accessed.contains(&target)
+            && !in_ranges(&tables, target)
+            && !resumes.contains(&target)
+    }));
     Explored {
         decode_gates,
         function,
@@ -1505,6 +1534,66 @@ fn explore(
         unresolved_jumps,
         switch_tables,
     }
+}
+
+/// Whether `insn`, at the start of `bytes`, puts the stack pointer aside.
+fn saves_stack(decoder: &dyn Disassembler, bytes: &[u8], insn: &rampage_arch::Insn) -> bool {
+    bytes.get(..usize::from(insn.len)).is_some_and(|bytes| decoder.saves_stack_pointer(bytes, insn.address))
+}
+
+/// Most instructions decoded to see whether an address a function forms is its own code.
+const MAX_RESUME_INSTRUCTIONS: usize = 512;
+
+/// Whether the code at `from`, whose address the function at `start` forms, runs into the middle of that function, one
+/// of whose `instructions` it reaches. Where the function also puts its stack pointer aside, that is where a
+/// `__builtin_setjmp` resumes: its own code, reached through the address alone. A callback may do so too, by a tail
+/// call of a function this one also ends in.
+fn runs_back(
+    memory: &impl Memory,
+    decoder: &mut dyn Disassembler,
+    from: u64,
+    start: u64,
+    instructions: &BTreeSet<u64>,
+    is_other_function: impl Fn(u64) -> bool,
+    never_returns: impl Fn(&rampage_arch::Insn, Option<Flow>) -> bool,
+) -> bool {
+    let inside = |address: u64| address != start && instructions.contains(&address);
+    let mut seen = BTreeSet::new();
+    let mut worklist = vec![from];
+    while let Some(mut address) = worklist.pop() {
+        decoder.reset();
+        loop {
+            if inside(address) {
+                return true;
+            }
+            if address == start || is_other_function(address) || !seen.insert(address) {
+                break;
+            }
+            let Some(bytes) = memory.code_from(address).filter(|_| seen.len() <= MAX_RESUME_INSTRUCTIONS) else {
+                return false;
+            };
+            let insn = decoder.decode_with_memory(bytes, address, &|at, size| memory.read_pointer(at, size));
+            if decoder.decode_gate().is_some() || insn.flow == Flow::Invalid {
+                return false;
+            }
+            let ends = match insn.flow {
+                // Before what follows, which may be past a call not known never to return.
+                Flow::Jump(target) | Flow::ConditionalJump(target) if inside(target) => return true,
+                Flow::Jump(target) | Flow::ConditionalJump(target) => {
+                    worklist.push(target);
+                    matches!(insn.flow, Flow::Jump(_))
+                }
+                Flow::Next => false,
+                Flow::Call(_) | Flow::IndirectCall => never_returns(&insn, decoder.resolved_flow()),
+                Flow::IndirectJump | Flow::Return | Flow::Invalid | Flow::Halt => true,
+            };
+            if ends {
+                break;
+            }
+            address = address.saturating_add(u64::from(insn.len));
+        }
+    }
+    false
 }
 
 /// The field reference a load or store makes through a base register, when its target is mapped, or lies where a
@@ -1544,6 +1633,8 @@ impl Explored {
 #[derive(Default)]
 struct CodeRefs {
     pointers: Vec<u64>,
+    /// Addresses of executable memory that are no pointer to a function ([`Memory::may_point_to_code`]).
+    doubtful: Vec<u64>,
     accessed: Vec<u64>,
     /// The instruction-set mode a code pointer names, with the instruction it came from: (from, code, mode).
     modes: Vec<(u64, u64, bool)>,
@@ -2630,6 +2721,49 @@ mod tests {
             &[0x1000],
         );
         assert!(program.function_at(0x1000).is_some());
+    }
+
+    /// `__builtin_setjmp` stores the address it resumes at, which nothing jumps to, and the stack pointer. The code
+    /// there goes back into the function, so it is no function of its own.
+    #[test]
+    fn the_code_a_builtin_setjmp_resumes_at_is_the_functions_own() {
+        // 0: push rbx; 1: lea rax, [0x18]; 8: mov [rsp-0x10], rax; d: mov [rsp-8], rsp; 12: call rdi; 14: pop rbx; ret;
+        // 16: ud2; 18: test eax, eax; je 0x12; jmp 0x14
+        let mut bytes = vec![0x53, 0x48, 0x8d, 0x05, 0x10, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 0xf0];
+        bytes.extend([0x48, 0x89, 0x64, 0x24, 0xf8, 0xff, 0xd7, 0x5b, 0xc3, 0x0f, 0x0b]);
+        bytes.extend([0x85, 0xc0, 0x74, 0xf6, 0xeb, 0xf6]);
+        let starts =
+            |bytes: &[u8]| -> Vec<u64> { run(bytes, &[0]).functions.iter().map(|function| function.address).collect() };
+        assert_eq!(starts(&bytes), [0]);
+        assert_eq!(blocks(&run(&bytes, &[0]), 0), [(0, 0x12), (0x12, 0x14), (0x14, 0x16), (0x18, 0x1c), (0x1c, 0x1e)]);
+        // With mov [rsp-8], rdi the address may be a callback's.
+        bytes[0xf] = 0x7c;
+        assert_eq!(starts(&bytes), [0, 0x18]);
+    }
+
+    /// The same in Thumb code, where the address is even: no pointer to a function.
+    #[test]
+    fn a_thumb_function_resumes_at_an_even_address() {
+        let image = |saved: u16| {
+            // push {r7, lr}; ldr r2, [pc, #20]; add r2, pc; str r2, [r7, #4]; str.w sp, [r7, #8]
+            let mut code = vec![0xb580, 0x4a05, 0x447a, 0x607a, 0xf8c7, saved];
+            // 100c: blx r3; pop {r7, pc}; udf; 1012: cmp r0, #0; beq 0x100c; b 0x100e; .word 0x1012 - 0x1008
+            code.extend([0x4798, 0xbd80, 0xdeff, 0x2800, 0xd0fa, 0xe7fa, 0x000a, 0x0000]);
+            let hex: String = code.into_iter().flat_map(u16::to_le_bytes).map(|byte| format!("{byte:02x}")).collect();
+            let snapshot = format!(
+                r#"{{"format": "rampage-snapshot-v1", "arch": "arm", "big_endian": false,
+                    "provenance": "owned synthetic setjmp fixture",
+                    "regions": [{{"name": "text", "address": "0x1000", "permissions": "r-x", "bytes": "{hex}"}}]}}"#
+            );
+            let mut binary = rampage_loaders::Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap();
+            binary.thumb = std::iter::once(0x1000..0x101c).collect();
+            discover(&binary, || binary.decoder().unwrap(), &[0x1000])
+        };
+        let program = image(0xd008);
+        assert_eq!(program.functions.len(), 1);
+        assert_eq!(blocks(&program, 0x1000).last(), Some(&(0x1016, 0x1018)));
+        // str.w r3, [r7, #8]: the address may be of data in the code.
+        assert_eq!(blocks(&image(0x3008), 0x1000), [(0x1000, 0x1010)]);
     }
 
     /// Two functions only a switch leads to each end in a jump to a third. Both run through it before it is known, so

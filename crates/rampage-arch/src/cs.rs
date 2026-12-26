@@ -149,6 +149,8 @@ fn mips(mnemonic: &str, operands: &str, is_branch: bool) -> Option<Branch> {
         "jalr" | "jalr.hb" | "jalrc" | "jialc" => INDIRECT_CALL,
         "j" | "b" | "bc" => JUMP,
         "jr" | "jr.hb" | "jrc" | "jic" => INDIRECT_JUMP,
+        // Zero equals zero: GCC's `__builtin_trap`.
+        "teq" if operands.starts_with("$zero, $zero") => Kind::Halt,
         _ if is_branch => return branch(JUMP, true),
         _ => return None,
     };
@@ -567,6 +569,13 @@ impl Disassembler for CapstoneDisassembler {
 
     fn jump_table(&self) -> Option<crate::JumpTable> {
         self.switches.as_ref().and_then(Switches::table)
+    }
+
+    fn saves_stack_pointer(&self, bytes: &[u8], _address: u64) -> bool {
+        // sw $sp, off($rN) and sd
+        matches!(self.target.arch, Arch::Mips | Arch::Mips64)
+            && crate::bytes::read_uint(bytes, 0, 4, self.target.big_endian)
+                .is_some_and(|word| matches!(word >> 26, 0x2b | 0x3f) && word >> 16 & 31 == 29)
     }
 
     fn facts(&self) -> Option<crate::RegisterFacts> {
