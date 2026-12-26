@@ -1,6 +1,7 @@
 // Private members of Ghidra's classes that our code needs, reached without a change to the vendored sources.
 #pragma once
 
+#include "action.hh"
 #include "context.hh"
 #include "funcdata.hh"
 #include "prettyprint.hh"
@@ -29,6 +30,7 @@ RAMPAGE_REACH(IndirectCalls, &ghidra::Override::indirectover,
 RAMPAGE_REACH(LowLevelEmitter, &ghidra::EmitPrettyPrint::lowlevel, ghidra::Emit *ghidra::EmitPrettyPrint::*)
 RAMPAGE_REACH(ContextCommits, &ghidra::ParserContext::contextcommit,
               std::vector<ghidra::ContextSet> ghidra::ParserContext::*)
+RAMPAGE_REACH(MaximumRestarts, &ghidra::ActionRestartGroup::maxrestarts, ghidra::int4 ghidra::ActionRestartGroup::*)
 
 // Renames the function where its symbol was renamed.
 inline void setDisplayName(ghidra::Funcdata &function, const std::string &name) {
@@ -49,6 +51,11 @@ inline void clearDeadcodeDelays(ghidra::Override &overrides) { (overrides.*reach
 
 // Forgets the indirect calls an earlier analysis resolved.
 inline void clearIndirectCalls(ghidra::Override &overrides) { (overrides.*reach(IndirectCalls())).clear(); }
+
+// Has `actions` start over up to `count` times.
+inline void setMaximumRestarts(ghidra::ActionRestartGroup &actions, ghidra::int4 count) {
+    actions.*reach(MaximumRestarts()) = count;
+}
 
 // Has `printer` write its tokens to `replacement`, which it then owns.
 inline void setLowLevelEmitter(ghidra::EmitPrettyPrint &printer, ghidra::Emit *replacement) {

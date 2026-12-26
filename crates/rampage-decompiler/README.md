@@ -23,7 +23,9 @@ Addresses a call is given: `funcdata_varnode.cc` (`storeKeepsArgument`, in `only
 an argument register for a use other than the call where the storing instruction also makes the address, or where it
 stores a word at exactly the address of a local.
 Switch values: `jumptable.cc` (`findSmallestNormal`) keeps a value a guard bounds, not the index of what it was loaded
-from, though that has fewer values: the guard may turn some of what is loaded away.
+from, though that has fewer values: the guard may turn some of what is loaded away. A table found in part, as when a
+loop enters its switch with a value it knows, is recovered again once the rest of the loop is there, whatever the size
+of that part (`matchModel`, `checkForMultistage`; Ghidra does so for one entry only, and mislabels the cases of others).
 Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherIndexed`, `gatherStep`) take a step back from a pointer for
 one below a stack array only as far as its index has not added it; the array's start moved lower in each round of the
 analysis otherwise, without end.
@@ -103,6 +105,9 @@ pass, one the first did not have and the callee does not read.
   `floatRegisterTyping` is set only when the ELF header declares the hard-float ABI.
 - `RecoverArguments` leaves out an argument register that holds only the address a call goes to (`jalr $a1`), which it
   records while the call is still indirect (`callRegisters`), or MIPS's global pointer, unless the callee reads it.
+- `FoldTableEntries` reads constants from read-only memory while the targets of an indirect jump are looked for, whether
+  or not the C folds them, so that a jump through one known entry of a table is followed. The analysis may start over
+  four times (`setMaximumRestarts`), not once, as a switch and a call may each ask for it.
 - `FollowGlobalPointer` is a rule of ours that keeps a value known to be MIPS's global pointer on every path (from
   `set_entry_registers`) known after a call that Ghidra takes to change its register. `FollowCalledAddress` does so for
   the address an indirect call goes to, except in a register that returns a value or on the stack.

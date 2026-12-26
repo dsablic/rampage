@@ -231,6 +231,27 @@ public:
     }
 };
 
+// Reads constants from read-only memory while the targets of an indirect jump are looked for, whether or not the C
+// shows them so (`readonlypropagate`). A loop may enter its switch with a value it knows, and the jump then goes to one
+// known entry of the table, which Ghidra takes for unknown where the entry is not the target itself but added to an
+// address.
+class FoldTableEntries : public ghidra::ActionVarnodeProps {
+public:
+    explicit FoldTableEntries(const std::string &group) : ActionVarnodeProps(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new FoldTableEntries(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        struct Folding {
+            bool &enabled;
+            const bool before;
+            ~Folding() { enabled = before; }
+        } folding{data.getArch()->readonlypropagate, data.getArch()->readonlypropagate};
+        folding.enabled |= data.isJumptableRecoveryOn();
+        return ActionVarnodeProps::apply(data);
+    }
+};
+
 // Whether a value a function of this prototype takes in this storage is a float unless something says otherwise.
 inline bool isFloatRegisterInput(const ghidra::FuncProto &prototype, const ghidra::Address &loc, ghidra::int4 size) {
     return (size == 4 || size == 8) && prototype.hasModel() && extended(prototype.getArch()).floatRegisterTyping
@@ -1782,7 +1803,9 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     Architecture::buildAction(store);
     // Every other set of actions is made from this one.
     Action *all = allacts.setCurrent("universal");
-    if (replaceAction<ActionStart, StartAnalysis>(all) != 1
+    auto *restarts = dynamic_cast<ActionRestartGroup *>(all);
+    if (restarts == nullptr || replaceAction<ActionStart, StartAnalysis>(all) != 1
+        || replaceAction<ActionVarnodeProps, FoldTableEntries>(all) != 1
         || replaceAction<ActionPrototypeTypes, NameRegisters>(all) != 1
         || replaceAction<ActionFuncLink, LinkCalls>(all) != 1
         || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1
@@ -1795,6 +1818,9 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || addRule<FollowGlobalPointer>(all, "oppool1", "analysis") != 1
         || addRule<FollowCalledAddress>(all, "oppool1", "analysis") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
+    // Once is Ghidra's limit. A call that turns out to be direct, dead code to remove later and a switch with more
+    // cases than there were at first each start the analysis over, but not twice.
+    setMaximumRestarts(*restarts, 4);
     allacts.resetDefaults();
 }
 

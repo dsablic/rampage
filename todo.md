@@ -1960,7 +1960,11 @@ rule stands.
 From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] Read dynamic symbols of section-less ELF files from `PT_DYNAMIC` (M5: five OpenWrt libraries list 0
       functions). Done 2026-11-21. Goes with the MIPS16e track: both are needed on a real router.
-- [ ] MIPS position-independent switch tables (M1: zlib's `inflate` and `inflateBack`).
+- [x] (2026-12-26) MIPS position-independent switch tables (M1: zlib's `inflate` and `inflateBack`). Discovery has them
+      since 2026-12-10 (M1 now 96.9%, 125 of 129). In the C, `inflateBack` had one case of six: its loop enters the
+      switch in a known state, which also broke such loops on x86, x86-64, ARM and RISC-V.
+- [ ] MIPS position-independent tail calls (`lw $t9, …($gp); jr $t9`) lose arguments and result in the C: zlib's
+      `adler32` reads `void adler32(void)` and calls `adler32_z()`, with "Could not recover jumptable" warnings.
 - [ ] Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1: 90.7%
       against a 95% bar). Constructors done 2026-11-21 (M1 now 95.3%); pointers in relocated data remain.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call

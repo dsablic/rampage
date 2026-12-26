@@ -64,6 +64,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   (`handle_request(s,0xa91)`), where an argument register that the callee does not read held it only for the call.
 - A loop that calls one function through a register names it (`dispatch(c,argc)`) where the compiler loads the address
   once and knows that the function leaves the register alone. It showed as `(*pcVar5)(c,argc)`.
+- A state machine that enters its loop in a known state (`state = 3; for (;;) switch (state)`) shows its `switch` with
+  every case. On x86, x86-64 and RISC-V it was a call through a table entry, with the rest of the function missing; at
+  `-O1` and `-Os`, also on ARM and MIPS, cases could be missing and the others have wrong labels (6 to 10 for 3 to 7);
+  and zlib's `inflateBack` for MIPS had one case of six.
 - Windows x64: a function that reads both `xmm0` and `rcx`, each the place of a first argument, has the same C every
   time. Which one was `param_1` depended on where the program's memory lay, so now and then a function's parameters
   changed from one run to the next.

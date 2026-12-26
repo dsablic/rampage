@@ -13,7 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: findSmallestNormal takes no index of a table the guarded switch value was loaded from.
+// Modified for rampage: findSmallestNormal takes no index of a table the guarded switch value was loaded from, and a
+// table of which any part was recovered at first, not only one entry, gets another stage (matchModel).
 #include "jumptable.hh"
 #include "emulate.hh"
 #include "flow.hh"
@@ -2733,7 +2734,8 @@ void JumpTable::matchModel(Funcdata *fd)
   }
   recoverModel(fd);		// Create a current instance of the model
   if (jmodel != (JumpModel *)0 && jmodel->getTableSize() != addresstable.size()) {
-    if ((addresstable.size()==1)&&(jmodel->getTableSize() > 1)) {
+    // rampage: whatever its size so far (Ghidra: only if 1), but once
+    if (jmodel->getTableSize() > addresstable.size() && !fd->getOverride().queryMultistageJumptable(opaddress)) {
       // The jumptable was not fully recovered during flow analysis, try to issue a restart
       fd->getOverride().insertMultistageJump(opaddress);
       fd->setRestartPending(true);
@@ -2888,7 +2890,6 @@ void JumpTable::decode(Decoder &decoder)
 bool JumpTable::checkForMultistage(Funcdata *fd)
 
 {
-  if (addresstable.size()!=1) return false;
   if (partialTable) return false;
   if (indirect == (PcodeOp *)0) return false;
   if (recoverCount > 1) return false;
