@@ -674,6 +674,7 @@ fn attribute_id(name: &str) -> Option<u32> {
         "icon" => 0x0101_0002,
         "name" => 0x0101_0003,
         "permission" => 0x0101_0006,
+        "protectionLevel" => 0x0101_0009,
         "enabled" => 0x0101_000e,
         "debuggable" => 0x0101_000f,
         "exported" => 0x0101_0010,

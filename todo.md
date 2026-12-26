@@ -2027,9 +2027,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [ ] `diff_firmware` on Xtensa: code that only moved counts as changed (F2: 546 against 12).
       Check first whether the 4000-functions-per-side listing cap is the cause (the ESP32 app has ~8700).
 - [ ] ESP8266 IROM function recall, 61% (X6).
-- [ ] `privacy_surface`: AndroidX `AccessibilityNodeInfo.getText` is not screen capture (A3).
-- [ ] `dex_metadata`: declared-permission protection level shows as `"2"` instead of a name; a reference run with
-      aapt2 (A2).
+- [x] (2026-12-26) `privacy_surface`: AndroidX `AccessibilityNodeInfo.getText` is not screen capture (A3). It counts
+      only where the app has an `AccessibilityService`, as R8 may rename the library. Simple Flashlight has none left.
+- [x] (2026-12-26) `dex_metadata`: declared-permission protection level by name. `aapt2` 9.5.3 on Simple Flashlight
+      5.10.1 agrees on the package, versions, SDKs, the 3 permissions, the 3 features and all 40 components with their
+      `exported` and `permission` (A2).
 - [ ] `binary_info`: report the MIPS ISA revision (agent task 3).
 - [ ] Rerun agent task 6 to confirm the `diff_builds` hint leads to `diff_firmware`.
 - [ ] `check_claim` on a Cortex-M function whose table lives in SRAM it fills lazily comes back unknown (the

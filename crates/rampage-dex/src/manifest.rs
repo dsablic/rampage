@@ -3,7 +3,8 @@
 
 use serde::Serialize;
 
-use crate::axml::{Document, Element};
+use crate::axml::{Document, Element, Value};
+use crate::permissions;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Sdk {
@@ -33,6 +34,8 @@ pub struct UsesPermission {
 #[derive(Debug, Clone, Serialize)]
 pub struct DeclaredPermission {
     pub name: String,
+    /// As the manifest's source writes it: `signature`, `signature|privileged` (see
+    /// [`permissions::protection_level`]). Absent means `normal`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protection_level: Option<String>,
 }
@@ -263,9 +266,11 @@ impl Manifest {
                 }
                 "permission" => {
                     if let Some(name) = child.attr_text("name") {
-                        manifest
-                            .declared_permissions
-                            .push(DeclaredPermission { name, protection_level: child.attr_text("protectionLevel") });
+                        let protection_level = match child.attr("protectionLevel") {
+                            Some(Value::Int(level)) => Some(permissions::protection_level(*level as u32)),
+                            _ => child.attr_text("protectionLevel"),
+                        };
+                        manifest.declared_permissions.push(DeclaredPermission { name, protection_level });
                     }
                 }
                 "uses-feature" => manifest.features.extend(child.attr_text("name")),

@@ -404,3 +404,34 @@ fn a_program_matched_by_file_name_only_is_not_said_to_lack_a_trigger() {
     assert!(evidence(maybe.unwrap()).contains("matched by file name only"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// AndroidX accessibility delegates read the text of the app's own views; only a service sees other apps' windows.
+#[test]
+fn node_text_is_screen_capture_only_for_an_accessibility_service() {
+    use rampage_dex::testkit::{Asm, ClassSpec, VIRTUAL, write_dex};
+    let node = "Landroid/view/accessibility/AccessibilityNodeInfo;";
+    let reader = |class: &str| {
+        let text = format!("{node}->getText()Ljava/lang/CharSequence;");
+        let read = Asm::new().invoke(VIRTUAL, &[1], &text).return_void().code(2, 2, 1);
+        ClassSpec::new(class, "Ljava/lang/Object;").method("read", "V", &[node], 0x1, Some(read))
+    };
+    let service = || ClassSpec::new("Lcom/example/q/Reader;", rampage_dex::scan::ACCESSIBILITY_SERVICE);
+    let root = scratch("nodes");
+    let screens = |name: &str, classes: &[ClassSpec]| {
+        let path = root.join(name);
+        std::fs::write(&path, write_dex(classes, 35)).unwrap();
+        let out = report(&path, json!({}));
+        let tool = rampage_api::tools::file_tools().into_iter().find(|tool| tool.name == "dex_metadata").unwrap();
+        let metadata = tool.call(&rampage_api::Packs::default(), json!({"path": path})).unwrap();
+        (
+            find(&out, "Capture sources", &["AccessibilityNodeInfo", "screen"]).is_some(),
+            metadata["privacy"]["capture_apis"].to_string().contains("AccessibilityNodeInfo"),
+        )
+    };
+    // The library's classes may be renamed.
+    assert_eq!(screens("delegate.dex", &[reader("La/b;")]), (false, false));
+    assert_eq!(screens("service.dex", &[reader("La/b;"), service()]), (true, true));
+    let library = reader("Landroidx/core/view/accessibility/AccessibilityNodeInfoCompat;");
+    assert_eq!(screens("library.dex", &[library, service()]), (false, false));
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -151,8 +151,20 @@ pub fn capture_api(callee: &str) -> Option<(&'static str, &'static [&'static str
         .map(|api| (api.medium, api.permissions))
 }
 
-/// Every capture API that some method in `calls` invokes, by API.
-pub fn capture_uses(calls: &BTreeMap<String, BTreeSet<String>>) -> Vec<CaptureUse> {
+/// The class whose instances read other apps' windows.
+pub const ACCESSIBILITY_SERVICE: &str = "Landroid/accessibilityservice/AccessibilityService;";
+
+/// Whether `caller` can capture something with the capture API `callee` (both smali text). Only an accessibility
+/// service is given nodes of other apps' windows, so `AccessibilityNodeInfo` counts only in an app that has one
+/// (`screen_reader`), and never in AndroidX and the support library, which describe the app's own views.
+pub fn captures(callee: &str, caller: &str, screen_reader: bool) -> bool {
+    let own_views = caller.starts_with("Landroidx/") || caller.starts_with("Landroid/support/");
+    !callee.starts_with("Landroid/view/accessibility/AccessibilityNodeInfo;") || screen_reader && !own_views
+}
+
+/// Every capture API that some method in `calls` invokes, by API. `screen_reader`: the app has an
+/// [`ACCESSIBILITY_SERVICE`] (see [`captures`]).
+pub fn capture_uses(calls: &BTreeMap<String, BTreeSet<String>>, screen_reader: bool) -> Vec<CaptureUse> {
     let mut found: BTreeMap<String, CaptureUse> = BTreeMap::new();
     for (caller, callees) in calls {
         for callee in callees {
@@ -164,6 +176,9 @@ pub fn capture_uses(calls: &BTreeMap<String, BTreeSet<String>>) -> Vec<CaptureUs
             else {
                 continue;
             };
+            if !captures(callee, caller, screen_reader) {
+                continue;
+            }
             let entry = found.entry(callee.clone()).or_insert_with(|| CaptureUse {
                 api: callee.clone(),
                 medium: api.medium,

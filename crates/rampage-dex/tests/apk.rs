@@ -180,3 +180,29 @@ fn axml_warnings_are_capped() {
     let document = axml::parse(&bytes).unwrap();
     assert!(document.warnings.len() <= 17, "{}", document.warnings.len());
 }
+
+#[test]
+fn a_declared_permission_has_its_level_by_name() {
+    let declared = |level: XmlValue| {
+        let permission = XmlNode::new("permission")
+            .android("name", XmlValue::Str("com.example.P".into()))
+            .android("protectionLevel", level);
+        let root = XmlNode::new("manifest").child(permission);
+        let manifest = Manifest::from_document(&axml::parse(&write_axml(&root, false)).unwrap());
+        manifest.declared_permissions[0].protection_level.clone().unwrap()
+    };
+    for (value, name) in [
+        (0, "normal"),
+        (1, "dangerous"),
+        (2, "signature"),
+        (3, "signature|privileged"),
+        (0x12, "signature|privileged"),
+        (0x13, "signature|privileged"),
+        (0x400_0004, "internal|role"),
+        (0x1001, "dangerous|instant"),
+        (0x4000_0002, "signature|0x40000000"),
+        (9, "0x9"),
+    ] {
+        assert_eq!(declared(XmlValue::Int(value)), name, "{value:#x}");
+    }
+}

@@ -937,6 +937,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   an i.MX RT boot header's IVT address as the image's base, instead of suggesting a base from pointer votes.
 - A Cortex-M Raw project whose reset path uses A/R-profile instructions (`mrc p15`, `cps` with a mode, banked
   `msr`, ...) warns that the image looks like Cortex-A/R code and says how to read it instead.
+- `privacy_surface` and `dex_metadata` no longer list the AndroidX accessibility classes of nearly every app as screen
+  capture: `AccessibilityNodeInfo.getText` counts only in an app with an `AccessibilityService`, and not in AndroidX.
+- `dex_metadata` names the protection level of a permission the app declares (`signature|privileged`), where it gave
+  the compiled number (`"2"`).
 
 ## 1.22.1 (2026-12-05)
 

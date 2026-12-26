@@ -140,6 +140,7 @@ fn attribute_name(id: u32) -> Option<&'static str> {
         0x0101_0002 => "icon",
         0x0101_0003 => "name",
         0x0101_0006 => "permission",
+        0x0101_0009 => "protectionLevel",
         0x0101_000e => "enabled",
         0x0101_000f => "debuggable",
         0x0101_0010 => "exported",

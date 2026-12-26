@@ -113,6 +113,58 @@ pub const PLATFORM: &[Permission] = &[
     p("INTERACT_ACROSS_USERS_FULL", "signature|installer|role", "system", false),
 ];
 
+/// The levels and flags of `android:protectionLevel`, as the platform's `attrs_manifest.xml` names their values.
+const LEVELS: [&str; 5] = ["normal", "dangerous", "signature", "signature|privileged", "internal"];
+const FLAGS: &[(u32, &str)] = &[
+    (0x10, "privileged"),
+    (0x20, "development"),
+    (0x40, "appop"),
+    (0x80, "pre23"),
+    (0x100, "installer"),
+    (0x200, "verifier"),
+    (0x400, "preinstalled"),
+    (0x800, "setup"),
+    (0x1000, "instant"),
+    (0x2000, "runtime"),
+    (0x4000, "oem"),
+    (0x8000, "vendorPrivileged"),
+    (0x1_0000, "textClassifier"),
+    (0x8_0000, "configurator"),
+    (0x10_0000, "incidentReportApprover"),
+    (0x20_0000, "appPredictor"),
+    (0x40_0000, "module"),
+    (0x80_0000, "companion"),
+    (0x100_0000, "retailDemo"),
+    (0x200_0000, "recents"),
+    (0x400_0000, "role"),
+    (0x800_0000, "knownSigner"),
+];
+
+/// A compiled `android:protectionLevel` as a manifest writes it: `signature|privileged` for 0x12. Bits without a
+/// name are kept as a number.
+pub fn protection_level(value: u32) -> String {
+    let (base, mut rest) = (value & 0xf, value & !0xf);
+    let mut names = Vec::new();
+    match LEVELS.get(base as usize) {
+        Some(level) => names.push((*level).to_owned()),
+        None => rest |= base,
+    }
+    // `signatureOrSystem` is the older spelling of both.
+    if base == 3 {
+        rest &= !0x10;
+    }
+    for &(bit, name) in FLAGS {
+        if rest & bit != 0 {
+            names.push(name.to_owned());
+            rest &= !bit;
+        }
+    }
+    if rest != 0 {
+        names.push(format!("{rest:#x}"));
+    }
+    names.join("|")
+}
+
 /// The base level of a protection level string: `dangerous` for `dangerous|instant`.
 pub fn base_level(level: &str) -> &str {
     level.split('|').next().unwrap_or(level)

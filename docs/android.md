@@ -39,6 +39,8 @@ For one file the result holds:
   `contacts`, `phone`, `sms`, `storage`, `network`, `boot`, ...) and `privacy: true` when it reaches personal data
   or capture hardware. Platform levels come from the AOSP platform manifest at the `android14-release` tag; a
   permission the app declares itself shows its declared level and `declared_here`; any other is `unknown`.
+- `declared_permissions`: the permissions the app itself defines, each with its `protection_level` by name
+  (`signature|privileged`), as the manifest's source writes it.
 - `start_at_boot`: receivers of `BOOT_COMPLETED`, `LOCKED_BOOT_COMPLETED` or `QUICKBOOT_POWERON`, code that runs
   when the device starts with no user action.
 - `components` (the first 60; `components_total` counts all): activities, activity aliases, services, receivers
@@ -96,7 +98,8 @@ with the binary tools (after `fs_extract` of the APK) to decompile the bound fun
   direct calls. APIs: `AudioRecord`, `MediaRecorder` audio and video sources, `SpeechRecognizer`,
   `AlwaysOnHotwordDetector`, `AudioPlaybackCaptureConfiguration`, `Camera`, camera2 `CameraManager.openCamera`
   and `CameraDevice` sessions, `MediaProjection` and `MediaProjectionManager`, `PixelCopy`, accessibility window
-  reads, `LocationManager`, Wi-Fi scans, and `TelephonyManager`/`Build` device identifiers.
+  reads (the text of an `AccessibilityNodeInfo` only in an app with an `AccessibilityService`, and not in AndroidX,
+  which describes the app's own views), `LocationManager`, Wi-Fi scans, and `TelephonyManager`/`Build` device identifiers.
 - `accessibility_services`: classes extending `AccessibilityService`, which can read everything on screen once
   enabled.
 - `media` sums them up; a directory page keeps `media` and `capture_apis_total` per file.

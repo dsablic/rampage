@@ -10,7 +10,7 @@ fn strings_calls_captures_and_reachability() {
     let code = index(&dex);
     let url = (0..dex.header.strings.count).find(|&index| dex.string_text(index) == SAMPLE_URL).unwrap();
     assert_eq!(code.string_users[&url], [format!("{CAPTURE_CLASS}->start()V")]);
-    let uses = capture_uses(&code.calls);
+    let uses = capture_uses(&code.calls, false);
     assert_eq!(uses.len(), 1);
     assert_eq!(uses[0].medium, "microphone");
     assert_eq!(uses[0].permissions, ["android.permission.RECORD_AUDIO"]);

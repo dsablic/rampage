@@ -420,9 +420,10 @@ pub(crate) fn diff_facts(path: &Path) -> Result<BTreeMap<&'static str, Vec<Strin
             calls.entry(caller).or_default().extend(callees);
         }
     }
+    let screen_reader = !app_facts(&opened).graph.subclasses(rampage_dex::scan::ACCESSIBILITY_SERVICE).is_empty();
     facts.insert(
         "capture_apis",
-        rampage_dex::scan::capture_uses(&calls)
+        rampage_dex::scan::capture_uses(&calls, screen_reader)
             .iter()
             .map(|capture| format!("{} {}", capture.medium, capture.api))
             .collect(),
@@ -564,7 +565,6 @@ fn dex_rows(opened: &Opened) -> Vec<Value> {
 /// Capture APIs listed at most, and methods a reachability walk visits.
 const MAX_CAPTURE_ROWS: usize = 50;
 const MAX_REACHED: usize = 200_000;
-const ACCESSIBILITY_SERVICE: &str = "Landroid/accessibilityservice/AccessibilityService;";
 
 /// The Android capture and personal-data APIs the code invokes, each with its callers, the permissions that guard
 /// it (and whether the manifest requests one), and the start-at-boot receivers whose code reaches a caller; plus
@@ -584,7 +584,8 @@ fn privacy(opened: &Opened) -> Value {
     }
     // The class hierarchy across every DEX file: a subclass in classes2.dex of a class in classes.dex counts.
     let facts = app_facts(opened);
-    accessibility.extend(facts.graph.subclasses(ACCESSIBILITY_SERVICE).iter().map(|class| class_name(class)));
+    accessibility
+        .extend(facts.graph.subclasses(rampage_dex::scan::ACCESSIBILITY_SERVICE).iter().map(|class| class_name(class)));
     let manifest = opened.manifest();
     let requested: HashSet<&str> = manifest
         .map(|manifest| manifest.uses_permissions.iter().map(|permission| permission.name.as_str()).collect())
@@ -602,7 +603,7 @@ fn privacy(opened: &Opened) -> Value {
         })
         .unwrap_or_default();
     let reached = rampage_dex::scan::reachable(&calls, &boot, MAX_REACHED);
-    let uses = rampage_dex::scan::capture_uses(&calls);
+    let uses = rampage_dex::scan::capture_uses(&calls, !accessibility.is_empty());
     let rows: Vec<Value> = uses
         .iter()
         .take(MAX_CAPTURE_ROWS)

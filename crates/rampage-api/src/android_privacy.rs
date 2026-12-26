@@ -291,8 +291,12 @@ impl Survey<'_> {
     fn scan(&mut self) {
         let captures: Vec<(u32, u32)> =
             self.api_callers(|class, name| rampage_dex::scan::capture_api(&format!("{class}->{name}(")).is_some());
+        let screen_reader = !self.graph.subclasses(rampage_dex::scan::ACCESSIBILITY_SERVICE).is_empty();
         for (caller, api) in captures {
             let text = self.graph.method(api).text.clone();
+            if !rampage_dex::scan::captures(&text, &self.graph.method(caller).text, screen_reader) {
+                continue;
+            }
             let Some((medium, permissions)) = rampage_dex::scan::capture_api(&text) else { continue };
             let mut evidence = vec![format!("invokes {text}")];
             if !permissions.is_empty() {
@@ -408,7 +412,7 @@ impl Survey<'_> {
         if has(&WORKERS) && matches!(name.as_str(), "doWork" | "startWork" | "onStartJob" | "createWork") {
             return Some(Entry::Job("a scheduled job (WorkManager or JobScheduler)"));
         }
-        if has(&["Landroid/accessibilityservice/AccessibilityService;"])
+        if has(&[rampage_dex::scan::ACCESSIBILITY_SERVICE])
             && matches!(name.as_str(), "onAccessibilityEvent" | "onServiceConnected" | "onKeyEvent")
         {
             return Some(Entry::Accessibility);
