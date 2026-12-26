@@ -2028,7 +2028,9 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       listing cap was most of it; the rest were pool constants (pointers read as text, strings left out of the file,
       the pointer's own bytes) and like functions paired crosswise. Two releases of a public ESP32 firmware with
       10,500 functions: 3,514 changed before, 136 now. The MicroPython pair of F2 was out of reach for a rerun.
-- [ ] ESP8266 IROM function recall, 61% (X6).
+- [x] (2026-12-27) ESP8266 IROM function recall, 61% (X6): functions only a pointer table names (command handlers), and
+      no more false starts at a literal ahead of a prologue. Tasmota 16.1.0 against its linker map: 88% to 97% of the
+      global functions. The MicroPython image of X6 was out of reach for a rerun.
 - [x] (2026-12-26) `privacy_surface`: AndroidX `AccessibilityNodeInfo.getText` is not screen capture (A3). It counts
       only where the app has an `AccessibilityService`, as R8 may rename the library. Simple Flashlight has none left.
 - [x] (2026-12-26) `dex_metadata`: declared-permission protection level by name. `aapt2` 9.5.3 on Simple Flashlight

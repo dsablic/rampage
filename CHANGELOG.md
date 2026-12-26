@@ -954,6 +954,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - The C of an ELF image reads the addresses its loader fills in, where LLVM's linker leaves the words 0 in the file
   (x86-64, AArch64 and other `RELA` targets): a jump through a table of labels has its cases in such an image too.
 
+- ESP8266 code: functions that only a table of pointers names (a command table's handlers) are found, and a function's
+  literal ahead of its prologue no longer starts a false one. On three Tasmota builds 95 to 97% of the functions in
+  the linker map are found, 88 to 93% before.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

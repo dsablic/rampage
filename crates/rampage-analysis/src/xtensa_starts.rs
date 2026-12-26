@@ -4,8 +4,13 @@
 //! A candidate is kept only when straight-line decoding from it reaches a return or jump without an invalid
 //! instruction, which rules out literal-pool words that happen to match.
 
+use std::collections::BTreeSet;
+
 use rampage_arch::{Arch, Disassembler, Flow, XtensaDisassembler};
 use rampage_loaders::Binary;
+
+use crate::discover::Program;
+use crate::memory::Memory;
 
 /// Instructions decoded from a candidate before it must have reached a return or an unconditional jump.
 const MAX_CHECKED_INSTRUCTIONS: usize = 256;
@@ -57,12 +62,14 @@ fn ends_function(before: &[u8]) -> bool {
 /// Where the call0 function whose `addi a1, a1, -frame` is at `prologue` starts: GCC schedules argument moves and
 /// literal loads ahead of the stack adjustment, so the start is the 4-byte aligned address just after the previous
 /// function's return (and padding) from which straight-line decoding lands on the prologue. `prologue` itself when
-/// no such address is near.
-fn scheduled_start(before: &[u8], base: u64, prologue: u64) -> u64 {
+/// no such address is near. A word that is an address of the image (`is_address`) is the function's literal pool, which
+/// GCC may place there too, not instructions.
+fn scheduled_start(before: &[u8], base: u64, prologue: u64, is_address: impl Fn(u64) -> bool) -> u64 {
     let lowest = prologue.saturating_sub(MAX_SCHEDULED_BEFORE_PROLOGUE).max(base).next_multiple_of(4);
     for start in (lowest..prologue).step_by(4) {
         let offset = (start - base) as usize;
-        if !ends_function(&before[..offset]) {
+        let word = before.get(offset..offset + 4).and_then(|word| word.try_into().ok()).map(u32::from_le_bytes);
+        if !ends_function(&before[..offset]) || word.is_some_and(|word| is_address(u64::from(word))) {
             continue;
         }
         let mut at = offset;
@@ -111,12 +118,73 @@ pub fn prologue_seeds(binary: &Binary) -> Vec<u64> {
         for offset in (first as usize..bytes.len().saturating_sub(2)).step_by(4) {
             let address = segment.address + offset as u64;
             if prologue(&bytes[offset..], call0) && decodes_cleanly(binary, &mut decoder, address) {
-                let start = if call0 { scheduled_start(&bytes[..offset], segment.address, address) } else { address };
+                let is_address = |word| binary.segment_containing(word).is_some();
+                let start = match call0 {
+                    true => scheduled_start(&bytes[..offset], segment.address, address, is_address),
+                    false => address,
+                };
                 seeds.push(start);
             }
         }
     }
     seeds
+}
+
+/// Rounds of discovery that may add functions of pointer tables: one table's functions can load another's address.
+pub(crate) const MAX_TABLE_ROUNDS: usize = 4;
+/// Code pointers in a row that make a table. One or two are as often numbers.
+const MIN_TABLE: usize = 3;
+
+/// Call0 functions (ESP8266) that only a table of pointers names, which no prologue need show: a command table's
+/// handlers load their literals first. A table is [`MIN_TABLE`] or more words in a row that may each start
+/// a function ([`Memory::may_point_to_code`]), also where discovery took the words for code; one with more than a
+/// quarter of them inside blocks of functions is a switch's.
+pub(crate) fn table_seeds(binary: &Binary, program: &Program) -> Vec<u64> {
+    if binary.arch != Arch::Xtensa || binary.big_endian || !binary.xtensa_call0() {
+        return Vec::new();
+    }
+    let mut blocks: Vec<(u64, u64)> =
+        program.functions.iter().flat_map(|function| &function.blocks).map(|block| (block.start, block.end)).collect();
+    blocks.sort_unstable();
+    // The furthest end of the blocks up to each one.
+    let mut furthest = 0;
+    let ends: Vec<u64> = blocks
+        .iter()
+        .map(|&(_, end)| {
+            furthest = end.max(furthest);
+            furthest
+        })
+        .collect();
+    let in_code = |address: u64| match blocks.partition_point(|&(start, _)| start <= address) {
+        0 => false,
+        index => address < ends[index - 1],
+    };
+    let starts: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
+    let mut seeds = BTreeSet::new();
+    let mut judge = |table: &[u64]| {
+        if table.len() >= MIN_TABLE
+            && table.iter().any(|&word| word != table[0])
+            && table.iter().filter(|&&word| !starts.contains(&word) && in_code(word)).count() <= table.len() / 4
+        {
+            seeds.extend(table.iter().filter(|&word| !starts.contains(word) && !in_code(*word)));
+        }
+    };
+    for segment in &binary.segments {
+        let Some(bytes) = binary.read(segment.address, segment.size.min(segment.file_size)) else { continue };
+        let first = segment.address.next_multiple_of(4) - segment.address;
+        let mut table = Vec::new();
+        for &word in bytes.get(first as usize..).unwrap_or_default().as_chunks::<4>().0 {
+            let word = u64::from(u32::from_le_bytes(word));
+            if binary.is_code(word) && (starts.contains(&word) || binary.may_point_to_code(word)) {
+                table.push(word);
+            } else {
+                judge(&table);
+                table.clear();
+            }
+        }
+        judge(&table);
+    }
+    seeds.into_iter().collect()
 }
 
 #[cfg(test)]

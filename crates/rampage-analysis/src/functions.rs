@@ -211,6 +211,15 @@ where
             program = discover(&seeds)?;
         }
     }
+    for _ in 0..crate::xtensa_starts::MAX_TABLE_ROUNDS {
+        let mut found = crate::xtensa_starts::table_seeds(binary, &program);
+        found.retain(|start| excluded.iter().all(|range| !range.contains(start)));
+        if found.is_empty() {
+            break;
+        }
+        seeds.extend(found);
+        program = discover(&seeds)?;
+    }
     // Raw Cortex-M: functions named only inside records the discovered code addresses (thread definitions,
     // descriptors), a few rounds while each finds more.
     if record_pointers::applies(binary) {

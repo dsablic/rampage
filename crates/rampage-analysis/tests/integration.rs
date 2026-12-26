@@ -2,6 +2,7 @@
 //! relinks one executable instead of one per file. Select a file's tests with `--test integration <file>::`.
 
 mod arm_switches;
+mod call0_tables;
 mod capture_identity;
 mod classes_named_bounded;
 mod code_integrity;

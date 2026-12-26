@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuilds the pair of ESP32 application images from moved.c, between which nearly everything only moved, for
-# diff_firmware: esp32-moved-v1.bin and esp32-moved-v2.bin (-DMOVED). The container, compiler and esptool are the
+# Rebuilds, with the ESP32 compiler alone:
+#   esp32-moved-v1.bin / -v2.bin  ESP32 application images from moved.c (the second with -DMOVED), between which
+#                                 nearly everything only moved, for diff_firmware
+#   call0-tables.elf              call0 code from call0-tables.c, stripped, whose handlers only a table names, for
+#                                 function discovery
+# The container, compiler and esptool are the
 # ones build.sh pins; see there for the toolchain to download into $XTENSA_TOOLCHAIN.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -30,4 +34,8 @@ image=gcc:13@sha256:8c0fe724784c6d617cb582f79ddaf5dd2233aaba2fb7a14e0b9d03348fea
     esptool.py --chip esp32 elf2image --flash_mode dio --flash_freq 40m --flash_size 1MB --elf-sha256-offset 0xb0 \
       -o esp32-moved-$name.bin /tmp/$name.elf >/tmp/log || { cat /tmp/log >&2; exit 1; }
   done
-  chown "$(stat -c %u:%g moved.c)" esp32-moved-*'
+  $esp-gcc -Os -g0 -mabi=call0 -mlongcalls -mtext-section-literals -ffreestanding -nostdlib -nostartfiles \
+    -fno-builtin -ffunction-sections -fno-ipa-icf -Wl,--build-id=none -Wl,-T,call0-tables.ld -s \
+    -o call0-tables.elf call0-tables.c
+  chown "$(stat -c %u:%g moved.c)" esp32-moved-* call0-tables.elf'
+python3 -I ../scrub-paths.py --check call0-tables.elf

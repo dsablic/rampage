@@ -383,10 +383,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   run as if the file were unlimited. ESP app images are read as the ESP8266 and ESP32/S2/S3 bootloaders load them:
   ESP8266 `0xEA` (rBoot, v2) images and encrypted flash are not decoded, and secure-boot signatures are not
   checked. `find_main` finds `app_main` only through ESP-IDF's `main_task` log lines. ESP8266 discovery finds fewer
-  functions than ESP32 discovery: on a public MicroPython build it found 61% of the symbol table's starts (91% in
-  IRAM, 60% in flash-mapped IROM), against over 99% on ESP32 builds. A flash dump is read from flash 0x1000 only when
-  it starts with an ESP32 or ESP32-S2 bootloader or its partition table at file 0x7000 points at application images
-  0x1000 bytes early; other dumps that start part-way into flash are read as if they started at flash 0.
+  functions than ESP32 discovery: 95 to 97% of the global functions in the linker maps of three Tasmota builds,
+  against over 99% on ESP32 builds. What is left is named only by one or two pointers in a record, or by nothing. A
+  flash dump is read from flash 0x1000 only when it starts with an ESP32 or ESP32-S2 bootloader or its partition table
+  at file 0x7000 points at application images 0x1000 bytes early; other dumps that start part-way into flash are read
+  as if they started at flash 0.
 - `find_main`'s static initializers come from ELF `DT_PREINIT_ARRAY`/`DT_INIT`/`.ctors`/`DT_INIT_ARRAY` (the
   sections when there is no dynamic section; relative relocations fill a position-independent image's slots) and
   Mach-O `__mod_init_func` (chained rebases followed) and `__init_offsets`, at most 4,096 entries a table (the rest
