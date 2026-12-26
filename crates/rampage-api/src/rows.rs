@@ -321,6 +321,9 @@ pub struct Summary<'a> {
     /// A relocatable object's layout: where its sections start, its externs, and the relocations applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relocatable: Option<RelocatableSummary<'a>>,
+    /// A MIPS ELF's ISA revision, ABI, floating point and extensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mips: Option<rampage_loaders::MipsIsa>,
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub entry: Option<u64>,
     pub segments: &'a [Segment],

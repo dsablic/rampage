@@ -2032,7 +2032,8 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-26) `dex_metadata`: declared-permission protection level by name. `aapt2` 9.5.3 on Simple Flashlight
       5.10.1 agrees on the package, versions, SDKs, the 3 permissions, the 3 features and all 40 components with their
       `exported` and `permission` (A2).
-- [ ] `binary_info`: report the MIPS ISA revision (agent task 3).
+- [x] (2026-12-26) `binary_info`: report the MIPS ISA revision (agent task 3): `mips`, with the ABI, floating point and
+      extensions, from `e_flags` and the abiflags record.
 - [ ] Rerun agent task 6 to confirm the `diff_builds` hint leads to `diff_firmware`.
 - [ ] `check_claim` on a Cortex-M function whose table lives in SRAM it fills lazily comes back unknown (the
       table address is unmapped); consider a documented way to supply zeroed RAM, without assuming it silently.

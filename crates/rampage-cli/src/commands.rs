@@ -1444,6 +1444,12 @@ pub fn info(out: &mut impl Write, path: &Path, view: Option<crate::args::OutputV
             relocatable.base, relocatable.externs, relocatable.relocations_applied
         )?;
     }
+    if let Some(mips) = &summary.mips {
+        let float = mips.float.map(|float| format!("{float} float"));
+        let facts = [mips.abi, float.as_deref(), mips.processor].into_iter().flatten();
+        let facts: Vec<&str> = facts.chain(mips.extensions.iter().copied()).collect();
+        writeln!(out, "isa       {}", [&[mips.isa.as_str()], facts.as_slice()].concat().join(", "))?;
+    }
     match summary.entry {
         Some(entry) => writeln!(out, "entry     {entry:#x}")?,
         None => writeln!(out, "entry     none")?,

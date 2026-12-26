@@ -1073,6 +1073,7 @@ impl Project {
                 comdats: relocated.comdats,
                 directives: &relocated.directives,
             }),
+            mips: binary.mips_isa(),
             entry: binary.entry,
             segments: &binary.segments,
             sections: &binary.sections,

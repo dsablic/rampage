@@ -106,7 +106,8 @@ Areas marked *experimental* are outside the [stability policy](stability.md).
   whose header marks it: odd code addresses, `jalx` and jumps through registers holding odd addresses select it,
   `EXTEND`ed and PC-relative instructions decode, `$gp` and GOT entries resolve in both modes, and `disassemble`,
   `list_functions`, `xrefs`, `decompile` (Ghidra's `ISA_MODE`) and `evaluate_function` work on it. microMIPS is not
-  decoded: an ELF whose header marks it gets a `binary_info` warning and a `list_functions` note. MIPS operands are
+  decoded: an ELF whose header marks it gets a `binary_info` warning and a `list_functions` note. `binary_info` gives
+  a MIPS ELF's ISA revision, ABI, floating point and extensions in `mips`. MIPS operands are
   typed for constant search, and `find_main` follows glibc's and musl's `__start`. MIPS32 boot ROMs and bare-metal images open as Raw projects ([Raw
   code](raw-code.md#mips-boot-roms-and-bare-metal-mips)). Native, specification-derived decoders are the preferred
   direction where machine-readable specifications exist.

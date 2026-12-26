@@ -16,6 +16,7 @@ pub mod linkage;
 mod load;
 mod loaded_pointers;
 mod macho;
+mod mips_isa;
 mod model;
 pub mod msvc;
 mod raw;
@@ -48,6 +49,7 @@ pub use linkage::{
 };
 pub use load::{Binary, Embedded, ImageAt, InventorySourceContext, LoadError};
 pub use loaded_pointers::LoadedPointers;
+pub use mips_isa::MipsIsa;
 pub use model::{Export, Format, Import, ImportSlot, Perms, Section, SectionKind, Segment, Symbol, SymbolKind};
 pub use raw::{
     CORTEX_M_SRAM, MAX_RAW_BYTES, MAX_RAW_NATIVE_BYTES, MAX_RAW_REGIONS, MAX_RAW_SEEDS, RawCodeImage, RawCodeOptions,

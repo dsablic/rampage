@@ -941,6 +941,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   capture: `AccessibilityNodeInfo.getText` counts only in an app with an `AccessibilityService`, and not in AndroidX.
 - `dex_metadata` names the protection level of a permission the app declares (`signature|privileged`), where it gave
   the compiled number (`"2"`).
+- `binary_info` says what a MIPS ELF was compiled for in `mips`: the ISA revision (`mips32r2`), the ABI, soft or hard
+  floating point, extensions (`mips16e`, `dsp`, `msa`) and the processor family the header names. It reads files
+  without section headers, such as OpenWrt's.
 
 ## 1.22.1 (2026-12-05)
 
