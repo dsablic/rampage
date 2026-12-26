@@ -172,6 +172,7 @@
     "firmware/locks-x64.elf": "08a75a9aa5de1aa1fec03fa3bd9be2a1aa875588d9354a2b8ccff1ca363ecf39",
     "firmware/raw-cortex-m-crc.elf": "57a720fe2935dc37189d21871186adce61fafacd84226d001dd72833bb8c3315",
     "firmware/raw-cortex-m-decompile.elf": "8c6c2af9d385eeb9e2263d1f27b9a1d679c2b5139029cf8750ea5f3b22dcda31",
+    "firmware/raw-cortex-m-lazy-crc.elf": "f058f5ca45d8452fb8b619c8d2205f48ae10161cd98e4cbd2351ebf66f01290e",
     "firmware/raw-cortex-m-locks.elf": "1f2a8a5e8f102e297c7feb04786bfca57f2e65152ed958b07014513b2af9bb67",
     "firmware/raw-cortex-m-peripherals.elf": "018999fcab2fd47df26266b51ddcf2f9c3c5ebb6bed38a5a644cef7240747cc9",
     "firmware/raw-cortex-m-ramapp-lo.elf": "9b1a718208faf38792d3a592783174ab85722b9778172ef85f7228f20fa2ac47",

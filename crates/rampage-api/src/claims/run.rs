@@ -128,7 +128,8 @@ fn needs_for(stop: StopReason) -> &'static str {
             "the import has no library model: check the function's callees instead, or give what it reads with memory"
         }
         StopReason::UnmappedRead | StopReason::UnmappedWrite => {
-            "the memory it touches: map it with memory or mmio, or run its initialiser first with setup"
+            "the memory it touches: a device register with mmio; RAM as a zero-filled region of a Raw project, \
+             {\"kind\": \"ram\", \"base_address\", \"length\"} in raw.regions"
         }
         StopReason::UserOp | StopReason::UnsupportedOp | StopReason::InvalidInstruction => {
             "an instruction the interpreter cannot run: a different function, or a claim checked statically"

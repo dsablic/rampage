@@ -2039,8 +2039,10 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-26) `binary_info`: report the MIPS ISA revision (agent task 3): `mips`, with the ABI, floating point and
       extensions, from `e_flags` and the abiflags record.
 - [ ] Rerun agent task 6 to confirm the `diff_builds` hint leads to `diff_firmware`.
-- [ ] `check_claim` on a Cortex-M function whose table lives in SRAM it fills lazily comes back unknown (the
-      table address is unmapped); consider a documented way to supply zeroed RAM, without assuming it silently.
+- [x] (2026-12-27) `check_claim` on a Cortex-M function whose table lives in SRAM it fills lazily came back unknown
+      (the table address is unmapped). The SRAM below the vector table's stack pointer has been mapped since; for other
+      RAM the answer now names the `ram` region to give, and the docs say how. No RAM is assumed silently: the result
+      lists what was read unset.
 
 ## Incremental analysis: later slices (2026-11-20)
 

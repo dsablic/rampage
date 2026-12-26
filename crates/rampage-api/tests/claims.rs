@@ -219,6 +219,43 @@ fn a_table_crc_needs_its_initialiser_and_never_refutes_without_it() {
     }
 }
 
+/// A Cortex-M CRC-32 that fills its table in SRAM on the first call. Opened without its vector table the Raw image has
+/// no SRAM, which the answer says and how to give it; with a `ram` region, or the SRAM the vector table's stack pointer
+/// shows, the claim is verified, on a table the evidence says was read unset. The same loop without the fill reads an
+/// empty table, which refutes nothing.
+#[test]
+fn a_table_filled_on_first_use_needs_the_ram_mapped() {
+    let elf = "firmware/raw-cortex-m-lazy-crc.elf";
+    let (lazy, filled) = (symbol(elf, "crc32_lazy"), symbol(elf, "crc32_filled"));
+    let open = |extra: Value| {
+        let mut request = json!({"profile": "cortex-m3", "offset": 0, "base_address": "0x8000000"});
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let request: RawProjectRequest = serde_json::from_value(request).unwrap();
+        let path = std::path::PathBuf::from(format!("{FIXTURES}firmware/raw-cortex-m-lazy-crc.bin"));
+        Session::default().open_raw(&path, &request).unwrap()
+    };
+    let claim =
+        |function: &str, algorithm: &str| json!({"kind": "computes", "function": function, "algorithm": algorithm});
+    let without = check(&open(json!({"seeds": [lazy]})), claim(&lazy, "crc32"));
+    verdict(&without, "unknown");
+    assert_eq!(without["evidence"]["stop"], "unmapped_read", "{without:#}");
+    assert!(without["needs"].as_str().unwrap().contains("raw.regions"), "{without:#}");
+    let region = json!([{"kind": "ram", "base_address": "0x20000000", "length": 0x1000}]);
+    for project in [open(json!({"seeds": [lazy], "regions": region})), open(json!({"vector_table": true}))] {
+        let with = check(&project, claim(&lazy, "crc32"));
+        verdict(&with, "verified");
+        assert_eq!(with["evidence"]["reads_unset_data"][0], "0x200003f8", "{with:#}");
+        verdict(&check(&project, claim(&lazy, "crc32c")), "unknown");
+        verdict(&check(&project, claim(&filled, "crc32")), "unknown");
+        // A setup call fills it, and what it leaves is kept.
+        let mut after = claim(&filled, "crc32");
+        after["setup"] = json!([{"at": lazy, "args": [{"buffer": {"hex": "00"}}, 1]}]);
+        verdict(&check(&project, after.clone()), "verified");
+        after["algorithm"] = json!("crc32c");
+        verdict(&check(&project, after), "refuted");
+    }
+}
+
 /// A MIPS boot ROM whose boot_main calls the loaded image through a pointer: calls it makes directly are verified,
 /// but a callee it does not call directly is unknown, since the pointer may reach it.
 #[test]

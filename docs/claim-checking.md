@@ -75,7 +75,12 @@ whole buffer, unless `prefix: true` compares only its first bytes.
 A run that does not return gives unknown, with the stop and what would let it finish:
 
 - `step_limit`: a larger `max_steps`;
-- an unmapped MMIO write: `mmio`;
+- an unmapped read or write of a device register: `mmio`;
+- an unmapped read or write of RAM: a Raw project with a `ram` region there. A Cortex-M project opened with its vector
+  table has the SRAM below the initial stack pointer already; for other RAM (a second bank, a heap above the stack,
+  an image without a vector table) add `{"kind": "ram", "base_address": "0x20000000", "length": 65536}` to
+  `raw.regions`. It starts zeroed, and a run that reads it before writing it lists the addresses in
+  `reads_unset_data`;
 - an import without a model: check its callees instead.
 
 ### computes: an algorithm or an expression

@@ -958,6 +958,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   literal ahead of its prologue no longer starts a false one. On three Tasmota builds 95 to 97% of the functions in
   the linker map are found, 88 to 93% before.
 
+- `check_claim` on a run that stops at unmapped memory says how to give RAM (a `ram` region of the Raw project); it
+  named `memory`, which writes only into memory that is mapped.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes
