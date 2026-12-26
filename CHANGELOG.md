@@ -57,6 +57,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Hard-float ARM ELF: a `double` parameter is one (`float8 param_1`), and calls pass it. It showed as `in_d0` or as two
   floats, and calls left it out or passed its low half or two halves. A register left empty before it, as `s1` is in
   `f(float, double)`, is no parameter. Also for a Cortex-M4F, whose FPU has no doubles, so that code moves their halves.
+- MIPS: calls through the GOT keep their names in decompiled C after another call where the compiler kept `$gp` in a
+  register that a call may change, as it does for a callee it knows leaves that one alone. They showed as
+  `(**(code **)(v + -0x7f94))(...)`, mostly in MIPS16e programs, whose code cannot use `$gp` directly.
 - 32-bit ARM: `ldr pc, [sp], #4`, how a lone `push {lr}` is popped, is a return also in a function that makes a call on
   one path only. It showed as a call through `UNRECOVERED_JUMPTABLE`, whose result the function returned.
 - Functions with a `switch` on a value looked up in constant data (`switch (*names[i & 7])`) decompile where Ghidra took

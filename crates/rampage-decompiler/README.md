@@ -99,6 +99,8 @@ pass, one the first did not have and the callee does not read.
 - `startingType` starts type inference from two more things: a value entered with in a hard-float argument register that
   nothing types is a float, and evidence from elsewhere (`setInferenceHint`) counts as the value's own uses do.
   `floatRegisterTyping` is set only when the ELF header declares the hard-float ABI.
+- `FollowGlobalPointer` is a rule of ours that keeps a value known to be MIPS's global pointer on every path (from
+  `set_entry_registers`) known after a call that Ghidra takes to change its register.
 - `NameRegisters` also cuts the extension of narrow parameters to what a caller guarantees (`extendedArgumentBytes`).
 - `FindStringArguments` lets a constant passed as a pointer-sized integer parameter of a derived prototype still be a
   known string's address (`integerPointerArgument`).

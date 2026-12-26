@@ -797,10 +797,9 @@ struct Handle {
     // Functions whose call-site overrides and comments the virtual call pass set, cleared before the next one.
     std::set<uintb> virtualTouched;
     // Register values at every function's entry (see `rampage_decomp_entry_registers`): a register holding the
-    // entry's own address (MIPS PIC `t9`) and one holding a constant (MIPS `gp`). Empty names track nothing.
+    // entry's own address (MIPS PIC `t9`); the one holding a constant (MIPS `gp`) is the architecture's
+    // `globalPointerRegister`. An empty name tracks nothing.
     std::string entryAddressRegister;
-    std::string entryConstantRegister;
-    uintb entryConstant = 0;
     bool preparingTypeHintContext = false;
     bool poisoned = false;
     bool fallbackError = false;
@@ -4332,16 +4331,17 @@ const char *rampage_decomp_entry_registers(void *h, const char *address, const c
         std::string constantName = constant != nullptr ? constant : "";
         // Unknown registers fail here, not in the middle of a decompilation.
         if (!addressName.empty()) handle->arch->translate->getRegister(addressName);
-        if (!constantName.empty()) handle->arch->translate->getRegister(constantName);
+        VarnodeData constantRegister{nullptr, 0, 0};
+        if (!constantName.empty()) constantRegister = handle->arch->translate->getRegister(constantName);
         handle->entryAddressRegister = addressName;
-        handle->entryConstantRegister = constantName;
-        handle->entryConstant = value;
+        handle->arch->globalPointerRegister = constantRegister;
+        handle->arch->globalPointer = constantName.empty() ? 0 : value & calc_mask(int4(constantRegister.size));
     });
 }
 
 // Records the entry register values for the function at `entry`, before its flow is followed.
 void trackEntryRegisters(Handle *handle, const Address &entry) {
-    if (handle->entryAddressRegister.empty() && handle->entryConstantRegister.empty()) return;
+    if (handle->entryAddressRegister.empty() && handle->arch->globalPointerRegister.space == nullptr) return;
     Architecture *arch = handle->arch;
     Address end = entry + 1;
     TrackedSet &set = arch->context->createSet(entry, end);
@@ -4351,10 +4351,10 @@ void trackEntryRegisters(Handle *handle, const Address &entry) {
         tracked.val = entry.getOffset();
         set.push_back(tracked);
     }
-    if (!handle->entryConstantRegister.empty()) {
+    if (handle->arch->globalPointerRegister.space != nullptr) {
         TrackedContext tracked;
-        tracked.loc = arch->translate->getRegister(handle->entryConstantRegister);
-        tracked.val = handle->entryConstant;
+        tracked.loc = handle->arch->globalPointerRegister;
+        tracked.val = handle->arch->globalPointer;
         set.push_back(tracked);
     }
 }

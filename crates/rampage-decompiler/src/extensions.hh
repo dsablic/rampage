@@ -154,6 +154,10 @@ public:
         return isDarwin ? 4 : 0;
     }
 
+    // What the global pointer register of every function holds (MIPS `gp`), where that is known: null without a space.
+    ghidra::VarnodeData globalPointerRegister{nullptr, 0, 0};
+    ghidra::uintb globalPointer = 0;
+
     // The functions found to return a value in a float register that nothing locks, by entry (RecoverResult).
     std::set<ghidra::Address> floatResults;
 
@@ -1574,6 +1578,62 @@ public:
     }
 };
 
+// Follows the global pointer through calls. The compiler keeps it in a register that Ghidra takes a call to change
+// where it knows that the callee does not (`move $t2, $gp`), and reads the global table through it afterwards.
+class FollowGlobalPointer : public ghidra::Rule {
+    static bool isCallEffect(const ghidra::PcodeOp *op) {
+        using namespace ghidra;
+        if (op->isIndirectCreation() || op->getOut()->isPersist()
+            || op->getIn(1)->getSpace()->getType() != IPTR_IOP) return false;
+        const PcodeOp *cause = PcodeOp::getOpFromConst(op->getIn(1)->getAddr());
+        return cause->code() == CPUI_CALL || cause->code() == CPUI_CALLIND;
+    }
+
+    // Whether `vn` is the global pointer on every path, if no call changes it.
+    static bool isGlobalPointer(const ghidra::Varnode *vn, ghidra::uintb pointer) {
+        using namespace ghidra;
+        bool found = false;
+        std::set<const Varnode *> visited{vn};
+        std::vector<const Varnode *> pending{vn};
+        while (!pending.empty()) {
+            const Varnode *value = pending.back();
+            pending.pop_back();
+            if (visited.size() > 256) return false;
+            if (value->isConstant()) {
+                if (value->getOffset() != pointer) return false;
+                found = true;
+                continue;
+            }
+            if (!value->isWritten()) return false;
+            const PcodeOp *def = value->getDef();
+            int4 count = 1;
+            if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
+            else if (def->code() != CPUI_COPY && (def->code() != CPUI_INDIRECT || !isCallEffect(def))) return false;
+            for (int4 i = 0; i < count; ++i)
+                if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+        }
+        return found;
+    }
+
+public:
+    explicit FollowGlobalPointer(const std::string &group) : Rule(group, 0, "followglobalpointer") {}
+    ghidra::Rule *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new FollowGlobalPointer(getGroup()) : nullptr;
+    }
+    void getOpList(std::vector<ghidra::uint4> &operations) const override {
+        operations.push_back(ghidra::CPUI_INDIRECT);
+    }
+    ghidra::int4 applyOp(ghidra::PcodeOp *op, ghidra::Funcdata &data) override {
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        if (arch.globalPointerRegister.space == nullptr
+            || op->getOut()->getSize() != ghidra::int4(arch.globalPointerRegister.size) || !isCallEffect(op)
+            || !isGlobalPointer(op->getIn(0), arch.globalPointer)) return 0;
+        data.totalReplaceConstant(op->getOut(), arch.globalPointer);
+        data.opDestroy(op);
+        return 1;
+    }
+};
+
 // Adds a rule to each pool of `action` called `name`; returns how many there are.
 template <typename Added> int addRule(ghidra::Action *action, const std::string &name, const std::string &group) {
     if (auto *pool = dynamic_cast<ghidra::ActionPool *>(action)) {
@@ -1615,7 +1675,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || replaceAction<ActionReturnRecovery, RecoverResult>(all) != 1
         || replaceAction<ActionActiveReturn, RecoverCallResults>(all) != 1
         || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
-        || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1)
+        || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1
+        || addRule<FollowGlobalPointer>(all, "oppool1", "analysis") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
     allacts.resetDefaults();
 }

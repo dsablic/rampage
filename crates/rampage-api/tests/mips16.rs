@@ -148,6 +148,23 @@ fn mips16e_functions_decompile() {
     }
 }
 
+/// GCC keeps the global pointer in a register across a call to a function that it knows leaves the register alone:
+/// what the caller reads from the GOT after the call still has a name.
+#[test]
+fn the_global_pointer_is_followed_across_calls() {
+    let switch = "switch16-gnu-mips";
+    let code = |name: &str| {
+        let main = address(&truth(&format!("{name}-sym.elf")), "main");
+        open(&format!("{name}-sym.elf")).decompile(main).unwrap().code
+    };
+    let main = code(switch);
+    assert!(main.contains("printf(\"%d\\n\","), "{main}");
+    for name in PROGRAMS {
+        let main = code(name);
+        assert!(main.contains(" + ready;"), "{name}: {main}");
+    }
+}
+
 /// glibc's `__start` (MIPS32) passes main's GOT entry, an odd MIPS16e address, to `__libc_start_main`.
 #[test]
 fn find_main_reaches_a_mips16e_main() {

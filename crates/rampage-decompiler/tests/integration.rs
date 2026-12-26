@@ -7,6 +7,7 @@ mod be8;
 mod context;
 mod darwin_abi;
 mod darwin_narrow;
+mod global_pointer;
 mod globals;
 mod initialization;
 mod layout;

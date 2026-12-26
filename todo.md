@@ -404,8 +404,15 @@ next wave:
 - [x] **AArch64 calls miss arguments too**: the same comparison shows `die()` for `die(msg, ...)` and `init()` for
   `init(x0)` where the caller passes them. Done with the fourteenth-run argument fix: `die(msg)` is shown; of 461
   scored AArch64 calls, 403 were right before and 450 are now.
-- [ ] **GOT calls in a MIPS16e PIC `main` stay `(**(code **)(v + -0x7e5c))` in the C** though `function_summary` and
-  `xrefs` name the same calls: `$gp` kept in a stack slot is not followed in the decompiler.
+- [x] (2026-12-26) **GOT calls in a MIPS16e PIC `main` stay `(**(code **)(v + -0x7e5c))` in the C** though
+  `function_summary` and `xrefs` name the same calls. Not the stack slot, which is followed: GCC keeps `$gp` in a
+  caller-saved register across a call whose callee it knows, and Ghidra takes any call to change that
+  (`FollowGlobalPointer`). Seen in `switch16-gnu-mips` and `router16-gnu-mips`, not checked on the original program.
+- [ ] **MIPS16e: calls get arguments that are none.** `router16-gnu-mips` `main`: `handle_request(s,0xa91)` and
+  `crc32_update(0,s,uVar1,0x9f4)`, the callee's own address, in the argument register the call goes through
+  (`jalr $a1`). `switch16-gnu-mips` `main`: the third argument of `dispatch` is `$gp`, reloaded through `$a2`.
+- [ ] MIPS16e: `switch16-gnu-mips` `main` calls `(*pcVar5)(...)` in its loop, `dispatch`'s address kept in `$t1` across
+  the call itself.
 
 ### Gaps from the fifteenth run: after the argument, import-search and vector waves (2026-12-23)
 
