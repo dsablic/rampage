@@ -951,6 +951,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   ESP-IDF leaves out of an image, and pairs like functions by their code where calls and neighbours paired them
   crosswise. Between two releases of an ESP32 firmware with 10,500 functions it lists 136 changed, 3,514 before.
 
+- The C of an ELF image reads the addresses its loader fills in, where LLVM's linker leaves the words 0 in the file
+  (x86-64, AArch64 and other `RELA` targets): a jump through a table of labels has its cases in such an image too.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

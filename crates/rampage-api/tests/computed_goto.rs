@@ -49,11 +49,14 @@ fn a_table_of_functions_holds_no_labels() {
     }
 }
 
-/// Ghidra took the string addresses behind the labels for cases and gave up on the function.
+/// Ghidra took the string addresses behind the labels for cases and gave up on the function. In the x86-64 image the
+/// table is 0 in the file, as LLVM's linker leaves the words of `RELA` relocations.
 #[test]
 fn the_c_has_the_cases_of_a_table_shorter_than_its_mask() {
-    let binary = open("i386");
-    let address = export(&binary, "run_masked");
-    let c = Project::new(binary).decompile(address).unwrap().code;
-    assert!(c.contains("& 7) {") && c.contains("case 4:") && !c.contains("case 5:"), "{c}");
+    for arch in ["x64", "i386"] {
+        let binary = open(arch);
+        let address = export(&binary, "run_masked");
+        let c = Project::new(binary).decompile(address).unwrap().code;
+        assert!(c.contains("& 7) {") && c.contains("case 4:") && !c.contains("case 5:"), "{arch}: {c}");
+    }
 }

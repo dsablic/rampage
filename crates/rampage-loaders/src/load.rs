@@ -165,6 +165,9 @@ pub struct Binary {
     /// The words [`Binary::read_sealed_pointer`] reads, sorted by address; collected on first use.
     #[serde(skip)]
     pub(crate) sealed_pointers: std::sync::OnceLock<Vec<(u64, u64)>>,
+    /// See [`Binary::relocated_segment`]: the address and bytes of each segment relocation changes.
+    #[serde(skip)]
+    pub(crate) relocated_segments: std::sync::OnceLock<Vec<(u64, Vec<u8>)>>,
     /// An ARM ELF whose build attributes name an M-profile CPU ([`Binary::m_profile`]).
     #[serde(skip)]
     elf_m_profile: bool,
@@ -354,6 +357,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             sealed_pointers: std::sync::OnceLock::new(),
+            relocated_segments: std::sync::OnceLock::new(),
             elf_m_profile: false,
             thumb1: Default::default(),
             xtensa_call0: false,
@@ -644,6 +648,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             sealed_pointers: std::sync::OnceLock::new(),
+            relocated_segments: std::sync::OnceLock::new(),
             elf_m_profile: false,
             thumb1: Default::default(),
             xtensa_call0: false,
@@ -1424,6 +1429,7 @@ impl Binary {
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
             sealed_pointers: std::sync::OnceLock::new(),
+            relocated_segments: std::sync::OnceLock::new(),
             elf_m_profile,
             thumb1: Default::default(),
             xtensa_call0,

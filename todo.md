@@ -1983,8 +1983,8 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       and `labels_of` tells its labels from a table of functions. In Debian's `amd64` libraries 247 of 291 such jumps
       are followed, none before; functions gain 80 KB, none lost. i386 `luaV_execute` has its C: Ghidra's `sanityCheck`
       now ends a table at a target that is not code. Left: 39 jumps of Python's `_sre`, whose index nothing bounds.
-- [ ] The C reads the words the loader fills as 0 in x86-64 and AArch64 images that LLVM's linker made: a `RELA` addend
-      is not in the file. GNU's linker writes it there too. `run_masked` of `computed-goto-x64.so` has no cases.
+- [x] (2026-12-27) The C read the words the loader fills as 0 in x86-64 and AArch64 images that LLVM's linker made: a
+      `RELA` addend is not in the file. The decompiler now gets those segments relocated.
 - [x] (2026-12-26) Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1:
       90.7% against a 95% bar). Constructors done 2026-11-21; pointers in relocated data now, on 32-bit ARM and MIPS32
       (M1 99.2%, 128 of 129). Over 35 Debian libraries for MIPS and ARM with their symbols, every function a relocated

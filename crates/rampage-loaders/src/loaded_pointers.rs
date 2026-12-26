@@ -167,6 +167,35 @@ impl Binary {
         sealed.binary_search_by_key(&address, |&(at, _)| at).ok().map(|index| sealed[index].1)
     }
 
+    /// The file's bytes of the segment at `address` with every word the loader fills holding the address it gets, where
+    /// the file has something else there: the addend of an ELF `RELA` relocation is in the record, and LLVM's linker
+    /// leaves the word itself 0. `None` for a segment whose bytes are right as they are.
+    pub fn relocated_segment(&self, address: u64) -> Option<&[u8]> {
+        let segments = self.relocated_segments.get_or_init(|| {
+            let Some(width) = self.stored_pointer_size() else { return Vec::new() };
+            let mut segments: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            for (at, value) in self.loaded_pointers().words {
+                if self.stored_word(at, width).is_none_or(|stored| stored == value) {
+                    continue;
+                }
+                let Some(segment) = self.segment_containing(at) else { continue };
+                let Some(stored) = self.read_to_segment_end(segment.address) else { continue };
+                let bytes = segments.entry(segment.address).or_insert_with(|| stored.to_vec());
+                let start = usize::try_from(at - segment.address).unwrap_or(usize::MAX);
+                let word = start.checked_add(usize::from(width)).and_then(|end| bytes.get_mut(start..end));
+                let Some(word) = word else { continue };
+                if self.big_endian {
+                    word.copy_from_slice(&value.to_be_bytes()[8 - usize::from(width)..]);
+                } else {
+                    word.copy_from_slice(&value.to_le_bytes()[..usize::from(width)]);
+                }
+            }
+            segments.into_iter().collect()
+        });
+        let index = segments.binary_search_by_key(&address, |&(start, _)| start).ok()?;
+        Some(&segments[index].1)
+    }
+
     /// The rebases of a Mach-O image's chained fixups, and its binds to symbols the image itself defines (a weak C++
     /// function every image using it carries, bound so that all share one copy).
     fn chained_pointers(&self) -> LoadedPointers {
@@ -333,5 +362,28 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let loaded = Binary::open(root.join("bin/startup-init-x64-pie.elf")).unwrap().loaded_pointers();
         assert!(loaded.exhaustive && loaded.unread.is_none(), "{:?}", loaded.unread);
+    }
+
+    /// LLVM's linker leaves a word with a `RELA` relocation 0, GNU's writes the addend there too.
+    #[test]
+    fn a_segment_has_the_addresses_the_loader_fills_in() {
+        let open = |name: &str| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin");
+            Binary::open(root.join(name)).unwrap()
+        };
+        let binary = open("computed-goto-x64.so");
+        let words = binary.loaded_pointers().words;
+        assert!(words.len() > 200, "{}", words.len());
+        for (address, value) in words {
+            let segment = binary.segment_containing(address).unwrap();
+            let bytes = binary.relocated_segment(segment.address).unwrap();
+            assert_eq!(bytes.len() as u64, segment.file_size);
+            let word = &bytes[usize::try_from(address - segment.address).unwrap()..][..8];
+            assert_eq!(word, value.to_le_bytes(), "{address:#x}");
+            assert_eq!(binary.stored_word(address, 8), Some(0), "{address:#x}");
+        }
+        // The addends of a 32-bit image (`REL`) are in the file.
+        let binary = open("computed-goto-i386.so");
+        assert!(binary.segments.iter().all(|segment| binary.relocated_segment(segment.address).is_none()));
     }
 }
