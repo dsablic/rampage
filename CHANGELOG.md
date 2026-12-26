@@ -945,6 +945,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   floating point, extensions (`mips16e`, `dsp`, `msa`) and the processor family the header names. It reads files
   without section headers, such as OpenWrt's.
 
+- `diff_firmware` no longer lists functions of large images as changed that only moved. It compares the listings of up
+  to 40,000 functions per side (4000 before, past which every pair whose bytes differ counted as changed), reads a
+  pointer in an Xtensa or Arm literal pool as an address where its bytes happen to spell text, knows the strings
+  ESP-IDF leaves out of an image, and pairs like functions by their code where calls and neighbours paired them
+  crosswise. Between two releases of an ESP32 firmware with 10,500 functions it lists 136 changed, 3,514 before.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

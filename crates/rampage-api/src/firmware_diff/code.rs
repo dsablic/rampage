@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::inputs::{Component, Opener};
-use super::matching::{Code, Labels, Matched, match_pair, pair_name};
+use super::matching::{Code, Matched, match_pair, pair_name};
 use super::{Delta, Run};
 use crate::{DisassemblyLine, Project};
 
@@ -483,10 +483,7 @@ pub(crate) fn function_diff(
             }
         }
     };
-    let mut labels = Labels::new(a, b, &matched.sizes_old, &matched.sizes_new);
-    for pair in &matched.pairs {
-        labels.pair(pair.old, pair.new);
-    }
+    let labels = &matched.labels;
     let (code_old, code_new) = (Code::new(a, &matched.sizes_old), Code::new(b, &matched.sizes_new));
     let lines = |code: &Code, address: Option<u64>| match address {
         Some(address) => code.listing(address),

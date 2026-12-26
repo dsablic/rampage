@@ -2024,8 +2024,10 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy
       signatures refuse all MIPS; 64-bit MIPS16e; `dropbear`/`px5g` counts fell after the string-pointer rule
       (472→457, 74→65) without truth to say whether real functions were lost.
-- [ ] `diff_firmware` on Xtensa: code that only moved counts as changed (F2: 546 against 12).
-      Check first whether the 4000-functions-per-side listing cap is the cause (the ESP32 app has ~8700).
+- [x] (2026-12-27) `diff_firmware` on Xtensa: code that only moved counted as changed (F2: 546 against 12). The
+      listing cap was most of it; the rest were pool constants (pointers read as text, strings left out of the file,
+      the pointer's own bytes) and like functions paired crosswise. Two releases of a public ESP32 firmware with
+      10,500 functions: 3,514 changed before, 136 now. The MicroPython pair of F2 was out of reach for a rerun.
 - [ ] ESP8266 IROM function recall, 61% (X6).
 - [x] (2026-12-26) `privacy_surface`: AndroidX `AccessibilityNodeInfo.getText` is not screen capture (A3). It counts
       only where the app has an `AccessibilityService`, as R8 may rename the library. Simple Flashlight has none left.

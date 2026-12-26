@@ -236,7 +236,7 @@ row, so paging on from it skips nothing.
 and fixed, not arguments: 2 GiB read from the inputs (digests, decoding, listing and reading filesystem entries), the first 64 MiB
 of a file searched for components, 16 compressed streams and 16 embedded images per side, 2000 changed files read
 per filesystem pair, changed files over 256 MiB not taken apart, three filesystem levels, images over 64 MiB not
-analysed, 4000 functions per side compared by listing, 50 lock mechanisms per side, 20,000 scratch files and
+analysed, 40,000 functions per side compared by listing, 50 lock mechanisms per side, 20,000 scratch files and
 2,000 component pairs per call. Filesystems are read through the
 same readers as `fs_list`, with one compression-ratio meter per image, so a decompression bomb stops at 1000:1. The deadline is soft: one
 image's analysis is not interrupted once it has started, so a large image begun just before the deadline overruns it
@@ -256,9 +256,10 @@ paths) and removed when the call ends.
 - Integrity checks of medium or high confidence are compared per algorithm in address order: added, removed, and
   changed in covered length, stored field size, parameters or validity. A range that only moved is no change.
 - Headerless code other than Cortex-M (MIPS, Xtensa without an ESP header, other Sleigh profiles) needs `as_raw`.
-- Between two ESP32 application builds, Xtensa code that only moved is still reported as changed (on a public
-  MicroPython point release, 546 functions changed where about a dozen changed size), so the changed list is an
-  upper bound there. microMIPS programs compare no functions, since that code is not decoded.
+- An address in the image reads as `<addr>` whatever is there, so a function that differs only in which variable or
+  table it uses is not reported; a string, a called function and any other constant are compared.
+- A function that calls one only the newer version has is changed, also when the callee is an old function that no
+  evidence paired. microMIPS programs compare no functions, since that code is not decoded.
 - Container payloads decode with the codecs `probe_compression` tries (LZSS variants, LZ4 block); other codecs or
   encrypted payloads compare by digest. When the ring fill of an LZSS stream cannot be told apart, the decoded bytes
   that read best as a Cortex-M image are taken; the stream says `dictionary_fill_ambiguous`, and `fill_choice`

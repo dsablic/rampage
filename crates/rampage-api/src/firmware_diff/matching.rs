@@ -25,13 +25,19 @@ use crate::{DisassemblyLine, Project};
 /// Instructions listed per function for normalised comparison.
 const MAX_LISTING: usize = 1500;
 /// Functions per side compared by normalised listing; past this, pairs stay as `build_match` judged them.
-const MAX_NORMALISED: usize = 4000;
+const MAX_NORMALISED: usize = 40_000;
 /// Rounds of normalised pairing of leftovers.
 const NORMALISED_ROUNDS: usize = 4;
 /// Strings shorter than this do not anchor a pair.
 const MIN_ANCHOR: usize = 6;
 /// A listing stops at a string of at least this many characters.
 const MIN_STOP: usize = 8;
+/// The end of a string this long reads as one of its own.
+const MIN_TAIL: usize = 4;
+/// How far past an ESP image's flash data the strings left out of the file are looked for: one flash page.
+const MAX_LEFT_OUT: u64 = 0x1_0000;
+/// Rounds of pairing changed functions anew by their listings.
+const REPAIR_ROUNDS: usize = 4;
 
 pub(crate) static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"0x[0-9a-fA-F]+").expect("hex pattern"));
 
@@ -54,6 +60,8 @@ pub(crate) struct Matched {
     pub(crate) sizes_old: HashMap<u64, u64>,
     pub(crate) sizes_new: HashMap<u64, u64>,
     pub(crate) notes: Vec<String>,
+    /// The function names the comparison read calls by.
+    pub(crate) labels: Labels,
 }
 
 impl Matched {
@@ -167,6 +175,8 @@ impl<'a> Code<'a> {
         // address of something that only moved is not.
         for (text, line) in texts.iter_mut().zip(lines) {
             if let Some(value) = self.loaded(line) {
+                // What the slot's own bytes look like says nothing: a pointer in a pool can read as a string.
+                text.truncate(text.find(" ; ").unwrap_or(text.len()));
                 text.push_str(" = ");
                 text.push_str(&self.describe(value, label));
             }
@@ -243,14 +253,51 @@ impl Code<'_> {
         if let Some(name) = label(value).or_else(|| (value & 1 == 1).then(|| label(value & !1)).flatten()) {
             return name;
         }
-        if let Some(text) = self.strings.get(&value).or_else(|| strings_at(self.project, value)) {
+        if let Some(text) = self.text_at(value) {
             return format!("{text:?}");
         }
-        if value >= 0x100 && self.project.binary.read(value, 1).is_some() {
+        if is_memory(&self.project.binary, value) {
             return "<addr>".to_owned();
         }
         format!("{value:#x}")
     }
+}
+
+impl Code<'_> {
+    /// The text a pointer to `address` gives: a string from its start, or from inside it, as linkers store a string
+    /// that ends another only once. A word that is an address in the image is no text, though its bytes may read as
+    /// some (`"2%B?"`).
+    fn text_at(&self, address: u64) -> Option<&str> {
+        let binary = &self.project.binary;
+        let word = binary.read(address, 4).and_then(|bytes| <[u8; 4]>::try_from(bytes).ok()).map(|bytes| {
+            u64::from(if binary.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+        });
+        if address.is_multiple_of(4) && word.is_some_and(|word| binary.segment_containing(word).is_some()) {
+            return None;
+        }
+        let within = self.strings.range(..=address).next_back().and_then(|(&start, text)| {
+            let rest = text.get(usize::try_from(address - start).ok()?..)?;
+            (rest.len() >= MIN_TAIL).then_some(rest)
+        });
+        within.or_else(|| strings_at(self.project, address).map(String::as_str))
+    }
+}
+
+/// Whether `value` is the address of something the program keeps in memory, which moves from build to build: in the
+/// image or, for an ESP image, just past its flash data, where ESP-IDF's linker puts the strings it leaves out of the
+/// file (`.flash.rodata_noload`). Not all of the chip's memory map: floats such as pi (`0x40490fdb`) lie in its code
+/// range, and a device register or a ROM function stays where it is.
+fn is_memory(binary: &rampage_loaders::Binary, value: u64) -> bool {
+    let mapped = |at: u64| binary.segment_containing(at).is_some();
+    let left_out = || {
+        let Some(chip) = binary.raw_code_image().and_then(|raw| raw.esp()).map(|esp| esp.chip) else { return false };
+        chip.memory(value).is_some_and(|(name, _)| name == "drom")
+            && binary.segments.iter().any(|segment| {
+                chip.memory(segment.address).is_some_and(|(name, _)| name == "drom")
+                    && value.checked_sub(segment.address + segment.size).is_some_and(|past| past < MAX_LEFT_OUT)
+            })
+    };
+    value >= 0x100 && (mapped(value) || left_out())
 }
 
 /// The string of at least four characters at `address`, from the project's own scan.
@@ -306,6 +353,10 @@ pub(crate) struct Labels {
     names_old: HashMap<u64, String>,
     names_new: HashMap<u64, String>,
     new_to_old: HashMap<u64, u64>,
+    /// Functions with an identical one in the older version (their listings and sizes are equal), by the first such.
+    twins_old: HashMap<u64, u64>,
+    /// The same for functions only in the newer version.
+    twins_new: HashMap<u64, u64>,
 }
 
 impl Labels {
@@ -319,6 +370,8 @@ impl Labels {
             names_old: sizes_old.keys().map(|&address| (address, old.function_name(address))).collect(),
             names_new: sizes_new.keys().map(|&address| (address, new.function_name(address))).collect(),
             new_to_old: HashMap::new(),
+            twins_old: HashMap::new(),
+            twins_new: HashMap::new(),
         }
     }
 
@@ -327,11 +380,13 @@ impl Labels {
     }
 
     pub(crate) fn label(&self, old: bool, address: u64) -> Option<String> {
+        // A call of one of several identical functions reads the same whichever it reaches.
+        let name = |old: u64| self.names_old.get(self.twins_old.get(&old).unwrap_or(&old)).cloned();
         if old {
-            return self.names_old.get(&address).cloned();
+            return name(address);
         }
-        if let Some(old_address) = self.new_to_old.get(&address) {
-            return self.names_old.get(old_address).cloned();
+        if let Some(&old_address) = self.new_to_old.get(&address).or_else(|| self.twins_new.get(&address)) {
+            return name(old_address);
         }
         self.names_new.get(&address).map(|name| format!("new:{name}"))
     }
@@ -368,7 +423,7 @@ pub(crate) fn normalise(
         if let Some(name) = label(value) {
             return name;
         }
-        if value >= 0x100 && (binary.read(value, 1).is_some() || Some(value) == line.data_ref) {
+        if is_memory(binary, value) || value >= 0x100 && Some(value) == line.data_ref {
             return "<addr>".to_owned();
         }
         token.to_owned()
@@ -534,6 +589,9 @@ pub(crate) fn match_pair(old: &Project, new: &Project) -> Result<Matched, String
         pairs.push(Pair { old: a, new: b, method: "unique_string", confidence: 0.8, changed: true, normalised: false });
     }
 
+    pair_anew(&mut pairs, &mut removed, &mut added, &mut labels, &mut listings);
+    find_twins(&added, &sizes_old, &sizes_new, &mut labels, &mut listings);
+
     // Changes `build_match` saw that normalisation explains away.
     let mut unchecked = 0;
     for pair in pairs.iter_mut().filter(|pair| pair.changed) {
@@ -591,7 +649,124 @@ pub(crate) fn match_pair(old: &Project, new: &Project) -> Result<Matched, String
         sizes_old,
         sizes_new,
         notes,
+        labels,
     })
+}
+
+/// Pairs anew what is paired as changed, or not at all, but has an identical listing on the other side: of several
+/// similar functions, `build_match` can take the wrong one by its place among calls or neighbours. A function that
+/// loses its partner so takes the one its new owner had.
+fn pair_anew(
+    pairs: &mut Vec<Pair>,
+    removed: &mut BTreeSet<u64>,
+    added: &mut BTreeSet<u64>,
+    labels: &mut Labels,
+    listings: &mut Listings,
+) {
+    for _ in 0..REPAIR_ROUNDS {
+        let mut olds: BTreeMap<Vec<String>, Vec<u64>> = BTreeMap::new();
+        let mut news: BTreeMap<Vec<String>, Vec<u64>> = BTreeMap::new();
+        // The changed pairs by their old function.
+        let mut open: BTreeMap<u64, usize> = BTreeMap::new();
+        for (index, pair) in pairs.iter().enumerate().filter(|(_, pair)| pair.changed && pair.method != "symbol_name") {
+            let texts = (listings.text(true, pair.old, labels), listings.text(false, pair.new, labels));
+            let (Some(old), Some(new)) = texts else { continue };
+            if old != new {
+                open.insert(pair.old, index);
+                olds.entry(old).or_default().push(pair.old);
+                news.entry(new).or_default().push(pair.new);
+            }
+        }
+        for &address in removed.iter() {
+            if let Some(text) = listings.text(true, address, labels) {
+                olds.entry(text).or_default().push(address);
+            }
+        }
+        for &address in added.iter() {
+            if let Some(text) = listings.text(false, address, labels) {
+                news.entry(text).or_default().push(address);
+            }
+        }
+        let found: Vec<(u64, u64)> = olds
+            .iter()
+            .filter_map(|(text, olds)| Some((olds, news.get(text)?)))
+            .flat_map(|(olds, news)| olds.iter().copied().zip(news.iter().copied()))
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let mut partner: HashMap<u64, u64> = open.iter().map(|(&old, &index)| (old, pairs[index].new)).collect();
+        let mut owner: HashMap<u64, u64> = partner.iter().map(|(&old, &new)| (new, old)).collect();
+        for (old, new) in found {
+            let (left_new, left_old) = (partner.insert(old, new), owner.insert(new, old));
+            match (left_old, left_new) {
+                (Some(left_old), Some(left_new)) => {
+                    partner.insert(left_old, left_new);
+                    owner.insert(left_new, left_old);
+                }
+                (Some(left_old), None) => {
+                    partner.remove(&left_old);
+                    removed.insert(left_old);
+                }
+                (None, Some(left_new)) => {
+                    owner.remove(&left_new);
+                    added.insert(left_new);
+                }
+                (None, None) => {}
+            }
+            removed.remove(&old);
+            added.remove(&new);
+            match open.get(&old) {
+                Some(&index) => {
+                    pairs[index].method = "identical_normalised_body";
+                    pairs[index].confidence = 0.9;
+                }
+                None => {
+                    open.insert(old, pairs.len());
+                    let (method, confidence) = ("identical_normalised_body", 0.9);
+                    pairs.push(Pair { old, new, method, confidence, changed: true, normalised: false });
+                }
+            }
+        }
+        for (&old, &index) in &open {
+            if let Some(&new) = partner.get(&old) {
+                pairs[index].new = new;
+                labels.pair(old, new);
+            }
+        }
+        let alone: BTreeSet<u64> = open.keys().filter(|old| !partner.contains_key(old)).copied().collect();
+        pairs.retain(|pair| !alone.contains(&pair.old));
+        for new in added.iter() {
+            labels.new_to_old.remove(new);
+        }
+    }
+}
+
+/// Finds the older version's functions with identical listings, and those of `added` identical to one of them.
+fn find_twins(
+    added: &BTreeSet<u64>,
+    sizes_old: &HashMap<u64, u64>,
+    sizes_new: &HashMap<u64, u64>,
+    labels: &mut Labels,
+    listings: &mut Listings,
+) {
+    let mut first: HashMap<(u64, Vec<String>), u64> = HashMap::new();
+    let mut twins_old = HashMap::new();
+    let olds: BTreeMap<u64, u64> = sizes_old.iter().map(|(&address, &size)| (address, size)).collect();
+    for (address, size) in olds {
+        if let Some(text) = listings.text(true, address, labels) {
+            let twin = *first.entry((size, text)).or_insert(address);
+            if twin != address {
+                twins_old.insert(address, twin);
+            }
+        }
+    }
+    let twin = |address: &u64, listings: &mut Listings| {
+        let text = listings.text(false, *address, labels)?;
+        first.get(&(*sizes_new.get(address)?, text)).map(|&twin| (*address, twin))
+    };
+    let twins_new = added.iter().filter_map(|address| twin(address, listings)).collect();
+    (labels.twins_old, labels.twins_new) = (twins_old, twins_new);
 }
 
 /// The functions that load from a literal pool: a data reference made from inside them to an address in code.

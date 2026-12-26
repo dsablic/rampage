@@ -525,9 +525,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   read, 64 MiB per analysed image); what a budget leaves out is listed. The time budget is soft: one image's analysis
   is not interrupted once started. On Cortex-M a change that only moves code, data or padding is not reported; a
   change in instruction selection for the same source (another register, a narrower encoding the normalisation does
-  not cover) is. Between two ESP32 application builds, Xtensa code that only moved is still reported as changed: on
-  a public MicroPython point release 546 functions were reported changed where about a dozen changed size.
-  microMIPS programs compare no functions. See [firmware version diffing](firmware-diffing.md#limits).
+  not cover) is. A function that differs only in which variable or table it uses is not reported either: an
+  address in the image reads the same whatever is there. microMIPS programs compare no functions. See
+  [firmware version diffing](firmware-diffing.md#limits).
 - `check_claim` (experimental) can only be as certain as its method.
   - A `computes` verdict is verified on the generated inputs only (`sampled`).
   - Static kinds see discovered code and recorded references, not run time.

@@ -626,6 +626,39 @@ fn a_constant_changed_in_a_literal_pool_is_a_changed_function() {
     assert!(result["summary"].to_string().contains("outside the compared functions"), "{result:#}");
 }
 
+/// Two builds of an ESP32 application (tests/fixtures/xtensa/moved.c) between which nearly everything only moved:
+/// variables, strings the linker leaves out of the file, a table whose words read as text, and functions alike but
+/// for the variable they use, which call copies of one function. The one change is a float's bits, 0x40490fdb, which
+/// would be an address in the chip's flash code.
+#[test]
+fn esp32_code_that_only_moved_is_not_changed() {
+    let (old, new) = (fixture("xtensa/esp32-moved-v1.bin"), fixture("xtensa/esp32-moved-v2.bin"));
+    let result = diff(&old, &new);
+    let code = &component(&result, "image")["code"];
+    let functions = &code["functions"];
+    // area() has another constant and app_main() calls added().
+    assert_eq!(
+        (functions["changed"].as_u64(), functions["added"].as_u64(), functions["removed"].as_u64()),
+        (Some(2), Some(1), Some(0)),
+        "{code:#}"
+    );
+    let texts: Vec<String> = values(&code["changed"], "old")
+        .into_iter()
+        .flat_map(|changed| {
+            let mut drill = query(&old, &new);
+            drill.component = Some("image".to_owned());
+            drill.function = Some(changed);
+            let view = run(&drill);
+            let rows = view["rows"].as_array().unwrap().iter().filter(|row| row.get("op").is_some());
+            rows.filter_map(|row| row["text"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(texts.iter().any(|text| text.ends_with("= 0x40490fdb")), "{texts:#?}");
+    assert!(texts.iter().any(|text| text.ends_with("= 0x402df854")), "{texts:#?}");
+    assert_inverse(code, &component(&diff(&new, &old), "image")["code"]);
+    assert_unchanged(&diff(&old, &old));
+}
+
 /// A ustar archive holding `members` (name, content).
 fn tar(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
