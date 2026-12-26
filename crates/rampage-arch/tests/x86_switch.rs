@@ -366,3 +366,24 @@ fn a_known_address_is_followed_through_the_stack() {
     let frame_moved = [through_frame[0], &clear, &[0x89, 0xe5], through_frame[3]]; // mov ebp, esp
     assert_eq!(i386_spill(&frame_moved), None);
 }
+
+/// A comparison says how long the table is; a mask or a byte's width only how long it can be.
+#[test]
+fn a_bound_no_comparison_gives_is_open_ended() {
+    let dispatch = |code: &[&[u8]]| {
+        let mut decoder = decoder_for(Arch::X86_64).unwrap();
+        let mut address = 0x1000;
+        step(decoder.as_mut(), &[0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0], &mut address); // lea rdx, [rip + 0xff9]
+        for bytes in code.iter().copied().chain([&[0xff, 0x24, 0xc2][..]]) {
+            step(decoder.as_mut(), bytes, &mut address); // jmp [rdx + rax*8]
+        }
+        decoder.jump_table().map(|table| (table.entries, table.open_ended))
+    };
+    let byte = [0x0f, 0xb6, 0x07]; // movzx eax, byte ptr [rdi]
+    assert_eq!(dispatch(&[&byte]), Some((256, true)));
+    assert_eq!(dispatch(&[&byte, &[0x83, 0xe0, 0x7f]]), Some((128, true))); // and eax, 0x7f
+    assert_eq!(dispatch(&[&byte, &CMP_AL, &JA]), Some((8, false)));
+    assert_eq!(dispatch(&[&[0x8b, 0x07]]), None); // mov eax, [rdi]
+    // Nothing shows where a table of offsets ends.
+    assert_eq!(x64_index(&[&byte]), None);
+}

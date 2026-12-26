@@ -436,6 +436,8 @@ pub struct JumpTable {
     /// address: it is cleared before the alignment check, which then asks 2-byte alignment of the alternate set's
     /// targets and 4-byte alignment of the others, and [`JumpTable::target_mode`] reports it.
     pub isa_bit: bool,
+    /// The bound is only the index's width or a mask of it, as before a computed `goto`: the table may end sooner.
+    pub open_ended: bool,
 }
 
 impl JumpTable {

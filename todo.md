@@ -1978,8 +1978,13 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       C knows what an unnamed `__x86.get_pc_thunk` returns. zlib's i386 `inflate` has all its code and 31 cases.
       Found on the way: no x86 switch that compares a byte, or memory it reads again, was followed. On amd64, 258 of 266
       table jumps of five libraries are now, in place of 65; functions' code is 95.3% covered in place of 90.3%.
-- [ ] x86 computed `goto` through a table shorter than its mask: `luaV_execute` of Debian's `liblua5.4` masks the opcode
-      with 0x7f, but the table has 83 entries, and all 128 must be code. 12 jumps on i386 and 3 on amd64.
+- [x] (2026-12-26) x86 computed `goto` through a table the loader writes (`.data.rel.ro`), whose index only a mask or
+      its width as a byte bounds: the table ends at the first word that is no code address (`JumpTable::open_ended`),
+      and `labels_of` tells its labels from a table of functions. In Debian's `amd64` libraries 247 of 291 such jumps
+      are followed, none before; functions gain 80 KB, none lost. i386 `luaV_execute` has its C: Ghidra's `sanityCheck`
+      now ends a table at a target that is not code. Left: 39 jumps of Python's `_sre`, whose index nothing bounds.
+- [ ] The C reads the words the loader fills as 0 in x86-64 and AArch64 images that LLVM's linker made: a `RELA` addend
+      is not in the file. GNU's linker writes it there too. `run_masked` of `computed-goto-x64.so` has no cases.
 - [x] (2026-12-26) Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1:
       90.7% against a 95% bar). Constructors done 2026-11-21; pointers in relocated data now, on 32-bit ARM and MIPS32
       (M1 99.2%, 128 of 129). Over 35 Debian libraries for MIPS and ARM with their symbols, every function a relocated

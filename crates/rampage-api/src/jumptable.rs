@@ -43,9 +43,9 @@ impl Project {
             let entries = self.validated_entries(&table)?;
             let mut limitations = vec![
                 format!(
-                    "The switch discovery resolved at this jump: its comparison at {:#x} bounds the index to {} \
-                     entries, and its cases are the jump's CFG edges.",
-                    table.guard, table.entries
+                    "The switch discovery resolved at this jump, of {} entries: the comparison, mask or byte load at \
+                     {:#x} bounds its index, and its cases are the jump's CFG edges.",
+                    table.entries, table.guard
                 ),
                 "Authenticated, writable and unbacked targets are rejected rather than guessed.".to_owned(),
             ];
@@ -107,6 +107,7 @@ impl Project {
             alignment: 4,
             target_width: TargetWidth::Bits64,
             isa_bit: false,
+            open_ended: false,
         };
         let mut entries = Vec::with_capacity(count);
         for index in 0..table.entries {
@@ -212,7 +213,9 @@ impl Project {
                 let slot = table
                     .slot(index)
                     .ok_or_else(|| ApiError::Invalid("jump table overflows address space".to_owned()))?;
-                let raw = self.binary.read_constant(slot, table.entry_size).ok_or_else(|| {
+                let sealed =
+                    || self.binary.read_sealed_pointer(slot, table.entry_size).filter(|_| table.base.is_none());
+                let raw = self.binary.read_constant(slot, table.entry_size).or_else(sealed).ok_or_else(|| {
                     ApiError::Invalid(format!("table slot {slot:#x} is not readable immutable memory"))
                 })?;
                 let target = table

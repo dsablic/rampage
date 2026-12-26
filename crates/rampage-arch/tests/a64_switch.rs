@@ -477,6 +477,7 @@ fn compiled_dispatch_shapes_keep_the_table_and_target_base() {
                 alignment: 4,
                 target_width: rampage_arch::TargetWidth::Bits64,
                 isa_bit: false,
+                open_ended: false,
             })
         );
         assert_eq!(decoder.indirect_jump_base(), Some(base));

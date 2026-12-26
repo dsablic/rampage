@@ -1,5 +1,5 @@
 {
-  "version": 37,
+  "version": 38,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "eb143b3244958cc4023ccd033d7d4682898626e2dd0c9ca1321b6479acba26ab",
@@ -18,6 +18,8 @@
     "bin/call-copies-mips.elf": "36413a97cd67b389239b5b22ea38f5d07237ee6aa4e1e6f3fb6e63e2a9e0da83",
     "bin/classes-arm64.macho": "884714f4985f6c393bd7acd9fa95c30a9287f20e18c057917c3b170bfe3b5cb6",
     "bin/classes-chained-arm64.macho": "3884ecd975dafc86ce540421980ee1d63d0c5a8c5e47c95a11ccb676a50a78d6",
+    "bin/computed-goto-i386.so": "25cbeab246d85d4311cf0facabe36cc95df1eaefca839c42bb49eee627ff4f4e",
+    "bin/computed-goto-x64.so": "29ca8f4cb4516e986b2feb63d370475fed081f5db2940dc49ca642dbe40f18cc",
     "bin/constant-structures-arm64.elf": "b13545312f697746867564f51a41bcd41650738b73ed2578be4f9bf379282fb5",
     "bin/constant-structures-mips.elf": "84cf159426045219fff900e07ec2c366cd6f6b769b81cff37c4e493b7a303251",
     "bin/constant-structures-thumb.elf": "ed33358b1ec9e0247df166d56e7055e896f30f37433e1a076c971a8377e3d179",

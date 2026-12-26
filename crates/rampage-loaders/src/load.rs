@@ -162,6 +162,9 @@ pub struct Binary {
     /// The Raw interpretation identity, hashed once: `raw` and the owned image bytes never change after load.
     #[serde(skip)]
     raw_identity: std::sync::OnceLock<crate::RawInterpretationIdentity>,
+    /// The words [`Binary::read_sealed_pointer`] reads, sorted by address; collected on first use.
+    #[serde(skip)]
+    pub(crate) sealed_pointers: std::sync::OnceLock<Vec<(u64, u64)>>,
     /// An ARM ELF whose build attributes name an M-profile CPU ([`Binary::m_profile`]).
     #[serde(skip)]
     elf_m_profile: bool,
@@ -350,6 +353,7 @@ impl Binary {
             msvc: None,
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
+            sealed_pointers: std::sync::OnceLock::new(),
             elf_m_profile: false,
             thumb1: Default::default(),
             xtensa_call0: false,
@@ -639,6 +643,7 @@ impl Binary {
             msvc: None,
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
+            sealed_pointers: std::sync::OnceLock::new(),
             elf_m_profile: false,
             thumb1: Default::default(),
             xtensa_call0: false,
@@ -1418,6 +1423,7 @@ impl Binary {
             msvc: None,
             go_arguments: std::collections::BTreeMap::new(),
             raw_identity: std::sync::OnceLock::new(),
+            sealed_pointers: std::sync::OnceLock::new(),
             elf_m_profile,
             thumb1: Default::default(),
             xtensa_call0,

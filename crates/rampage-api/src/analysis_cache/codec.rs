@@ -184,6 +184,7 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
                 alignment,
                 target_width: if flags & 4 != 0 { TargetWidth::Bits64 } else { TargetWidth::Bits32 },
                 isa_bit: flags & 2 != 0,
+                open_ended: false,
             };
             if function.switches.last().is_some_and(|last: &Switch| last.jump >= jump) {
                 return Err(Malformed("switches out of order"));
@@ -516,6 +517,7 @@ mod tests {
                             alignment: 2,
                             target_width: TargetWidth::Bits32,
                             isa_bit: true,
+                            open_ended: false,
                         },
                     }],
                     resumes: vec![Resume { save: 0x1002, site: 0x1006, to: 0x0ff4 }],

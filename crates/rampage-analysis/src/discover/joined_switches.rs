@@ -17,7 +17,7 @@ use rampage_arch::{Disassembler, Flow, JumpTable};
 use rayon::prelude::*;
 
 use super::register_flow::{Joins, walk};
-use super::{Explored, switch_targets};
+use super::{Explored, labels_of, switch_targets};
 use crate::memory::Memory;
 
 /// Switch tables proven across joins, by function entry and jump address.
@@ -66,7 +66,8 @@ where
                     None => new_decoder()?,
                 };
                 decoder.set_shared_code_modes(&modes);
-                let tables = function_tables(memory, decoder.as_mut(), result, jumps, &joins)
+                let next_function = |at: u64| results.range(at..).next().map(|(&start, _)| start);
+                let tables = function_tables(memory, decoder.as_mut(), result, jumps, &joins, next_function)
                     .into_iter()
                     .map(|(jump, table)| ((result.function.address, jump), table))
                     .collect();
@@ -78,13 +79,15 @@ where
     Ok(tables?.into_iter().flatten().collect())
 }
 
-/// The tables of `jumps` in `result`'s function that hold with facts carried across its blocks.
+/// The tables of `jumps` in `result`'s function that hold with facts carried across its blocks. `next_function`
+/// gives the first known function at or after an address.
 fn function_tables(
     memory: &impl Memory,
     decoder: &mut dyn Disassembler,
     result: &Explored,
     jumps: &[u64],
     joins: &Joins,
+    next_function: impl Fn(u64) -> Option<u64>,
 ) -> Vec<(u64, JumpTable)> {
     let function = &result.function;
     let wanted: BTreeSet<u64> = jumps.iter().copied().collect();
@@ -107,7 +110,9 @@ fn function_tables(
         .filter_map(|(jump, table)| {
             let table = table?;
             let own = result.instruction_modes.iter().find(|&&(at, _)| at == jump).map(|&(_, mode)| mode);
-            switch_targets(memory, decoder, &table, own)?;
+            let (table, _) = switch_targets(memory, decoder, &table, own, |targets| {
+                labels_of(function.address, targets, &next_function)
+            })?;
             Some((jump, table))
         })
         .collect()

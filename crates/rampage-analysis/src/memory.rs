@@ -46,6 +46,10 @@ pub trait Memory: Sync {
     fn read_constant(&self, _address: u64, _size: u8) -> Option<u64> {
         None
     }
+    /// A pointer of `_size` bytes the loader writes at `_address` and nothing changes afterwards.
+    fn read_sealed_pointer(&self, _address: u64, _size: u8) -> Option<u64> {
+        None
+    }
 }
 
 /// The Cortex-M address ranges that hold data rather than code: SRAM (from 0x10000000, where several parts keep
@@ -68,6 +72,10 @@ impl Memory for Binary {
             return None;
         }
         Binary::read_constant(self, address, size)
+    }
+
+    fn read_sealed_pointer(&self, address: u64, size: u8) -> Option<u64> {
+        Binary::read_sealed_pointer(self, address, size)
     }
 
     fn code_from(&self, address: u64) -> Option<&[u8]> {

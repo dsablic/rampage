@@ -1362,7 +1362,9 @@ fn explore(
                     .filter(|table| all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins)));
                 let by_assumption = straight.is_none();
                 straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
-                    let entries = switch_targets(memory, decoder, &table, own_mode)?;
+                    let labels =
+                        |targets: &BTreeSet<u64>| labels_of(start, targets, |at| known.range(at..).next().copied());
+                    let (table, entries) = switch_targets(memory, decoder, &table, own_mode, labels)?;
                     Some((table, entries, by_assumption))
                 })
             } else {
@@ -1768,47 +1770,86 @@ fn joins_after_guard(table: &JumpTable, jump: u64, joins: &[u64]) -> bool {
     joins.get(after_guard).is_some_and(|&target| target <= jump)
 }
 
-/// The entry targets, in table order, of a switch that dispatches through `table`, or `None` to leave its jump
+/// An entry of `table`: its target and the mode it says the target runs in. A table of addresses in
+/// position-independent code is written by the loader ([`Memory::read_sealed_pointer`]).
+fn switch_entry(memory: &impl Memory, table: &JumpTable, index: u64) -> Option<(u64, Option<bool>)> {
+    table.entry(index, |slot, size| {
+        let sealed = || memory.read_sealed_pointer(slot, size).filter(|_| table.base.is_none());
+        memory.read_constant(slot, size).or_else(sealed)
+    })
+}
+
+/// The table a switch dispatches through and its entries' targets, in table order, or `None` to leave its jump
 /// unresolved. Every entry must be read from read-only image data and select an instruction in code. The modes the
 /// entries' ISA bits select are learned only once every entry is valid, so a rejected table teaches none. An entry
 /// without one (a Thumb `tbb` table's) stays in `own`, the jump's mode.
+///
+/// An open-ended table of addresses ends before the first word that is no such entry. It, and one the loader writes,
+/// may also be a table of functions that the jump calls (`return handlers[type](message)`): `are_labels` tells from the
+/// distinct targets.
 fn switch_targets(
     memory: &impl Memory,
     decoder: &mut dyn Disassembler,
     table: &JumpTable,
     own: Option<bool>,
-) -> Option<Vec<u64>> {
+    are_labels: impl FnOnce(&BTreeSet<u64>) -> bool,
+) -> Option<(JumpTable, Vec<u64>)> {
     if table.entries > MAX_JUMP_TABLE_ENTRIES {
         return None;
     }
-    let entries = (0..table.entries)
-        .map(|index| {
-            let (target, mode) = table.entry(index, |slot, size| memory.read_constant(slot, size))?;
-            Some((target, mode.or(own)))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    for &(target, mode) in &entries {
+    let mut selects = |index: u64| {
+        let (target, mode) = switch_entry(memory, table, index)?;
+        let mode = mode.or(own);
         let bytes = memory.code_from(target)?;
         // An entry's ISA bit says how its target decodes (MIPS16e beside MIPS32).
         let instruction = match mode {
             Some(mode) => decoder.decode_with_mode(bytes, target, mode),
             None => decoder.decode(bytes, target),
         };
-        let gate = decoder.decode_gate();
-        if gate.is_none() && instruction.flow == Flow::Invalid {
+        if decoder.decode_gate().is_none() && instruction.flow == Flow::Invalid {
             return None;
         }
         // Every entry of a table of code is a branch to its case.
-        if table.is_code() && !matches!(instruction.flow, Flow::Jump(_)) {
-            return None;
+        (!table.is_code() || matches!(instruction.flow, Flow::Jump(_))).then_some((target, mode))
+    };
+    let addresses = table.base.is_none() && !table.is_code();
+    let mut entries = Vec::new();
+    for index in 0..table.entries {
+        match selects(index) {
+            Some(entry) => entries.push(entry),
+            None if table.open_ended && addresses && index >= MIN_OPEN_TABLE => break,
+            None => return None,
         }
+    }
+    let written = addresses && memory.read_constant(table.table, table.entry_size).is_none();
+    let shortened = (entries.len() as u64) < table.entries;
+    if (written || shortened) && !are_labels(&entries.iter().map(|&(target, _)| target).collect()) {
+        return None;
     }
     for &(target, mode) in &entries {
         if let Some(mode) = mode {
             decoder.learn_code_mode(target, mode);
         }
     }
-    Some(entries.into_iter().map(|(target, _)| target).collect())
+    let resolved = JumpTable { entries: entries.len() as u64, open_ended: false, ..*table };
+    Some((resolved, entries.into_iter().map(|(target, _)| target).collect()))
+}
+
+/// Fewest entries of an open-ended table that ends before its bound.
+const MIN_OPEN_TABLE: u64 = 4;
+
+/// Whether `targets` can be labels of the function at `start` rather than functions of their own: nearly all lie behind
+/// `start`, are no known function's start and have few known functions between them. A compiler puts an unlikely case
+/// elsewhere, where it can pass for a function, and a number (0x110000, the end of Unicode) can be taken for a code
+/// address, which makes a false function amid the cases. `next_function` gives the first known function at or after
+/// an address.
+fn labels_of(start: u64, targets: &BTreeSet<u64>, next_function: impl Fn(u64) -> Option<u64>) -> bool {
+    let is_label = |&target: &u64| target >= start && next_function(target) != Some(target);
+    let labels: Vec<u64> = targets.iter().copied().filter(is_label).collect();
+    let Some(&last) = labels.last() else { return false };
+    let following = |at: u64| at.checked_add(1).and_then(&next_function).filter(|&next| next < last);
+    let functions = std::iter::successors(following(start), |&at| following(at)).take(labels.len()).count();
+    functions * 8 <= labels.len() && (targets.len() - labels.len()) * 8 <= targets.len()
 }
 
 /// The instruction-set modes a table's targets run in, by target: the one an entry's ISA bit selects, else the
@@ -1819,7 +1860,7 @@ fn switch_modes<'a>(
     own: Option<bool>,
 ) -> impl Iterator<Item = (u64, bool)> + 'a {
     (0..table.entries).filter_map(move |index| {
-        let (target, mode) = table.entry(index, |slot, size| memory.read_constant(slot, size))?;
+        let (target, mode) = switch_entry(memory, table, index)?;
         Some((target, mode.or(own)?))
     })
 }
@@ -1849,6 +1890,28 @@ mod tests {
     fn run(bytes: &[u8], seeds: &[u64]) -> Program {
         let memory = FlatMemory { base: 0, bytes: bytes.to_vec() };
         discover(&memory, || decoder_for(Arch::X86_64).unwrap(), seeds)
+    }
+
+    #[test]
+    fn labels_lie_behind_the_start_with_few_functions_among_them() {
+        let known = |functions: Vec<u64>| {
+            let functions = BTreeSet::from_iter(functions);
+            move |at: u64| functions.range(at..).next().copied()
+        };
+        let labels = BTreeSet::from_iter((1..=16).map(|index| 0x1000 + index * 0x10));
+        assert!(labels_of(0x1000, &labels, known(vec![0x1000, 0x1200])));
+        // A false function amid them, and a label where another starts.
+        assert!(labels_of(0x1000, &labels, known(vec![0x1000, 0x1048])));
+        assert!(labels_of(0x1000, &labels, known(vec![0x1000, 0x1050])));
+        assert!(!labels_of(0x1000, &labels, known(vec![0x1000, 0x1048, 0x1068, 0x1078])));
+        assert!(!labels_of(0x1000, &labels, known((0..=16).map(|index| 0x1000 + index * 0x10).collect())));
+        assert!(!labels_of(0x1200, &labels, known(vec![0x1200])));
+        // An unlikely case elsewhere is one of many.
+        let mut cold = labels.clone();
+        cold.insert(0x800);
+        assert!(labels_of(0x1000, &cold, known(vec![0x1000])));
+        let few = BTreeSet::from([0x800, 0x1010, 0x1020, 0x1030]);
+        assert!(!labels_of(0x1000, &few, known(vec![0x1000])));
     }
 
     fn blocks(program: &Program, address: u64) -> Vec<(u64, u64)> {

@@ -85,6 +85,7 @@ fn switch(table: &[u64]) -> Switch {
         alignment: 4,
         target_width: rampage_arch::TargetWidth::Bits64,
         isa_bit: false,
+        open_ended: false,
     };
     Switch { jump: DISPATCH, cases, table: table.to_vec(), guard: 0, layout }
 }

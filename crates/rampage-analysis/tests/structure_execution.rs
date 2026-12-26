@@ -266,6 +266,7 @@ fn structured_switch_phi_values_match_cfg_execution_for_every_index() {
             alignment: 4,
             target_width: rampage_arch::TargetWidth::Bits64,
             isa_bit: false,
+            open_ended: false,
         },
     };
     let structure = structure::analyze_with_switches(&ssa, &edges, &[switch]).unwrap();

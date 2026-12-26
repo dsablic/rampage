@@ -38,6 +38,8 @@ struct Bound {
     /// How many of the register's low bits the bound covers.
     bits: u8,
     guard: u64,
+    /// Only what a mask or the width of a zero-extended byte leaves, not what a comparison allows.
+    open_ended: bool,
 }
 
 impl Bound {
@@ -243,7 +245,10 @@ impl Registers {
                         ConditionCode::ae | ConditionCode::b => compare.limit.checked_sub(1)?,
                         _ => return None,
                     };
-                    Some((compare.operand, Bound { max, bits: compare.bits, guard: compare.address }))
+                    Some((
+                        compare.operand,
+                        Bound { max, bits: compare.bits, guard: compare.address, open_ended: false },
+                    ))
                 });
                 match within.filter(|(_, bound)| bound.max < MAX_JUMP_TABLE_ENTRIES) {
                     within if matches!(instruction.mnemonic(), Mnemonic::Jbe | Mnemonic::Jb) => {
@@ -260,7 +265,8 @@ impl Registers {
                 bound = immediate(instruction).zip(gpr(register)).and_then(|(mask, index)| {
                     let bits = size(register) as u8;
                     let max = low_bits(mask, bits);
-                    (max & max.wrapping_add(1) == 0).then(|| (index, Bound { max, bits, guard: instruction.ip() }))
+                    (max & max.wrapping_add(1) == 0)
+                        .then(|| (index, Bound { max, bits, guard: instruction.ip(), open_ended: true }))
                 });
             }
             (Mnemonic::Movzx, Some(to), _) if matches!(size(to), 32 | 64) => {
@@ -274,7 +280,9 @@ impl Registers {
                 };
                 if let Some(to) = gpr(to) {
                     zeros = Some((to, 64 - bits));
-                    bound = value.and_then(|bound| bound.truncated(bits)).map(|bound| (to, bound));
+                    let guard = instruction.ip();
+                    let width = Bound { max: low_bits(u64::MAX, bits), bits, guard, open_ended: true };
+                    bound = Some((to, value.and_then(|bound| bound.truncated(bits)).unwrap_or(width)));
                 }
             }
             (Mnemonic::Mov, Some(to_register), Some(from_register))
@@ -313,7 +321,7 @@ impl Registers {
             {
                 entry = gpr(to).and_then(|to| {
                     let base = self.known[to]?;
-                    let table = self.table_load(instruction, pointer, true)?;
+                    let table = self.table_load(instruction, pointer, true).filter(|table| !Self::any_byte(table))?;
                     Some((to, JumpTable { base: Some(base), ..table }))
                 });
             }
@@ -345,7 +353,7 @@ impl Registers {
             (Mnemonic::Add, Some(to), Some(from)) if size(to) == bitness && size(from) == bitness => {
                 if let (Some(to), Some(from)) = (gpr(to), gpr(from)) {
                     let relative = |entry: Option<JumpTable>, base: Option<u64>| {
-                        let table = entry.filter(|table| table.base.is_none())?;
+                        let table = entry.filter(|table| table.base.is_none() && !Self::any_byte(table))?;
                         Some(JumpTable { base: Some(base?), signed: table.signed || bitness == 32, ..table })
                     };
                     entry = relative(self.entries[to], self.known[from])
@@ -652,7 +660,8 @@ impl Registers {
         // comparison at the end of the loop around it.
         let bound = |a: Option<Bound>, b: Option<Bound>| {
             let (a, b) = a.zip(b).filter(|(a, b)| a.guard == b.guard || (a.max, a.bits) == (b.max, b.bits))?;
-            Bound { max: a.max.max(b.max), guard: a.guard.min(b.guard), ..a }.truncated(b.bits)
+            let open_ended = a.open_ended || b.open_ended;
+            Bound { max: a.max.max(b.max), guard: a.guard.min(b.guard), open_ended, ..a }.truncated(b.bits)
         };
         Self {
             upper_zeros: std::array::from_fn(|index| self.upper_zeros[index].min(other.upper_zeros[index])),
@@ -673,6 +682,11 @@ impl Registers {
             taken_bound: None,
             spills: self.spills.iter().filter(|spill| other.spills.contains(spill)).copied().collect(),
         }
+    }
+
+    /// Whether nothing is known of the index but that it is a byte. Offsets do not show where such a table ends.
+    fn any_byte(table: &JumpTable) -> bool {
+        table.open_ended && table.entries == 1 << 8
     }
 
     /// The table a memory operand reads entries from: pointer-sized for a jump or `mov`, 4 bytes for `movsxd` or a
@@ -708,6 +722,7 @@ impl Registers {
             alignment: 1,
             target_width: if pointer == 4 { TargetWidth::Bits32 } else { TargetWidth::Bits64 },
             isa_bit: false,
+            open_ended: bound.open_ended,
         })
     }
 }

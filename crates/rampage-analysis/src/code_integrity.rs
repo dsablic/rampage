@@ -353,6 +353,10 @@ impl<M: Memory> Memory for ExcludingMemory<'_, M> {
     fn read_constant(&self, address: u64, size: u8) -> Option<u64> {
         self.inner.read_constant(address, size)
     }
+
+    fn read_sealed_pointer(&self, address: u64, size: u8) -> Option<u64> {
+        self.inner.read_sealed_pointer(address, size)
+    }
 }
 
 #[cfg(test)]

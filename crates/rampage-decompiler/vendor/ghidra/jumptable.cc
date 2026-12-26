@@ -15,6 +15,7 @@
  */
 // Modified for rampage: findSmallestNormal takes no index of a table the guarded switch value was loaded from, and a
 // table of which any part was recovered at first, not only one entry, gets another stage (matchModel).
+// sanityCheck ends a table before the first address that is not code, however near (loadInstruction).
 #include "jumptable.hh"
 #include "emulate.hh"
 #include "flow.hh"
@@ -1616,27 +1617,21 @@ bool JumpBasic::sanityCheck(Funcdata *fd,PcodeOp *indop,vector<Address> &address
   // Test all the addresses in \b this address table checking
   // that they are reasonable. We cut off at the first unreasonable address.
   int4 i;
-  uintb diff;
   if (addresstable.empty()) return true;
   Address addr = addresstable[0];
   i = 0;
   if (addr.getOffset() != 0) {
     for(i=1;i<addresstable.size();++i) {
       if (addresstable[i].getOffset() == 0) break;
-      diff = (addr.getOffset() < addresstable[i].getOffset()) ? 
-	(addresstable[i].getOffset()-addr.getOffset()) :
-	(addr.getOffset()-addresstable[i].getOffset());
-      if (diff > 0xffff) {
-	uint1 buffer[8];
-	LoadImage *loadimage = fd->getArch()->loader;
-	bool dataavail = true;
-	try {
-	  loadimage->loadFill(buffer,4,addresstable[i]);
-	} catch(DataUnavailError &err) {
-	  dataavail = false;
-	}
-	if (!dataavail) break;
+      uint1 buffer[8];
+      LoadImage *loadimage = fd->getArch()->loader;
+      bool dataavail = true;
+      try {
+	loadimage->loadInstruction(buffer,4,addresstable[i]);
+      } catch(DataUnavailError &err) {
+	dataavail = false;
       }
+      if (!dataavail) break;
     }
   }
   if (i==0)

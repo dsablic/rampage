@@ -53,6 +53,7 @@ pub fn dispatch(bytes: &[u8], at: u64, thumb: bool, big_endian: bool) -> Option<
         alignment: 2,
         target_width: TargetWidth::Bits32,
         isa_bit: false,
+        open_ended: false,
     };
     if thumb {
         // TBB/TBH [PC, Rm]: halfword offsets from the instruction after it, where the table starts.
@@ -263,6 +264,7 @@ fn table(address: u64, bound: Bound, scale: u8, signed: bool) -> JumpTable {
         alignment: 2,
         target_width: TargetWidth::Bits32,
         isa_bit: false,
+        open_ended: false,
     }
 }
 

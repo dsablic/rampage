@@ -57,6 +57,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   to such a function now call it in the C, where they repeated its code.
 - So are those of position-independent 32-bit x86 code that keeps the global offset table's address on the stack:
   `inflate` of Debian's `i386` zlib has all of its 10,836 bytes in place of 320.
+- Interpreters that jump through a table of label addresses (a computed `goto`) are followed on x86 and x86-64, though
+  the loader writes the table and no comparison bounds its index: a table shorter than the index's mask ends at the
+  first word that is no code address. Of Debian's `amd64` libraries, `_PyEval_EvalFrameDefault` of `libpython3.11` gains
+  56 KB, Ruby's `match_at` 24 KB, and Lua's `luaV_execute` is whole. Tables of functions are not taken for labels.
+  `luaV_execute` of the `i386` library decompiles, where Ghidra took a string's address for a case and gave up.
 - The decompiled C of stripped position-independent 32-bit x86 code knows what `__x86.get_pc_thunk` returns: it names
   the functions, strings and data reached through it and shows `switch` statements. Lines with `unaff_EBX` and the like
   fall from 924 to 9 in Debian's `liblua5.4`.

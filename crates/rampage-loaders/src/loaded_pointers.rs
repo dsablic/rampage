@@ -140,6 +140,33 @@ impl Binary {
         found
     }
 
+    /// The `width`-byte pointer the dynamic linker writes at `address` of an ELF image before it makes the memory
+    /// read-only (`.data.rel.ro` under `PT_GNU_RELRO`): what a constant table of addresses holds in
+    /// position-independent code. `None` where no relocation fills the word.
+    pub fn read_sealed_pointer(&self, address: u64, width: u8) -> Option<u64> {
+        let sealed = self.sealed_pointers.get_or_init(|| {
+            if !matches!(&self.details, Details::Elf(elf) if elf.relro != "none") {
+                return Vec::new();
+            }
+            let ranges: Vec<Range<u64>> = self
+                .sections
+                .iter()
+                .filter(|section| section.name.starts_with(".data.rel.ro"))
+                .map(|section| section.address..section.address.saturating_add(section.size))
+                .collect();
+            if ranges.is_empty() {
+                return Vec::new();
+            }
+            let mut words = self.loaded_pointers().words;
+            words.retain(|(at, _)| ranges.iter().any(|range| range.contains(at)));
+            words
+        });
+        if sealed.is_empty() || self.stored_pointer_size() != Some(width) {
+            return None;
+        }
+        sealed.binary_search_by_key(&address, |&(at, _)| at).ok().map(|index| sealed[index].1)
+    }
+
     /// The rebases of a Mach-O image's chained fixups, and its binds to symbols the image itself defines (a weak C++
     /// function every image using it carries, bound so that all share one copy).
     fn chained_pointers(&self) -> LoadedPointers {

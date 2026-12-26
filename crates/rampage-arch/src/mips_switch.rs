@@ -310,6 +310,7 @@ fn apply(
                 alignment,
                 target_width: TargetWidth::Bits32,
                 isa_bit,
+                open_ended: false,
             });
             None
         }

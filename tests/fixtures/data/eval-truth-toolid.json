@@ -529,6 +529,8 @@
     "../../../crates/rampage-api/tests/fixtures/endpoint-blocklists": "a directory of golden blocklist files for endpoint_blocklist, not a binary",
     "../bin/arm-switches.elf": "one naked function per form of 32-bit ARM switch dispatch, built with clang and ld.lld without a libc (build-arm-switches.sh)",
     "../bin/ctor-classes-arm.elf": "a stripped A32 C++ executable for constructor discovery, built with clang and ld.lld with -nostdlib, so it carries no toolchain's runtime code to score",
+    "../bin/computed-goto-i386.so": "a stripped i386 C library that jumps through tables of label addresses, built with clang and ld.lld without a libc (build-computed-goto.sh)",
+    "../bin/computed-goto-x64.so": "a stripped x86-64 C library that jumps through tables of label addresses, built with clang and ld.lld without a libc (build-computed-goto.sh)",
     "../bin/constant-structures-arm64.elf": "a position-independent AArch64 C executable whose functions are given the addresses of constant structures, built with clang and lld without a libc (build-constant-structures.sh)",
     "../bin/constant-structures-mips.elf": "a big-endian MIPS32 C executable whose functions are given the addresses of constant structures, built with clang and lld without a libc (build-constant-structures.sh)",
     "../bin/constant-structures-thumb.elf": "a Cortex-M4 C executable whose functions are given the addresses of constant structures, built with clang and lld without a libc (build-constant-structures.sh)",

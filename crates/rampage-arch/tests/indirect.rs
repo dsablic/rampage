@@ -115,6 +115,7 @@ fn aarch64_describes_the_bounded_switch_table_a_register_jump_dispatches_through
         alignment: 4,
         target_width: rampage_arch::TargetWidth::Bits64,
         isa_bit: false,
+        open_ended: false,
     };
     assert_eq!(table, expected);
     assert_eq!(table.target(0xffff_fff0), Some(0x1000));

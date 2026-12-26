@@ -560,6 +560,7 @@ fn switch_entry(decoded: &Decoded, addresses: &Addresses) -> Option<(u64, Entry)
             alignment: 4,
             target_width: crate::TargetWidth::Bits64,
             isa_bit: false,
+            open_ended: false,
         };
         return Some((field("Rt")?, Entry { table, load }));
     }
