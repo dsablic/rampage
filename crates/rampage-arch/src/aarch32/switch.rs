@@ -75,26 +75,43 @@ pub fn dispatch(bytes: &[u8], at: u64, thumb: bool, big_endian: bool) -> Option<
     (condition < 15).then_some(Recognised { table, index: (word & 15) as u8, condition })
 }
 
-/// `cmp Rn, #imm`, unconditional: the register and the immediate.
-fn compare_immediate(bytes: &[u8], thumb: bool, big_endian: bool) -> Option<(u8, u64)> {
+/// An unconditional `cmp Rn, #imm`, or `cmp Rn, Rm` with a constant too wide for an immediate in `Rm` (`movw r2, #781;
+/// cmp r3, r2`): the register and the constant. `value` gives what registers hold.
+fn compare(bytes: &[u8], thumb: bool, big_endian: bool, value: impl Fn(u8) -> Option<u64>) -> Option<(u8, u64)> {
     if thumb {
         let first = halfword(bytes, 0, big_endian)?;
-        if first & 0xf800 == 0x2800 {
-            return Some((((first >> 8) & 7) as u8, u64::from(first & 0xff)));
-        }
-        return compare_wide(u32::from(first) << 16 | u32::from(halfword(bytes, 2, big_endian)?));
+        return compare_half(first, &value)
+            .or_else(|| compare_wide(u32::from(first) << 16 | u32::from(halfword(bytes, 2, big_endian)?), &value));
     }
-    compare_a32(word(bytes, big_endian)?)
+    compare_a32(word(bytes, big_endian)?, value)
 }
 
-/// `cmp.w Rn, #imm`, its first halfword in the high bits.
-fn compare_wide(word: u32) -> Option<(u8, u64)> {
+fn compare_half(op: u16, value: impl Fn(u8) -> Option<u64>) -> Option<(u8, u64)> {
+    let (register, other) = match op {
+        _ if op & 0xf800 == 0x2800 => return Some(((op >> 8 & 7) as u8, u64::from(op & 0xff))),
+        _ if op & 0xffc0 == 0x4280 => (op & 7, op >> 3 & 7),
+        _ if op & 0xff00 == 0x4500 => (op >> 4 & 8 | op & 7, op >> 3 & 15),
+        _ => return None,
+    };
+    Some((register as u8, value(other as u8)?))
+}
+
+/// The 32-bit forms, the first halfword in the high bits.
+fn compare_wide(word: u32, value: impl Fn(u8) -> Option<u64>) -> Option<(u8, u64)> {
+    let register = (word >> 16 & 15) as u8;
+    if word & 0xfff0_fff0 == 0xebb0_0f00 {
+        return Some((register, value((word & 15) as u8)?));
+    }
     let imm12 = (word >> 26 & 1) << 11 | (word >> 12 & 7) << 8 | word & 0xff;
-    (word & 0xfbf0_8f00 == 0xf1b0_0f00).then(|| ((word >> 16 & 15) as u8, t32_expand_imm(u64::from(imm12))))
+    (word & 0xfbf0_8f00 == 0xf1b0_0f00).then(|| (register, t32_expand_imm(u64::from(imm12))))
 }
 
-fn compare_a32(word: u32) -> Option<(u8, u64)> {
-    (word & 0xfff0_f000 == 0xe350_0000).then(|| ((word >> 16 & 15) as u8, a32_expand_imm(u64::from(word & 0xfff))))
+fn compare_a32(word: u32, value: impl Fn(u8) -> Option<u64>) -> Option<(u8, u64)> {
+    let register = (word >> 16 & 15) as u8;
+    if word & 0xfff0_fff0 == 0xe150_0000 {
+        return Some((register, value((word & 15) as u8)?));
+    }
+    (word & 0xfff0_f000 == 0xe350_0000).then(|| (register, a32_expand_imm(u64::from(word & 0xfff))))
 }
 
 /// A conditional branch's condition.
@@ -132,7 +149,7 @@ pub(crate) struct Guard {
 
 impl Guard {
     /// Steps the instruction at `at` (decoded outside an IT block when `in_it` is false); returns the dispatch's
-    /// table with its entry count when the compare right before bounds it.
+    /// table with its entry count when the compare right before bounds it. `value` gives what registers hold before it.
     pub(crate) fn step(
         &mut self,
         bytes: &[u8],
@@ -140,14 +157,15 @@ impl Guard {
         thumb: bool,
         big_endian: bool,
         in_it: bool,
+        value: impl Fn(u8) -> Option<u64>,
     ) -> Option<JumpTable> {
-        let (compare, bounded) = (self.compare.take(), self.bounded.take());
+        let (previous, bounded) = (self.compare.take(), self.bounded.take());
         if in_it {
             return None;
         }
         if let Some(recognised) = dispatch(bytes, at, thumb, big_endian) {
             let Recognised { table, index, .. } = recognised;
-            let (entries, guard) = match (recognised.condition, compare, bounded) {
+            let (entries, guard) = match (recognised.condition, previous, bounded) {
                 (LS, Some((register, imm, guard)), _) if register == index => (imm.checked_add(1)?, guard),
                 (LO, Some((register, imm, guard)), _) if register == index => (imm, guard),
                 (ALWAYS, _, Some((register, entries, guard))) if register == index => (entries, guard),
@@ -155,11 +173,12 @@ impl Guard {
             };
             return (entries > 0 && entries <= MAX_JUMP_TABLE_ENTRIES).then_some(JumpTable { entries, guard, ..table });
         }
-        if let Some((register, imm)) = compare_immediate(bytes, thumb, big_endian) {
+        if let Some((register, imm)) = compare(bytes, thumb, big_endian, value) {
             self.compare = Some((register, imm, at));
             return None;
         }
-        if let (Some((register, imm, guard)), Some(condition)) = (compare, branch_condition(bytes, thumb, big_endian)) {
+        if let (Some((register, imm, guard)), Some(condition)) = (previous, branch_condition(bytes, thumb, big_endian))
+        {
             // `bhi default` falls through for an index at most the immediate, `bhs default` for one below it.
             let entries = match condition {
                 HI => imm.checked_add(1),
@@ -268,7 +287,8 @@ impl SwitchHelper {
 /// Stack slots remembered at a time.
 const MAX_SLOTS: usize = 32;
 
-/// Switch dispatches of several instructions. All start from `cmp rI, #N` and a branch to the default. GCC then loads
+/// Switch dispatches of several instructions. All start from `cmp rI, #N` (or [`compare`]'s other form) and a branch to
+/// the default. GCC then loads
 /// an address and moves it to PC (`lsls rO, rI, #2; ldr rT, [rB, rO]; mov pc, rT`) or, for size, calls a helper with
 /// the index in `r0` ([`SwitchHelper`]). Clang adds a byte or halfword from the table after the dispatch to PC (`add
 /// rI, pc; ldrb rI, [rI, #4]; lsls rI, rI, #1; add pc, rI`) or a word to the table's address. A table's address `rB`
@@ -385,8 +405,6 @@ impl WordSwitch {
             _ if op & 0xF800 == 0x6800 => result = entry(step(field(3)), 4 * offset, 2, false),
             _ if op & 0xF800 == 0x7800 => result = entry(step(field(3)), offset, 0, false),
             _ if op & 0xF800 == 0x8800 => result = entry(step(field(3)), 2 * offset, 1, false),
-            // cmp rN, #imm
-            _ if op & 0xF800 == 0x2800 => self.compare = Some((field(8), u64::from(op & 0xFF), at)),
             // b.cond
             _ if op & 0xF000 == 0xD000 => {
                 result = self.branch(compare, (op >> 8 & 15) as u8);
@@ -432,7 +450,7 @@ impl WordSwitch {
                 }
                 _ => {}
             },
-            _ => {}
+            _ => self.compare = compare_half(op, &value).map(|(register, imm)| (register, imm, at)),
         }
         self.forget(written);
         if let Some((register, step)) = result {
@@ -468,7 +486,7 @@ impl WordSwitch {
             _ => None,
         };
         self.other(written, stack);
-        self.compare = compare_wide(word).map(|(register, imm)| (register, imm, at));
+        self.compare = compare_wide(word, &value).map(|(register, imm)| (register, imm, at));
         let bounded = branch_wide(word).and_then(|condition| self.branch(compare, condition));
         self.settle(entry.map(|entry| (register(12), entry)).or(bounded), offsets)
     }
@@ -529,7 +547,7 @@ impl WordSwitch {
             _ => {}
         }
         self.other(written, true);
-        self.compare = compare_a32(word).map(|(register, imm)| (register, imm, at));
+        self.compare = compare_a32(word, &value).map(|(register, imm)| (register, imm, at));
         if word & 0x0F00_0000 == 0x0A00_0000 {
             result = self.branch(compare, condition);
         } else {
@@ -684,7 +702,7 @@ mod tests {
         let mut at = 0x1000;
         let mut table = None;
         for (index, bytes) in code.iter().enumerate() {
-            table = guard.step(bytes, at, thumb, false, in_it.contains(&index));
+            table = guard.step(bytes, at, thumb, false, in_it.contains(&index), |_| None);
             at += bytes.len() as u64;
         }
         table
@@ -993,5 +1011,40 @@ mod tests {
         // mov r0, #0 overwrites the index.
         code[2] = (0xE3A0_0000, 1);
         assert_eq!(run(&code), None);
+    }
+
+    /// A bound that fits no immediate: `movw r2, #781; cmp r3, r2; bhi default; tbh [pc, r3, lsl #1]`.
+    #[test]
+    fn a_bound_is_read_from_a_register_that_holds_a_constant() {
+        let run = |code: &[&[u8]], thumb: bool, known: u8| {
+            let (mut guard, mut at, mut table) = (Guard::default(), 0x1000, None);
+            for bytes in code {
+                let value = |register| (register == known).then_some(781);
+                table = guard.step(bytes, at, thumb, false, false, value);
+                at += bytes.len() as u64;
+            }
+            table.map(|table| (table.entries, table.guard))
+        };
+        // cmp r3, r2; cmp r8, r2; cmp.w r3, r2
+        let (low, high, wide): ([u8; 2], [u8; 2], [u8; 4]) = ([0x93, 0x42], [0x90, 0x45], [0xb3, 0xeb, 0x02, 0x0f]);
+        let (bhi, tbh3, tbh8) = ([0x02, 0xd8], [0xdf, 0xe8, 0x13, 0xf0], [0xdf, 0xe8, 0x18, 0xf0]);
+        assert_eq!(run(&[&low, &bhi, &tbh3], true, 2), Some((782, 0x1000)));
+        assert_eq!(run(&[&high, &bhi, &tbh8], true, 2), Some((782, 0x1000)));
+        assert_eq!(run(&[&wide, &bhi, &tbh3], true, 2), Some((782, 0x1000)));
+        // The register is unknown, or the compare's other operand is the constant.
+        assert_eq!(run(&[&low, &bhi, &tbh3], true, 4), None);
+        assert_eq!(run(&[&low, &bhi, &tbh3], true, 3), None);
+        // cmp r3, r2; addls pc, pc, r3, lsl #2; and cmp r3, r2, lsl #1
+        let addls = 0x908f_f103u32.to_le_bytes();
+        assert_eq!(run(&[&0xe153_0002u32.to_le_bytes(), &addls], false, 2), Some((782, 0x1000)));
+        assert_eq!(run(&[&0xe153_0082u32.to_le_bytes(), &addls], false, 2), None);
+        // Past another instruction: cmp r3, r2; bhi default; movs r0, #1; tbh [pc, r3, lsl #1]
+        let mut switch = WordSwitch::default();
+        for (index, op) in [0x4293, 0xD802, 0x2001].into_iter().enumerate() {
+            let written = u16::from(index == 2);
+            switch.step(op, 0x1000 + 2 * index as u64, written, |register| (register == 2).then_some(781));
+        }
+        let table = switch.step_wide(0xE8DF_F013, 0x1006, 0, false, |_| None).unwrap();
+        assert_eq!((table.entries, table.guard, table.table), (782, 0x1000, 0x100A));
     }
 }

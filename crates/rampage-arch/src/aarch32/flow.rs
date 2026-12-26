@@ -248,6 +248,8 @@ pub struct Aarch32Disassembler {
     exit_registers: Option<Registers>,
     /// The bound a straight-line run proves for a switch dispatch's index.
     guard: super::switch::Guard,
+    /// Whether the instruction last decoded is a switch dispatch under a condition.
+    conditional_dispatch: bool,
     /// The table of the switch dispatch last decoded.
     table: Option<crate::JumpTable>,
     /// The switch helper the instruction last decoded calls.
@@ -267,6 +269,7 @@ impl Aarch32Disassembler {
             switches: BTreeMap::new(),
             sequential_mode: None,
             guard: super::switch::Guard::default(),
+            conditional_dispatch: false,
             table: None,
             helper: None,
         }
@@ -349,7 +352,7 @@ impl Aarch32Disassembler {
         if self.is_thumb(address) { 2 } else { 4 }
     }
 
-    /// `memory` supplies a literal-pool word that lies past `bytes` (a caller decoding a short window); words
+    /// `memory` supplies a literal-pool word outside `bytes` (before the code, or past a short window); words
     /// inside `bytes` are always read from them.
     fn track(
         &mut self,
@@ -368,11 +371,13 @@ impl Aarch32Disassembler {
         let rd = destination(decoded);
         let conditional = conditional(decoded);
         let literal = |at: u64| -> Option<u64> {
-            let offset = usize::try_from(at.checked_sub(address)?).ok()?;
-            if offset >= bytes.len() {
-                return memory(at, 4).map(|value| value & 0xffff_ffff);
+            // A pool may also lie before the code that reads it.
+            match at.checked_sub(address).and_then(|offset| usize::try_from(offset).ok()) {
+                Some(offset) if offset < bytes.len() => {
+                    read_u32(bytes, offset, self.target.data_big_endian).map(u64::from)
+                }
+                _ => memory(at, 4).map(|value| value & 0xffff_ffff),
             }
-            read_u32(bytes, offset, self.target.data_big_endian).map(u64::from)
         };
         let read = |registers: &Registers, register: u64| -> Option<Value> {
             if register == PC { Some(Value { value: pc, address: true, site: None }) } else { registers.get(register) }
@@ -660,6 +665,7 @@ impl Disassembler for Aarch32Disassembler {
         self.base_access = None;
         self.exit_registers = None;
         self.table = None;
+        self.conditional_dispatch = false;
         let invalid = Insn {
             address,
             len: self.unit(address),
@@ -693,18 +699,20 @@ impl Disassembler for Aarch32Disassembler {
             advanced.in_block().then_some((next, advanced))
         };
         let in_it = decoded.it.condition().is_some();
-        self.table = self.guard.step(bytes, address, decoded.set != Set::A32, self.target.big_endian, in_it);
+        // A switch reads the registers as they were before the instruction changed them.
+        let before = self.registers.values;
+        let value = |register: u8| before[usize::from(register)].map(|value| value.value);
+        self.table = self.guard.step(bytes, address, decoded.set != Set::A32, self.target.big_endian, in_it, value);
         let (mut flow, mut conditional_transfer) = flow(&decoded, address);
+        self.conditional_dispatch = conditional_transfer
+            && super::switch::dispatch(bytes, address, decoded.set != Set::A32, self.target.big_endian).is_some();
         // The condition under which the instruction returns or jumps away, when it may do otherwise.
         let leaves = (conditional_transfer && !decoded.mnemonic().starts_with("BL")
             || in_it && matches!(flow, Flow::ConditionalJump(_)))
         .then(|| decoded.it.condition().unwrap_or((decoded.word >> 28) as u8));
-        // A switch reads the registers as they were before the instruction changed them.
-        let before = self.registers.values;
         let switch = (thumb && !self.target.switch_helpers.is_empty()).then(|| self.registers.switch.clone());
         let found = self.track(&decoded, address, bytes, read);
         let written = std::mem::take(&mut self.registers.written);
-        let value = |register: u8| before[usize::from(register)].map(|value| value.value);
         // The base register of a 32-bit load or store, or the operand of an `add.w`, is in its first halfword's low
         // bits, where a branch has part of its offset. SP is 13.
         let word = decoded.word;
@@ -850,6 +858,10 @@ impl Disassembler for Aarch32Disassembler {
 
     fn jump_table(&self) -> Option<crate::JumpTable> {
         self.table
+    }
+
+    fn conditional_dispatch(&self) -> bool {
+        self.conditional_dispatch
     }
 
     fn set_code_modes(&mut self, modes: &[(u64, bool)]) {

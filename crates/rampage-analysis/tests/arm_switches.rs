@@ -19,6 +19,8 @@ fn each_form_of_dispatch_leads_to_its_cases() {
         "scheduled",
         "a32_offsets_from_the_table",
         "a32_branches",
+        "bound_in_a_register",
+        "a32_bound_from_the_literal_pool",
     ];
     for name in forms {
         let function = program.function_at(binary.symbol_by_name(name).unwrap().address).unwrap();
@@ -28,7 +30,7 @@ fn each_form_of_dispatch_leads_to_its_cases() {
         let returned: Vec<u8> = table
             .iter()
             .map(|&case| {
-                // `a32_branches` jumps to a branch to the case.
+                // `addls pc, pc, r0, lsl #2` jumps to a branch to the case.
                 let branch = program.xrefs.iter().find(|xref| xref.from == case && xref.kind == XrefKind::Jump);
                 binary.read(branch.map_or(case, |branch| branch.to), 1).unwrap()[0]
             })

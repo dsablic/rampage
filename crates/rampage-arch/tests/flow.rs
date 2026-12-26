@@ -419,6 +419,17 @@ fn arm_literal_pool_offsets_become_addresses() {
 }
 
 #[test]
+fn arm_literals_before_the_code_are_read_from_memory() {
+    let read = |at: u64, _: u8| (at == 0xffc).then_some(0x30d);
+    // A32: ldr r2, [pc, #-12]; Thumb: ldr.w r2, [pc, #-8]
+    for (target, code) in [(Target::new(Arch::Arm), [0x0c, 0x20, 0x1f, 0xe5]), (thumb(), [0x5f, 0xf8, 0x08, 0x20])] {
+        let mut decoder = decoder(&target).unwrap();
+        let insn = decoder.decode_with_memory(&code, 0x1000, &read);
+        assert_eq!((insn.data_ref, insn.immediate), (Some(0xffc), Some(0x30d)));
+    }
+}
+
+#[test]
 fn mips_address_pairs_and_the_global_pointer() {
     // lui $2, 0x41; addiu $2, $2, 0x10; lw $3, 8($2)
     let results = run(big_endian(Arch::Mips), "3c020041244200108c430008", &[4, 4, 4]);

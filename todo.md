@@ -1990,9 +1990,10 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       of `prctl` named `rb_big2dbl`: a partial sum in an A32 PLT stub (`add ip, pc, …; add ip, ip, …`) is another
       import's slot once the GOT has more than 4 KiB. The decoder no longer reports those sums (`is_plt_step`): 6,557
       found, 1,944 more over all armhf libraries, and 5,507 fewer that are none over armel's.
-- [ ] A Thumb or A32 switch whose bound is in a register (`movw r2, #781; cmp r3, r2; bhi default; tbh [pc, r3, lsl
-      #1]`) is not followed: bison's parsers. `ruby_yyparse` of armhf's `libruby-3.1` has 3,072 of its 42,380 bytes, and
-      it calls 64 of the missed functions.
+- [x] (2026-12-26) A Thumb or A32 switch whose bound is in a register (`movw r2, #781; cmp r3, r2; bhi default; tbh [pc,
+      r3, lsl #1]`): 27 in Debian's ARM libraries, mostly parsers. A dispatch under a condition (`addls pc`) is now also
+      proven across blocks, and a literal before the code is read. 120 more functions over armhf, 568 over armel, none
+      lost.
 - [ ] The code `__builtin_setjmp` resumes at (its address stored in the jump buffer, `ldr r2, [pc, #n]; add r2, pc; str
       r2, [r7, #n]`) is not explored: `rb_protect`, `rb_iterate0` and `vm_catch_protect` of `libruby-3.1`.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call

@@ -997,7 +997,7 @@ struct Explored {
     noreturn_calls: Vec<u64>,
     /// How its paths leave it.
     exits: Exits,
-    /// Register-indirect jumps left without successors.
+    /// Register-indirect jumps left without successors, and dispatches under a condition left without cases.
     unresolved_jumps: Vec<u64>,
     /// The jump tables its switches dispatch through: data, never function starts.
     switch_tables: Vec<SwitchTable>,
@@ -1231,6 +1231,7 @@ fn explore(
             }
             jump_bases.extend(decoder.indirect_jump_base());
             let jump_table = decoder.jump_table();
+            let conditional_dispatch = decoder.conditional_dispatch();
             let own_mode = decoder.instruction_mode();
             if let Some(helper) = decoder.switch_helper() {
                 xrefs.push(Xref { to: helper, from: address, kind: XrefKind::Call });
@@ -1355,6 +1356,9 @@ fn explore(
                 Flow::Next => {
                     // A conditional return or indirect jump may leave the function here.
                     exits.returns |= insn.conditional;
+                    if conditional_dispatch {
+                        unresolved_jumps.push(address);
+                    }
                     address = next;
                 }
                 // A `bl` into the function's own code is a branch, not a call: Thumb-1 has no long unconditional

@@ -43,7 +43,20 @@ A32 a32_branches(int which) {
     __asm__("cmp r0, #3\n addls pc, pc, r0, lsl #2\n b 5f\n b 1f\n b 2f\n b 3f\n b 4f\n" CASES DEFAULT);
 }
 
+/* A bound too wide for a compare's immediate is in a register; here it is narrow, and the form the same. */
+THUMB bound_in_a_register(int which) {
+    __asm__("movw r2, #3\n cmp r0, r2\n bhi 5f\n tbh [pc, r0, lsl #1]\n"
+            "6: .short (1f - 6b) / 2, (2f - 6b) / 2, (3f - 6b) / 2, (4f - 6b) / 2\n" CASES DEFAULT);
+}
+
+/* GCC loads the bound before a branch over the literal pool, on each path that leads to the compare. */
+A32 a32_bound_from_the_literal_pool(int which, int *output) {
+    __asm__("cmp r1, #0\n beq 8f\n ldr r2, 7f\n b 9f\n7: .word 3\n8: ldr r2, 7b\n"
+            "9: cmp r0, r2\n addls pc, pc, r0, lsl #2\n b 5f\n b 1f\n b 2f\n b 3f\n b 4f\n" CASES DEFAULT);
+}
+
 int _start(int which, int *output) {
     return offsets_from_the_table(which) + code_pointers(which) + default_in_an_it_block(which) +
-           scheduled(which, output) + a32_offsets_from_the_table(which) + a32_branches(which);
+           scheduled(which, output) + a32_offsets_from_the_table(which) + a32_branches(which) +
+           bound_in_a_register(which) + a32_bound_from_the_literal_pool(which, output);
 }

@@ -46,6 +46,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   r3, lsl #2`). In Debian's libraries for older ARM processors (`armel`) 1,099 more functions are found: 254 of the 265
   of `libpcre2-8` in place of 96.
 - The joins inside a function that others only jump to are no longer split off as functions of their own.
+- So are the cases of a 32-bit ARM switch whose bound is too wide for a comparison's immediate and is in a register
+  (`movw r2, #781; cmp r3, r2`), as in the parsers Bison and Lemon write: `ruby_yyparse` of Debian's `armhf` `libruby`
+  has 38,588 of its 42,380 bytes in place of 3,072. The bound may come from a literal pool, also one before the code,
+  whose words were not read. 120 more functions are found in the `armhf` libraries and 568 in the `armel` ones.
 - The import stubs of a large 32-bit ARM library have the right names. With a global offset table of more than 4 KiB
   many took the name of another import: 1,934 of the 3,113 of Debian's `armhf` `libcrypto`. A call of a stub misnamed
   after a function that never returns ended the code there, and `libruby` lost all that its start-up calls: 6,557 of its

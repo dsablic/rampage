@@ -707,6 +707,11 @@ pub trait Disassembler {
     fn jump_table(&self) -> Option<JumpTable> {
         None
     }
+    /// Whether the instruction just decoded jumps through a table under a condition, and otherwise goes on to the
+    /// default (A32 `addls pc, pc, rN, lsl #2`), whether or not its bound is known.
+    fn conditional_dispatch(&self) -> bool {
+        false
+    }
     /// What the run has proven about registers on the fall-through path of the instruction just decoded, or `None`
     /// when this decoder cannot carry its facts across joins.
     fn facts(&self) -> Option<RegisterFacts> {

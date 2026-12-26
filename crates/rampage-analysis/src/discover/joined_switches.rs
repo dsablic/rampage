@@ -23,7 +23,7 @@ use crate::memory::Memory;
 /// Switch tables proven across joins, by function entry and jump address.
 pub(super) type Assumed = BTreeMap<(u64, u64), JumpTable>;
 
-/// For each function in `results`, the tables of the register-indirect jumps it left unresolved, and of the jumps
+/// For each function in `results`, the tables of the indirect jumps it left unresolved, and of the jumps
 /// it resolved by assuming `assumed`, that its register facts prove on every path through its current blocks.
 /// `modes` are the instruction-set modes discovery learned (MIPS16e beside MIPS32).
 pub(super) fn resolve<M, F, E>(
@@ -93,7 +93,9 @@ fn function_tables(
         // A jump's delay slots (MIPS) end the block after it.
         let slots = u64::from(decoder.instruction_delay_slots().unwrap_or(decoder.delay_slots()));
         let ends_block = insn.address + u64::from(insn.len) * (1 + slots) >= function.blocks[index].end;
-        if ends_block && insn.flow == Flow::IndirectJump && wanted.contains(&insn.address) {
+        // A dispatch under a condition ends its block only once it has cases.
+        let dispatches = ends_block && insn.flow == Flow::IndirectJump || decoder.conditional_dispatch();
+        if dispatches && wanted.contains(&insn.address) {
             tables.insert(insn.address, decoder.jump_table());
         }
     });
