@@ -1,47 +1,108 @@
 //! Switch jump tables behind x86 indirect jumps.
 //!
 //! Along a straight-line run this follows which general-purpose registers hold a known address (`lea r,
-//! [rip+table]`), an index bounded by `cmp r, imm` directly followed by `ja`/`jae` (or masked by `and r, imm`), and
-//! a table entry loaded with such an index, possibly added to a known address. A jump through such an entry, or
-//! through memory indexed by a bounded register, dispatches through a [`JumpTable`].
+//! [rip+table]`), an index bounded by `cmp r, imm` and `ja`/`jae` (or masked by `and r, imm`), and a table entry
+//! loaded with such an index, possibly added to a known address. A jump through such an entry, or through memory
+//! indexed by a bounded register, dispatches through a [`JumpTable`]. The comparison may be of a byte or word that
+//! `movzx` then extends (`cmp al, 7; ja; movzx eax, al`), or of memory that is read again after it.
 //!
 //! It also follows which registers hold equal values (`mov r13d, esi` after `mov r12d, esi`), so a bound proven on
 //! one register holds for its copies, and the PC that `call __x86.get_pc_thunk.bx` or `call 1f; 1: pop ebx` puts in a
-//! register. A call keeps the registers every x86 calling convention preserves. The facts can be carried across
-//! joins with [`Registers::meet`], which keeps only what holds on every incoming path.
+//! register. A call keeps the registers every x86 calling convention preserves. A known address stays known in the
+//! stack slot it is spilled to: GCC's i386 code keeps the offset table's address there in large functions, as it is
+//! short of registers. The facts can be carried across joins with [`Registers::meet`], which keeps only what holds on
+//! every incoming path.
 
-use iced_x86::{ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use iced_x86::{
+    ConditionCode, Instruction, InstructionInfo, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+};
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
 
 const REGISTERS: usize = 16;
 
+/// Most spilled addresses followed at a time.
+const MAX_SPILLS: usize = 64;
+
+/// A known address in a stack slot, `offset` bytes from the stack pointer as it is now or from the frame pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spill {
+    frame: bool,
+    offset: i64,
+    address: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Bound {
     max: u64,
-    /// Whether the bound covers the whole register rather than only its 32-bit view.
-    wide: bool,
+    /// How many of the register's low bits the bound covers.
+    bits: u8,
     guard: u64,
+}
+
+impl Bound {
+    /// The bound of a register that holds the low `bits` of the bounded one and nothing above them.
+    fn truncated(self, bits: u8) -> Option<Self> {
+        let bits = self.bits.min(bits);
+        (bits >= 64 || self.max >> bits == 0).then_some(Self { bits, ..self })
+    }
+}
+
+/// A memory operand of `size` bytes. It stays the same memory while its registers do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryOperand {
+    segment: Register,
+    base: Register,
+    index: Register,
+    scale: u32,
+    displacement: u64,
+    size: usize,
+}
+
+impl MemoryOperand {
+    fn of(instruction: &Instruction) -> Self {
+        Self {
+            segment: instruction.memory_segment(),
+            base: instruction.memory_base(),
+            index: instruction.memory_index(),
+            scale: instruction.memory_index_scale(),
+            displacement: instruction.memory_displacement64(),
+            size: instruction.memory_size().size(),
+        }
+    }
+
+    fn uses(&self, index: usize) -> bool {
+        [self.base, self.index].into_iter().any(|register| gpr(register) == Some(index))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compared {
+    Register(usize),
+    Memory(MemoryOperand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Compare {
-    register: usize,
+    operand: Compared,
     limit: u64,
-    wide: bool,
+    bits: u8,
     address: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registers {
-    /// Registers whose upper 32 bits a write to their 32-bit view zeroed.
-    upper_zero: u16,
+    /// How many of each register's upper bits are zero: 32 after a write to its 32-bit view, 56 after a `movzx` of a
+    /// byte.
+    upper_zeros: [u8; REGISTERS],
     known: [Option<u64>; REGISTERS],
     bounds: [Option<Bound>; REGISTERS],
     /// Registers holding a switch-table entry, or a target formed by adding one to a known address.
     entries: [Option<JumpTable>; REGISTERS],
-    /// The comparison of a register with an immediate that the previous instruction made.
+    /// The comparison with an immediate that the flags are from.
     compare: Option<Compare>,
+    /// Memory a comparison bounded, until something is stored.
+    memory_bound: Option<(MemoryOperand, Bound)>,
     /// For each register, the other registers holding the same 64-bit value.
     same: [u16; REGISTERS],
     /// For each register, the registers holding its low 32 bits zero-extended.
@@ -50,6 +111,11 @@ pub struct Registers {
     pushed_pc: Option<u64>,
     /// Registers whose bound the conditional branch just stepped proved on its fall-through path only.
     fall_through_bounds: u16,
+    /// Whether it proved `memory_bound` so.
+    fall_through_memory: bool,
+    /// What it proved where it is taken.
+    taken_bound: Option<(Compared, Bound)>,
+    spills: Vec<Spill>,
 }
 
 /// Registers that every x86 calling convention keeps across a call: rbx, rbp, r12-r15 (System V and Windows x64),
@@ -70,6 +136,21 @@ fn wrap(address: u64, offset: u64, bitness: u32) -> u64 {
     if bitness == 32 { sum & 0xffff_ffff } else { sum }
 }
 
+/// An immediate or displacement `bitness` bits wide as a signed number.
+fn signed(value: u64, bitness: u32) -> i64 {
+    if bitness == 32 { i64::from(value as i32) } else { value as i64 }
+}
+
+/// The stack slot a memory operand is, by whether the frame pointer addresses it and its offset.
+fn stack_slot(base: Register, index: Register, displacement: u64, bitness: u32) -> Option<(bool, i64)> {
+    let frame = match (base, bitness) {
+        (Register::ESP, 32) | (Register::RSP, 64) => false,
+        (Register::EBP, 32) | (Register::RBP, 64) => true,
+        _ => return None,
+    };
+    (index == Register::None).then(|| (frame, signed(displacement, bitness)))
+}
+
 fn bits(mask: u16) -> impl Iterator<Item = usize> {
     (0..REGISTERS).filter(move |&index| mask & (1 << index) != 0)
 }
@@ -80,13 +161,29 @@ fn gpr(register: Register) -> Option<usize> {
     full.is_gpr64().then(|| full.number())
 }
 
-/// The immediate second operand of a 32- or 64-bit arithmetic instruction.
+/// The immediate second operand of an arithmetic instruction, sign-extended from a shorter encoding.
 fn immediate(instruction: &Instruction) -> Option<u64> {
     matches!(
         instruction.op1_kind(),
-        OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8to64 | OpKind::Immediate32to64
+        OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64
     )
     .then(|| instruction.immediate(1))
+}
+
+/// The low `bits` of `value`.
+fn low_bits(value: u64, bits: u8) -> u64 {
+    value & u64::MAX.checked_shr(64 - u32::from(bits)).unwrap_or(0)
+}
+
+/// Whether `register` starts at its full register's lowest bit, which `ah` does not.
+fn is_low(register: Register) -> bool {
+    !matches!(register, Register::AH | Register::BH | Register::CH | Register::DH)
 }
 
 fn writes(access: OpAccess) -> bool {
@@ -104,9 +201,11 @@ impl Registers {
         read: Option<&dyn Fn(u64, u8) -> Option<u64>>,
     ) -> Option<JumpTable> {
         let pointer = if bitness == 64 { 8 } else { 4 };
-        let compare = self.compare.take();
+        let compare = self.compare;
         let pushed_pc = self.pushed_pc.take();
         self.fall_through_bounds = 0;
+        self.fall_through_memory = false;
+        self.taken_bound = None;
         let jump_table = (instruction.mnemonic() == Mnemonic::Jmp)
             .then(|| match instruction.op0_kind() {
                 OpKind::Register if instruction.op0_register().size() == usize::from(pointer) => self
@@ -121,6 +220,9 @@ impl Registers {
             .flatten();
 
         let mut bound = None;
+        let mut memory_bound = None;
+        // The upper bits of the destination that are zero.
+        let mut zeros = None;
         let mut known = None;
         let mut entry = None;
         // A register copy: the destination, the source, and whether it holds only the source's low 32 bits
@@ -132,25 +234,48 @@ impl Registers {
             .then(|| instruction.op1_register());
         let size = |register: Register| register.size() as u32 * 8;
         match (instruction.mnemonic(), destination, source) {
-            (Mnemonic::Ja | Mnemonic::Jae, ..) => {
-                // A `ja` or `jae` straight after `cmp r, limit` falls through only when r is within the limit.
-                bound = compare.and_then(|compare| {
+            (Mnemonic::Ja | Mnemonic::Jae | Mnemonic::Jbe | Mnemonic::Jb, ..) => {
+                // After `cmp r, limit`, r is within the limit where a `ja` or `jae` falls through and where a `jbe` or
+                // `jb` is taken.
+                let within = compare.and_then(|compare| {
                     let max = match instruction.condition_code() {
-                        ConditionCode::a => compare.limit,
-                        ConditionCode::ae => compare.limit.checked_sub(1)?,
+                        ConditionCode::a | ConditionCode::be => compare.limit,
+                        ConditionCode::ae | ConditionCode::b => compare.limit.checked_sub(1)?,
                         _ => return None,
                     };
-                    Some((compare.register, Bound { max, wide: compare.wide, guard: compare.address }))
+                    Some((compare.operand, Bound { max, bits: compare.bits, guard: compare.address }))
+                });
+                match within.filter(|(_, bound)| bound.max < MAX_JUMP_TABLE_ENTRIES) {
+                    within if matches!(instruction.mnemonic(), Mnemonic::Jbe | Mnemonic::Jb) => {
+                        self.taken_bound = within;
+                    }
+                    Some((Compared::Register(index), within)) => bound = Some((index, within)),
+                    Some((Compared::Memory(operand), within)) => memory_bound = Some((operand, within)),
+                    None => {}
+                }
+            }
+            (Mnemonic::And, Some(register), None) if is_low(register) => {
+                // Only a mask of low bits selects every index up to it; any other leaves gaps that are not table
+                // entries.
+                bound = immediate(instruction).zip(gpr(register)).and_then(|(mask, index)| {
+                    let bits = size(register) as u8;
+                    let max = low_bits(mask, bits);
+                    (max & max.wrapping_add(1) == 0).then(|| (index, Bound { max, bits, guard: instruction.ip() }))
                 });
             }
-            (Mnemonic::And, Some(register), None) if matches!(size(register), 32 | 64) => {
-                // The mask bounds the whole register: a 32-bit `and` zeroes the upper half. Only a mask of low bits
-                // selects every index up to it; any other leaves gaps that are not table entries.
-                bound = immediate(instruction).zip(gpr(register)).and_then(|(mask, index)| {
-                    let max = if size(register) == 32 { mask & 0xffff_ffff } else { mask };
-                    (max & max.wrapping_add(1) == 0)
-                        .then(|| (index, Bound { max, wide: true, guard: instruction.ip() }))
-                });
+            (Mnemonic::Movzx, Some(to), _) if matches!(size(to), 32 | 64) => {
+                let bits = match source {
+                    Some(from) => size(from) as u8,
+                    None => instruction.memory_size().size() as u8 * 8,
+                };
+                let value = match source {
+                    Some(from) => gpr(from).filter(|_| is_low(from)).and_then(|from| self.bounds[from]),
+                    None => self.memory_bound(instruction),
+                };
+                if let Some(to) = gpr(to) {
+                    zeros = Some((to, 64 - bits));
+                    bound = value.and_then(|bound| bound.truncated(bits)).map(|bound| (to, bound));
+                }
             }
             (Mnemonic::Mov, Some(to_register), Some(from_register))
                 if size(to_register) == size(from_register) && matches!(size(to_register), 32 | 64) =>
@@ -158,9 +283,11 @@ impl Registers {
                 if let (Some(to), Some(from)) = (gpr(to_register), gpr(from_register)) {
                     // A 32-bit copy zero-extends the bounded 32-bit view into the whole register.
                     let zero_extends = size(to_register) == 32;
-                    let whole = !zero_extends || bitness == 32 || self.upper_zero & (1 << from) != 0;
+                    let whole = !zero_extends || bitness == 32 || self.upper_zeros[from] >= 32;
                     copy = (to != from).then_some((to, from, !whole));
-                    bound = self.bounds[from].map(|bound| (to, Bound { wide: bound.wide || zero_extends, ..bound }));
+                    zeros = Some((to, self.upper_zeros[from].max(if zero_extends { 32 } else { 0 })));
+                    let bits = size(to_register) as u8;
+                    bound = self.bounds[from].and_then(|bound| bound.truncated(bits)).map(|bound| (to, bound));
                     if size(to_register) == bitness {
                         known = self.known[from].map(|address| (to, address));
                         entry = self.entries[from].map(|table| (to, table));
@@ -170,7 +297,7 @@ impl Registers {
             (Mnemonic::Movsxd, Some(to), Some(from)) if matches!(size(to), 32 | 64) && size(from) == 32 => {
                 bound = gpr(from).zip(gpr(to)).and_then(|(from, to)| {
                     let bound = self.bounds[from].filter(|bound| bound.max < 1 << 31)?;
-                    Some((to, Bound { wide: true, ..bound }))
+                    self.covers(bound, from, 32).then_some((to, Bound { bits: 64, ..bound }))
                 });
             }
             (Mnemonic::Lea, Some(to), _) if size(to) == bitness && instruction.is_ip_rel_memory_operand() => {
@@ -199,7 +326,16 @@ impl Registers {
                 });
             }
             (Mnemonic::Movsxd | Mnemonic::Mov, Some(to), None) if instruction.op1_kind() == OpKind::Memory => {
+                if instruction.mnemonic() == Mnemonic::Mov && size(to) == bitness {
+                    known = gpr(to).zip(self.spilled(instruction, bitness));
+                }
                 let signed = instruction.mnemonic() == Mnemonic::Movsxd;
+                bound = self.memory_bound(instruction).zip(gpr(to)).and_then(|(bound, to)| {
+                    if signed {
+                        return (bound.max < 1 << 31).then_some((to, Bound { bits: 64, ..bound }));
+                    }
+                    Some((to, bound))
+                });
                 entry = self.table_load(instruction, pointer, signed).and_then(|table| {
                     let entry_size = u32::from(table.entry_size) * 8;
                     let fits = if signed { size(to) == 64 } else { size(to) == entry_size.max(32) };
@@ -236,6 +372,8 @@ impl Registers {
         if matches!(instruction.mnemonic(), Mnemonic::Syscall | Mnemonic::Sysenter) {
             *self = Self::default();
         } else if instruction.mnemonic() == Mnemonic::Call {
+            self.compare = None;
+            self.memory_bound = None;
             let kept = preserved(bitness);
             for index in (0..REGISTERS).filter(|index| kept & (1 << index) == 0) {
                 self.clear(index);
@@ -244,12 +382,42 @@ impl Registers {
                 .then(|| instruction.near_branch_target());
             if direct == Some(instruction.next_ip()) {
                 self.pushed_pc = direct;
+                self.move_stack_pointer(Some(-i64::from(pointer)));
             } else if let Some(thunk) = direct.zip(read).and_then(|(target, read)| get_pc_thunk(read, target)) {
                 self.clear(thunk);
                 known = Some((thunk, instruction.next_ip()));
             }
         } else {
             let info = info.info(instruction);
+            self.follow_spills(instruction, bitness, info);
+            let compared = match self.compare {
+                Some(Compare { operand: Compared::Memory(operand), .. }) => Some(operand),
+                _ => None,
+            };
+            if self.memory_bound.is_some() || compared.is_some() {
+                let stores = info.used_memory().iter().filter(|memory| writes(memory.access()));
+                // Neither a spill to the stack nor a store beside it changes what another register points at.
+                let on_stack = |register: Register| gpr(register) == Some(4);
+                let changes = |operand: MemoryOperand| {
+                    stores.clone().any(|store| {
+                        let same = (store.base(), store.index(), store.scale())
+                            == (operand.base, operand.index, operand.scale)
+                            && store.segment() == operand.segment;
+                        let distance = store.displacement().wrapping_sub(operand.displacement) as i64;
+                        let beside = same
+                            && (distance >= operand.size as i64
+                                || distance.saturating_add(store.memory_size().size() as i64) <= 0);
+                        !beside && (!on_stack(store.base()) || on_stack(operand.base))
+                    })
+                };
+                self.memory_bound = self.memory_bound.filter(|&(operand, _)| !changes(operand));
+                if compared.is_some_and(changes) {
+                    self.compare = None;
+                }
+            }
+            if self.compare.is_some() && instruction.rflags_modified() != 0 {
+                self.compare = None;
+            }
             for used in info.used_registers() {
                 if let Some(index) = gpr(used.register()).filter(|_| writes(used.access())) {
                     self.clear(index);
@@ -257,25 +425,24 @@ impl Registers {
             }
             let narrow = destination.filter(|&register| bitness == 64 && register.is_gpr32());
             if let Some(index) = narrow.and_then(gpr).filter(|_| writes(info.op0_access())) {
-                self.upper_zero |= 1 << index;
+                self.upper_zeros[index] = 32;
             }
+        }
+        if let Some((index, zeros)) = zeros {
+            self.upper_zeros[index] = zeros;
         }
         if let Some((to, from, zero_extended)) = copy {
             self.copy(to, from, zero_extended);
         }
         if let Some((index, bound)) = bound {
-            // Copies hold the bounded value too, and zero-extended copies of its low half hold it whole.
-            let copies = 1 << index | self.same[index];
-            let zero_extended = self.zero_extended[index] & !copies;
-            for copy in bits(copies) {
-                self.bounds[copy] = Some(bound);
-            }
-            for copy in bits(zero_extended) {
-                self.bounds[copy] = Some(Bound { wide: true, ..bound });
-            }
+            let bounded = self.bound(index, bound);
             if matches!(instruction.mnemonic(), Mnemonic::Ja | Mnemonic::Jae) {
-                self.fall_through_bounds = copies | zero_extended;
+                self.fall_through_bounds = bounded;
             }
+        }
+        if let Some((operand, bound)) = memory_bound.filter(|(_, bound)| bound.max < MAX_JUMP_TABLE_ENTRIES) {
+            self.memory_bound = Some((operand, bound));
+            self.fall_through_memory = true;
         }
         if let Some((index, address)) = known {
             self.known[index] = Some(address);
@@ -285,20 +452,137 @@ impl Registers {
         }
 
         if instruction.mnemonic() == Mnemonic::Cmp
-            && let Some(register) = destination.filter(|&register| matches!(size(register), 32 | 64))
             && let Some(limit) = immediate(instruction)
-            && let Some(index) = gpr(register)
         {
-            let narrow = size(register) == 32;
-            let limit = if narrow { limit & 0xffff_ffff } else { limit };
-            let wide = !narrow || bitness == 32 || self.upper_zero & (1 << index) != 0;
-            self.compare = Some(Compare { register: index, limit, wide, address: instruction.ip() });
+            let compared = match destination {
+                Some(register) => gpr(register)
+                    .filter(|_| is_low(register))
+                    .map(|index| (Compared::Register(index), size(register) as u8)),
+                None if matches!(instruction.memory_segment(), Register::FS | Register::GS) => None,
+                None => {
+                    let operand = MemoryOperand::of(instruction);
+                    Some((Compared::Memory(operand), operand.size as u8 * 8))
+                }
+            };
+            self.compare = compared.map(|(operand, bits)| Compare {
+                operand,
+                limit: low_bits(limit, bits),
+                bits,
+                address: instruction.ip(),
+            });
         }
         jump_table
     }
 
+    /// Whether a bound of the register `index` covers all of its low `bits` that may be set.
+    fn covers(&self, bound: Bound, index: usize, bits: u8) -> bool {
+        bound.bits >= bits.min(64 - self.upper_zeros[index])
+    }
+
+    /// The bound of the memory `instruction` reads.
+    fn memory_bound(&self, instruction: &Instruction) -> Option<Bound> {
+        self.memory_bound.filter(|&(operand, _)| operand == MemoryOperand::of(instruction)).map(|(_, bound)| bound)
+    }
+
+    /// The known address in the stack slot `instruction` reads.
+    fn spilled(&self, instruction: &Instruction, bitness: u32) -> Option<u64> {
+        let (base, index) = (instruction.memory_base(), instruction.memory_index());
+        let slot = stack_slot(base, index, instruction.memory_displacement64(), bitness)?;
+        self.spills.iter().find(|spill| (spill.frame, spill.offset) == slot).map(|spill| spill.address)
+    }
+
+    /// Follows the spilled addresses over `instruction`, which is no call. A write through another register is taken
+    /// not to reach them: the compiler gives nobody the address of a slot it spills to.
+    fn follow_spills(&mut self, instruction: &Instruction, bitness: u32, info: &InstructionInfo) {
+        let mnemonic = instruction.mnemonic();
+        let stores = mnemonic == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register().size() as u32 * 8 == bitness;
+        let stored = stores.then(|| gpr(instruction.op1_register())).flatten().and_then(|from| self.known[from]);
+        if self.spills.is_empty() && stored.is_none() {
+            return;
+        }
+        for memory in info.used_memory().iter().filter(|memory| writes(memory.access())) {
+            if let Some((frame, offset)) = stack_slot(memory.base(), memory.index(), memory.displacement(), bitness) {
+                let (size, width) = (memory.memory_size().size() as i64, i64::from(bitness / 8));
+                self.spills.retain(|spill| {
+                    spill.frame != frame || spill.offset >= offset + size || spill.offset + width <= offset
+                });
+            }
+        }
+        if let Some(address) = stored.filter(|_| self.spills.len() < MAX_SPILLS)
+            && let Some((frame, offset)) = stack_slot(
+                instruction.memory_base(),
+                instruction.memory_index(),
+                instruction.memory_displacement64(),
+                bitness,
+            )
+        {
+            let after = self.spills.partition_point(|spill| (spill.frame, spill.offset) < (frame, offset));
+            self.spills.insert(after, Spill { frame, offset, address });
+        }
+        let written = |index: usize| {
+            info.used_registers().iter().any(|used| writes(used.access()) && gpr(used.register()) == Some(index))
+        };
+        if written(4) {
+            let to_stack_pointer =
+                instruction.op0_kind() == OpKind::Register && gpr(instruction.op0_register()) == Some(4);
+            let distance = match mnemonic {
+                Mnemonic::Add if to_stack_pointer => immediate(instruction).map(|value| signed(value, bitness)),
+                Mnemonic::Sub if to_stack_pointer => immediate(instruction).map(|value| -signed(value, bitness)),
+                Mnemonic::Lea if to_stack_pointer => stack_slot(
+                    instruction.memory_base(),
+                    instruction.memory_index(),
+                    instruction.memory_displacement64(),
+                    bitness,
+                )
+                .and_then(|(frame, offset)| (!frame).then_some(offset)),
+                Mnemonic::Leave | Mnemonic::Enter => None,
+                _ if to_stack_pointer => None,
+                _ => Some(i64::from(instruction.stack_pointer_increment())),
+            };
+            self.move_stack_pointer(distance);
+        }
+        if written(5) {
+            self.spills.retain(|spill| !spill.frame);
+        }
+    }
+
+    /// The stack pointer moves by `distance` bytes, or to an unknown place. What lies below it is lost.
+    fn move_stack_pointer(&mut self, distance: Option<i64>) {
+        self.spills.retain_mut(|spill| {
+            if !spill.frame {
+                let Some(offset) = distance.and_then(|distance| spill.offset.checked_sub(distance)) else {
+                    return false;
+                };
+                spill.offset = offset;
+            }
+            spill.frame || spill.offset >= 0
+        });
+    }
+
+    /// Bounds the register `index` and those that hold its value, which it returns.
+    fn bound(&mut self, index: usize, bound: Bound) -> u16 {
+        // Copies hold the bounded value too, and zero-extended copies of its low half hold it whole.
+        let copies = 1 << index | self.same[index];
+        let zero_extended = self.zero_extended[index] & !copies;
+        for copy in bits(copies) {
+            self.bounds[copy] = Some(bound);
+        }
+        for copy in bits(zero_extended) {
+            self.bounds[copy] = bound.truncated(32);
+        }
+        copies | zero_extended
+    }
+
     fn clear(&mut self, index: usize) {
-        self.upper_zero &= !(1 << index);
+        self.upper_zeros[index] = 0;
+        self.memory_bound = self.memory_bound.filter(|(operand, _)| !operand.uses(index));
+        self.compare = self.compare.filter(|compare| match compare.operand {
+            Compared::Register(register) => register != index,
+            Compared::Memory(operand) => !operand.uses(index),
+        });
         self.known[index] = None;
         self.bounds[index] = None;
         self.entries[index] = None;
@@ -339,7 +623,7 @@ impl Registers {
 
     /// The facts on the fall-through path of the instruction just stepped.
     pub fn fall_through(&self) -> Self {
-        Self { fall_through_bounds: 0, ..self.clone() }
+        Self { fall_through_bounds: 0, fall_through_memory: false, taken_bound: None, ..self.clone() }
     }
 
     /// The facts where the conditional branch just stepped is taken: its bound holds only when it is not.
@@ -347,6 +631,14 @@ impl Registers {
         let mut taken = self.fall_through();
         for index in bits(self.fall_through_bounds) {
             taken.bounds[index] = None;
+        }
+        if self.fall_through_memory {
+            taken.memory_bound = None;
+        }
+        match self.taken_bound {
+            Some((Compared::Register(index), bound)) => _ = taken.bound(index, bound),
+            Some((Compared::Memory(operand), bound)) => taken.memory_bound = Some((operand, bound)),
+            None => {}
         }
         taken
     }
@@ -356,21 +648,30 @@ impl Registers {
         fn equal<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
             if a == b { a } else { None }
         }
-        // A bound survives only from the one comparison that guards every path, so a switch has a single guard.
+        // A bound survives from the one comparison that guards every path, or from copies of it: GCC repeats a switch's
+        // comparison at the end of the loop around it.
         let bound = |a: Option<Bound>, b: Option<Bound>| {
-            let (a, b) = a.zip(b).filter(|(a, b)| a.guard == b.guard)?;
-            Some(Bound { max: a.max.max(b.max), wide: a.wide && b.wide, guard: a.guard })
+            let (a, b) = a.zip(b).filter(|(a, b)| a.guard == b.guard || (a.max, a.bits) == (b.max, b.bits))?;
+            Bound { max: a.max.max(b.max), guard: a.guard.min(b.guard), ..a }.truncated(b.bits)
         };
         Self {
-            upper_zero: self.upper_zero & other.upper_zero,
+            upper_zeros: std::array::from_fn(|index| self.upper_zeros[index].min(other.upper_zeros[index])),
             known: std::array::from_fn(|index| equal(self.known[index], other.known[index])),
             bounds: std::array::from_fn(|index| bound(self.bounds[index], other.bounds[index])),
             entries: std::array::from_fn(|index| equal(self.entries[index], other.entries[index])),
             compare: equal(self.compare, other.compare),
+            memory_bound: self
+                .memory_bound
+                .zip(other.memory_bound)
+                .filter(|(a, b)| a.0 == b.0)
+                .and_then(|(a, b)| bound(Some(a.1), Some(b.1)).map(|bound| (a.0, bound))),
             same: std::array::from_fn(|index| self.same[index] & other.same[index]),
             zero_extended: std::array::from_fn(|index| self.zero_extended[index] & other.zero_extended[index]),
             pushed_pc: equal(self.pushed_pc, other.pushed_pc),
             fall_through_bounds: 0,
+            fall_through_memory: false,
+            taken_bound: None,
+            spills: self.spills.iter().filter(|spill| other.spills.contains(spill)).copied().collect(),
         }
     }
 
@@ -390,7 +691,8 @@ impl Registers {
         if index.size() != usize::from(pointer) || instruction.memory_index_scale() != u32::from(entry_size) {
             return None;
         }
-        let bound = self.bounds[gpr(index)?].filter(|bound| bound.wide)?;
+        let index = gpr(index)?;
+        let bound = self.bounds[index].filter(|&bound| self.covers(bound, index, pointer * 8))?;
         let base = match instruction.memory_base() {
             Register::None => 0,
             base => self.known[gpr(base)?]?,

@@ -371,3 +371,57 @@ fn pic_i386_tables_are_relative_to_the_got_a_get_pc_thunk_located() {
     // mov ebx, [esp + 4]; ret returns an argument, not the PC.
     assert_eq!(jump(&call, &[0x8b, 0x5c, 0x24, 4, RET]), None);
 }
+
+/// The loop of zlib's i386 `inflate` as GCC compiles it: the offset table's address is on the stack, the state is
+/// compared in memory and read again, and the comparison at the loop's end is a copy of the one before it.
+#[test]
+fn an_i386_state_machine_with_its_table_s_base_on_the_stack_is_followed() {
+    #[rustfmt::skip]
+    let code = vec![
+        0xe8, 0x4b, 0x00, 0x00, 0x00, // call thunk
+        0x05, 0xfb, 0x0f, 0x01, 0x00, // add eax, 0x10ffb: 0x11000
+        0x83, 0xec, 0x1c, // sub esp, 0x1c
+        0x89, 0x44, 0x24, 0x08, // mov [esp + 8], eax
+        0x8b, 0x54, 0x24, 0x20, // mov edx, [esp + 0x20]
+        0x31, 0xf6, // xor esi, esi
+        0x80, 0x3a, 0x03, // cmp byte ptr [edx], 3
+        0x77, 0x2c, // ja end
+        0x8b, 0x5c, 0x24, 0x08, // 0x1c, dispatch: mov ebx, [esp + 8]
+        0x0f, 0xb6, 0x02, // movzx eax, byte ptr [edx]
+        0x8b, 0x8c, 0x83, 0x00, 0xf0, 0xff, 0xff, // mov ecx, [ebx + eax*4 - 0x1000]
+        0x01, 0xd9, // add ecx, ebx
+        0xff, 0xe1, // 0x2c: jmp ecx
+        0x46, // 0x2e, case 0: inc esi
+        0xeb, 0x11, // jmp next
+        0x56, // 0x31, case 1: push esi
+        0xe8, 0x19, 0x00, 0x00, 0x00, // call thunk
+        0x5e, // pop esi
+        0xeb, 0x08, // jmp next
+        0xc7, 0x44, 0x24, 0x0c, 0x05, 0x00, 0x00, 0x00, // 0x3a, case 2: mov dword ptr [esp + 0xc], 5
+        0x42, // 0x42, next: inc edx
+        0x80, 0x3a, 0x03, // cmp byte ptr [edx], 3
+        0x76, 0xd4, // jbe dispatch
+        0x89, 0xf0, // 0x48, case 3, end: mov eax, esi
+        0x83, 0xc4, 0x1c, // add esp, 0x1c
+        0xc3, // ret
+        0x90, 0x90,
+        0x8b, 0x04, 0x24, // 0x50, thunk: mov eax, [esp]
+        0xc3, // ret
+    ];
+    let targets = [0x2e, 0x31, 0x3a, 0x48];
+    let rodata = targets.iter().flat_map(|&target: &u32| target.wrapping_sub(0x11000).to_le_bytes()).collect();
+    let found = |code: Vec<u8>, rodata: Vec<u8>| {
+        let program = discover(&Image { code, rodata, data: vec![] }, || decoder_for(Arch::X86).unwrap(), &[0]);
+        program.function_at(0).unwrap().switch_cases(0x2c).map(<[u64]>::to_vec)
+    };
+    let rodata: Vec<u8> = rodata;
+    assert_eq!(found(code.clone(), rodata.clone()), Some(targets.map(u64::from).to_vec()));
+    // One comparison lets a fifth state through.
+    let mut other = code.clone();
+    other[0x45] = 4;
+    assert_eq!(found(other, rodata.clone()), None);
+    // Case 2 writes over the address.
+    let mut spilled = code;
+    spilled[0x3d] = 8;
+    assert_eq!(found(spilled, rodata), None);
+}

@@ -163,11 +163,11 @@ fn memory_add_does_not_revive_clobbered_bases_indices_or_targets() {
 fn memory_add_requires_a_dense_unsigned_index_bound() {
     for bound in [
         &[][..],
-        &[0x83, 0xfa, 3, 0x7f, 0x60],       // jg: signed indices may be negative.
-        &[0x83, 0xf9, 3, 0x77, 0x60],       // Bounds ecx instead of edx.
-        &[0x83, 0xfa, 3, 0x90, 0x77, 0x60], // cmp must immediately precede the branch.
-        &[0x83, 0xfa, 0, 0x73, 0x60],       // jae zero has no bounded fall-through.
-        &[0x83, 0xe2, 5],                   // A sparse mask does not describe a dense table.
+        &[0x83, 0xfa, 3, 0x7f, 0x60],             // jg: signed indices may be negative.
+        &[0x83, 0xf9, 3, 0x77, 0x60],             // Bounds ecx instead of edx.
+        &[0x83, 0xfa, 3, 0x85, 0xc9, 0x77, 0x60], // test ecx, ecx: the flags are not the comparison's.
+        &[0x83, 0xfa, 0, 0x73, 0x60],             // jae zero has no bounded fall-through.
+        &[0x83, 0xe2, 5],                         // A sparse mask does not describe a dense table.
     ] {
         assert_eq!(dispatch(&PC_BASE, bound, &[], &ADD_MEMORY, &[]), None, "{bound:x?}");
     }
@@ -219,4 +219,150 @@ fn memory_add_does_not_enable_64_bit_or_address_overridden_dispatches() {
         }
         assert_eq!(decoder.jump_table(), None, "{add:x?}");
     }
+}
+
+/// The table a `movsxd rax, [rdx + rax*4]; add rax, rdx; jmp rax` behind `code` dispatches through, with `rdx` 0x2000.
+fn x64_index(code: &[&[u8]]) -> Option<JumpTable> {
+    let mut decoder = decoder_for(Arch::X86_64).unwrap();
+    let mut address = 0x1000;
+    step(decoder.as_mut(), &[0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0], &mut address); // lea rdx, [rip + 0xff9]
+    let dispatch = [0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0];
+    for bytes in code.iter().copied().chain([&dispatch[..]]) {
+        step(decoder.as_mut(), bytes, &mut address);
+    }
+    decoder.jump_table()
+}
+
+const JA: [u8; 2] = [0x77, 0x60];
+const MOVZX_EAX_AL: [u8; 3] = [0x0f, 0xb6, 0xc0];
+const MOVZX_EAX_AX: [u8; 3] = [0x0f, 0xb7, 0xc0];
+const CMP_AL: [u8; 2] = [0x3c, 7];
+const CMP_AX: [u8; 4] = [0x66, 0x83, 0xf8, 7];
+const CMP_EAX: [u8; 3] = [0x83, 0xf8, 7];
+
+/// GCC compares a byte as a byte and only then extends it.
+#[test]
+fn a_bound_of_a_register_s_low_bits_holds_once_the_rest_is_zero() {
+    let zero_byte = [0x0f, 0xb6, 0x07]; // movzx eax, byte ptr [rdi]
+    let same = [0x89, 0xc0]; // mov eax, eax
+    let resolved: [&[&[u8]]; 7] = [
+        &[&CMP_AL, &JA, &MOVZX_EAX_AL],
+        &[&CMP_AX, &JA, &MOVZX_EAX_AX],
+        &[&CMP_EAX, &JA, &MOVZX_EAX_AL],
+        &[&zero_byte, &CMP_AL, &JA],
+        &[&zero_byte, &CMP_AL, &JA, &same],
+        &[&[0x24, 7], &MOVZX_EAX_AL], // and al, 7
+        &[&CMP_EAX, &[0x90], &JA, &same],
+    ];
+    for code in resolved {
+        let table = x64_index(code).unwrap_or_else(|| panic!("{code:x?}"));
+        assert_eq!((table.table, table.base, table.entries), (0x2000, Some(0x2000), 8), "{code:x?}");
+    }
+    let unresolved: [&[&[u8]]; 6] = [
+        &[&CMP_AL, &JA],                // The bits above are anything.
+        &[&CMP_AL, &JA, &MOVZX_EAX_AX], // So are the second byte's.
+        &[&CMP_AL, &JA, &same],
+        &[&[0x80, 0xfc, 7], &JA, &MOVZX_EAX_AL],       // cmp ah, 7
+        &[&CMP_AL, &JA, &[0x0f, 0xb6, 0xc4]],          // movzx eax, ah
+        &[&CMP_AL, &[0x89, 0xf0], &JA, &MOVZX_EAX_AL], // mov eax, esi between the comparison and the branch
+    ];
+    for code in unresolved {
+        assert_eq!(x64_index(code), None, "{code:x?}");
+    }
+}
+
+/// `switch (table[*p])` compares memory and reads it again.
+#[test]
+fn a_bound_of_memory_holds_until_it_may_have_changed() {
+    let compare = [0x80, 0xbc, 0x0f, 0x88, 0, 0, 0, 7]; // cmp byte ptr [rdi + rcx + 0x88], 7
+    let load = [0x0f, 0xb6, 0x84, 0x0f, 0x88, 0, 0, 0]; // movzx eax, byte ptr [rdi + rcx + 0x88]
+    let spill = [0x89, 0x74, 0x24, 8]; // mov dword ptr [rsp + 8], esi
+    let beside = [0xc6, 0x84, 0x0f, 0x89, 0, 0, 0, 1]; // mov byte ptr [rdi + rcx + 0x89], 1
+    let word: [&[u8]; 3] = [&[0x83, 0x7f, 0x18, 7], &JA, &[0x8b, 0x47, 0x18]]; // [rdi + 0x18]
+    let resolved: [&[&[u8]]; 4] =
+        [&[&compare, &JA, &load], &[&compare, &spill, &JA, &spill, &load], &[&compare, &beside, &JA, &load], &word];
+    for code in resolved {
+        assert_eq!(x64_index(code).map(|table| table.entries), Some(8), "{code:x?}");
+    }
+    for change in [
+        &[0xc6, 0x84, 0x0f, 0x88, 0, 0, 0, 1][..], // mov byte ptr [rdi + rcx + 0x88], 1
+        &[0xc6, 0x06, 1],                          // mov byte ptr [rsi], 1
+        &[0x48, 0xff, 0xc1],                       // inc rcx
+        &[0xff, 0x16],                             // call [rsi]
+    ] {
+        assert_eq!(x64_index(&[&compare, &JA, change, &load]), None, "{change:x?}");
+    }
+    assert_eq!(x64_index(&[&compare, &JA, word[2]]), None);
+    // Thread-local memory is not followed.
+    let local = [0x64, 0x80, 0x3c, 0x25, 0x28, 0, 0, 0, 7];
+    assert_eq!(x64_index(&[&local, &JA, &[0x64, 0x0f, 0xb6, 0x04, 0x25, 0x28, 0, 0, 0]]), None);
+}
+
+/// Where `jbe` is taken the bound holds, and where it falls through it does not.
+#[test]
+fn a_taken_jbe_bounds_the_index() {
+    let mut address = 0x1000;
+    let mut decoder = decoder_for(Arch::X86_64).unwrap();
+    step(decoder.as_mut(), &[0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0, 0x3c, 7, 0x76, 0x60], &mut address);
+    let (taken, not_taken) = (decoder.taken_facts().unwrap(), decoder.facts().unwrap());
+    let dispatch = [0x0f, 0xb6, 0xc0, 0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0];
+    let mut run = |facts| {
+        decoder.assume(facts);
+        step(decoder.as_mut(), &dispatch, &mut address);
+        decoder.jump_table().map(|table| table.entries)
+    };
+    assert_eq!((run(&taken), run(&not_taken)), (Some(8), None));
+}
+
+/// `mov edx, [ebx + eax*4 - 0x2000]; add edx, ebx; jmp edx` behind `code`, with 0x4000 in `ebx` before it.
+fn i386_spill(code: &[&[u8]]) -> Option<JumpTable> {
+    let mut decoder = decoder_for(Arch::X86).unwrap();
+    let mut address = 0x1000;
+    let base = [0xe8, 0, 0, 0, 0, 0x5b, 0x81, 0xc3, 0xfb, 0x2f, 0, 0]; // call next; pop ebx; add ebx, 0x2ffb
+    let bound = [0x83, 0xf8, 3, 0x77, 0x60]; // cmp eax, 3; ja
+    let dispatch = [0x8b, 0x94, 0x83, 0, 0xe0, 0xff, 0xff, 0x01, 0xda, 0xff, 0xe2];
+    for bytes in [&base[..]].into_iter().chain(code.iter().copied()).chain([&bound[..], &dispatch]) {
+        step(decoder.as_mut(), bytes, &mut address);
+    }
+    decoder.jump_table()
+}
+
+/// GCC keeps the offset table's address on the stack in functions that need every register.
+#[test]
+fn a_known_address_is_followed_through_the_stack() {
+    let store = [0x89, 0x5c, 0x24, 0x18]; // mov [esp + 0x18], ebx
+    let load = [0x8b, 0x5c, 0x24, 0x18]; // mov ebx, [esp + 0x18]
+    let above = [0x8b, 0x5c, 0x24, 0x28]; // mov ebx, [esp + 0x28]
+    let clear = [0x31, 0xdb]; // xor ebx, ebx
+    let (push, pop) = ([0x56], [0x5e]);
+    let (allocate, free) = ([0x83, 0xec, 0x10], [0x83, 0xc4, 0x10]);
+    let through_frame: [&[u8]; 4] = [&[0x89, 0x5d, 0xe4], &clear, &push, &[0x8b, 0x5d, 0xe4]]; // [ebp - 0x1c]
+    let resolved: [&[&[u8]]; 7] = [
+        &[&store, &clear, &load],
+        &[&store, &clear, &push, &pop, &load],
+        &[&store, &clear, &allocate, &above],
+        &[&store, &clear, &allocate, &free, &load],
+        &[&store, &clear, &allocate, &[0x8d, 0x64, 0x24, 0x10], &load], // lea esp, [esp + 0x10]
+        &[&store, &clear, &[0xff, 0x16], &load],                        // call [esi]
+        &through_frame,
+    ];
+    for code in resolved {
+        let table = i386_spill(code).unwrap_or_else(|| panic!("{code:x?}"));
+        assert_eq!((table.table, table.base, table.entries), (0x2000, Some(0x4000), 4), "{code:x?}");
+    }
+    let unresolved: [&[&[u8]]; 7] = [
+        &[&store, &clear, &push, &load],
+        &[&store, &clear, &allocate, &load],
+        &[&store, &clear, &[0x89, 0x74, 0x24, 0x18], &load], // mov [esp + 0x18], esi
+        &[&store, &clear, &[0xc6, 0x44, 0x24, 0x1b, 0], &load], // mov byte ptr [esp + 0x1b], 0
+        &[&store, &clear, &[0x83, 0xe4, 0xf0], &load],       // and esp, -16
+        &[&store, &clear, &[0xc9], &load],                   // leave
+        // What the stack pointer has passed is lost: add esp, 0x20; sub esp, 0x20
+        &[&store, &clear, &[0x83, 0xc4, 0x20], &[0x83, 0xec, 0x20], &load],
+    ];
+    for code in unresolved {
+        assert_eq!(i386_spill(code), None, "{code:x?}");
+    }
+    let frame_moved = [through_frame[0], &clear, &[0x89, 0xe5], through_frame[3]]; // mov ebp, esp
+    assert_eq!(i386_spill(&frame_moved), None);
 }

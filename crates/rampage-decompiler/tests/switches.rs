@@ -134,3 +134,56 @@ fn a_loop_that_starts_in_one_of_two_states_has_the_right_labels() {
     let (_, last) = code.split_once("case 8:").unwrap();
     assert!(last.contains("work(") && !code.contains("WARNING"), "{code}");
 }
+
+/// Position-independent i386 code asks a small function, which has no name in a stripped file, for its own address.
+#[test]
+fn an_i386_switch_whose_table_a_get_pc_thunk_locates_reads_as_a_switch() {
+    #[rustfmt::skip]
+    static CODE: [u8; 0x54] = [
+        0xe8, 0x4b, 0x00, 0x00, 0x00, // call thunk
+        0x05, 0xfb, 0x0f, 0x01, 0x00, // add eax, 0x10ffb: 0x11000
+        0x83, 0xec, 0x1c, // sub esp, 0x1c
+        0x89, 0x44, 0x24, 0x08, // mov [esp + 8], eax
+        0x8b, 0x54, 0x24, 0x20, // mov edx, [esp + 0x20]
+        0x31, 0xf6, // xor esi, esi
+        0x80, 0x3a, 0x03, // cmp byte ptr [edx], 3
+        0x77, 0x2c, // ja end
+        0x8b, 0x5c, 0x24, 0x08, // 0x1c, dispatch: mov ebx, [esp + 8]
+        0x0f, 0xb6, 0x02, // movzx eax, byte ptr [edx]
+        0x8b, 0x8c, 0x83, 0x00, 0xf0, 0xff, 0xff, // mov ecx, [ebx + eax*4 - 0x1000]
+        0x01, 0xd9, // add ecx, ebx
+        0xff, 0xe1, // 0x2c: jmp ecx
+        0x46, // 0x2e, case 0: inc esi
+        0xeb, 0x11, // jmp next
+        0x56, // 0x31, case 1: push esi
+        0xe8, 0x19, 0x00, 0x00, 0x00, // call thunk
+        0x5e, // pop esi
+        0xeb, 0x08, // jmp next
+        0xc7, 0x44, 0x24, 0x0c, 0x05, 0x00, 0x00, 0x00, // 0x3a, case 2: mov dword ptr [esp + 0xc], 5
+        0x42, // 0x42, next: inc edx
+        0x80, 0x3a, 0x03, // cmp byte ptr [edx], 3
+        0x76, 0xd4, // jbe dispatch
+        0x89, 0xf0, // 0x48, case 3, end: mov eax, esi
+        0x83, 0xc4, 0x1c, // add esp, 0x1c
+        0xc3, // ret
+        0x90, 0x90,
+        0x8b, 0x04, 0x24, // 0x50, thunk: mov eax, [esp]
+        0xc3, // ret
+    ];
+    let table: Vec<u8> =
+        [0x2eu32, 0x31, 0x3a, 0x48].iter().flat_map(|case| case.wrapping_sub(0x11000).to_le_bytes()).collect();
+    let decompile = |code: &'static [u8]| {
+        let regions = [region(0, code, true), region(0x10000, table.clone().leak(), false)];
+        let mut decompiler = Decompiler::open_regions(Arch::X86, false, &regions).unwrap();
+        decompiler.set_called_functions(&[0, 0x50]).unwrap();
+        decompiler.decompile(0, "machine", false).unwrap()
+    };
+    let code = decompile(&CODE);
+    assert!(code.contains("switch(") && code.contains("case 2:"), "{code}");
+    assert!(!code.contains("unaff_") && !code.contains("indirect jump"), "{code}");
+    // `mov eax, [esp + 4]`, an argument, is no such function.
+    let mut other = CODE;
+    other[0x51..].copy_from_slice(&[0x44, 0x24, 0x04]);
+    let code = decompile(other.to_vec().leak());
+    assert!(!code.contains("switch("), "{code}");
+}

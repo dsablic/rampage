@@ -316,6 +316,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `vector_table` finds one (a table built in RAM at run time is not listed), and groups only by handler address: a
   default handler is a shared `b .` loop, else a handler with 4 or more slots or a quarter of them, so distinct stubs
   that all call one crash routine name none.
+- An x86 switch is not followed where a call lies between the load of its table's address into a register that calls
+  may change and the jump: GCC does that when it knows that the callee leaves the register alone. Nor is a computed
+  `goto` whose mask lets through more entries than its table has, as in Lua's interpreter loop (`and eax, 0x7f` before a
+  table of 83), or a switch over a whole byte without a comparison.
 - 32-bit ARM switches are followed in the forms GCC and Clang write, where a comparison bounds the index: `tbb`/`tbh
   [pc, Rm]`, A32 `ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` right after the comparison, and a table of words whose entry is
   loaded into `pc`, or added to the table's address and jumped to. So is a jump into a row of branches, one per case

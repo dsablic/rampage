@@ -50,6 +50,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
   (`movw r2, #781; cmp r3, r2`), as in the parsers Bison and Lemon write: `ruby_yyparse` of Debian's `armhf` `libruby`
   has 38,588 of its 42,380 bytes in place of 3,072. The bound may come from a literal pool, also one before the code,
   whose words were not read. 120 more functions are found in the `armhf` libraries and 568 in the `armel` ones.
+- The cases of many more x86 and x86-64 switches are followed. GCC often compares the index as a byte and then extends
+  it (`cmp al, 7; ja; movzx eax, al`), compares memory and reads it again, or repeats the comparison at the end of a
+  loop, and none of these was understood. In Debian's `amd64` libraries discovery now covers 95.3% of the functions'
+  bytes in place of 90.3%: `match` of `libpcre2` gains 69 KB and `sqlite3VdbeExec` 30 KB. Functions that end in a jump
+  to such a function now call it in the C, where they repeated its code.
+- So are those of position-independent 32-bit x86 code that keeps the global offset table's address on the stack:
+  `inflate` of Debian's `i386` zlib has all of its 10,836 bytes in place of 320.
+- The decompiled C of stripped position-independent 32-bit x86 code knows what `__x86.get_pc_thunk` returns: it names
+  the functions, strings and data reached through it and shows `switch` statements. Lines with `unaff_EBX` and the like
+  fall from 924 to 9 in Debian's `liblua5.4`.
 - The code a `__builtin_setjmp` resumes at, which only a stored address leads to, belongs to its function on x86, ARM
   and MIPS. It was a function of its own that overlapped the first, or was missed in Thumb code: `rb_vm_exec` of
   Debian's `libruby` was in up to nine pieces. A MIPS `teq $zero, $zero` (`__builtin_trap`) ends its path.

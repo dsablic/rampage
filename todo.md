@@ -1974,8 +1974,12 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       use it, and RISC-V's `funcptr_align` is 1, as `jalr` clears bit 0. In Debian's `liblua5.4` the warnings fall from
       265 to 46 on i386 and from 232 to 12 on RISC-V. The first PLT entry keeps them: the loader fills its slot. Found
       on the way: stubs behind the `xchg ax, ax` of a `.plt.got` had their name on it (316 on amd64).
-- [ ] i386 position-independent switches GCC writes with `__x86.get_pc_thunk` are not followed: `inflate` of Debian's
-      i386 zlib has 19 blocks and the C calls the table's entry; so do `lua_gc` and 40 more functions of `liblua5.4`.
+- [x] (2026-12-26) i386 position-independent switches: the offset table's address is followed through the stack, and the
+      C knows what an unnamed `__x86.get_pc_thunk` returns. zlib's i386 `inflate` has all its code and 31 cases.
+      Found on the way: no x86 switch that compares a byte, or memory it reads again, was followed. On amd64, 258 of 266
+      table jumps of five libraries are now, in place of 65; functions' code is 95.3% covered in place of 90.3%.
+- [ ] x86 computed `goto` through a table shorter than its mask: `luaV_execute` of Debian's `liblua5.4` masks the opcode
+      with 0x7f, but the table has 83 entries, and all 128 must be code. 12 jumps on i386 and 3 on amd64.
 - [x] (2026-12-26) Seed `DT_INIT`, `DT_FINI` and the init/fini arrays, plus function pointers in relocated data (M1:
       90.7% against a 95% bar). Constructors done 2026-11-21; pointers in relocated data now, on 32-bit ARM and MIPS32
       (M1 99.2%, 128 of 129). Over 35 Debian libraries for MIPS and ARM with their symbols, every function a relocated

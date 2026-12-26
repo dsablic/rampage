@@ -307,6 +307,8 @@ constexpr uintb maximumResumeDistance = 0x10000;
 // The translator, with calls that are jumps in truth emitted as the jump, and what a FlowWalk finds. The decompiler's
 // own code then needs to know nothing of them.
 class JumpSleigh : public Sleigh {
+    LoadImage *image;
+
     // Passes on one instruction's p-code with its CALL replaced.
     class JumpEmit : public PcodeEmit {
         const JumpSleigh &sleigh;
@@ -342,10 +344,34 @@ class JumpSleigh : public Sleigh {
                     sleigh.dispatch(addr, helper->second, next);
                     return;
                 }
+                if (sleigh.pcThunks && sleigh.takeAddress(addr, vars[0], next)) return;
             }
             next.dump(addr, opc, outvar, vars, isize);
         }
     };
+
+    // `mov reg, [esp]; ret`, with which position-independent 32-bit x86 code asks for its own address: what a call at
+    // `site` does if that is at `target`. The compiler specification has fixups for these by name, which a stripped
+    // file lacks, and Ghidra puts a warning above each function that uses one.
+    bool takeAddress(const Address &site, const VarnodeData &target, PcodeEmit &emit) const {
+        uint1 code[4];
+        try {
+            image->loadFill(code, sizeof(code), Address(target.space, target.offset));
+        } catch (const LowlevelError &) {  // Not in the image
+            return false;
+        }
+        if (code[0] != 0x8b || (code[1] & 0xc7) != 0x04 || code[2] != 0x24 || code[3] != 0xc3) return false;
+        static const char *const registers[] = {"EAX", "ECX", "EDX", "EBX", nullptr, "EBP", "ESI", "EDI"};
+        const char *name = registers[code[1] >> 3];
+        if (name == nullptr) return false;
+        AddrSpace *memory = getDefaultDataSpace(), *constants = getConstantSpace();
+        VarnodeData taken = getRegister(name), stack = getRegister("ESP");
+        VarnodeData pushed[] = {{constants, uintb(uintp(memory)), sizeof(memory)}, stack};
+        emit.dump(site, CPUI_LOAD, &taken, pushed, 2);
+        VarnodeData popped[] = {stack, {constants, 4, 4}};
+        emit.dump(site, CPUI_INT_ADD, &stack, popped, 2);
+        return true;
+    }
 
     // What a call at `site` to a switch helper does (see rampage_decomp_switch_helper): the table lies behind the `bl`,
     // four bytes long.
@@ -383,6 +409,8 @@ public:
     std::vector<uintb> farJumps;
     // Functions that dispatch a switch, with their kind (rampage_decomp_switch_helper).
     std::map<uintb, uint32_t> switchHelpers;
+    // Whether the code is 32-bit x86, where a call may only ask for its own address.
+    bool pcThunks = false;
     // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
     std::map<uintb, uintb> stubTargets, knownTargets;
     // A `__builtin_setjmp`: the instruction that puts the stack pointer aside, the call or branch behind it, and where
@@ -401,7 +429,7 @@ public:
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
 
-    JumpSleigh(LoadImage *image, ContextDatabase *database) : Sleigh(image, database) {}
+    JumpSleigh(LoadImage *image, ContextDatabase *database) : Sleigh(image, database), image(image) {}
 
     // The language's operations, and the one a resume is emitted with.
     void getUserOpNames(vector<string> &names) const override {
@@ -492,7 +520,8 @@ private:
     }
 
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
-        const bool none = farJumps.empty() && switchHelpers.empty() && stubTargets.empty() && knownTargets.empty();
+        const bool none = !pcThunks && farJumps.empty() && switchHelpers.empty() && stubTargets.empty()
+            && knownTargets.empty();
         if (none || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
         JumpEmit jumps(*this, emit);
@@ -567,6 +596,7 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         image->attachToSpace(getDefaultCodeSpace());
         // `jalr` clears the lowest bit of the address it goes to, which RISC-V's compiler specifications do not say.
         if (archid.compare(0, 6, "RISCV:") == 0) funcptr_align = 1;
+        jumpSleigh().pcThunks = archid.compare(0, 10, "x86:LE:32:") == 0;
     }
 
 public:
