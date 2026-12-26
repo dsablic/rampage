@@ -1,5 +1,5 @@
 {
-  "version": 27,
+  "version": 28,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "7440453c59c5e3d6d0f9a92b5dada761c7287a59367f50a11665d4c4c40bd0f6",
     "bin/auditable-arm64.macho": "1646e9e8604fb298a7cdd03c23436f5c1d86b810739706a085a2c55be844ac4f",
@@ -137,6 +137,8 @@
     "bin/tail-calls-arm64.elf": "28d30778d32ab470e09cecaeee1bddbc499e4474587b0f5d45080393f519375f",
     "bin/tail-calls-thumb.elf": "c0293b7a03c432d6560afb2593aa2c8c9e91bf211026e3649e99a344502ecc90",
     "bin/tail-calls-x64.elf": "cef02c72b10c4453e51950a6ac2607c2c5444fcf03c45e59594b34579fb3efd4",
+    "bin/thumb-between-exports-symbols.so": "65a4056a8579e146a389f42d1e4114d1c37755def5fe99a40174c4a353423a8b",
+    "bin/thumb-between-exports.so": "65a4056a8579e146a389f42d1e4114d1c37755def5fe99a40174c4a353423a8b",
     "bin/thumb-classes-arm.so": "0fc9f0892612e66dbce7f28602b72847cbe99de25c02d567add946cb322b8702",
     "bin/thumb1-switches-clang-symbols.elf": "3fd5e1abdf10b22bb075e24733f09811d30096c9ef9a46cb751576c8ce864786",
     "bin/thumb1-switches-clang.elf": "3fd5e1abdf10b22bb075e24733f09811d30096c9ef9a46cb751576c8ce864786",

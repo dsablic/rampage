@@ -1976,11 +1976,14 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       90.7% against a 95% bar). Constructors done 2026-11-21; pointers in relocated data now, on 32-bit ARM and MIPS32
       (M1 99.2%, 128 of 129). Over 35 Debian libraries for MIPS and ARM with their symbols, every function a relocated
       word names is found but 15, and no other address. A Thumb switch's cases are decoded as Thumb there too.
-- [ ] Discovery of some large stripped 32-bit ARM libraries takes minutes: Debian armhf's `libgobject-2.0.so` (over 5,
-      where MIPS takes 0.4 s), `libgio`, `libruby-3.1` and `libcrypto`. Rounds of `discover_round` repeat.
-- [ ] A Thumb PIC switch with a table of words (`adr r3, table; ldr.w r3, [r3, r2, lsl #2]; add r3, pc; bx r3`) stays
-      unresolved, and the table becomes a function of a few bytes (22 in Debian armhf's `libsqlite3`). Nor are the
+- [x] (2026-12-26) Discovery of some large stripped 32-bit ARM libraries took minutes or never ended: Debian armhf's
+      `libgobject-2.0.so`, `libgio`, `libruby-3.1` and `libcrypto`. They take 2, 0.4, 5 and 4 s. A mode only every other
+      round named made the endless one; the rest was a round for each level of calls, and A32 read out of Thumb code.
+- [ ] A Thumb PIC switch with a table of words (`adr r3, table; ldr.w r3, [r3, r2, lsl #2]; add r3, pc; bx r3`, or
+      `add r3, r2`: `pick` in `thumb-between-exports.so`) stays unresolved, so its cases are lost. Nor are the
       `itt hi; bxhi lr` guard before a `tbb` and clang's A32 `ldr rN, [table]; add pc, …` read.
+- [ ] Debian armhf's `libruby-3.1` has 4,593 of its 6,908 functions found, a far smaller share than the other libraries
+      (`libcrypto` 10,263 of 10,628). Find out what the missed ones have in common.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call
       stubs unnamed in section-less programs (`find_main` low confidence on busybox); literal-pool words decompile
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy

@@ -546,18 +546,39 @@ where
         seed_modes.iter().filter(|(at, _)| initial_seeds.contains(at)).map(|(&at, &mode)| (at, mode)).collect();
     let mut code_modes = seed_modes.clone();
     let mut seen_modes = BTreeSet::new();
+    let mut first = true;
     let mut ambiguous_modes = BTreeSet::new();
+    // Modes only every other round names, because naming one changes what is explored: kept once found.
+    let mut kept_modes: BTreeMap<u64, bool> = BTreeMap::new();
     let mut previous_contributions = Vec::new();
     let mut previous_instruction_modes = BTreeMap::new();
     let mut previous_instruction_owners = BTreeMap::new();
     seen_modes.insert(code_modes.iter().map(|(&at, &thumb)| (at, thumb)).collect::<Vec<_>>());
     // Starts whose first instruction does not decode are not functions, in either phase.
     let (mut known, mut branch_targets, mut undecodable, mut tails, empty) = loop {
-        // One map for every batch of the settle: the modes hold still until it returns.
-        let modes = std::sync::Arc::new(code_modes.clone());
+        // One map for every batch of the settle: the modes hold still until it returns. Only the first settle learns
+        // as it goes, so that a callee decodes in the mode its caller names; otherwise each level of calls would
+        // take a settle of its own, and what the wrong mode decodes to names modes too.
+        let mut modes = std::sync::Arc::new(code_modes.clone());
+        let mut learned = false;
         let (mut known, results, tails) = settle_starts(memory, &initial_seeds, None, |starts, known| {
-            explore_batch(memory, new_decoder, starts, known, None, &modes, noreturn, &Assumed::new())
+            let found = explore_batch(memory, new_decoder, starts, known, None, &modes, noreturn, &Assumed::new())?;
+            if first {
+                let hints = found.iter().flat_map(|result| &result.mode_hints);
+                let hints = hints.chain(found.iter().flat_map(|result| &result.pointer_mode_hints));
+                let new: Vec<(u64, bool)> =
+                    hints.filter(|(_, at, _)| !modes.contains_key(at)).map(|&(_, at, thumb)| (at, thumb)).collect();
+                if !new.is_empty() {
+                    learned = true;
+                    let modes = std::sync::Arc::make_mut(&mut modes);
+                    for (at, thumb) in new {
+                        modes.entry(at).or_insert(thumb);
+                    }
+                }
+            }
+            Ok(found)
         })?;
+        first = false;
         let mut empty = BTreeSet::new();
         let mut branch_targets = Vec::new();
         let mut contributions = Vec::new();
@@ -582,36 +603,48 @@ where
                 merged.entry(at).or_insert(thumb);
             }
         }
-        for (&at, &thumb) in &seed_modes {
+        for (&at, &thumb) in seed_modes.iter().chain(&kept_modes) {
             merged.entry(at).or_insert(thumb);
         }
-        if merged == code_modes {
+        if merged == code_modes && !learned {
             known.retain(|start| !empty.contains(start));
             break (known, branch_targets, empty.clone(), tails, empty);
         }
         let state: Vec<_> = merged.iter().map(|(&at, &thumb)| (at, thumb)).collect();
         if !seen_modes.insert(state) {
-            for &at in merged.keys().chain(code_modes.keys()) {
-                if merged.get(&at) != code_modes.get(&at) {
-                    for &(source, target, _) in contributions.iter().chain(&previous_contributions) {
-                        let changed = match (instruction_modes.get(&source), previous_instruction_modes.get(&source)) {
-                            (Some(current), Some(previous)) => current != previous,
-                            (Some(_), None) | (None, Some(_)) => {
-                                let owner = instruction_owners
-                                    .get(&source)
-                                    .or_else(|| previous_instruction_owners.get(&source));
-                                let target_owner = instruction_owners
-                                    .get(&target)
-                                    .or_else(|| previous_instruction_owners.get(&target));
-                                owner.is_some() && owner == target_owner
-                            }
-                            _ => false,
-                        };
-                        if target == at && changed {
-                            ambiguous_modes.insert(source);
-                        }
+            let blamed = ambiguous_modes.len();
+            let changing: BTreeMap<u64, (Option<bool>, Option<bool>)> = merged
+                .keys()
+                .chain(code_modes.keys())
+                .map(|&at| (at, (merged.get(&at).copied(), code_modes.get(&at).copied())))
+                .filter(|(_, (now, before))| now != before)
+                .collect();
+            for &(source, target, _) in contributions.iter().chain(&previous_contributions) {
+                if !changing.contains_key(&target) {
+                    continue;
+                }
+                let changed = match (instruction_modes.get(&source), previous_instruction_modes.get(&source)) {
+                    (Some(current), Some(previous)) => current != previous,
+                    (Some(_), None) | (None, Some(_)) => {
+                        let owner = |at| instruction_owners.get(at).or_else(|| previous_instruction_owners.get(at));
+                        owner(&source).is_some() && owner(&source) == owner(&target)
+                    }
+                    _ => false,
+                };
+                if changed {
+                    ambiguous_modes.insert(source);
+                }
+            }
+            // No instruction's own mode explains the cycle: settle each address it changes, so that it ends.
+            if ambiguous_modes.len() == blamed {
+                for (&at, modes) in &changing {
+                    if let (Some(mode), None) | (None, Some(mode)) = modes {
+                        kept_modes.insert(at, *mode);
                     }
                 }
+                let flips = |at: &u64| matches!(changing.get(at), Some((Some(_), Some(_))));
+                let sources = contributions.iter().chain(&previous_contributions);
+                ambiguous_modes.extend(sources.filter(|(_, at, _)| flips(at)).map(|&(source, ..)| source));
             }
             merged.clear();
             for &(source, at, thumb) in &contributions {
@@ -619,7 +652,7 @@ where
                     merged.entry(at).or_insert(thumb);
                 }
             }
-            for (&at, &thumb) in &seed_modes {
+            for (&at, &thumb) in seed_modes.iter().chain(&kept_modes) {
                 merged.entry(at).or_insert(thumb);
             }
             seen_modes.clear();
@@ -2567,5 +2600,48 @@ mod tests {
             &[0x1000],
         );
         assert!(program.function_at(0x1000).is_some());
+    }
+
+    /// A32 `bl` at the entry, whose low half is Thumb's `bx lr`, calls a function that calls the entry back in Thumb.
+    /// So the entry is Thumb only in the rounds that read it as A32, and no instruction's own mode is to blame.
+    #[test]
+    fn a_mode_only_the_other_mode_names_terminates() {
+        let mut bytes = [0xeb00_4770u32, 0xe12f_ff1e].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        bytes.resize(0x11dc8, 0);
+        bytes.extend([0xfaff_b88cu32, 0xe12f_ff1e].into_iter().flat_map(u32::to_le_bytes));
+        let memory = FlatMemory { base: 0x1000, bytes };
+        let decoders = std::sync::atomic::AtomicUsize::new(0);
+        let program = discover(
+            &memory,
+            || {
+                assert!(decoders.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64);
+                decoder_for(Arch::Arm).unwrap()
+            },
+            &[0x1000],
+        );
+        assert_eq!(program.function_at(0x1000).unwrap().instruction_count, 1);
+    }
+
+    /// Each function of a chain of calls decodes in the mode its caller names the first time it is explored, not a
+    /// round later, which would take as many rounds as the chain is long.
+    #[test]
+    fn a_chain_of_thumb_calls_takes_no_round_for_each_level() {
+        const LEVELS: usize = 64;
+        // A32 `blx` to the first, then `push {r7, lr}; bl next; pop {r7, pc}` for each and `bx lr`.
+        let mut bytes = [0xfaff_ffffu32, 0xe12f_ff1e].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        for _ in 0..LEVELS {
+            bytes.extend([0xb580u16, 0xf000, 0xf801, 0xbd80].into_iter().flat_map(u16::to_le_bytes));
+        }
+        bytes.extend(0x4770u16.to_le_bytes());
+        let memory = FlatMemory { base: 0x1000, bytes };
+        let decoders = std::sync::atomic::AtomicUsize::new(0);
+        let new_decoder = || {
+            decoders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            decoder_for(Arch::Arm).unwrap()
+        };
+        let program = discover(&memory, new_decoder, &[0x1000]);
+        assert_eq!(program.functions.len(), LEVELS + 2);
+        let decoders = decoders.into_inner();
+        assert!(decoders < LEVELS * 8, "{decoders} decoders for {LEVELS} levels");
     }
 }

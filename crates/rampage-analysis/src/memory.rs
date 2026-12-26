@@ -113,7 +113,7 @@ impl Memory for Binary {
             return Some(true);
         }
         // In A/R-profile Thumb-2 code an even code pointer is ARM interworking's A32 address.
-        if a_profile_thumb(self) {
+        if a_profile_thumb(self) || !self.m_profile() && even_in_thumb(self, address) {
             return Some(false);
         }
         self.mips16().then_some(address & 1 == 1)
@@ -158,7 +158,8 @@ impl Memory for Binary {
             return address.is_multiple_of(4) && self.read_to_segment_end(address).is_some_and(opens_a32);
         }
         if !self.m_profile() {
-            return true;
+            return !even_in_thumb(self, address)
+                || address.is_multiple_of(4) && self.read_to_segment_end(address).is_some_and(opens_a32);
         }
         address & 1 == 1 && !starts_text(self, address)
     }
@@ -190,6 +191,13 @@ impl Memory for Binary {
             .unwrap_or(0);
         based_high.then_some(low_code_end.max(MIN_IMAGE_BASE_FOR_IMMEDIATES))
     }
+}
+
+/// Whether an even `address` lies in 32-bit ARM code taken for Thumb. A pointer to Thumb code is odd, so this one is to
+/// data (a switch's table), or to an A32 function no symbol tells from the Thumb ones around it.
+fn even_in_thumb(binary: &Binary, address: u64) -> bool {
+    let index = binary.thumb.partition_point(|range| range.start <= address);
+    binary.arch == rampage_arch::Arch::Arm && address & 1 == 0 && index > 0 && address < binary.thumb[index - 1].end
 }
 
 /// Whether `bytes` open with two A32 instructions as compiled code has them: each unconditional (cond AL, top byte
@@ -283,6 +291,29 @@ mod tests {
         assert!(!binary.may_point_to_code(0x8000_0018));
         assert!(binary.may_point_to_code(0x8000_0020));
         assert!(!binary.may_point_to_code(0x8000_0022));
+    }
+
+    /// An even address in code a stripped library's symbols make Thumb is a switch's table, unless A32 opens there.
+    #[test]
+    fn an_even_address_in_thumb_code_is_data_unless_it_opens_like_a32() {
+        let library = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/thumb-between-exports.so");
+        let mut binary = Binary::open(library).unwrap();
+        let find = |code: &[u8]| {
+            let segment = binary.segments.iter().find(|segment| segment.perms.execute).unwrap();
+            let bytes = binary.read_to_segment_end(segment.address).unwrap();
+            segment.address + bytes.windows(code.len()).position(|window| window == code).unwrap() as u64
+        };
+        // `adr r3, table` stands 12 bytes before the table; the A32 function opens with `push {r4, lr}`.
+        let table = find(&[0x02, 0xa3, 0x53, 0xf8, 0x20, 0x20]) + 12;
+        let a32 = find(&[0x10, 0x40, 0x2d, 0xe9]);
+        assert!(!binary.may_point_to_code(table));
+        assert!(binary.may_point_to_code(table + 17));
+        assert!(binary.may_point_to_code(a32));
+        assert_eq!(binary.code_pointer_mode(a32), Some(false));
+        // Where nothing says that the code is Thumb, an even address may be an A32 function's.
+        binary.thumb.clear();
+        assert!(binary.may_point_to_code(table));
+        assert_eq!(binary.code_pointer_mode(a32), None);
     }
 
     /// A value pointing strictly inside an `.ARM.exidx` range with an entry of its own is no code pointer; the

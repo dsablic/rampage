@@ -32,6 +32,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - The cases of a Thumb `tbb` or `tbh` switch are decoded as Thumb in a stripped ARM library. They were read as A32 where
   no symbol said otherwise, which lost the rest of the function and what it calls, and made up calls to nowhere: 240
   of the 255 functions of Debian's ARM `libpcre2-8` are found in place of 133.
+- Large stripped 32-bit ARM libraries are analysed in seconds: Debian's ARM `libgobject` never finished and takes 2 s,
+  `libgio` 0.4 s, `libcrypto` 4 s, `libruby` 5 s. Which code is Thumb was worked out again for every level of calls, and
+  could change back and forth without end.
+- The unnamed code of a stripped ARM library between two Thumb functions it exports is taken for Thumb, and an even
+  address in Thumb code for data unless A32 code opens there: a pointer to Thumb code is odd. The tables of such a
+  library's switches are no longer functions of a few bytes, and Debian's small Ruby converters (`gbk.so`), where not
+  one function was found, now have all but one.
 - A shared library's calls of functions it exports itself keep the arguments a caller only passes on, and the result of
   a tail call. They go through a PLT stub or, on MIPS, through the global offset table, and the C showed neither: zlib's
   `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of

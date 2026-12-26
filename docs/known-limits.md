@@ -283,6 +283,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   is still missed, as are the functions without a `push` of a table that holds one pointer failing the test. Even
   words (pointers without the Thumb bit), other 32-bit ARM ELF files and functions only assembly or a computed address
   reaches are not covered.
+- In a stripped 32-bit ARM library the unnamed code after an exported Thumb function, up to the next exported one, is
+  taken for Thumb if that one is Thumb too. An A32 function there is read as A32 when a `blx` calls it, or a pointer
+  names it and its first two instructions look like compiled A32.
 - Thumb-1 far jumps (`bl` used as a jump, which reaches further than `b`'s 2 KiB) are told from calls by the code at
   the target, in ELF files whose build attributes name a Thumb-1 architecture and in Raw images without 32-bit pushes.
   A target that touches nothing its function saved (a trap block) still reads as a call to a function. An assembly

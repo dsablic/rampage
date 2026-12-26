@@ -2538,6 +2538,7 @@ fn thumb_ranges(
             .or_else(|| segment().map(|segment| segment.address.saturating_add(segment.size)))
             .unwrap_or(address.saturating_add(2))
     };
+    let arm = parsed.architecture() == object::Architecture::Arm;
     let mut ranges = Vec::new();
     let mut mapping: Vec<(u64, char)> = parsed
         .symbols()
@@ -2572,16 +2573,20 @@ fn thumb_ranges(
     // Walking backwards, `following` is the next function start above the current one.
     let mut following = None;
     for (index, &(start, size, thumb)) in functions.iter().enumerate().rev() {
-        if let Some(&(next, _, _)) = functions.get(index + 1)
+        if let Some(&(next, _, next_thumb)) = functions.get(index + 1)
             && next > start
         {
-            following = Some(next);
+            following = Some((next, next_thumb));
         }
         if !thumb {
             continue;
         }
+        let limit = following.map_or(container_end(start), |(next, _)| next.min(container_end(start)));
+        // The unnamed functions of a stripped library between two Thumb ones it exports are most likely Thumb too.
+        let unnamed = mapping.is_empty() && arm && following.is_none_or(|(_, thumb)| thumb);
         let end = match size {
-            0 => following.map_or(container_end(start), |next| next.min(container_end(start))),
+            0 => limit,
+            _ if unnamed => limit.max(start.saturating_add(size)),
             _ => start.saturating_add(size),
         };
         ranges.push(start..end);

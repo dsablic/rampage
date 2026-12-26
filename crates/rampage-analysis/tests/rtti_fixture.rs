@@ -104,13 +104,19 @@ fn snapshot_refusal_is_typed_and_survives_in_the_class_report() {
     }));
 }
 
-/// Fourth field run: a stripped ARM shared library's Thumb virtual methods were never seeded. The loader knows no
+/// Fourth field run: a stripped ARM shared library's Thumb virtual methods were never seeded. The loader knew no
 /// Thumb code but the one export, its vtable slots carry the Thumb bit, and Shape's pure virtual `area` slot (zero
 /// until relocated) used to end its slot list.
 #[test]
 fn a_stripped_thumb_library_seeds_its_virtual_methods_in_thumb() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/thumb-classes-arm.so");
-    let binary = Binary::open(path).unwrap();
+    let mut binary = Binary::open(path).unwrap();
+    // The loader takes the code after the export for Thumb too. Here the slots alone have to say it.
+    let thumb = |symbol: &&rampage_loaders::Symbol| binary.target().is_thumb(symbol.address) && symbol.size > 0;
+    let exports: Vec<_> =
+        binary.symbols.iter().filter(thumb).map(|symbol| symbol.address..symbol.address + symbol.size).collect();
+    assert_eq!(exports.len(), 1, "{exports:?}");
+    binary.thumb = exports;
     let recovery = classes::recover(&binary);
     let slots = |name: &str| {
         let class = recovery.rtti_classes.iter().find(|class| class.name == name).expect(name);

@@ -1,11 +1,12 @@
 //! Functions of stripped 32-bit ARM and MIPS shared libraries that only relocated data names, and those only the cases
-//! of a Thumb switch call: tests/fixtures/src/relocated-tables.c.
+//! of a Thumb switch call: tests/fixtures/src/relocated-tables.c. Also those between the exports of a Thumb library:
+//! tests/fixtures/src/thumb-between-exports.c.
 
 use std::collections::BTreeMap;
 
 use rampage_loaders::{Binary, SymbolKind};
 
-const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/relocated-tables-");
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/");
 
 /// Fails unless the stripped `build` has exactly the functions its build with symbols names, import stubs aside.
 fn assert_same_functions(build: &str) {
@@ -34,15 +35,36 @@ fn assert_same_functions(build: &str) {
 /// the switch are Thumb, as the code that jumps to them is.
 #[test]
 fn a_stripped_thumb_library_has_exactly_the_functions_its_symbols_name() {
-    assert_same_functions("thumb");
+    assert_same_functions("relocated-tables-thumb");
 }
 
 #[test]
 fn a_stripped_arm_library_has_exactly_the_functions_its_symbols_name() {
-    assert_same_functions("arm");
+    assert_same_functions("relocated-tables-arm");
 }
 
 #[test]
 fn a_stripped_mips_library_has_exactly_the_functions_its_symbols_name() {
-    assert_same_functions("mips");
+    assert_same_functions("relocated-tables-mips");
+}
+
+/// The switch's table of words is no function, though its address is formed as one's would be; the A32 function that
+/// only a pointer names is one, though the code around it is Thumb.
+#[test]
+fn a_stripped_library_has_exactly_the_functions_between_its_thumb_exports() {
+    assert_same_functions("thumb-between-exports");
+}
+
+/// The size of an exported function does not end the Thumb code: those up to the next one are Thumb too.
+#[test]
+fn code_between_thumb_exports_is_thumb() {
+    let symbols = Binary::open(format!("{DIR}thumb-between-exports-symbols.so")).unwrap();
+    let at = |name: &str| symbols.symbol_by_name(name).unwrap().address;
+    let stripped = Binary::open(format!("{DIR}thumb-between-exports.so")).unwrap();
+    assert!(stripped.symbol_by_name("apply").is_none());
+    for name in ["first", "pick", "apply", "last"] {
+        assert!(symbols.target().is_thumb(at(name)) && stripped.target().is_thumb(at(name)), "{name}");
+    }
+    // With mapping symbols nothing is guessed.
+    assert!(!symbols.target().is_thumb(at("scale")));
 }
