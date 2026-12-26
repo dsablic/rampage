@@ -1986,8 +1986,15 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       whose `is_code`, so nothing is read. Debian armel's libraries with their symbols: 36,434 of 40,397 functions
       found before, 37,533 now, and 21 fewer that are none. Jumps in code two functions both run through no longer
       count towards a shared tail, which had split functions first reached by tail calls.
-- [ ] Debian armhf's `libruby-3.1` has 4,614 of its 6,908 functions found, a far smaller share than the other libraries
-      (`libcrypto` 10,265 of 10,628). Find out what the missed ones have in common.
+- [x] (2026-12-26) Debian armhf's `libruby-3.1` had 4,614 of its 6,908 functions found. Its `ruby_setup` ended at a call
+      of `prctl` named `rb_big2dbl`: a partial sum in an A32 PLT stub (`add ip, pc, …; add ip, ip, …`) is another
+      import's slot once the GOT has more than 4 KiB. The decoder no longer reports those sums (`is_plt_step`): 6,557
+      found, 1,944 more over all armhf libraries, and 5,507 fewer that are none over armel's.
+- [ ] A Thumb or A32 switch whose bound is in a register (`movw r2, #781; cmp r3, r2; bhi default; tbh [pc, r3, lsl
+      #1]`) is not followed: bison's parsers. `ruby_yyparse` of armhf's `libruby-3.1` has 3,072 of its 42,380 bytes, and
+      it calls 64 of the missed functions.
+- [ ] The code `__builtin_setjmp` resumes at (its address stored in the jump buffer, `ldr r2, [pc, #n]; add r2, pc; str
+      r2, [r7, #n]`) is not explored: `rb_protect`, `rb_iterate0` and `vm_catch_protect` of `libruby-3.1`.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call
       stubs unnamed in section-less programs (`find_main` low confidence on busybox); literal-pool words decompile
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy

@@ -5,7 +5,7 @@ use crate::mrs::read_u32;
 use crate::{BaseAccess, Disassembler, Flow, Got, Insn, Target};
 use std::collections::BTreeMap;
 
-use super::operands::{canonical_rotation, label_target};
+use super::operands::label_target;
 use super::spec_types::{a32_expand_imm, t32_expand_imm};
 use super::{Decoded, ItState, LabelStyle, Set, decode_a32, decode_t32, decode_t32_m, format};
 
@@ -395,9 +395,9 @@ impl Aarch32Disassembler {
                 }
             }
         } else if name.starts_with("ADR") {
-            // A32 `add ip, pc, #0, #12` begins a PLT entry's address; it is not one yet. M-profile code has no PLT,
+            // A32 `add ip, pc, #a, #12` begins a PLT entry's address; it is not one yet. M-profile code has no PLT,
             // and its `adr r0, #0` forms the address of data placed right after it (a string in the code).
-            let partial = is_non_canonical(decoded)
+            let partial = is_plt_step(decoded)
                 || (!(thumb && self.target.m_profile) && label_target(decoded, address) == Some(pc));
             if let Some(target) = label_target(decoded, address) {
                 if !partial {
@@ -556,7 +556,7 @@ impl Aarch32Disassembler {
                 && value.address
                 && value.value != pc
                 && found.data_ref.is_none()
-                && !(mnemonic == "ADD" && decoded.set == Set::A32 && is_non_canonical(decoded))
+                && !is_plt_step(decoded)
             {
                 found.data_ref = Some(value.value & 0xffff_ffff);
             }
@@ -632,12 +632,20 @@ fn access_width(mnemonic: &str) -> u8 {
     }
 }
 
-/// Whether an A32 ADD's modified immediate uses a rotation an assembler would not choose; only linker-made PLT
-/// entries do (`add ip, ip, #16, #20`), and their sums are halfway addresses.
-fn is_non_canonical(decoded: &Decoded) -> bool {
-    let Some(imm12) = decoded.field("imm12") else { return false };
-    let rotation = 2 * (imm12 >> 8) as u32;
-    canonical_rotation(a32_expand_imm(imm12) as u32) != rotation
+/// Whether an instruction is a step of a linker-made A32 PLT entry, `add ip, pc, #a, #12; add ip, ip, #b, #20; ldr pc,
+/// [ip, #c]!` (from `add ip, pc, #a, #4` in the long form). Each adds the next eight bits of the offset, and only the
+/// load has the slot: in a GOT of more than 4 KiB the sum before it is the slot of another import.
+fn is_plt_step(decoded: &Decoded) -> bool {
+    let f = |name: &str| decoded.field(name);
+    if decoded.set != Set::A32 || f("Rd") != Some(12) {
+        return false;
+    }
+    // `add ip, pc, #a` is an ADR, which has no base register field.
+    match (decoded.encoding.name, f("Rn"), f("imm12").map(|imm12| 2 * (imm12 >> 8))) {
+        ("ADR_A1", _, Some(4 | 12)) => true,
+        (name, Some(12), Some(12 | 20)) => name.starts_with("ADD_i"),
+        _ => false,
+    }
 }
 
 impl Disassembler for Aarch32Disassembler {

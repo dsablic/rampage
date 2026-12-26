@@ -307,11 +307,15 @@ mod tests_support {
 /// Sections that hold one small jump-through-a-slot stub per import.
 const STUB_SECTIONS: [&str; 6] = ["__stubs", "__auth_stubs", ".plt", ".plt.sec", ".plt.got", ".iplt"];
 
-/// Whether the 32-bit ARM word at a stub's start is a literal, not its first instruction: the header (PLT0) ends
-/// with `ldr pc, [lr, #8]!` and then the GOT offset as data, which would otherwise start the first stub and take its
-/// name 4 bytes early. Every ARM stub opens with an instruction on r12 (ip), pc or lr, or a `push`.
-fn arm_plt_literal(arch: Arch, text: &str) -> bool {
-    arch == Arch::Arm && !["r12", "ip", "pc", "lr", "push"].iter().any(|word| text.contains(word))
+/// Whether `code` starts with the 32-bit ARM jump that ends a PLT's header, `ldr pc, [lr, #8]!` (in A32 also without
+/// the writeback). The word after it is the GOT's offset, not the first instruction of the first stub.
+fn ends_arm_plt_header(binary: &Binary, code: &[u8]) -> bool {
+    let a32 = |bytes: [u8; 4]| u32::from_le_bytes(bytes) & !0x0020_0000 == 0xe59e_f008;
+    let thumb = |bytes: [u8; 4]| u32::from_le_bytes(bytes) == 0xff08_f85e;
+    binary.arch == Arch::Arm
+        && code
+            .first_chunk()
+            .is_some_and(|&bytes| a32(bytes) || a32([bytes[3], bytes[2], bytes[1], bytes[0]]) || thumb(bytes))
 }
 
 /// Padding before a stub: a nop (s390x spells it `bcr 0, %r0`), or fill of one repeated byte (lld's 0xd4 traps on
@@ -347,10 +351,12 @@ where
             if gate.is_some() {
                 break;
             }
-            let next = address + u64::from(insn.len.max(1));
+            let mut next = address + u64::from(insn.len.max(1));
+            if ends_arm_plt_header(binary, bytes) {
+                next += 4;
+            }
             if stub_start == address
-                && (is_padding(&bytes[..usize::from(insn.len).min(bytes.len())], &decoder.format(bytes, address))
-                    || arm_plt_literal(binary.arch, &decoder.format(bytes, address)))
+                && is_padding(&bytes[..usize::from(insn.len).min(bytes.len())], &decoder.format(bytes, address))
             {
                 stub_start = next;
             } else if let Some(name) = insn
@@ -621,15 +627,44 @@ impl Names {
 mod plt_tests {
     use super::*;
 
-    /// Field gap: on armhf the first `@plt` name sat on PLT0's trailing GOT-offset word, 4 bytes before the stub its
-    /// callers reach, so xrefs to that import found no call.
+    /// Field gap: in Debian's armhf `libruby-3.1`, half the stubs had the name of another import. A stub adds the
+    /// slot's address up in steps, and in a GOT of more than 4 KiB the sum before its load is another import's slot.
+    /// The first stub had its name on the last word of the header, which is data that reads as an instruction on `r12`.
     #[test]
-    fn the_arm_plt_header_literal_starts_no_stub() {
-        assert!(arm_plt_literal(Arch::Arm, "rscseq r4, sp, r0, asr #27"));
-        for first in ["adr r12, 0xf1524c", "add ip, pc, #0", "push {lr}", "bx pc", "movw r12, #0x1234"] {
-            assert!(!arm_plt_literal(Arch::Arm, first), "{first}");
-        }
-        assert!(!arm_plt_literal(Arch::X86_64, "jmp qword ptr [rip + 0x2fe2]"));
+    fn arm_stubs_take_the_name_of_the_slot_they_load() {
+        let words: [u32; 11] = [
+            0xE52D_E004, // 0x10000 push {lr}
+            0xE59F_E004, // 0x10004 ldr lr, [pc, #4]
+            0xE08F_E00E, // 0x10008 add lr, pc, lr
+            0xE5BE_F008, // 0x1000c ldr pc, [lr, #8]!
+            0x0005_571C, // 0x10010 the GOT's offset, `andeq r5, r5, r12, lsl r7`
+            0xE28F_C600, // 0x10014 add r12, pc, #0, #12
+            0xE28C_CA11, // 0x10018 add r12, r12, #0x11000 (0x2101c)
+            0xE5BC_F010, // 0x1001c ldr pc, [r12, #16]! (0x2102c)
+            0xE28F_C600, // 0x10020 add r12, pc, #0, #12
+            0xE28C_CA11, // 0x10024 add r12, r12, #0x11000 (0x21028)
+            0xE5BC_F7F4, // 0x10028 ldr pc, [r12, #0x7f4]! (0x2181c)
+        ];
+        let hex: String = words.iter().flat_map(|word| word.to_le_bytes()).map(|byte| format!("{byte:02x}")).collect();
+        let snapshot = format!(
+            r#"{{"format": "rampage-snapshot-v1", "arch": "arm", "big_endian": false,
+                "provenance": "owned synthetic PLT fixture",
+                "regions": [{{"name": ".plt", "address": "0x10000", "permissions": "r-x", "bytes": "{hex}"}}]}}"#
+        );
+        let mut binary = Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap();
+        binary.format = Format::Elf;
+        let slot = |address, name: &str| rampage_loaders::ImportSlot { address, name: name.into(), library: None };
+        binary.import_slots =
+            vec![slot(0x2101c, "a"), slot(0x21028, "b"), slot(0x2102c, "first"), slot(0x2181c, "last")];
+        assert_eq!(stub_names(&binary), [(0x10014, "first@plt".to_owned()), (0x10020, "last@plt".to_owned())]);
+    }
+
+    /// The header of a PLT for a processor with Thumb alone ends with the same jump and word.
+    #[test]
+    fn the_word_after_a_thumb_plt_header_starts_no_stub() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/double-args-m4.elf");
+        let names = stub_names(&Binary::open(path).unwrap());
+        assert_eq!(names.first(), Some(&(0x205f0, "__aeabi_dadd@plt".to_owned())), "{names:?}");
     }
 }
 

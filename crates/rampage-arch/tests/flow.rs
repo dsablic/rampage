@@ -393,6 +393,18 @@ fn arm_plt_entries_resolve_their_got_slot() {
     // add ip, pc, #0, #12; add ip, ip, #0x11000; ldr pc, [ip, #0xbe8]!
     let results = run(Target::new(Arch::Arm), "00c08fe211ca8ce2e8fbbce5", &[4, 4, 4]);
     assert_eq!(results[2], (Flow::IndirectJump, Some(0x1008 + 0x11000 + 0xbe8), None));
+    // add ip, pc, #2, #12; add ip, ip, #0x27000; ldr pc, [ip, #0x6a0]!: neither sum on the way is a slot.
+    let results = run(Target::new(Arch::Arm), "02c68fe227ca8ce2a0f6bce5", &[4, 4, 4]);
+    assert_eq!(
+        results.iter().map(|result| result.1).collect::<Vec<_>>(),
+        [None, None, Some(0x1008 + 0x20_0000 + 0x2_7000 + 0x6a0)]
+    );
+    // add ip, pc, #0, #4; add ip, ip, #2, #12; add ip, ip, #0x27000; ldr pc, [ip, #0x6a0]!
+    let results = run(Target::new(Arch::Arm), "00c28fe202c68ce227ca8ce2a0f6bce5", &[4, 4, 4, 4]);
+    assert_eq!(
+        results.iter().map(|result| result.1).collect::<Vec<_>>(),
+        [None, None, None, Some(0x1008 + 0x20_0000 + 0x2_7000 + 0x6a0)]
+    );
 }
 
 #[test]

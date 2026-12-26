@@ -46,6 +46,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   r3, lsl #2`). In Debian's libraries for older ARM processors (`armel`) 1,099 more functions are found: 254 of the 265
   of `libpcre2-8` in place of 96.
 - The joins inside a function that others only jump to are no longer split off as functions of their own.
+- The import stubs of a large 32-bit ARM library have the right names. With a global offset table of more than 4 KiB
+  many took the name of another import: 1,934 of the 3,113 of Debian's `armhf` `libcrypto`. A call of a stub misnamed
+  after a function that never returns ended the code there, and `libruby` lost all that its start-up calls: 6,557 of its
+  6,908 functions are found in place of 4,614. The stubs no longer refer to addresses halfway to their slot, which made
+  5,500 functions that are none in the `armel` libraries, and the first stub starts after the header's last word.
 - A shared library's calls of functions it exports itself keep the arguments a caller only passes on, and the result of
   a tail call. They go through a PLT stub or, on MIPS, through the global offset table, and the C showed neither: zlib's
   `adler32` read `void adler32(void)` and called `adler32_z()`. The C now names the function, `sum` in place of
