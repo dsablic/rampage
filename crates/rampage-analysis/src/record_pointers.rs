@@ -278,6 +278,7 @@ mod tests {
             blocks: vec![crate::discover::Block { start: BASE, end: BASE + 4 }],
             instruction_count: 2,
             switches: Vec::new(),
+            resumes: Vec::new(),
         });
         program.xrefs =
             records.iter().map(|&to| crate::discover::Xref { to, from: BASE, kind: XrefKind::Data }).collect();

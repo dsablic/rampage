@@ -167,6 +167,12 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     if !far_jumps.is_empty() {
         operations.push(WorkerOperation::FarJumps { packed: rampage_decompiler::worker::pack_addresses(&far_jumps) });
     }
+    let resumes = analysis.program.functions.iter().flat_map(|function| &function.resumes);
+    // Two functions may share the code.
+    let sites: BTreeMap<u64, u64> = resumes.map(|resume| (resume.site, resume.to)).collect();
+    if !sites.is_empty() {
+        operations.push(WorkerOperation::Resumes { sites: sites.into_iter().collect() });
+    }
     let handlers = super::handlers::vector_handlers(binary, &analysis.program);
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
@@ -1248,6 +1254,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
                 .map_err(|error| failure(address, "mark a switch helper", error))?,
             WorkerOperation::CallTargets { stubs, sites } => {
                 engine.set_call_targets(&stubs, &sites).map_err(|error| failure(0, "set call targets", error))?
+            }
+            WorkerOperation::Resumes { sites } => {
+                engine.set_resumes(&sites).map_err(|error| failure(0, "set where functions resume", error))?
             }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?

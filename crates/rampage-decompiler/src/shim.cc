@@ -382,21 +382,65 @@ public:
     std::map<uintb, uint32_t> switchHelpers;
     // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
     std::map<uintb, uintb> stubTargets, knownTargets;
+    // Where a `__builtin_setjmp` resumes, by the call or branch behind it (rampage_decomp_resumes).
+    std::map<uintb, uintb> resumes;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
 
     JumpSleigh(LoadImage *image, ContextDatabase *database) : Sleigh(image, database) {}
 
+    // The language's operations, and the one a resume is emitted with.
+    void getUserOpNames(vector<string> &names) const override {
+        Sleigh::getUserOpNames(names);
+        names.push_back("__builtin_setjmp");
+    }
+
     int4 oneInstruction(PcodeEmit &emit, const Address &address) const override {
-        if (walk == nullptr || !walk->changes()) return replaceCalls(emit, address);
+        if (walk == nullptr || !walk->changes()) return translate(emit, address);
         rampage::RawInstruction raw;
-        const int4 length = replaceCalls(raw, address);
+        const int4 length = translate(raw, address);
         walk->visit(raw.operations, address, address + length);
         for (rampage::RawOperation &operation : raw.operations) operation.emit(emit);
         return length;
     }
 
 private:
+    // `if (__builtin_setjmp() != 0) goto target;`
+    void resume(const Address &site, uintb target, PcodeEmit &emit) const {
+        vector<string> names;
+        Sleigh::getUserOpNames(names);
+        const uintb temporary = getUniqueStart(Translate::INJECT);
+        VarnodeData operation{getConstantSpace(), names.size(), 4};
+        VarnodeData returned{getUniqueSpace(), temporary, 4};
+        emit.dump(site, CPUI_CALLOTHER, &returned, &operation, 1);
+        VarnodeData compared[] = {returned, {getConstantSpace(), 0, 4}};
+        VarnodeData resumed{getUniqueSpace(), temporary + 0x10, 1};
+        emit.dump(site, CPUI_INT_NOTEQUAL, &resumed, compared, 2);
+        VarnodeData branch[] = {{getDefaultCodeSpace(), target, getDefaultCodeSpace()->getAddrSize()}, resumed};
+        emit.dump(site, CPUI_CBRANCH, nullptr, branch, 2);
+    }
+
+    // What the instruction at `address` does, with the calls replaced and the resume it is the site of.
+    int4 translate(PcodeEmit &emit, const Address &address) const {
+        const auto found = resumes.find(address.getOffset());
+        if (found == resumes.end() || address.getSpace() != getDefaultCodeSpace()) return replaceCalls(emit, address);
+        rampage::RawInstruction raw;
+        const int4 length = replaceCalls(raw, address);
+        // What a delay slot stores holds in the callee, and so after its longjmp. An x86 call moves the stack pointer.
+        auto site = raw.operations.begin();
+        if (length != instructionLength(address))
+            site = std::find_if(site, raw.operations.end(), [](const rampage::RawOperation &operation) {
+                return operation.code >= CPUI_BRANCH && operation.code <= CPUI_RETURN
+                    && operation.code != CPUI_CALLOTHER;
+            });
+        for (auto operation = raw.operations.begin(); operation != raw.operations.end(); ++operation) {
+            if (operation == site) resume(address, found->second, emit);
+            operation->emit(emit);
+        }
+        if (site == raw.operations.end()) resume(address, found->second, emit);
+        return length;
+    }
+
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
         const bool none = farJumps.empty() && switchHelpers.empty() && stubTargets.empty() && knownTargets.empty();
         if (none || address.getSpace() != getDefaultCodeSpace())
@@ -4228,6 +4272,26 @@ const char *rampage_decomp_call_targets(void *h, const uint64_t *stubs, size_t s
         nativeMutation = true;
         handle->arch->jumpSleigh().stubTargets = std::move(stubTargets);
         handle->arch->jumpSleigh().knownTargets = std::move(knownTargets);
+    });
+}
+
+// Says where each `__builtin_setjmp` resumes: `count` pairs of the call or branch behind it and the code a
+// `__builtin_longjmp` enters, in ascending order of the first. The instruction then starts with a branch there, or has
+// it behind its delay slot, if `__builtin_setjmp()` is not 0. Replaces those given before.
+const char *rampage_decomp_resumes(void *h, const uint64_t *sites, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        const uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
+        std::map<uintb, uintb> resumes;
+        for (size_t i = 0; i < count; ++i) {
+            const uintb site = sites[2 * i], target = sites[2 * i + 1];
+            if (site > highest || target > highest) throw LowlevelError("Resume address exceeds the code space");
+            if (!resumes.empty() && resumes.rbegin()->first >= site)
+                throw LowlevelError("Resume addresses are not in order");
+            resumes.emplace_hint(resumes.end(), site, target);
+        }
+        nativeMutation = true;
+        handle->arch->jumpSleigh().resumes = std::move(resumes);
     });
 }
 

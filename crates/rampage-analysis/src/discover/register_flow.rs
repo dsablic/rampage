@@ -191,7 +191,7 @@ mod tests {
 
     fn function(address: u64, blocks: &[(u64, u64)]) -> DiscoveredFunction {
         let blocks = blocks.iter().map(|&(start, end)| Block { start, end }).collect();
-        DiscoveredFunction { address, blocks, instruction_count: 0, switches: Vec::new() }
+        DiscoveredFunction { address, blocks, instruction_count: 0, switches: Vec::new(), resumes: Vec::new() }
     }
 
     #[test]

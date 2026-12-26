@@ -2239,6 +2239,7 @@ mod tests {
             blocks: vec![Block { start: address, end: address + 2 }],
             instruction_count: 1,
             switches: vec![],
+            resumes: vec![],
         };
         project
             .analysis

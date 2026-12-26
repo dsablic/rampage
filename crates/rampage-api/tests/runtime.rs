@@ -324,3 +324,24 @@ fn indirect_target_instruction_must_fit_entirely_inside_code() {
     let summary = Project::new(binary).function_summary(0x1000).unwrap();
     assert!(summary.validated_indirect_targets.is_empty());
 }
+
+/// Nothing but a stored address leads to the code a `__builtin_setjmp` resumes at: discovery finds it, and the C shows
+/// it as what is done when the setjmp returns a second time.
+#[test]
+fn the_c_shows_the_code_a_builtin_setjmp_resumes_at() {
+    // 1000: sub rsp, 0x28; lea rax, [0x1026]; mov [rsp+8], rax; mov [rsp+0x10], rsp; call rdi; mov eax, 1;
+    // 101c: add rsp, 0x28; ret; 1021: nop; 1026: mov eax, 0x7b; jmp 0x101c
+    let code = "4883ec28488d051b0000004889442408488964\
+                2410ffd7b8010000004883c428c30f1f440000b87b000000ebef";
+    let snapshot = serde_json::json!({
+        "format": "rampage-snapshot-v1", "arch": "x86_64", "big_endian": false,
+        "provenance": "owned synthetic setjmp fixture",
+        "regions": [{"name": "text", "address": "0x1000", "permissions": "r-x", "bytes": code}],
+        "seeds": ["0x1000"]
+    });
+    let project = Project::new(Binary::from_snapshot_bytes(serde_json::to_vec(&snapshot).unwrap()).unwrap());
+    let functions = project.functions(&Default::default()).unwrap();
+    assert_eq!(functions.items.iter().map(|function| function.address).collect::<Vec<_>>(), [0x1000]);
+    let code = project.decompile(0x1000).unwrap().code;
+    assert!(code.contains("= __builtin_setjmp();") && code.contains("0x7b"), "{code}");
+}

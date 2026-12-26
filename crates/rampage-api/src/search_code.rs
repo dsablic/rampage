@@ -2637,6 +2637,7 @@ mod tests {
             blocks: vec![Block { start: address, end }],
             instruction_count: 2,
             switches: vec![],
+            resumes: vec![],
         }
     }
 

@@ -6,7 +6,7 @@
 //! (sorted functions, xrefs, gates and noreturn lists) are revalidated.
 
 use rampage_analysis::discover::{
-    Block, DiscoveredFunction, FieldRef, InstructionGate, Program, ResolvedFlow, Switch, Xref, XrefKind,
+    Block, DiscoveredFunction, FieldRef, InstructionGate, Program, ResolvedFlow, Resume, Switch, Xref, XrefKind,
 };
 use rampage_arch::{DecodeGate, DecodeGateReason, Flow, JumpTable, TargetWidth};
 
@@ -56,6 +56,11 @@ pub(crate) fn encode(key: &str, program: &Program) -> Vec<u8> {
             if let Some(table_base) = layout.base {
                 out.delta(layout.table, table_base);
             }
+        }
+        out.uint(function.resumes.len() as u64);
+        for resume in &function.resumes {
+            out.delta(base, resume.site);
+            out.delta(base, resume.to);
         }
     }
     out.uint(program.xrefs.len() as u64);
@@ -143,6 +148,7 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
             blocks: Vec::with_capacity(blocks.min(MAX_RESERVE)),
             instruction_count,
             switches: Vec::new(),
+            resumes: Vec::new(),
         };
         for _ in 0..blocks {
             let start = input.delta(address)?;
@@ -182,6 +188,13 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
                 return Err(Malformed("switches out of order"));
             }
             function.switches.push(Switch { jump, cases, table, guard, layout });
+        }
+        for _ in 0..input.count()? {
+            let resume = Resume { site: input.delta(address)?, to: input.delta(address)? };
+            if function.resumes.last().is_some_and(|last| last.site >= resume.site) {
+                return Err(Malformed("resumes out of order"));
+            }
+            function.resumes.push(resume);
         }
         program.functions.push(function);
     }
@@ -503,8 +516,15 @@ mod tests {
                             isa_bit: true,
                         },
                     }],
+                    resumes: vec![Resume { site: 0x1002, to: 0x0ff4 }],
                 },
-                DiscoveredFunction { address: u64::MAX, blocks: vec![], instruction_count: 0, switches: vec![] },
+                DiscoveredFunction {
+                    address: u64::MAX,
+                    blocks: vec![],
+                    instruction_count: 0,
+                    switches: vec![],
+                    resumes: vec![],
+                },
             ],
             xrefs: vec![
                 Xref { to: 0, from: u64::MAX, kind: XrefKind::Data },

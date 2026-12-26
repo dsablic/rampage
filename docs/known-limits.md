@@ -321,10 +321,14 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   loaded into `pc`, or added to the table's address and jumped to. So is a jump into a row of branches, one per case
   (`addls pc, pc, Rm, lsl #2`). The comparison may be with a register that holds a constant (`movw r2, #781; cmp r3,
   r2`). Tables of bytes or halfwords in A32 code are not followed; `inspect_jump_table` with a count still reads the
-  inline ones. The code a `__builtin_setjmp` resumes at belongs to its function (on x86, ARM and MIPS), but the
-  decompiled C lacks it. An odd literal names no Thumb function halfway into an instruction an explored function
+  inline ones. An odd literal names no Thumb function halfway into an instruction an explored function
   decoded as A32 (unless a `blx` calls it), but one that lands on an A32 instruction's first byte, or in code no
   function explored, can still seed a false Thumb function.
+- The code a `__builtin_setjmp` resumes at belongs to its function, and the C reaches it through
+  `if (__builtin_setjmp() != 0)`, on x86, ARM and MIPS. The C has the `if` at the first call or branch once the stack
+  pointer is stored, so that it sees what is stored until then. Where other code joins before that call, the `if` comes
+  before the join, and a variable stored behind it reads as never set or as its old value after resuming (`rb_protect`
+  of Debian's `mipsel` `libruby`, `vm_catch_protect` of the `amd64` one). The buffer is not shown as an argument.
 - Decompiling 32-bit ARM ELF folds loads from read-only mappings too, so a literal-pool float or address reads as
   its value; the same `mprotect` caveat applies.
 - Decompiling MIPS position-independent code folds loads from read-only mappings, as on Cortex-M, besides the

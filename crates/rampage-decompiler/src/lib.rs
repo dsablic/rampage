@@ -563,6 +563,7 @@ unsafe extern "C" {
         sites: *const u64,
         site_count: usize,
     ) -> *const c_char;
+    fn rampage_decomp_resumes(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
@@ -986,6 +987,16 @@ impl Decompiler {
         ffi_result(unsafe {
             rampage_decomp_call_targets(self.handle, stub_words.as_ptr(), stubs.len(), site_words.as_ptr(), sites.len())
         })
+    }
+
+    /// Says where each `__builtin_setjmp` resumes, as pairs of addresses in ascending order of the first: the call or
+    /// branch behind it, and the code a `__builtin_longjmp` enters. The instruction then starts with a branch there, or
+    /// has it behind its delay slot, if `__builtin_setjmp()` is not 0. Replaces the pairs given before.
+    pub fn set_resumes(&mut self, sites: &[(u64, u64)]) -> Result<(), Error> {
+        let words: Vec<u64> = sites.iter().flat_map(|&(site, to)| [site, to]).collect();
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: as in `set_call_targets`.
+        ffi_result(unsafe { rampage_decomp_resumes(self.handle, words.as_ptr(), sites.len()) })
     }
 
     /// Says that the function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as

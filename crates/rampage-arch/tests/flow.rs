@@ -446,6 +446,19 @@ fn the_stack_pointer_put_aside_is_told_from_other_stores() {
 }
 
 #[test]
+fn x86_instructions_that_move_the_stack_pointer_are_told_from_others() {
+    let moves = |code: &str| decoder(&Target::new(Arch::X86)).unwrap().moves_stack_pointer(&bytes(code), AT);
+    // push eax; sub esp, 8; lea esp, [esp - 4]; pop eax
+    for code in ["50", "83ec08", "8d6424fc", "58"] {
+        assert!(moves(code), "{code}");
+    }
+    // mov [esp], eax; cmp esp, eax; mov [ebp - 8], esp
+    for code in ["890424", "39c4", "8965f8"] {
+        assert!(!moves(code), "{code}");
+    }
+}
+
+#[test]
 fn arm_literals_before_the_code_are_read_from_memory() {
     let read = |at: u64, _: u8| (at == 0xffc).then_some(0x30d);
     // A32: ldr r2, [pc, #-12]; Thumb: ldr.w r2, [pc, #-8]

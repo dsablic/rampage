@@ -52,8 +52,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   whose words were not read. 120 more functions are found in the `armhf` libraries and 568 in the `armel` ones.
 - The code a `__builtin_setjmp` resumes at, which only a stored address leads to, belongs to its function on x86, ARM
   and MIPS. It was a function of its own that overlapped the first, or was missed in Thumb code: `rb_vm_exec` of
-  Debian's `libruby` was in up to nine pieces. The decompiled C still lacks it. A MIPS `teq $zero, $zero`
-  (`__builtin_trap`) ends its path.
+  Debian's `libruby` was in up to nine pieces. A MIPS `teq $zero, $zero` (`__builtin_trap`) ends its path.
+- The decompiled C has the code a `__builtin_setjmp` resumes at, under `if (__builtin_setjmp() != 0)`. It was left out:
+  `rb_protect` of `libruby` stored 0 where it stores the state of an exception.
 - The import stubs of a large 32-bit ARM library have the right names. With a global offset table of more than 4 KiB
   many took the name of another import: 1,934 of the 3,113 of Debian's `armhf` `libcrypto`. A call of a stub misnamed
   after a function that never returns ended the code there, and `libruby` lost all that its start-up calls: 6,557 of its

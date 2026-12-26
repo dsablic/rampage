@@ -1,6 +1,6 @@
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Formatter, Instruction, InstructionInfoFactory, IntelFormatter, Mnemonic,
-    OpKind, Register,
+    OpAccess, OpKind, Register,
 };
 
 use crate::{Disassembler, Facts, Flow, Insn, JumpTable, OperandEvidence, RegisterFacts};
@@ -104,6 +104,15 @@ impl Disassembler for X86Disassembler {
 
     fn jump_table(&self) -> Option<JumpTable> {
         self.jump_table
+    }
+
+    fn moves_stack_pointer(&self, bytes: &[u8], address: u64) -> bool {
+        let instruction = self.decode_raw(bytes, address);
+        let access = InstructionInfoFactory::new().info(&instruction).op0_access();
+        instruction.stack_pointer_increment() != 0
+            || instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().full_register() == Register::RSP
+                && matches!(access, OpAccess::Write | OpAccess::ReadWrite)
     }
 
     fn saves_stack_pointer(&self, bytes: &[u8], _address: u64) -> bool {

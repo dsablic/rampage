@@ -26,6 +26,7 @@ fn evidence_is_sample_scoped_and_does_not_remove_tiny_or_unassessed_candidates()
             instruction_count,
             blocks: Vec::new(),
             switches: Vec::new(),
+            resumes: Vec::new(),
         })
         .collect();
     let program = Program { functions, ..Default::default() };
@@ -48,8 +49,13 @@ fn evidence_is_sample_scoped_and_does_not_remove_tiny_or_unassessed_candidates()
 
 #[test]
 fn overlapping_samples_do_not_double_count_candidate_entries() {
-    let functions =
-        [DiscoveredFunction { address: u64::MAX - 1, instruction_count: 1, blocks: Vec::new(), switches: Vec::new() }];
+    let functions = [DiscoveredFunction {
+        address: u64::MAX - 1,
+        instruction_count: 1,
+        blocks: Vec::new(),
+        switches: Vec::new(),
+        resumes: Vec::new(),
+    }];
     let audit = Diagnostics {
         regions: vec![sample(u64::MAX - 3, 3, vec![]), sample(u64::MAX - 2, 2, vec![DecodeSignal::HighInvalidRate])],
         discovery: None,

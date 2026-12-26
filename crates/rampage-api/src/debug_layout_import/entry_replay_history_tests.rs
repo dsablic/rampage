@@ -41,7 +41,13 @@ fn entry_source_validation_ignores_oversized_cached_program_and_go_inference_his
     validate_entry_replay_source(&project, &annotations).unwrap();
     validate_replay_source(&project, &annotations).unwrap();
     let functions = (0..16_385)
-        .map(|address| DiscoveredFunction { address, blocks: Vec::new(), instruction_count: 0, switches: Vec::new() })
+        .map(|address| DiscoveredFunction {
+            address,
+            blocks: Vec::new(),
+            instruction_count: 0,
+            switches: Vec::new(),
+            resumes: Vec::new(),
+        })
         .collect();
     project
         .analysis

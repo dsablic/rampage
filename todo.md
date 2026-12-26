@@ -1999,9 +1999,13 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       false function on most architectures, cutting `rb_vm_exec` of `libruby-3.1` in up to nine, and missed in Thumb.
       Debian's libraries: 68 fewer false functions on amd64 and armel, 76 on arm64, 24 on mipsel. MIPS `teq $zero,
       $zero` (`__builtin_trap`) now ends its path.
-- [ ] The C of a function with a `__builtin_setjmp` lacks the code it resumes at: Ghidra follows the flow from the entry
-      alone. `rb_protect` of `libruby-3.1` shows `*param_3 = 0` where an exception's state is stored. Give Ghidra an
-      edge to it, or say so in a `WARNING` comment.
+- [x] (2026-12-26) The C has the code `__builtin_setjmp` resumes at: discovery records it
+      (`DiscoveredFunction::resumes`) and `JumpSleigh` emits `if (__builtin_setjmp() != 0) goto` there, with no patch
+      to Ghidra. At the stack pointer's store three functions of `libruby-3.1` read old values after resuming, so the
+      edge is at the next call or branch.
+- [ ] The edge of a `__builtin_setjmp` is before a join that comes before its call, so what is stored behind the join
+      is missing after resuming: `rb_protect` on mipsel, `vm_catch_protect` on amd64. Where every way to the join passes
+      the setjmp, the edge may be at the call.
 - [ ] MIPS16e follow-ups (when a sample needs them; design note "Remaining after review"): PLT and MIPS16e call
       stubs unnamed in section-less programs (`find_main` low confidence on busybox); literal-pool words decompile
       as loads; functions reached by a lone data pointer or method-pointer structs (rpcd plugins); fuzzy

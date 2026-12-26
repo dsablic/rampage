@@ -16,6 +16,7 @@ mod layout;
 mod local_variables;
 mod memory;
 mod results;
+mod resumes;
 mod switches;
 mod symbols;
 mod time_limit;
