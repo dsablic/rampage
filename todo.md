@@ -122,8 +122,8 @@ integer. 41 tool errors, mostly Raw selector friction on the Cortex-M tasks. Fol
 rampage only, 1 rep, label v3-haiku-evaluate-2026-11-19 (target/bench/h2h): 20/21, semantics 4/4 in 1–2 calls
 each, $0.08. Earlier Haiku passes: 19/21 and 17/21, semantics 4/4 and 3/4. The miss (type-fields-written) passed in
 both earlier passes, so it is likely model variance. Tool errors seen, as small follow-ups:
-- [ ] `inspect_jump_table` is ARM64-only; the agent tried it on an x86-64 switch. Support x86 (and ARM32) tables or
-      point at the tool that answers switches there.
+- [x] `inspect_jump_table` was ARM64-only; the agent tried it on an x86-64 switch. It takes the dispatch of any switch
+      discovery resolved, and `function_summary` lists those.
 - [x] (2026-11-21, aliases and errors naming the right call) Wrong argument names still cost a retry: `xrefs` `target` (meant `to`), `inspect_data` `count` (meant
       `size`), `class_evidence` `class_name`. Consider unambiguous aliases, or name the closest tool for filters.
 - [x] (2026-11-21, the worker stopped the search at the native library) `get_type` on a Go type by its full import path (`github.com/.../restic.Snapshot`) fails; accept the full
@@ -241,10 +241,10 @@ decoded code.
   each call decodes again before it can find the project (key the cache on the selector and source metadata
   first). `inspect_data` opens its Raw image outside `Session::open_raw` (a file tool has no session), so analyst
   names do not resolve in `at` and its 16 KiB input budget refuses large selectors; route it through the session.
-- [ ] **Second Haiku run (2026-11-15, after cd681a9).** With the decoded image open as a Raw project, Haiku found
+- [x] **Second Haiku run (2026-11-15, after cd681a9).** With the decoded image open as a Raw project, Haiku found
   the startup copy/zero routine, the relocated code's run addresses, the updater's main loop, the sum ranges, and
   USB, MIDI and storage strings, in 63 turns ($0.64). Started from a folder only, it used `list_dir` and got as far.
-  What it still hit:
+  What it still hit, all done since (see the later runs):
   - scatter-load (above): calls into the copied code fail with "decompilation requires a file-backed code
     address", so the application's main is never reached;
   - `decompile` with `exact_entry` refuses ARM ("x86, x86-64 and AArch64 only");
@@ -258,7 +258,7 @@ decoded code.
 - [ ] **Reset-code follow coverage.** The scatter-load interpreter skips calls through instructions it does not
   model: long multiplies (UMULL, SMULL, UMLAL), saturating and SIMD-within-register arithmetic, LDREX/STREX, and
   exception entry (SVC). Add them when a startup routine is seen to need them.
-- [ ] **Third Haiku run (2026-11-16, after 2badb62): load-address guessing defeats scatter-load.** Haiku wrote both
+- [x] **Third Haiku run (2026-11-16, after 2badb62): load-address guessing defeats scatter-load.** Haiku wrote both
   decoded images to files and opened them as Raw projects. The updater it opened at the right base, and decompiled
   its entry, copy and zero helpers and peripheral setup. The application it opened at 0x01000000 (the copy
   destination) instead of the record's base, so the reset-code follow stopped with `bad_fetch` and scatter-load
@@ -275,7 +275,8 @@ decoded code.
     `binary_info` should say so and name the candidate base. Done: `raw.base_check` and `next`. On the run's
     application at 0x01000000 the follow's `bad_fetch` lies inside the (wrongly placed) image, so the pointer vote,
     not the fetch, names 0x60000000.
-  - `find_crypto` still refuses Raw projects; `integrity_checks` found no fields on the decoded image.
+  - `find_crypto` still refused Raw projects, and `integrity_checks` found no fields on the decoded image; both done
+    with the fourth run.
 - [x] **Fourth Haiku run (2026-11-16, after 4e8de75).** With record base hints and base candidates, Haiku opened
   both images at the right base with in-selector `decode`. The scatter-load follow mapped the copies, and Haiku
   reached the application's RAM startup (`0x010010d2`), its init-hook table, the SVC and PendSV handlers, the VTOR
@@ -298,8 +299,9 @@ decoded code.
   - [x] Seed a routine `integrity_checks` infers from a literal load (outside every discovered function) into
     discovery, so `decompile` and `lock_mechanisms` see it. Done: the session reopens the project with those starts
     as seeds and `binary_info` lists them in `raw.inferred_seeds`.
-- [ ] **Fifth Haiku run (2026-11-16, after f8f318b).** 45 turns, $0.53. Reset path, copies, CRC-32 routine and
-  verified container sums all reported directly from tool output; no wrong base. Remaining gaps, in order of value:
+- [x] **Fifth Haiku run (2026-11-16, after f8f318b).** 45 turns, $0.53. Reset path, copies, CRC-32 routine and
+  verified container sums all reported directly from tool output; no wrong base. Remaining gaps, in order of
+  value (all done but one, which is its own entry below):
   - `xrefs` from code to strings loaded through Thumb literal pools returns nothing in Raw images, so the
     updater's error strings can't be traced to the code that checks the sums; done: the loads were in code never
     discovered (a task named only by an RTOS thread-definition record, an init-hook table in code copied to TCM).
@@ -308,14 +310,15 @@ decoded code.
     reference; on the updater 37 functions became 991 and each sum-error string has its function;
   - `find_main` refuses Raw projects; done: Cortex-M reset handlers are followed to the first call that never
     returns or the copied code that starts the scheduler;
-  - `decompile` with `exact_entry` refuses ARM; done for Raw Cortex-M Thumb (mode points, flash folding). ARM ELF,
-    PE and Mach-O still refuse: their plan would need the ARM stub and veneer shapes (`add ip, pc` PLT entries,
-    `ldr pc`, `movw/movt ip; bx ip`) in the stub and wrapper checks, and A32/Thumb interworking per address;
+  - `decompile` with `exact_entry` refuses ARM; done for Raw Cortex-M Thumb (mode points, flash folding);
   - the vector-table parser reports implausible words as `stack_pointer` instead of rejecting the candidate;
     done: `raw.vector_table.refused_reason`;
   - run-to-run variance is large (run 4 reached the RTOS startup, run 5 stopped at the jump fragment): consider
     `binary_info` naming the scatter jump target's enclosing function and the first functions worth reading;
     done: `raw.starting_points`.
+- [ ] `decompile` with `exact_entry` refuses ARM ELF, PE and Mach-O: the plan would need the ARM stub and veneer shapes
+  (`add ip, pc` PLT entries, `ldr pc`, `movw/movt ip; bx ip`) in the stub and wrapper checks, and A32/Thumb
+  interworking per address. Plain `decompile` takes any code address there.
 - [x] **Flaky UI test.** `rampage-ui` `debugger::tests::local_socket::genuine_save_refusal_remains_typed_until_resources_are_recorded_despite_obsolete_binding`
   fails intermittently: locally with BrokenPipe on its socket, and on CI Linux ARM64 (2badb62) with "Harness::run
   exceeded max_steps (4)" from a text-selection repaint in `inspection_harness`. Use `run_steps` or wait for the
@@ -1091,14 +1094,14 @@ Inno Setup extraction with a clean DLL import table, two-argument `listen`, stri
   else the largest callee called once (low); the load-record stream's real init is found at medium, with the system
   setup and argument registers as evidence. `raw.exception_vectors_note` says when none were read.
   Remains: an entry that reaches its C code by a jump or a register, or startup run by an earlier stage.
-- [ ] Minor: `search` `immediate` given as a string errors without naming the object's fields; long runs of
+- [x] Minor: `search` `immediate` given as a string errors without naming the object's fields; long runs of
   consecutive peripheral stores (pad-mux setup) could collapse; a decompile can lead with dozens of "Removing
   unreachable block" comments; bundled peripheral names (licence-checked sources listed under the fifth run).
   Done: `immediate` (and its `value`) is taken bare (`"0x3f800000"`, `1000`, `-1`) and a wrong shape names the
   fields with an example; four or more consecutive unreachable-block warnings collapse to one line in the decompile
-  tool (count + first three addresses; the cached C is unchanged). Remains: the peripheral-store runs (no narrow
-  safe collapse: the stores differ by register and value, and folding them hides which pads are set; a summary
-  count in decompile output would need a store classifier per peripheral map) and the bundled peripheral names.
+  tool (count + first three addresses; the cached C is unchanged). Not done: the peripheral-store runs (the stores
+  differ by register and value, and folding them hides which pads are set). The peripheral names have their own entry
+  under the fifth run.
 
 ### Gaps from the seventh run: six inputs after the codec and container waves (2026-12-09)
 
@@ -1284,14 +1287,14 @@ found) and the appliance update again. Every fourth-run fix held but one (below)
   Remains: in an Intel HEX/S-record file whose first run is only the FCFB (512 bytes), `vector_table: true` reads
   the primary region only, so the table in the next run is not found (the start-address record still gives the
   entry). Searching every code region within 64 KiB of the base would cover it.
-- [ ] **Cortex-M profile on Cortex-A Thumb-2 code** decodes without complaint; a `mrc p15` in the reset path should
-  say "this is A-profile". Peripheral blocks are unnamed without an SVD (bundle the common STM32 families' maps?).
-  Partly done: `binary_info` warns when the straight-line reset path holds A/R-profile instructions (MRC/MCR p15,
+- [x] **Cortex-M profile on Cortex-A Thumb-2 code** decodes without complaint; a `mrc p15` in the reset path should
+  say "this is A-profile". Done: `binary_info` warns when the straight-line reset path holds A/R-profile instructions (MRC/MCR p15,
   CPS with a mode, SRS/RFE, banked MRS/MSR, ...). The A-profile Thumb-2 profile is done
-  (`ARM:LE:32:v8T`, which the warning now names). Remains: the bundled peripheral maps. Not bundled yet because
-  licences differ per vendor and were not verified: candidates to check are the RP2040 SVD in pico-sdk
-  (BSD-3-Clause) and Espressif's SVDs (Apache-2.0); ST's and NXP's need each file's own licence read (the
-  cmsis-svd-data collection notes one per vendor) before any STM32 family is bundled.
+  (`ARM:LE:32:v8T`, which the warning now names).
+- [ ] Peripheral blocks are unnamed without an SVD: bundle the common families' maps. Not bundled yet because licences
+  differ per vendor and were not verified: candidates to check are the RP2040 SVD in pico-sdk (BSD-3-Clause) and
+  Espressif's SVDs (Apache-2.0); ST's and NXP's need each file's own licence read (the cmsis-svd-data collection notes
+  one per vendor) before any STM32 family is bundled.
 - [x] **Decompiled Raw code shows string pointers as integers** (`sub_8001234(0x8004560)`) though `list_strings`
   and `xrefs` know the string there. Done: a Raw image's referenced strings (two characters or more) are char
   arrays to the decompiler while their bytes are read-only: `sub_8001234("LED")`; where the use is a byte pointer
@@ -1660,7 +1663,7 @@ above stay under review until each is approved.
 - [x] (2026-11-18 and 2026-11-19, carve signature waves 1 and 2; vendor headers skipped, see above)
   **Finding images inside vendor containers.** `carve` tags SquashFS and cpio but not ext4, Android sparse, OTA
   payloads or UBI; teach it those (and `file_layout` hints), so `image_offset` comes from a tool, not by hand.
-- [ ] Compressed tar (`.tar.gz`, `.tar.xz`) and a CLI route (`rampage binary fs-list`/`fs-extract`).
+- [ ] Compressed tar (`.tar.gz`, `.tar.xz`). (The CLI route, `rampage binary fs-list`/`fs-extract`, is done.)
 - [ ] Acceptance on a real vendor update (local only, never committed or named): from the vendor's update file to
   the binaries inside.
 - [x] **Telemetry endpoint inventory, first slice** ([docs](docs/endpoint-inventory.md)). `endpoint_inventory` and
@@ -2071,9 +2074,6 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       (`FlowWalk`).
 - [x] (2026-12-27) Of 64,000 functions in eight more AArch64 programs, 5 did not decompile. One (`libqpdf`) ended with
       `Overlapping input varnodes`: a stack slot that is never set, read in three passes (`Heritage::entryValue`).
-- [ ] Two of these 5 take more than 1 GiB (`libqpdf`'s `Handlers::initHandlers`, 7,600 instructions; `bat`
-      0x10001bfdc, 20,000 instructions, 5.2 GB), and two run into the time limit (`_mono_method_to_ir`, 27,000
-      instructions; `bat` 0x100248580).
 - [x] (2026-12-27) Behind a loop that probes the stack (`sub sp, sp, #4096; ldr xzr, [sp]; cmp sp, x9; b.ne`) Ghidra
       did not know the stack pointer: 32 functions in `bat`, `uv` and `rg`, mostly their largest (`FlowWalk`).
 - [x] (2026-12-27) The same behind a call that probes the stack, with the size in `rax` (`x15` for Windows on AArch64):
@@ -2087,14 +2087,15 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       for its parameters: not done any more above 65,536 operations (`flowOperations`).
 - [x] (2026-12-27) `Conditional execution: Illegal op in iblock` ended two (0x1010b3684, 0x10165acb0): a bug in Ghidra,
       whose check lets a COPY through that its replacement then refuses (`ConditionalExecution::resolveIblockRead`).
-- [ ] The other 54 or so have 3,000 to 29,000 instructions and run into the time or the memory limit, which
-      `--timeout-ms` and `--memory-mib` raise.
+- [ ] About 60 functions in these programs still end at the time or the memory limit, which `--timeout-ms` and
+      `--memory-mib` raise. All are very large: some 54 in `uv` (3,000 to 29,000 instructions); `libqpdf`'s
+      `Handlers::initHandlers` (7,600) and `bat` 0x10001bfdc (20,000, 5.2 GB) for memory; `_mono_method_to_ir` (27,000)
+      and `bat` 0x100248580 for time. 4 of the first 37 need 50 to 116 s and less than 1 GiB (`regex`'s
+      `ExecBuilder::build`; 250 to 500 calls), and a profile shows no hot spot.
 - [ ] Such a call can show the register it jumps through as an argument, where the callee passes registers on
       (`libc_start_main_stage2(…, 0x205a9)` in `hello-thumb.elf`).
 - [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for
       an over-aligned frame on AArch64, which only leaves a needless `while` in the C.
-- [ ] The other 4 need 50 to 116 s and less than 1 GiB, and the worker has 30 s. They have 3,000 to 6,000 instructions
-      and 250 to 500 calls (`regex`'s `ExecBuilder::build`), and a profile shows no hot spot. Raise the limit?
 - [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then
       `and x9, x9, #0xff` for the table) counts as one without a bound in discovery (`h2`'s `State::is_recv_headers`).
       Rare (5 of 2,199 table jumps in three programs), and Ghidra finds the bound of those itself.
