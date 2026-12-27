@@ -160,7 +160,8 @@ impl Memory for Binary {
             return !starts_text(self, address);
         }
         if self.arch == rampage_arch::Arch::Xtensa {
-            if !address.is_multiple_of(4) || starts_text(self, address) {
+            if !address.is_multiple_of(4) || starts_text(self, address) && crate::xtensa_starts::is_text(self, address)
+            {
                 return false;
             }
             return crate::xtensa_starts::may_start_function(self, address);

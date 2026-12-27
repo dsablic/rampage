@@ -1,4 +1,5 @@
-//! Functions of call0 Xtensa code (the ESP8266's ABI): tests/fixtures/xtensa/call0-tables.c.
+//! Functions of Xtensa code: tests/fixtures/xtensa/call0-tables.c and call0-records.c (the ESP8266's ABI), and
+//! windowed-padding.S (the ESP32's).
 
 use rampage_loaders::Binary;
 
@@ -16,4 +17,36 @@ fn a_table_names_its_handlers_and_a_literal_starts_no_function() {
     expected.extend(handlers);
     expected.extend([respond_text, pooled, call_user_start]);
     assert_eq!(starts, expected, "{starts:#x?}");
+}
+
+fn starts(fixture: &str) -> Vec<u64> {
+    let path = format!("{}/../../tests/fixtures/xtensa/{fixture}.elf", env!("CARGO_MANIFEST_DIR"));
+    let program = rampage_analysis::functions::analyze(&Binary::open(&path).unwrap()).unwrap();
+    program.functions.iter().map(|function| function.address).collect()
+}
+
+/// The functions the fixture's twin with symbols names.
+fn truth(fixture: &str) -> Vec<u64> {
+    let path = format!("{}/../../tests/fixtures/xtensa/{fixture}-sym.elf", env!("CARGO_MANIFEST_DIR"));
+    let functions = rampage_analysis::functions::from_symbols(&Binary::open(&path).unwrap());
+    functions.iter().map(|function| function.address).collect()
+}
+
+/// Acceptance (MicroPython for the ESP8266): a record of a type and its handler names each handler once, which was
+/// found only where the type beside it happened to read as code; and the types, arguments and zeros that code loads
+/// the address of were listed as functions.
+#[test]
+fn one_pointer_names_a_handler_and_objects_are_no_functions() {
+    let (found, truth) = (starts("call0-records"), truth("call0-records"));
+    assert_eq!(truth.len(), 6);
+    assert_eq!(found, truth, "{found:#x?}");
+}
+
+/// Acceptance (0x400d29db in MicroPython for the ESP32): zeros after a call that does not come back were read as an
+/// instruction that reaches into the next function, whose jumps then counted twice and made its join a function.
+#[test]
+fn padding_after_a_last_call_does_not_run_into_the_next_function() {
+    let (found, truth) = (starts("windowed-padding"), truth("windowed-padding"));
+    assert_eq!(truth.len(), 6);
+    assert_eq!(found, truth, "{found:#x?}");
 }

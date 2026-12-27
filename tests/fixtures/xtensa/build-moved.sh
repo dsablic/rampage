@@ -5,8 +5,12 @@
 #                                 nearly everything only moved, for diff_firmware
 #   call0-tables.elf              call0 code from call0-tables.c, stripped, whose handlers only a table names, for
 #                                 function discovery
-# The container, compiler and esptool are the
-# ones build.sh pins; see there for the toolchain to download into $XTENSA_TOOLCHAIN.
+#   call0-records.elf             the same from call0-records.c, whose handlers only records of two words name, one
+#                                 each, among data that reads as code; -sym keeps its symbols as the truth
+#   windowed-padding.elf          windowed code from windowed-padding.S, stripped, with calls that do not come back
+#                                 ahead of zeros; -sym keeps its symbols
+# With `discovery` as argument only the last two are built. The container, compiler and esptool are the ones build.sh
+# pins; see there for the toolchain to download into $XTENSA_TOOLCHAIN.
 set -euo pipefail
 cd "$(dirname "$0")"
 docker=${DOCKER:-docker}
@@ -22,10 +26,21 @@ image=gcc:13@sha256:8c0fe724784c6d617cb582f79ddaf5dd2233aaba2fb7a14e0b9d03348fea
   esac
   echo "$sum  /tc/$tarball" | sha256sum -c --quiet
   mkdir -p /opt/esp && tar -xJf "/tc/$tarball" -C /opt/esp
+  esp=/opt/esp/xtensa-esp-elf/bin/xtensa-esp32-elf
+  owner=$(stat -c %u:%g moved.c)
+  $esp-gcc -Os -g0 -mabi=call0 -mlongcalls -mtext-section-literals -ffreestanding -nostdlib -nostartfiles \
+    -fno-builtin -ffunction-sections -fno-ipa-icf -fno-toplevel-reorder -Wl,--build-id=none \
+    -Wl,-T,call0-tables.ld -o call0-records-sym.elf call0-records.c
+  $esp-gcc -g0 -nostdlib -nostartfiles -Wl,--build-id=none -Wl,-Ttext=0x400d0020 -Wl,-e,start \
+    -o windowed-padding-sym.elf windowed-padding.S
+  for name in call0-records windowed-padding; do
+    $esp-strip --strip-all -o $name.elf $name-sym.elf
+    chown "$owner" $name.elf $name-sym.elf
+  done
+  [ "$1" != discovery ] || exit 0
   apt-get update -qq >/dev/null
   apt-get install -y -qq --no-install-recommends python3-pip >/dev/null 2>&1
   pip3 install -q --break-system-packages esptool==4.8.1 >/dev/null 2>&1
-  esp=/opt/esp/xtensa-esp-elf/bin/xtensa-esp32-elf
   flags="-Os -g0 -mlongcalls -ffreestanding -nostdlib -nostartfiles -fno-builtin -fno-ipa-icf -fno-ipa-ra \
     -fno-toplevel-reorder -Wl,--build-id=none"
   $esp-gcc $flags -Wl,-T,moved.ld -o /tmp/v1.elf moved.c
@@ -37,5 +52,5 @@ image=gcc:13@sha256:8c0fe724784c6d617cb582f79ddaf5dd2233aaba2fb7a14e0b9d03348fea
   $esp-gcc -Os -g0 -mabi=call0 -mlongcalls -mtext-section-literals -ffreestanding -nostdlib -nostartfiles \
     -fno-builtin -ffunction-sections -fno-ipa-icf -Wl,--build-id=none -Wl,-T,call0-tables.ld -s \
     -o call0-tables.elf call0-tables.c
-  chown "$(stat -c %u:%g moved.c)" esp32-moved-* call0-tables.elf'
-python3 -I ../scrub-paths.py --check call0-tables.elf
+  chown "$owner" esp32-moved-* call0-tables.elf' build "${1:-}"
+python3 -I ../scrub-paths.py --check call0-tables.elf call0-records.elf windowed-padding.elf

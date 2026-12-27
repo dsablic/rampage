@@ -382,17 +382,17 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   are rendered by opcode or refused, and big-endian Xtensa and the LITBASE option (literals addressed from a base
   register) are not decoded. ESP ROM functions are called by address and not named, and calls through
   `-mlongcalls` resolve only when the `l32r` and the `callx` are in one straight-line run. Discovery seeds windowed
-  functions from `entry` prologues and call0 functions from a frame-allocating `addi a1, a1, -N`, so a call0 leaf
-  reached only through a pointer is missed. The decompiler uses Ghidra's Xtensa model, whose windowed calls go
-  through its register fixups. It does not model zero-overhead loops: the body of a `loop`/`loopnez`/`loopgtz`
+  functions from `entry` prologues and call0 functions from a frame-allocating `addi a1, a1, -N` or from one pointer
+  in data to code that follows the end of other code, so a call0 leaf that nothing names is missed. The
+  decompiler uses Ghidra's Xtensa model, whose windowed calls go through its register fixups. It does not model zero-overhead loops: the body of a `loop`/`loopnez`/`loopgtz`
   reads as running once (a bitwise CRC's eight-step inner loop shows one step), so check such a function with
   `evaluate_function` or its listing. `evaluate_function` models windows and
   zero-overhead loops but not window overflow exceptions, so call chains deeper than the hardware's register file
   run as if the file were unlimited. ESP app images are read as the ESP8266 and ESP32/S2/S3 bootloaders load them:
   ESP8266 `0xEA` (rBoot, v2) images and encrypted flash are not decoded, and secure-boot signatures are not
   checked. `find_main` finds `app_main` only through ESP-IDF's `main_task` log lines. ESP8266 discovery finds fewer
-  functions than ESP32 discovery: 95 to 97% of the global functions in the linker maps of three Tasmota builds,
-  against over 99% on ESP32 builds. What is left is named only by one or two pointers in a record, or by nothing. A
+  functions than ESP32 discovery: 95 to 98% of the global functions in the linker maps of three Tasmota builds and 97%
+  of all functions of MicroPython, against over 99% on ESP32 builds. Nearly all that is left is named by nothing. A
   flash dump is read from flash 0x1000 only when it starts with an ESP32 or ESP32-S2 bootloader or its partition table
   at file 0x7000 points at application images 0x1000 bytes early; other dumps that start part-way into flash are read
   as if they started at flash 0.

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use rampage_arch::{Arch, Disassembler, Flow, XtensaDisassembler};
+use rampage_arch::{Arch, Disassembler, EntryStep, Flow, XtensaDisassembler, XtensaEntry};
 use rampage_loaders::Binary;
 
 use crate::discover::Program;
@@ -28,21 +28,74 @@ fn prologue(bytes: &[u8], call0: bool) -> bool {
     }
 }
 
-/// Whether straight-line decoding from `address` ends in a return, jump or call that never comes back before any
-/// invalid instruction.
-fn decodes_cleanly(binary: &Binary, decoder: &mut XtensaDisassembler, address: u64) -> bool {
+/// Whether the word at `address` is an address of the image. No function opens with one: data does (an object whose
+/// first member is a pointer), and a literal pool.
+fn holds_an_address(binary: &Binary, address: u64) -> bool {
+    let word = binary.read(address, 4).and_then(|word| word.try_into().ok()).map(u32::from_le_bytes);
+    word.is_some_and(|word| binary.segment_containing(u64::from(word)).is_some())
+}
+
+/// What straight-line decoding from an address finds up to the first return, jump or call that never comes back.
+struct Run {
+    /// The literals its `l32r` instructions load.
+    literals: BTreeSet<u64>,
+    /// The first instruction that is no plain one: a branch, a call or the end.
+    leaves: u64,
+    instructions: BTreeSet<u64>,
+    /// Whether a function's entry could run it all ([`XtensaEntry`]; call0 code only).
+    enters: bool,
+}
+
+/// The straight-line run from `address`, or `None` when an invalid instruction comes first.
+fn run(binary: &Binary, decoder: &mut XtensaDisassembler, address: u64) -> Option<Run> {
     decoder.reset();
+    let mut found = Run { literals: BTreeSet::new(), leaves: u64::MAX, instructions: BTreeSet::new(), enters: true };
+    let mut entry = XtensaEntry::default();
+    let mut called = false;
     let mut at = address;
     for _ in 0..MAX_CHECKED_INSTRUCTIONS {
-        let Some(bytes) = binary.code_from(at) else { return false };
+        let bytes = binary.code_from(at)?;
         let insn = decoder.decode_with_memory(bytes, at, &|target, size| binary.read_pointer(target, size));
+        // The padding after a call that does not come back.
+        if called && pads_to_an_entry(binary, at) {
+            break;
+        }
+        called = matches!(insn.flow, Flow::Call(_) | Flow::IndirectCall);
+        match entry.step(bytes, at, |target| binary.is_code(target)) {
+            EntryStep::Possible => {}
+            EntryStep::Impossible => found.enters = false,
+            EntryStep::PastEnd => break,
+        }
+        if insn.flow != Flow::Next {
+            found.leaves = found.leaves.min(at);
+        }
+        found.instructions.insert(at);
+        // l32r
+        if bytes[0] & 0xf == 1 {
+            found.literals.extend(insn.data_ref);
+        }
         match insn.flow {
-            Flow::Invalid => return false,
-            Flow::Return | Flow::Jump(_) | Flow::IndirectJump | Flow::Halt => return true,
+            Flow::Invalid => return None,
+            Flow::Return | Flow::Jump(_) | Flow::IndirectJump | Flow::Halt => break,
             _ => at += u64::from(insn.len),
         }
     }
-    true
+    Some(found)
+}
+
+/// Whether nothing but zero padding, and at least one byte of it, lies between `address` and a windowed function.
+fn pads_to_an_entry(binary: &Binary, address: u64) -> bool {
+    let next = address.next_multiple_of(4);
+    let zeros = |bytes: &[u8]| bytes.iter().all(|&byte| byte == 0);
+    next != address
+        && binary.read(address, next - address).is_some_and(zeros)
+        && binary.read(next, 3).is_some_and(|bytes| prologue(bytes, false))
+}
+
+/// Whether straight-line decoding from `address` ends in a return, jump or call that never comes back before any
+/// invalid instruction.
+fn decodes_cleanly(binary: &Binary, decoder: &mut XtensaDisassembler, address: u64) -> bool {
+    run(binary, decoder, address).is_some()
 }
 
 /// Bytes GCC may schedule before a call0 prologue (argument moves and literal loads).
@@ -51,66 +104,162 @@ const MAX_SCHEDULED_BEFORE_PROLOGUE: u64 = 24;
 /// Whether `before` (the bytes ahead of a candidate start) ends a function: a return, then up to 3 bytes of zero
 /// padding (`ill`).
 fn ends_function(before: &[u8]) -> bool {
-    let trimmed = before.len() - before.iter().rev().take(3).take_while(|&&byte| byte == 0).count();
-    let before = &before[..trimmed];
-    before.ends_with(&[0x0d, 0xf0])
-        || before.ends_with(&[0x1d, 0xf0])
-        || before.ends_with(&[0x80, 0x00, 0x00])
-        || before.ends_with(&[0x90, 0x00, 0x00])
+    let zeros = before.iter().rev().take(3).take_while(|&&byte| byte == 0).count();
+    (0..=zeros).map(|padding| &before[..before.len() - padding]).any(|before| {
+        [&[0x0d, 0xf0][..], &[0x1d, 0xf0], &[0x80, 0x00, 0x00], &[0x90, 0x00, 0x00]]
+            .iter()
+            .any(|&end| before.ends_with(end))
+    })
 }
 
-/// Where the call0 function whose `addi a1, a1, -frame` is at `prologue` starts: GCC schedules argument moves and
-/// literal loads ahead of the stack adjustment, so the start is the 4-byte aligned address just after the previous
-/// function's return (and padding) from which straight-line decoding lands on the prologue. `prologue` itself when
-/// no such address is near. A word that is an address of the image (`is_address`) is the function's literal pool, which
-/// GCC may place there too, not instructions.
-fn scheduled_start(before: &[u8], base: u64, prologue: u64, is_address: impl Fn(u64) -> bool) -> u64 {
-    let lowest = prologue.saturating_sub(MAX_SCHEDULED_BEFORE_PROLOGUE).max(base).next_multiple_of(4);
-    for start in (lowest..prologue).step_by(4) {
-        let offset = (start - base) as usize;
-        let word = before.get(offset..offset + 4).and_then(|word| word.try_into().ok()).map(u32::from_le_bytes);
-        if !ends_function(&before[..offset]) || word.is_some_and(|word| is_address(u64::from(word))) {
-            continue;
+/// The code of the functions discovered so far.
+struct Code {
+    /// Each block's start, sorted, with the furthest end of the blocks up to it.
+    blocks: Vec<(u64, u64)>,
+}
+
+impl Code {
+    fn of(program: &Program) -> Self {
+        let blocks = program.functions.iter().flat_map(|function| &function.blocks);
+        let mut blocks: Vec<(u64, u64)> = blocks.map(|block| (block.start, block.end)).collect();
+        blocks.sort_unstable();
+        let mut furthest = 0;
+        for (_, end) in &mut blocks {
+            furthest = furthest.max(*end);
+            *end = furthest;
         }
-        let mut at = offset;
-        while (at as u64 + base) < prologue {
-            let Some(length) = before.get(at).and_then(|&first| match first & 0xf {
-                0..=7 => Some(3),
-                8..=13 => Some(2),
-                _ => None,
-            }) else {
-                break;
-            };
-            // Only moves, constants, literal loads and stores stand before the stack adjustment.
-            if matches!(before[at] & 0xf, 5..=7) || (before[at] & 0xf == 0xd && before.get(at + 1) == Some(&0xf0)) {
-                break;
-            }
-            at += length;
-        }
-        if at as u64 + base == prologue {
-            return start;
+        Self { blocks }
+    }
+
+    /// The end of the code that starts before `address`, past `address` when that is inside it.
+    fn end_before(&self, address: u64) -> u64 {
+        match self.blocks.partition_point(|&(start, _)| start < address) {
+            0 => 0,
+            index => self.blocks[index - 1].1,
         }
     }
-    prologue
+
+    fn contains(&self, address: u64) -> bool {
+        address < self.end_before(address.saturating_add(1))
+    }
+
+    /// Whether code ends right before `address`, or within the padding to it.
+    fn ends_at(&self, binary: &Binary, address: u64) -> bool {
+        let Some(padding @ 0..=3) = address.checked_sub(self.end_before(address)) else { return false };
+        padding == 0 || binary.read(address - padding, padding).is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0))
+    }
+}
+
+/// Code after a start in which the loads from its literal pool are looked for.
+const MAX_LITERAL_USE: u64 = 1024;
+
+/// Whether the code at `start` soon loads the word right before it, the last of the function's literal pool.
+fn follows_its_pool(binary: &Binary, start: u64) -> bool {
+    let Some(pool) = start.checked_sub(4) else { return false };
+    let mut decoder = XtensaDisassembler::new();
+    let mut seen = BTreeSet::new();
+    let mut paths = vec![start];
+    while let Some(mut at) = paths.pop() {
+        while (start..start.saturating_add(MAX_LITERAL_USE)).contains(&at) && seen.insert(at) {
+            let Some(bytes) = binary.code_from(at) else { break };
+            let insn = decoder.decode(bytes, at);
+            if bytes[0] & 0xf == 1 && insn.data_ref == Some(pool) {
+                return true;
+            }
+            match insn.flow {
+                Flow::Invalid | Flow::Return | Flow::IndirectJump | Flow::Halt => break,
+                Flow::Jump(target) => at = target,
+                Flow::ConditionalJump(target) => {
+                    paths.push(target);
+                    at += u64::from(insn.len);
+                }
+                _ => at += u64::from(insn.len),
+            }
+        }
+    }
+    false
+}
+
+/// Whether the code before `start` ends there: with a return, with a block of a function, or with the literal pool of
+/// the function at `start`, which GCC places right before it.
+fn begins_after_an_end(binary: &Binary, code: &Code, start: u64) -> bool {
+    follows_a_return(binary, start)
+        || code.ends_at(binary, start)
+        || start.checked_sub(4).is_some_and(|word| holds_an_address(binary, word))
+        || follows_its_pool(binary, start)
+}
+
+/// Whether a return, and padding, is right before `start`.
+fn follows_a_return(binary: &Binary, start: u64) -> bool {
+    (1..=6).rev().find_map(|length| binary.read(start.checked_sub(length)?, length)).is_some_and(ends_function)
+}
+
+/// Where the call0 function whose `addi a1, a1, -frame` is at `prologue` starts: GCC schedules argument moves, literal
+/// loads and arithmetic ahead of the stack adjustment, so the start is the first 4-byte aligned address just after
+/// the previous function's return (and padding) or the function's own literals from which plain instructions lead to
+/// the prologue. `prologue` itself when no such address is near.
+fn scheduled_start(binary: &Binary, decoder: &mut XtensaDisassembler, code: &Code, base: u64, prologue: u64) -> u64 {
+    let lowest = prologue.saturating_sub(MAX_SCHEDULED_BEFORE_PROLOGUE).max(base).next_multiple_of(4);
+    (lowest..prologue)
+        .step_by(4)
+        .find(|&start| {
+            !holds_an_address(binary, start)
+                && run(binary, decoder, start).is_some_and(|run| {
+                    run.instructions.contains(&prologue)
+                        && run.leaves > prologue
+                        && run.enters
+                        && run.literals.range(start..prologue).next().is_none()
+                        && begins_after_an_end(binary, code, start)
+                })
+        })
+        .unwrap_or(prologue)
+}
+
+/// Text of this length or more after a return is a string, not instructions that read as text (`l32i a2, a3, 0` is
+/// `"#` and a zero).
+const MIN_TEXT: u64 = 6;
+
+/// Whether `address`, which holds printable characters and a zero, starts a string rather than call0 code.
+pub(crate) fn is_text(binary: &Binary, address: u64) -> bool {
+    !binary.xtensa_call0()
+        || !follows_a_return(binary, address)
+        || binary.read(address, MIN_TEXT).is_none_or(|bytes| bytes.iter().all(|&byte| byte != 0))
 }
 
 /// Whether a code pointer to `address` may name a function: windowed code must open with `entry`, and call0 code
-/// must decode cleanly to its first return or jump.
+/// must decode to its first return or jump, and do nothing an entry cannot.
 pub(crate) fn may_start_function(binary: &Binary, address: u64) -> bool {
     let Some(code) = binary.code_from(address) else { return false };
     if binary.xtensa_call0() {
-        return decodes_cleanly(binary, &mut XtensaDisassembler::new(), address);
+        // GCC opens no function with a jump; a table's word often reads as one.
+        return code[0] & 0x3f != 6
+            && !holds_an_address(binary, address)
+            && run(binary, &mut XtensaDisassembler::new(), address).is_some_and(|run| run.enters);
     }
     code.len() >= 3 && code[0] == 0x36 && code[1] & 0xf == 1
 }
 
-/// Prologue starts in the executable segments of an Xtensa image.
-pub fn prologue_seeds(binary: &Binary) -> Vec<u64> {
+/// Whether a call and zero padding, at least a byte of it, are right before the windowed function at `start`. The call
+/// does not come back, though the code before may have been read past it.
+pub(crate) fn follows_a_last_call(binary: &Binary, start: u64) -> bool {
+    !binary.xtensa_call0()
+        && (1..=3).any(|padding| {
+            let Some(before) = start.checked_sub(3 + padding).and_then(|at| binary.read(at, 3 + padding)) else {
+                return false;
+            };
+            let call = before[0] & 0xf == 5 || before[0] & 0xcf == 0xc0 && before[1] & 0xf0 == 0 && before[2] == 0;
+            call && before[3..].iter().all(|&byte| byte == 0)
+        })
+}
+
+/// Prologue starts in the executable segments of an Xtensa image, of which `program` is what was discovered so far.
+pub(crate) fn prologue_seeds(binary: &Binary, program: &Program) -> Vec<u64> {
     if binary.arch != Arch::Xtensa || binary.big_endian {
         return Vec::new();
     }
     let call0 = binary.xtensa_call0();
     let mut decoder = XtensaDisassembler::new();
+    let code = Code::of(program);
     let mut seeds = Vec::new();
     for segment in binary.segments.iter().filter(|segment| segment.perms.execute && segment.size >= 3) {
         let Some(bytes) = binary.read(segment.address, segment.size.min(segment.file_size)) else { continue };
@@ -118,9 +267,8 @@ pub fn prologue_seeds(binary: &Binary) -> Vec<u64> {
         for offset in (first as usize..bytes.len().saturating_sub(2)).step_by(4) {
             let address = segment.address + offset as u64;
             if prologue(&bytes[offset..], call0) && decodes_cleanly(binary, &mut decoder, address) {
-                let is_address = |word| binary.segment_containing(word).is_some();
                 let start = match call0 {
-                    true => scheduled_start(&bytes[..offset], segment.address, address, is_address),
+                    true => scheduled_start(binary, &mut decoder, &code, segment.address, address),
                     false => address,
                 };
                 seeds.push(start);
@@ -135,48 +283,40 @@ pub(crate) const MAX_TABLE_ROUNDS: usize = 4;
 /// Code pointers in a row that make a table. One or two are as often numbers.
 const MIN_TABLE: usize = 3;
 
-/// Call0 functions (ESP8266) that only a table of pointers names, which no prologue need show: a command table's
-/// handlers load their literals first. A table is [`MIN_TABLE`] or more words in a row that may each start
+/// Call0 functions (ESP8266) that only pointers in data name, which no prologue need show: a command table's handlers
+/// load their literals first. One pointer is enough (a record of a type and its handler) to an address that follows
+/// the end of other code: a return, a block of a function, or literals the code there loads. Elsewhere it takes a
+/// table: [`MIN_TABLE`] or more words in a row that may each start
 /// a function ([`Memory::may_point_to_code`]), also where discovery took the words for code; one with more than a
 /// quarter of them inside blocks of functions is a switch's.
 pub(crate) fn table_seeds(binary: &Binary, program: &Program) -> Vec<u64> {
     if binary.arch != Arch::Xtensa || binary.big_endian || !binary.xtensa_call0() {
         return Vec::new();
     }
-    let mut blocks: Vec<(u64, u64)> =
-        program.functions.iter().flat_map(|function| &function.blocks).map(|block| (block.start, block.end)).collect();
-    blocks.sort_unstable();
-    // The furthest end of the blocks up to each one.
-    let mut furthest = 0;
-    let ends: Vec<u64> = blocks
-        .iter()
-        .map(|&(_, end)| {
-            furthest = end.max(furthest);
-            furthest
-        })
-        .collect();
-    let in_code = |address: u64| match blocks.partition_point(|&(start, _)| start <= address) {
-        0 => false,
-        index => address < ends[index - 1],
-    };
+    let code = Code::of(program);
     let starts: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
     let mut seeds = BTreeSet::new();
-    let mut judge = |table: &[u64]| {
+    let mut judge = |table: &[(u64, u64)]| {
+        let new = |word: u64| !starts.contains(&word) && !code.contains(word);
+        let named = table.iter().filter(|&&(at, word)| new(word) && !code.contains(at)).map(|&(_, word)| word);
+        seeds.extend(named.filter(|&word| begins_after_an_end(binary, &code, word)));
         if table.len() >= MIN_TABLE
-            && table.iter().any(|&word| word != table[0])
-            && table.iter().filter(|&&word| !starts.contains(&word) && in_code(word)).count() <= table.len() / 4
+            && table.iter().any(|&(_, word)| word != table[0].1)
+            && table.iter().filter(|&&(_, word)| !starts.contains(&word) && code.contains(word)).count()
+                <= table.len() / 4
         {
-            seeds.extend(table.iter().filter(|&word| !starts.contains(word) && !in_code(*word)));
+            seeds.extend(table.iter().map(|&(_, word)| word).filter(|&word| new(word)));
         }
     };
     for segment in &binary.segments {
         let Some(bytes) = binary.read(segment.address, segment.size.min(segment.file_size)) else { continue };
         let first = segment.address.next_multiple_of(4) - segment.address;
         let mut table = Vec::new();
-        for &word in bytes.get(first as usize..).unwrap_or_default().as_chunks::<4>().0 {
+        let words = bytes.get(first as usize..).unwrap_or_default().as_chunks::<4>().0;
+        for (at, &word) in (segment.address + first..).step_by(4).zip(words) {
             let word = u64::from(u32::from_le_bytes(word));
             if binary.is_code(word) && (starts.contains(&word) || binary.may_point_to_code(word)) {
-                table.push(word);
+                table.push((at, word));
             } else {
                 judge(&table);
                 table.clear();

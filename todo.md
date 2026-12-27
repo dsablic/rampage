@@ -2052,15 +2052,20 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-27) Rerun agent task 6: the `diff_builds` hint leads to `diff_firmware`, and the answer is right.
 - [x] (2026-12-27) `diff_firmware` on that pair listed 13 functions as added and 11 as removed where 2 and 1 are; now 3
       and 1 (`pair_alike`, and `<self>` for a call to itself).
-- [ ] The third is a false start: 0x400d29db is a jump target inside `esp_register_shutdown_handler`.
+- [x] (2026-12-27) The third is a false start: 0x400d29db is a jump target inside `esp_register_shutdown_handler`. Zeros
+      after a call that does not come back were read as an instruction reaching into the next function.
 - [x] (2026-12-27) An ESP image can split its code between two segments inside a function (`coex_core_release` in both
       of these): `Binary::read` and `read_to_segment_end` go on into an adjoining Raw region, and `adjoin_segments` lays
       the bytes of such segments side by side.
 - [ ] A string that lies across two adjoining DRAM segments (MicroPython 1.22, 1.23 and 1.26 have such segments) is
       still listed as two: `strings.rs` and the endpoint search walk each segment on its own.
-- [ ] Of the MicroPython 1.24.0 image for the ESP8266, 85 functions have no partner in 1.24.1, where discovery does not
-      list them.
-- [ ] 83 of the function starts listed for the MicroPython ESP8266 image are data in its code section.
+- [x] (2026-12-27) Of the MicroPython 1.24.0 image for the ESP8266, 85 functions have no partner in 1.24.1, where
+      discovery does not list them: only records of two words name them. One pointer is enough now where code ends
+      before the address; both versions miss the same 96 of 3,168, of which 3 are named by a pointer.
+- [x] (2026-12-27) 83 of the function starts listed for the MicroPython ESP8266 image are data in its code section: 10
+      now (`XtensaEntry`, what an entry's registers allow).
+- [ ] ESP8266: 93 functions of MicroPython that nothing names or calls (unused parts of Espressif's libraries) are not
+      listed. They lie between functions, behind their literals; `XtensaEntry` could judge such gaps.
 - [ ] `tools/acceptance/derive_truth.py` takes every symbol in a code section for a function: 1,560 of the 4,731 it
       gives for the ESP8266 image are data (`function_symbols`: read the symbol's type).
 - [x] (2026-12-27) Sorting functions of Rust's standard library ended at the time or memory limit: a step back in the

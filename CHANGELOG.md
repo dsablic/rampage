@@ -1059,6 +1059,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `.obj`. With the functions discovery finds now, 65% of the C runtime's functions in 32 such programs get their name,
   up from 55%.
 
+- ESP8266 and ESP32 images: functions that a single pointer in a record names are found, and constant objects, literals
+  and code in the middle of a function are no longer listed as functions. Of a MicroPython 1.24.1 image for the ESP8266,
+  96 of 3,168 functions are missed (230 before) and 11 listed starts are false (124 before); `diff_firmware` between
+  1.24.0 and 1.24.1 lists 5 functions as added and 8 as removed (90 and 144 before).
+- Xtensa: a linear sweep over bytes that are no instruction could stop moving where a multiple of 256 bytes was left.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

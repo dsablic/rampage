@@ -9,6 +9,8 @@
 //! targets (`-mlongcalls` makes every far call an `l32r` + `callx`), loads and stores through a known base, and
 //! switch tables (`bgeui` bound, `l32r` table, `addx4`, `l32i`, `jx`).
 
+pub mod entry;
+
 use crate::{Disassembler, Flow, Insn, JumpTable, OperandEvidence, TargetWidth};
 
 /// The constant shifts of the `B4CONST` and `B4CONSTU` branch-immediate encodings.
@@ -831,7 +833,7 @@ impl Disassembler for XtensaDisassembler {
         self.taken = None;
         let mut insn = Insn {
             address,
-            len: bytes.first().and_then(|&first| length(first)).unwrap_or(1).min(bytes.len().max(1) as u8),
+            len: bytes.first().and_then(|&first| length(first)).unwrap_or(1).min(bytes.len().clamp(1, 3) as u8),
             flow: Flow::Invalid,
             data_ref: None,
             accesses: false,
@@ -1034,6 +1036,15 @@ mod tests {
 
     fn text(bytes: &[u8], address: u64) -> String {
         XtensaDisassembler::new().format(bytes, address)
+    }
+
+    /// A sweep moves on by the length, also where 256 bytes are left: it was 0 there.
+    #[test]
+    fn an_invalid_instruction_has_a_length_whatever_follows_it() {
+        for left in [1, 2, 3, 255, 256, 512] {
+            let insn = XtensaDisassembler::new().decode(&vec![0xff; left], 0x4020_0000);
+            assert_eq!((insn.flow, insn.len), (Flow::Invalid, 1), "{left}");
+        }
     }
 
     /// Encodings checked against GNU objdump on the ESP32 fixture.

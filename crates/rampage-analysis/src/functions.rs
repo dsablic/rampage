@@ -182,9 +182,8 @@ where
     }
     let discover = |seeds: &[u64]| discover_with(seeds, &facts);
     // Xtensa: prologue matches seed further passes, less those inside a block another function holds (instruction
-    // bytes that happen to spell `entry`), until the set they leave holds still.
-    let prologues = crate::xtensa_starts::prologue_seeds(binary);
-    if !prologues.is_empty() {
+    // bytes that happen to spell `entry`) and does not run into past a call, until the set they leave holds still.
+    if binary.arch == Arch::Xtensa {
         let metadata = seeds.clone();
         let mut accepted: Vec<u64> = Vec::new();
         for _ in 0..XTENSA_PROLOGUE_PASSES {
@@ -202,7 +201,11 @@ where
                     .take(8)
                     .any(|&(start, end, owner)| owner != address && start < address && address < end)
             };
-            let next: Vec<u64> = prologues.iter().copied().filter(|&address| !inside(address)).collect();
+            let prologues = crate::xtensa_starts::prologue_seeds(binary, &program);
+            let next: Vec<u64> = prologues
+                .into_iter()
+                .filter(|&address| !inside(address) || crate::xtensa_starts::follows_a_last_call(binary, address))
+                .collect();
             if next == accepted {
                 break;
             }

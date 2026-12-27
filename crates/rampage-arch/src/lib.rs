@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub use operand::{MemoryOperand, OperandEvidence, OperandKind};
 pub use x86::entry::{EntryStep, X86Entry};
 pub use xtensa::XtensaDisassembler;
+pub use xtensa::entry::XtensaEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]

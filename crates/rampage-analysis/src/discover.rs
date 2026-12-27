@@ -1243,6 +1243,8 @@ fn explore(
         }
         let mut address = block_start;
         let mut runs_on = false;
+        // The call decoded last, while it is the instruction before this one: where it returns to, and its callee.
+        let mut called: Option<(u64, Option<u64>)> = None;
         loop {
             if is_other_function(address) || address != block_start && instructions.contains(&address) {
                 if is_other_function(address) {
@@ -1265,6 +1267,22 @@ fn explore(
                 decoder.join();
             }
             let insn = decoder.decode_with_memory(bytes, address, &|at, size| memory.read_pointer(at, size));
+            // Zeros up to the start of another function, or to code this one branches to, are padding where they make
+            // no instruction of their own, and the call before them does not come back: evidence of a callee that
+            // never returns, as a literal pool there is.
+            if let Some((_, callee)) = called.take().filter(|&(returns_to, _)| returns_to == address) {
+                let zeros = bytes.iter().take(usize::from(insn.len)).take_while(|&&byte| byte == 0).count() as u64;
+                // Empty without a zero, and for an instruction a decoder refuses, which has no length.
+                let end = address.saturating_add(u64::from(insn.len).min(zeros + 1));
+                let inside = address.saturating_add(1).min(end)..end;
+                if known.range(inside.clone()).any(|&other| other != start)
+                    || instructions.range(inside.clone()).next().is_some()
+                    || worklist.iter().any(|target| inside.contains(target))
+                {
+                    exits.pool_callees.extend(callee);
+                    break;
+                }
+            }
             let gate = decoder.decode_gate();
             if let Some(gate) = gate {
                 instructions.insert(address);
@@ -1465,6 +1483,9 @@ fn explore(
                             exits.pool_callees.insert(target);
                         }
                         break;
+                    }
+                    if !insn.conditional {
+                        called = Some((next, if let Flow::Call(target) = insn.flow { Some(target) } else { None }));
                     }
                 }
                 Flow::ConditionalJump(target) => {

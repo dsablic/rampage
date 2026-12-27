@@ -12,6 +12,6 @@ SECTIONS
 {
   .bss (NOLOAD) : { *(.bss .bss.* COMMON) } > dram0_0_seg
   .irom0.text : { *(.text .text.*) } > irom0_0_seg
-  .irom0.tables 0x40288000 : { *(.tables.commands) *(.tables.texts) } > irom0_0_seg
+  .irom0.tables 0x40288000 : { *(.tables.commands) *(.tables.texts) *(.tables.records) } > irom0_0_seg
   /DISCARD/ : { *(.comment) *(.xt.prop*) *(.xt.lit*) *(.note*) }
 }
