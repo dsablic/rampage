@@ -2055,10 +2055,15 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-27) `hyper`'s `Lazy::poll`, which took more than 1 GiB: after `add sp, sp, #n` the walk through the
       flow no longer knew the stack pointer, so an AArch64 tail call behind it was followed into the callee
       (`FlowWalk`).
+- [x] (2026-12-27) Of 64,000 functions in eight more AArch64 programs, 5 did not decompile. One (`libqpdf`) ended with
+      `Overlapping input varnodes`: a stack slot that is never set, read in three passes (`Heritage::entryValue`).
+- [ ] Two of these 5 take more than 1 GiB (`libqpdf`'s `Handlers::initHandlers`, `bat` 0x10001bfdc), and two run into
+      the time limit (`_mono_method_to_ir`, 27,000 instructions; `bat` 0x100248580).
 - [ ] The other 4 need 50 to 116 s and less than 1 GiB, and the worker has 30 s. They have 3,000 to 6,000 instructions
       and 250 to 500 calls (`regex`'s `ExecBuilder::build`), and a profile shows no hot spot. Raise the limit?
 - [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then
       `and x9, x9, #0xff` for the table) counts as one without a bound in discovery (`h2`'s `State::is_recv_headers`).
+      Rare (5 of 2,199 table jumps in three programs), and Ghidra finds the bound of those itself.
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
       `{time_t}` of its prototype.
 - [x] (2026-12-27) `<&str as Pattern>::is_contained_in` (Rust) did not decompile: `Unable to find unique hash for

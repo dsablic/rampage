@@ -572,3 +572,42 @@ fn stack_slots_split_twice_keep_every_write() {
     // The first four bytes of the last value: the tag and the low three bytes of the first word.
     assert!(code.contains("CONCAT31(axStack_1f._0_3_,xVar1)"), "{code}");
 }
+
+/// A slot the function never sets, read directly, then through a pointer kept on the stack, then through a pointer to
+/// that pointer, so that Ghidra finds the reads in three passes. The value the slot has at the start is an input since
+/// the first pass, and what the second one split off it is gone in the third, whose pieces must come from it again.
+#[test]
+fn a_stack_slot_that_is_never_set_is_read_in_three_passes() {
+    let code = |first: u32, second: [u32; 2], third: u32| {
+        let code = [
+            0xd101_83ff, // sub sp, sp, #0x60
+            0x9100_43e9, // add x9, sp, #0x10
+            0xf900_1be9, // str x9, [sp, #0x30]
+            0x9100_c3ea, // add x10, sp, #0x30
+            0xf900_23ea, // str x10, [sp, #0x40]
+            first,
+            0xf900_0008, // str x8, [x0]
+            0xf940_1beb, // ldr x11, [sp, #0x30]
+            second[0],
+            0xf900_0408, // str x8, [x0, #8]
+            second[1],
+            0xf900_0808, // str x8, [x0, #0x10]
+            0xf940_23ec, // ldr x12, [sp, #0x40]
+            0xf940_018c, // ldr x12, [x12]
+            third,
+            0xf900_0c08, // str x8, [x0, #0x18]
+            0x9101_83ff, // add sp, sp, #0x60
+            0xd65f_03c0, // ret
+        ];
+        let bytes: Vec<u8> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+        let segment = Segment { base: 0x1000, bytes: &bytes, writable: false };
+        let mut engine = Decompiler::open(Arch::Aarch64, false, &[segment]).unwrap();
+        engine.decompile(0x1000, "slots", false).unwrap()
+    };
+    // ldr x8, [sp, #0x10]; ldr x8, [x11] and ldr w8, [x11]; ldr x8, [x12]
+    let whole = code(0xf940_0be8, [0xf940_0168, 0xb940_0168], 0xf940_0188);
+    assert_eq!(whole.matches("= uStack_50").count(), 4, "{whole}");
+    // ldr w8, [sp, #0x14]; ldr w8, [x11, #4] and ldur w8, [x11, #1]; ldur w8, [x12, #1]
+    let across = code(0xb940_17e8, [0xb940_0568, 0xb840_1168], 0xb840_1188);
+    assert!(across.contains("axStack_4f._0_4_"), "{across}");
+}

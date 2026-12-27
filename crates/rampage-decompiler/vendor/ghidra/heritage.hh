@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: Heritage::entryValue().
 /// \file heritage.hh
 /// \brief Utilities for building Static Single Assignment (SSA) form 
 
@@ -309,6 +310,7 @@ class Heritage {
 				const vector<Varnode *> &writevars,const vector<Varnode *> &inputvars);
   void visitIncr(FlowBlock *qnode,FlowBlock *vnode);
   void calcMultiequals(const vector<Varnode *> &write);
+  Varnode *entryValue(const Address &addr,int4 size);	// Added for rampage
   void renameRecurse(BlockBasic *bl,VariableStack &varstack);
   void bumpDeadcodeDelay(AddrSpace *spc);
   void placeMultiequals(void);

@@ -1005,6 +1005,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   back after each write (`rustup`'s `TarGzPackage::new` has 2,816 lines, down from 11,360), and some functions ended
   with `Overlapping input varnodes`. After such an error a worker could also crash with SIGSEGV.
 
+- Functions that read a stack slot they never set in several ways, some of them through pointers that are on the stack
+  themselves, no longer end with `Overlapping input varnodes`.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

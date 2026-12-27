@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 // Modified for rampage: clear() drops the COPYs of load guards that an unfinished pass left, refinement() joins no 1
-// and 3 byte pieces between which a known input starts or ends, and placeMultiequals() removes the markers of earlier
-// passes from a range before its refinement.
+// and 3 byte pieces between which a known input starts or ends, placeMultiequals() removes the markers of earlier
+// passes from a range before its refinement, and renameRecurse() and guardInput() take the value at the function's
+// start from all inputs that overlap a range (entryValue()).
 #include "heritage.hh"
 #include "funcdata.hh"
 #include "prefersplit.hh"
@@ -1975,56 +1976,8 @@ void Heritage::guardInput(const Address &addr,int4 size,vector<Varnode *> &input
   // it will get linked in automatically
   if ((input.size()==1)&&(input[0]->getSize() == size)) return;
 
-  // Otherwise we need to make sure there are no holes
-  int4 i = 0;
-  uintb cur = addr.getOffset();	// Range that needs to be covered
-  uintb end = cur + size;
-  //  bool seenunspliced = false;
-  Varnode *vn;
-  vector<Varnode *> newinput;
-
-  // Make sure the input range is filled
-  while(cur < end) {
-    if (i<input.size()) {
-      vn = input[i];
-      if (vn->getOffset()>cur) {
-	int4 sz = vn->getOffset() - cur;
-	vn = fd->newVarnode(sz,Address(addr.getSpace(),cur));
-	vn = fd->setInputVarnode(vn);
-	//	seenunspliced = true;
-      }
-      else {
-	//	if (vn->hasNoDescend())
-	//	  seenunspliced = true;
-	i += 1;
-      }
-    }
-    else {
-      int4 sz = end-cur;
-      vn = fd->newVarnode(sz,Address(addr.getSpace(),cur));
-      vn = fd->setInputVarnode(vn);
-      //      seenunspliced = true;
-    }
-    newinput.push_back(vn);
-    cur += vn->getSize();
-  }
-
-  // Now we need to make sure that all the inputs get linked
-  // together into a single input
-  if (newinput.size()==1) return; // Will get linked in automatically
-  for(uint4 j=0;j<newinput.size();++j)
-    newinput[j]->setWriteMask();
-//   if (!seenunspliced) {
-//     // Check to see if a concatenation of inputs already exists
-//     // If it existed already it would be defined at fd->getAddress()
-//     // and it would have full size
-//     VarnodeLocSet::const_iterator iter,enditer;
-//     iter = fd->beginLoc(size,addr,fd->getAddress());
-//     enditer = fd->endLoc(size,addr,fd->getAddress());
-//     if (iter != enditer) return; // It already exists
-//   }
-  Varnode *newout = fd->newVarnode(size,addr);
-  concatPieces(newinput,(PcodeOp *)0,newout)->setActiveHeritage();
+  // rampage: the holes may lie in inputs of earlier passes, which -input- does not list, so entryValue() fills them
+  entryValue(addr,size)->setActiveHeritage();
 }
 
 #ifdef DFSVERIFY_DEBUG
@@ -2483,6 +2436,71 @@ void Heritage::calcMultiequals(const vector<Varnode *> &write)
     flags[i] &= ~(mark_node|merged_node); // Clear marks from nodes
 }
 
+/// \brief The value that a range which nothing wrote holds at the start of the function (added for rampage)
+///
+/// Normally that is a new input Varnode. If an earlier pass made inputs that overlap the range, and what it derived
+/// from them is gone by now, the value is taken from these inputs, and new ones fill only the holes between them.
+/// \param addr is the starting address of the range
+/// \param size is the number of bytes in the range
+/// \return the Varnode holding the value
+Varnode *Heritage::entryValue(const Address &addr,int4 size)
+
+{
+  uintb start = addr.getOffset();
+  uintb last = start + (size-1);
+  vector<Varnode *> inputs;
+  VarnodeDefSet::const_iterator iter = fd->beginDef(Varnode::input,addr);
+  VarnodeDefSet::const_iterator enditer = fd->endDef(Varnode::input);
+  if (iter != fd->beginDef(Varnode::input)) {
+    --iter;			// The input before the range may reach into it
+    if ((*iter)->getSpace() != addr.getSpace() || (*iter)->getOffset() + ((*iter)->getSize()-1) < start)
+      ++iter;
+  }
+  for(;iter!=enditer;++iter) {
+    if ((*iter)->getSpace() != addr.getSpace() || (*iter)->getOffset() > last) break;
+    inputs.push_back(*iter);
+  }
+  Varnode *res = fd->newVarnode(size,addr);
+  if (inputs.empty() || (inputs.size()==1 && inputs[0]->getAddr() == addr && inputs[0]->getSize() == size))
+    return fd->setInputVarnode(res);
+
+  vector<Varnode *> pieces;
+  vector<Varnode *> cut(inputs.size(),(Varnode *)0);
+  uintb cur = start;
+  for(uint4 i=0;i<inputs.size();++i) {
+    Varnode *vn = inputs[i];
+    uintb vnlast = vn->getOffset() + (vn->getSize()-1);
+    if (cur < vn->getOffset()) {
+      pieces.push_back(fd->setInputVarnode(fd->newVarnode((int4)(vn->getOffset()-cur),Address(addr.getSpace(),cur))));
+      pieces.back()->setWriteMask();
+      cur = vn->getOffset();
+    }
+    vn->setWriteMask();
+    if (vn->getOffset() < start || vnlast > last) {
+      uintb end = (vnlast < last) ? vnlast : last;
+      int4 cutsize = (int4)(end-cur) + 1;
+      cut[i] = (cutsize == size) ? res : fd->newVarnode(cutsize,Address(addr.getSpace(),cur));
+      pieces.push_back(cut[i]);
+      cur = end + 1;
+    }
+    else {
+      pieces.push_back(vn);
+      cur = vnlast + 1;
+    }
+  }
+  if (cur - start < size) {
+    pieces.push_back(fd->setInputVarnode(fd->newVarnode(size-(int4)(cur-start),Address(addr.getSpace(),cur))));
+    pieces.back()->setWriteMask();
+  }
+  if (pieces.size() > 1)
+    concatPieces(pieces,(PcodeOp *)0,res);
+  for(uint4 i=0;i<inputs.size();++i) {	// Inserted at the start as well, so in front of the concatenation
+    if (cut[i] != (Varnode *)0)
+      splitPieces(vector<Varnode *>(1,cut[i]),(PcodeOp *)0,inputs[i]->getAddr(),inputs[i]->getSize(),inputs[i]);
+  }
+  return res;
+}
+
 /// \brief The heart of the renaming algorithm.
 ///
 /// From the given block, recursively walk the dominance tree. At each
@@ -2515,8 +2533,7 @@ void Heritage::renameRecurse(BlockBasic *bl,VariableStack &varstack)
 	vnin->clearActiveHeritage();
 	vector<Varnode *> &stack( varstack[ vnin->getAddr() ] );
 	if (stack.empty()) {
-	  vnnew = fd->newVarnode(vnin->getSize(),vnin->getAddr());
-	  vnnew = fd->setInputVarnode(vnnew);
+	  vnnew = entryValue(vnin->getAddr(),vnin->getSize());
 	  stack.push_back(vnnew);
 	}
 	else
@@ -2525,8 +2542,7 @@ void Heritage::renameRecurse(BlockBasic *bl,VariableStack &varstack)
 	if (vnnew->isWritten() && (vnnew->getDef()->code()==CPUI_INDIRECT)) {
 	  if (PcodeOp::getOpFromConst(vnnew->getDef()->getIn(1)->getAddr()) == op) {
 	    if (stack.size()==1) {
-	      vnnew = fd->newVarnode(vnin->getSize(),vnin->getAddr());
-	      vnnew = fd->setInputVarnode(vnnew);
+	      vnnew = entryValue(vnin->getAddr(),vnin->getSize());
 	      stack.insert(stack.begin(),vnnew);
 	    }
 	    else
@@ -2556,8 +2572,7 @@ void Heritage::renameRecurse(BlockBasic *bl,VariableStack &varstack)
       if (!vnin->isHeritageKnown()) {
 	vector<Varnode *> &stack( varstack[ vnin->getAddr() ] );
 	if (stack.empty()) {
-	  vnnew = fd->newVarnode(vnin->getSize(),vnin->getAddr());
-	  vnnew = fd->setInputVarnode(vnnew);
+	  vnnew = entryValue(vnin->getAddr(),vnin->getSize());
 	  stack.push_back(vnnew);
 	}
 	else
