@@ -966,6 +966,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   memory limit. In a small function the C had a buffer of 124,852 elements instead. In a Rust Python extension, 6 of
   1,346 functions were lost to this, and decompiling all took about 5 minutes; it takes 8 seconds.
 
+- Programs for macOS and iOS that call `time` decompile. The prototype given for `_time` did not parse, and every
+  function failed with ``Expected a type at `{` ``: all of `bash` and `ssh`, for example.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

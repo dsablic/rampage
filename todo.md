@@ -2046,6 +2046,8 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       place of 6 in three `__richcmp__` of the `rpds` wheel, `Unavailable instruction at N` for four functions, no
       switch at all for others ("Too many branches"). All 16 in `rpds` and `orjson` are affected, and discovery leaves
       them unresolved. The function's extent and the next table's start bound them.
+- [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
+      `{time_t}` of its prototype.
 - [ ] `<&str as Pattern>::is_contained_in` (Rust) does not decompile: `Unable to find unique hash for varnode`.
 - [ ] An ESP8266 image with the eboot loader first (Arduino, Tasmota): the hint of `binary_info` names offset 0x0 only,
       the application image is at 0x1000.

@@ -501,8 +501,9 @@ fn render_prototype(name: &str, sizes: DataOrganization, cdecl: bool, darwin: bo
     // 32-bit glibc and bionic name their 64-bit variants `*64`, and the MSVC CRT's `_lseek` takes `long`.
     let off_t = if darwin { 8 } else { sizes.long };
     // The stored declaration spells the canonical name; substitute the actual symbol name so it binds to it.
+    // With its parenthesis: `{time_t} time(` has the name in the type as well.
     let decl = decl
-        .replacen(known, name, 1)
+        .replacen(&format!("{known}("), &format!("{name}("), 1)
         .replace("{size_t}", &format!("uint{}", sizes.pointer))
         .replace("{ssize_t}", &format!("int{}", sizes.pointer))
         .replace("{long}", &format!("int{}", sizes.long))
@@ -1724,13 +1725,18 @@ mod tests {
             (Arch::X86_64, Platform::Default),
             (Arch::X86_64, Platform::Windows),
             (Arch::Aarch64, Platform::Windows),
+            (Arch::Aarch64, Platform::Darwin),
+            (Arch::X86_64, Platform::Darwin),
         ] {
             let options = DecompilerOptions { platform, compiler: None, arm_be8: false };
             let mut decompiler = Decompiler::open_with_options(arch, false, &regions, &options).expect("open");
             for (index, (name, _)) in C_PROTOTYPES.iter().enumerate() {
                 let address = 0x1000 + (index as u64) * 8;
+                // As the symbols of Mach-O images are spelled.
+                let name = &if platform == Platform::Darwin { format!("_{name}") } else { name.to_string() };
                 decompiler.add_symbol(address, name);
                 if let Some(prototype) = decompiler.c_prototype(name) {
+                    assert!(prototype.contains(&format!("{name}(")), "{prototype}");
                     decompiler
                         .parse_c(&prototype)
                         .unwrap_or_else(|error| panic!("{arch}/{platform:?}/{name}: {error}"));
