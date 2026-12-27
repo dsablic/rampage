@@ -226,6 +226,8 @@ pub enum PatternMatch<'a> {
     Ambiguous {
         candidates: Vec<&'a str>,
         matching_records: usize,
+        /// Whether a matching record gives no name to answer with (unknown, or withheld).
+        unnamed: bool,
     },
 }
 
@@ -380,7 +382,7 @@ impl PatternDb {
         } else if candidates.len() == 1 && !unnamed {
             PatternMatch::Unique { name: candidates.into_iter().next().unwrap(), matching_records }
         } else {
-            PatternMatch::Ambiguous { candidates: candidates.into_iter().collect(), matching_records }
+            PatternMatch::Ambiguous { candidates: candidates.into_iter().collect(), matching_records, unnamed }
         }
     }
 
@@ -832,7 +834,7 @@ mod tests {
         assert_eq!(identify(&db, LEAF), None);
         assert_eq!(
             db.match_in(&target(), &MaskContext::default(), LEAF, 0x401000),
-            PatternMatch::Ambiguous { candidates: vec!["alpha", "beta"], matching_records: 2 }
+            PatternMatch::Ambiguous { candidates: vec!["alpha", "beta"], matching_records: 2, unnamed: false }
         );
         let mut known = parse(&leaf_record(":0000 alpha"));
         known.merge(&parse(&leaf_record(":0000 ?"))).unwrap();
@@ -1259,6 +1261,63 @@ mod tests {
                 .then_some("unrecognized_callee")),
             None
         );
+    }
+
+    /// The rows of a library's two functions that differ only in what they call match both bodies; the callee key
+    /// tells them apart, but only between the names the rows offer.
+    #[test]
+    fn a_callee_key_chooses_between_the_names_ambiguous_rows_offer() {
+        let body = call_body();
+        let hash = function_hash_in(&target(), &MaskContext::default(), &body, 0x401000).unwrap();
+        let image = MaskContext::default();
+        let named = |db: &crate::SignatureDb, callee: Option<&'static str>| {
+            db.identify_with_callees(&target(), &image, &body, 0x401000, |at| callee.filter(|_| at == 0x402012))
+                .map(str::to_owned)
+        };
+        let native = || {
+            let mut db = crate::SignatureDb::empty(Arch::X86_64, crate::CURRENT_SCHEME);
+            db.add(hash, None, Some(call_key(&body, "read_one")), "first_caller");
+            db.add(hash, None, Some(call_key(&body, "read_two")), "second_caller");
+            db
+        };
+        let mut db = native();
+        db.combine(&body_pat(&body, "first_caller")).unwrap();
+        db.combine(&body_pat(&body, "second_caller")).unwrap();
+        for db in [&db, &crate::SignatureDb::from_json(&db.to_json()).unwrap()] {
+            assert_eq!(named(db, Some("read_one")).as_deref(), Some("first_caller"));
+            assert_eq!(named(db, Some("read_two")).as_deref(), Some("second_caller"));
+            assert_eq!(named(db, Some("read_three")), None);
+            assert_eq!(named(db, None), None);
+        }
+        // Rows that offer other names, or none for one of the bodies, contradict the key.
+        let mut others = native();
+        others.combine(&body_pat(&body, "first_caller")).unwrap();
+        others.combine(&body_pat(&body, "third_caller")).unwrap();
+        assert_eq!(named(&others, Some("read_two")), None);
+        let mut unnamed = db.clone();
+        unnamed.combine(&body_pat(&body, "?")).unwrap();
+        assert_eq!(named(&unnamed, Some("read_one")), None);
+    }
+
+    /// Rows go with every scheme that masks by an image, so a Thumb library keeps its own.
+    #[test]
+    fn rows_are_kept_beside_scheme_3_hashes_and_not_legacy_ones() {
+        let rows = || signature_db(":0000 alpha").pat;
+        for scheme in [crate::CURRENT_SCHEME, crate::LITERAL_POOL_SCHEME] {
+            let mut db = crate::SignatureDb::empty(Arch::X86_64, scheme);
+            db.set_patterns(rows()).unwrap();
+            for loaded in [
+                crate::SignatureDb::from_json(&db.to_json()).unwrap(),
+                crate::SignatureDb::from_gzip(&db.to_gzip().unwrap()).unwrap(),
+            ] {
+                assert_eq!((loaded.scheme(), loaded.pat_records()), (scheme, 1));
+                assert_eq!(identify_signature(&loaded, LEAF), Some("alpha"));
+            }
+        }
+        let mut legacy = crate::SignatureDb::empty(Arch::X86_64, crate::LEGACY_SCHEME);
+        assert_eq!(legacy.set_patterns(rows()), Err(crate::CombineError::SchemeMismatch));
+        assert_eq!(crate::build_scheme(Arch::Arm), crate::LITERAL_POOL_SCHEME);
+        assert_eq!(crate::build_scheme(Arch::Aarch64), crate::CURRENT_SCHEME);
     }
 
     #[test]

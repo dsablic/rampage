@@ -2473,8 +2473,15 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
   configuration and more ports (ARM_CM7, ARM_CM33_NTZ).
 - [ ] More families: picolibc, NXP MCUXpresso drivers, Raspberry Pi pico-sdk, Nordic nrfx, and IAR/Keil runtime
   libraries (licences permitting).
-- [ ] `build_signatures` still writes scheme 2, so a user's own Thumb firmware database keeps literal-pool
-  addresses in its hashes; build scheme 3 for Thumb there (an additive output change).
+- [x] (2026-12-27) `build_signatures` still writes scheme 2, so a user's own Thumb firmware database keeps
+  literal-pool addresses in its hashes; build scheme 3 for Thumb there (an additive output change). Done for all
+  32-bit ARM, patterns included. Two programs sharing zlib and newlib (GCC 8.5): 106 of 210 shared functions named on
+  M4F (92 before), 133 of 215 on M0 (118), none wrong and none lost.
+- [ ] Of those programs' shared functions, 69 (M4F) and 50 (M0) are not discovered in the stripped ELF at all
+  (`__aeabi_f2d`, `__gedf2`, `__assert`, `__libc_fini_array`, `__fp_lock_all`), so no signature can name them: find
+  why, starting from the calls that reach them.
+- [ ] No hash scheme masks the address a `movw`/`movt` pair builds on 32-bit ARM (clang writes one for every global on
+  ARMv7, GCC for ARMv7-A and with `-mslow-flash-data`), so such a function matches only at the same data addresses.
 - [x] ELF discovery does not seed Cortex-M vector-table handlers (Raw projects do), so `xPortPendSVHandler` and
   friends stay unnamed in ELF firmware. Done: an M-profile ELF's table (vector section, or the lowest flash words,
   corroborated by Reset == entry) seeds its handlers. Open: report the ELF table's per-word evidence in

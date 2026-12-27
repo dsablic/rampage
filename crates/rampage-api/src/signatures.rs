@@ -87,10 +87,8 @@ impl Project {
             }
             Err(_) => BTreeMap::new(),
         };
-        match renamed_coff_object(&self.binary) {
-            Some(object) => SignatureDb::from_binary_with_extents(&object, &extents),
-            None => SignatureDb::from_binary_with_extents(&self.binary, &extents),
-        }
+        let object = renamed_coff_object(&self.binary);
+        new_database(object.as_ref().unwrap_or(&self.binary), &extents)
     }
 
     /// Identifies discovered functions against `database`. When `apply` is set, matches for functions that are
@@ -610,6 +608,11 @@ fn member_skip_reason(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A new database of the named functions of `binary`, under the hash scheme for its architecture.
+fn new_database(binary: &Binary, extents: &BTreeMap<u64, u64>) -> SignatureDb {
+    SignatureDb::from_binary_with_extents_in_scheme(binary, extents, rampage_signatures::build_scheme(binary.arch))
+}
+
 /// A fresh report for a library of `members` members.
 fn library_report(members: usize) -> LibrarySignatureReport {
     LibrarySignatureReport {
@@ -727,7 +730,7 @@ pub fn build_library_signatures(
             Some(database) => database
                 .try_extend_from_binary_with_extents(&project.binary, extents)
                 .map_err(|error| ApiError::Invalid(error.to_string()))?,
-            None => database = Some(SignatureDb::from_binary_with_extents(&project.binary, extents)),
+            None => database = Some(new_database(&project.binary, extents)),
         }
         Ok(object_patterns(&project.binary, extents, &mut lines))
     })?;

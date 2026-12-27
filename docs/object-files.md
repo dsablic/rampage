@@ -212,6 +212,15 @@ into; the patterns leave those out and nothing else. A record whose fixed bytes 
 is not written, since it would only withhold names. The receipt counts members used and skipped, functions,
 signatures, callee keys and `pat_records`.
 
+A database of 32-bit ARM functions, from a program or a library, uses hash scheme 3
+([signature corpus](signature-corpus.md#embedded-firmware-set)): a Thumb function's literal pool may hold other
+addresses in the program it is looked for in, and functions that differ only in what they call are told apart by the
+names of their callees. Bodies too short for that scheme (four or five instructions) are kept by the hash the older
+scheme gives them. Databases built before keep working, under the scheme they record.
+
+Where the patterns of two functions match one body, as they do when only a call's target differs, the callee key
+chooses between the names the patterns offer, on every architecture that has callee keys.
+
 COFF names follow the spelling a PDB gives, for a library's members and for a single `.obj` alike:
 - In a 32-bit x86 object, C names lose their decoration (`_strlen` → `strlen`).
 - A local C++ function (plain `static` or in an anonymous namespace) would otherwise be named by its decorated

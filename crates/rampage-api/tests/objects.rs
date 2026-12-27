@@ -294,6 +294,44 @@ fn library_signatures_name_the_functions_of_a_program_linked_against_the_library
     assert_eq!(again.database.to_json(), built.database.to_json());
 }
 
+/// Signatures of Thumb code, from a program with symbols and from a library, name the library's functions in a
+/// program linked at other addresses: what a function calls tells `label_twice` from `poll_twice`, whose bodies
+/// are the same.
+#[test]
+fn thumb_signatures_name_the_functions_of_a_program_linked_elsewhere() {
+    use rampage_signatures::{CURRENT_SCHEME, LITERAL_POOL_SCHEME, SignatureDb};
+    let target = project("linked-thumb");
+    let named = |database: &SignatureDb| -> Vec<(u64, String)> {
+        let found = target.apply_signatures(database, false).unwrap();
+        found.matches.iter().map(|item| (item.address, item.name.clone())).collect()
+    };
+    let expected = [
+        (0x802049c, "record_event"),
+        (0x80204d0, "poll_device"),
+        (0x80204f8, "label_length"),
+        (0x8020520, "label_twice"),
+        (0x8020536, "poll_twice"),
+        // Four and five instructions, under scheme 3's gate of six.
+        (0x802054c, "mix_words"),
+        (0x8020558, "set_total"),
+    ]
+    .map(|(address, name)| (address, name.to_owned()));
+    let program = project("linked-thumb-symbols");
+    let from_program = program.build_signatures();
+    assert_eq!(from_program.scheme(), LITERAL_POOL_SCHEME);
+    assert_eq!(named(&from_program), expected);
+    let library = rampage_api::build_library_signatures(&Path::new(DIR).join("libthumb.a"), None, &|| false).unwrap();
+    assert_eq!(library.database.scheme(), LITERAL_POOL_SCHEME);
+    assert!(library.report.pat_records >= 7 && library.report.warnings.is_empty(), "{:?}", library.report);
+    assert_eq!(named(&library.database), expected);
+
+    // A database saved before keeps its scheme and what it named: not the two that only their calls tell apart.
+    let earlier = SignatureDb::from_binary_with_scheme(&program.binary, CURRENT_SCHEME);
+    let earlier = SignatureDb::from_json(&earlier.to_json()).unwrap();
+    assert!(named(&earlier).iter().all(|(_, name)| !name.ends_with("_twice")));
+    assert!(named(&earlier).iter().all(|pair| expected.contains(pair)));
+}
+
 /// Members that are no object are skipped by their format, counted by why; a cancelled build writes nothing.
 #[test]
 fn library_signature_builds_skip_by_member_format_and_stop_when_cancelled() {

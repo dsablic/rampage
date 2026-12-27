@@ -1089,6 +1089,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the image inside them by `fs_list`, `fs_extract`, `endpoint_inventory`, `diff_firmware` and member paths
   (`rootfs.tar.gz::bin/busybox`), also nested in another image. They had to be decompressed first.
 
+- `build_signatures` on 32-bit ARM code writes the hash scheme the bundled firmware signatures use, which leaves out
+  the addresses in a Thumb function's literal pool and tells functions with the same body apart by what they call.
+  Between two firmware programs sharing zlib and newlib, 106 of 210 functions are named on a Cortex-M4F (92 before)
+  and 133 of 215 on a Cortex-M0 (118). Older databases keep working.
+- A database built from a static library names functions whose bodies differ only in what they call, by the names of
+  their callees. Its pattern records matched both, and so neither was named.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

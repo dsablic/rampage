@@ -20,7 +20,8 @@
 //! [`function_hash_in`]); scheme 1's hashes stay frozen. A [`SignatureDb`] records its scheme and
 //! [`SignatureDb::identify_in`] hashes with it, so databases saved under scheme 1 keep matching exactly as before.
 //! New databases, the bundled corpora included, are scheme 2. Scheme 3 ([`LITERAL_POOL_SCHEME`]) adds Thumb
-//! literal pools, Thumb call targets and a stricter Thumb gate for firmware; the bundled embedded set uses it.
+//! literal pools, Thumb call targets and a stricter Thumb gate for firmware; the bundled embedded set uses it, and
+//! so do the databases users build from 32-bit ARM code ([`build_scheme`]).
 //! Scheme 4 ([`THUMB_OPERAND_SCHEME`]) is scheme 3 with Thumb load/store offsets and stack adjustments masked too,
 //! bit by bit: the embedded set's operand tier, which names a library function whose structure offsets or stack
 //! slots changed with a kernel configuration or a compiler release while its code did not.
@@ -106,7 +107,8 @@ pub type FunctionHash = [u8; 32];
 /// Databases saved without a `scheme` field are scheme 1.
 pub const LEGACY_SCHEME: u32 = 1;
 
-/// Hash scheme 2: [`function_hash_in`], which also masks absolute addresses into the image. New databases use it.
+/// Hash scheme 2: [`function_hash_in`], which also masks absolute addresses into the image. New databases use it,
+/// except for 32-bit ARM ([`build_scheme`]).
 pub const CURRENT_SCHEME: u32 = 2;
 
 /// Hash scheme 3: scheme 2 plus Thumb literal pools and Thumb call targets, for firmware (see
@@ -123,6 +125,18 @@ pub const THUMB_OPERAND_SCHEME: u32 = 4;
 
 /// The hash schemes this version reads.
 pub const KNOWN_SCHEMES: [u32; 4] = [LEGACY_SCHEME, CURRENT_SCHEME, LITERAL_POOL_SCHEME, THUMB_OPERAND_SCHEME];
+
+/// The scheme to build a new database of `arch` functions under: [`LITERAL_POOL_SCHEME`] for 32-bit ARM, whose Thumb
+/// functions keep the addresses of their literal pools in a scheme 2 hash and so match no other link (A32 code
+/// hashes alike under both), and [`CURRENT_SCHEME`] for every other architecture.
+pub fn build_scheme(arch: Arch) -> u32 {
+    if arch == Arch::Arm { LITERAL_POOL_SCHEME } else { CURRENT_SCHEME }
+}
+
+/// Whether a database under `scheme` may hold a PAT namespace: any but the legacy one, whose lookups know no image.
+fn takes_patterns(scheme: u32) -> bool {
+    scheme != LEGACY_SCHEME
+}
 
 /// Under [`LITERAL_POOL_SCHEME`], a literal-pool word below this value is masked as a possible address: the
 /// Cortex-M code and SRAM regions (and ordinary images on other Thumb targets) lie below it, so a pointer to a
@@ -1212,7 +1226,8 @@ pub struct SignatureDb {
     entries: BTreeMap<String, String>,
     /// Exact (scheme 1) hash to name, kept only for functions whose masked hash was ambiguous. Two functions that
     /// differ only in which global they touch (`gmtime`/`localtime`) mask to one hash, but their exact bytes still
-    /// tell them apart within the same layout. Consulted only when the masked hash has no entry.
+    /// tell them apart within the same layout. Consulted only when the masked hash has no entry. Also kept for the
+    /// Thumb bodies too short for scheme 3 ([`MIN_POOL_INSTRUCTIONS`]), under their scheme 2 hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     exact: BTreeMap<String, String>,
     /// Masked hashes seen with more than one name, remembered so that adding one of the names again (from another
@@ -1327,13 +1342,13 @@ impl SignatureDb {
     }
 
     /// Replaces the PAT namespace (`None` removes it), leaving every hash entry as it is. The patterns must be for
-    /// this database's architecture, and a PAT namespace needs the current hash scheme.
+    /// this database's architecture, and the database's hash scheme any but the legacy one.
     pub fn set_patterns(&mut self, patterns: Option<PatternDb>) -> Result<(), CombineError> {
         if let Some(patterns) = &patterns {
             if patterns.arch() != self.arch {
                 return Err(CombineError::ArchitectureMismatch);
             }
-            if self.scheme != CURRENT_SCHEME {
+            if !takes_patterns(self.scheme) {
                 return Err(CombineError::SchemeMismatch);
             }
         }
@@ -1507,9 +1522,27 @@ impl SignatureDb {
                     let exact =
                         (self.scheme != LEGACY_SCHEME).then(|| function_hash(&target, bytes, symbol.address)).flatten();
                     self.add(hash, exact, callees, &symbol.name);
+                } else if let Some(exact) = self.short_thumb_hash(&target, &image, bytes, symbol.address) {
+                    self.add_exact(hex(&exact), symbol.name.clone());
                 }
             }
         }
+    }
+
+    /// The scheme 2 hash of a Thumb body too short to tell apart once this database's scheme has masked its literal
+    /// pool: with the pool kept, a body of four or five instructions is named as a scheme 2 database names it, where
+    /// it holds no address or the same one.
+    fn short_thumb_hash(
+        &self,
+        target: &Target,
+        image: &MaskContext,
+        bytes: &[u8],
+        address: u64,
+    ) -> Option<FunctionHash> {
+        let masks_pools = matches!(self.scheme, LITERAL_POOL_SCHEME | THUMB_OPERAND_SCHEME);
+        (masks_pools && target.arch == Arch::Arm && target.is_thumb(address))
+            .then(|| function_hash_in(target, image, bytes, address))
+            .flatten()
     }
 
     /// Adds every named function from `binary` to this database, hashed under this database's scheme, so one
@@ -1731,17 +1764,25 @@ impl SignatureDb {
         }
         let native = self.lookup_native(target, image, bytes, address, callee);
         let Some(patterns) = &self.pat else { return native.into_lookup() };
-        if self.scheme != CURRENT_SCHEME || self.arch != target.arch {
+        if !takes_patterns(self.scheme) || self.arch != target.arch {
             return Lookup::Unknown;
         }
         match patterns.match_in(target, image, bytes, address) {
             PatternMatch::NoMatch => native.into_lookup(),
             PatternMatch::Unique { name: pattern_name, .. } => match native {
                 NativeLookup::Named(name) if name != pattern_name => Lookup::Unknown,
-                NativeLookup::Named(name) => Lookup::Named(name),
+                NativeLookup::NamedByCallees(name) if name != pattern_name => Lookup::Unknown,
+                NativeLookup::Named(name) | NativeLookup::NamedByCallees(name) => Lookup::Named(name),
                 NativeLookup::AwaitsCallees => Lookup::AwaitsCallees,
                 NativeLookup::Ambiguous => Lookup::Unknown,
                 NativeLookup::Unknown => Lookup::Named(pattern_name),
+            },
+            // The patterns leave out what a call reaches, so bodies that differ only in that match each other's. The
+            // callee key says which of the names it is; a name the patterns do not offer stays a contradiction.
+            PatternMatch::Ambiguous { candidates, unnamed: false, .. } => match native {
+                NativeLookup::NamedByCallees(name) if candidates.contains(&name) => Lookup::Named(name),
+                NativeLookup::AwaitsCallees => Lookup::AwaitsCallees,
+                _ => Lookup::Unknown,
             },
             PatternMatch::Ambiguous { .. } | PatternMatch::RejectedByGate => Lookup::Unknown,
         }
@@ -1766,7 +1807,13 @@ impl SignatureDb {
             .then(|| print.callee_key(body.clone(), callee))
             .flatten();
         let keyable = !self.calls.is_empty() && print.callee_key(body, |_| Some("")).is_some();
-        let Some(hash) = print.finish().map(|hash| hex(&hash)) else { return NativeLookup::Unknown };
+        let Some(hash) = print.finish().map(|hash| hex(&hash)) else {
+            return match self.short_thumb_hash(target, image, bytes, address).map(|exact| hex(&exact)) {
+                Some(exact) if self.ambiguous_exact.contains(&exact) => NativeLookup::Ambiguous,
+                Some(exact) => self.exact.get(&exact).map_or(NativeLookup::Unknown, |name| NativeLookup::Named(name)),
+                None => NativeLookup::Unknown,
+            };
+        };
         if let Some(name) = self.entries.get(&hash) {
             // A listed answer of a library this image reaches through a DLL is a collision here: the body is not
             // the library's.
@@ -1792,7 +1839,7 @@ impl SignatureDb {
             Some(key) => {
                 let key = hex(&key);
                 match self.calls.get(&key) {
-                    Some(name) if !self.linked_dynamically(image, &key) => NativeLookup::Named(name),
+                    Some(name) if !self.linked_dynamically(image, &key) => NativeLookup::NamedByCallees(name),
                     _ => NativeLookup::Ambiguous,
                 }
             }
@@ -1852,7 +1899,7 @@ impl SignatureDb {
             return Err(serde::de::Error::custom(message));
         }
         if let Some(patterns) = &db.pat
-            && (patterns.arch() != db.arch || db.scheme != CURRENT_SCHEME)
+            && (patterns.arch() != db.arch || !takes_patterns(db.scheme))
         {
             return Err(serde::de::Error::custom("PAT namespace architecture/scheme mismatch"));
         }
@@ -1997,6 +2044,8 @@ enum Lookup<'a> {
 /// priority order is unchanged; PAT may fill an absent key, never a rejected native collision.
 enum NativeLookup<'a> {
     Named(&'a str),
+    /// Named by the callee key of a body whose masked hash is a known collision.
+    NamedByCallees(&'a str),
     Ambiguous,
     AwaitsCallees,
     Unknown,
@@ -2005,7 +2054,7 @@ enum NativeLookup<'a> {
 impl<'a> NativeLookup<'a> {
     fn into_lookup(self) -> Lookup<'a> {
         match self {
-            Self::Named(name) => Lookup::Named(name),
+            Self::Named(name) | Self::NamedByCallees(name) => Lookup::Named(name),
             Self::AwaitsCallees => Lookup::AwaitsCallees,
             Self::Ambiguous | Self::Unknown => Lookup::Unknown,
         }

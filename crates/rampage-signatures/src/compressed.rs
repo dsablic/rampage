@@ -7,7 +7,7 @@ use flate2::{Compression, GzBuilder, bufread::GzDecoder};
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::{CURRENT_SCHEME, SignatureDb, add_unambiguous};
+use crate::{SignatureDb, add_unambiguous};
 
 /// Gzip input/output limits; direct JSON has its own early whole-input limit.
 const MAX_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
@@ -304,7 +304,7 @@ impl SignatureDb {
             return Err(SignatureDbError::InvalidDatabase("unknown hash scheme"));
         }
         if let Some(patterns) = &self.pat
-            && (patterns.arch() != self.arch || self.scheme != CURRENT_SCHEME)
+            && (patterns.arch() != self.arch || !crate::takes_patterns(self.scheme))
         {
             return Err(SignatureDbError::InvalidDatabase("PAT namespace architecture/scheme mismatch"));
         }
@@ -614,7 +614,7 @@ impl Write for BoundedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LEGACY_SCHEME;
+    use crate::{CURRENT_SCHEME, LEGACY_SCHEME};
     use rampage_arch::Arch;
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {

@@ -6,8 +6,9 @@
 # Requires mksquashfs (squashfs-tools 4.6+), mke2fs, debugfs and e2fsck (e2fsprogs; keg-only on Homebrew),
 # bsdtar, gzip, xz, bzip2, zstd and python3. On macOS: brew install squashfs e2fsprogs xz zstd. Android
 # sparse images and OTA payloads have no local tool here, so craft_fsimages.py writes them from the ext4 and SquashFS
-# images. SquashFS with legacy LZMA compression is built by a test-side generator (crates/rampage-unpack/tests), since Homebrew's mksquashfs has no
-# LZMA support. Timestamps, UUIDs and hash seeds are fixed, so rebuilding with the same tools reproduces the bytes.
+# images. SquashFS with legacy LZMA compression is built by a test-side generator (crates/rampage-unpack/tests), since
+# Homebrew's mksquashfs has no LZMA support. Timestamps, UUIDs and hash seeds are fixed, so rebuilding with the same
+# tools reproduces the bytes.
 set -euo pipefail
 cd "$(dirname "$0")"
 export TZ=UTC LC_ALL=C
