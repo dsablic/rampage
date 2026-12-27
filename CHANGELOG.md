@@ -1065,6 +1065,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   1.24.0 and 1.24.1 lists 5 functions as added and 8 as removed (90 and 144 before).
 - Xtensa: a linear sweep over bytes that are no instruction could stop moving where a multiple of 256 bytes was left.
 
+- Raw selectors: a selector the session opened before is found by the file's length, times and inode, so an image with
+  `decode` is no longer read and decoded again on every call. `inspect_data` reads the session's Raw project: names
+  given with `rename` work in its `at`, and a selector over 16 KiB is no longer refused.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

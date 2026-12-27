@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::annotations::Annotations;
 use crate::{ApiError, Packs, Project};
 
+/// A Raw project's place in the session: canonical path and raw interpretation SHA-256.
+type RawKey = (PathBuf, String);
 type SourceAdmission<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), ApiError>;
 
 /// Loaded binaries, with snapshots revalidated on each open to notice changed mappings or capture metadata, and
@@ -46,18 +48,70 @@ struct State {
     /// The file each ordinary project was loaded from, to notice it being rewritten or replaced while cached.
     stamps: HashMap<(PathBuf, Option<ImageAt>, Arch), FileStamp>,
     /// Raw projects by canonical path and raw interpretation SHA-256, least recently used first.
-    raw: Vec<((PathBuf, String), Arc<Project>)>,
+    raw: Vec<(RawKey, Arc<Project>)>,
+    /// Raw images opened only to read bytes ([`Session::open_raw_image`]), without the discovery an automatic
+    /// request's project runs when opened; least recently used first.
+    raw_images: Vec<(RawKey, Arc<Project>)>,
+    /// What each Raw selector opened, so that a file that has not changed is neither read nor decoded again to find
+    /// its project. Oldest first.
+    raw_selectors: Vec<(RawSelector, FileStamp, RawKey)>,
     /// Raw projects being built for their first open, so concurrent opens of one key build it once.
-    raw_opening: HashMap<(PathBuf, String), Arc<std::sync::OnceLock<Arc<Project>>>>,
+    raw_opening: HashMap<RawKey, Arc<std::sync::OnceLock<Arc<Project>>>>,
 }
 
-/// The cached Raw project for `key`, marked most recently used.
-fn cached_raw(state: &mut State, key: &(PathBuf, String)) -> Option<Arc<Project>> {
-    let index = state.raw.iter().position(|(cached, _)| cached == key)?;
-    let entry = state.raw.remove(index);
+/// A path as given and the SHA-256 of the request read with it.
+type RawSelector = (PathBuf, [u8; 32]);
+
+fn raw_selector(path: &Path, request: &crate::RawProjectRequest) -> RawSelector {
+    (path.to_owned(), Sha256::digest(format!("{request:?}")).into())
+}
+
+/// The project cached for `key` in `raw`, marked most recently used.
+fn cached_raw(raw: &mut Vec<(RawKey, Arc<Project>)>, key: &RawKey) -> Option<Arc<Project>> {
+    let index = raw.iter().position(|(cached, _)| cached == key)?;
+    let entry = raw.remove(index);
     let project = Arc::clone(&entry.1);
-    state.raw.push(entry);
+    raw.push(entry);
     Some(project)
+}
+
+/// Drops the least recently used of `raw` beyond `count` entries or [`MAX_RAW_PROJECT_BYTES`], keeping the newest.
+fn evict_raw(raw: &mut Vec<(RawKey, Arc<Project>)>, count: usize) {
+    // A project cached under two keys (an automatic request and its interpretation) counts once.
+    let bytes = |raw: &[(_, Arc<Project>)]| -> usize {
+        raw.iter()
+            .enumerate()
+            .filter(|(index, (_, project))| !raw[..*index].iter().any(|(_, earlier)| Arc::ptr_eq(earlier, project)))
+            .map(|(_, (_, project))| project.binary.image_bytes().len())
+            .sum()
+    };
+    while raw.len() > count || (raw.len() > 1 && bytes(raw) > MAX_RAW_PROJECT_BYTES) {
+        raw.remove(0);
+    }
+}
+
+impl State {
+    /// The key `selector` last opened, if the file still has the stamp it had then.
+    fn selected_raw(&self, selector: &RawSelector, stamp: Option<FileStamp>) -> Option<RawKey> {
+        let stamp = stamp?;
+        let (.., key) = self.raw_selectors.iter().find(|(known, then, _)| known == selector && *then == stamp)?;
+        Some(key.clone())
+    }
+
+    /// Remembers that `selector` opens `key` while the file keeps `stamp`, and forgets the selectors whose project
+    /// is gone.
+    fn select_raw(&mut self, selector: RawSelector, stamp: Option<FileStamp>, key: &RawKey) {
+        let State { raw, raw_images, raw_selectors, .. } = self;
+        raw_selectors.retain(|(known, _, key)| {
+            *known != selector && raw.iter().chain(raw_images.iter()).any(|(cached, _)| cached == key)
+        });
+        if let Some(stamp) = stamp {
+            raw_selectors.push((selector, stamp, key.clone()));
+        }
+        if raw_selectors.len() > MAX_RAW_SELECTORS {
+            raw_selectors.remove(0);
+        }
+    }
 }
 
 /// Raw interpretations retained per session; the least recently used is evicted beyond this.
@@ -66,6 +120,14 @@ pub const MAX_RAW_PROJECTS: usize = 32;
 /// recently used are evicted first, and the newest project is always kept.
 pub const MAX_RAW_PROJECT_BYTES: usize = 64 * 1024 * 1024;
 
+/// Images kept for [`Session::open_raw_image`], within [`MAX_RAW_PROJECT_BYTES`] of their own.
+const MAX_RAW_IMAGES: usize = 4;
+/// Selectors remembered; several spellings can open one project.
+const MAX_RAW_SELECTORS: usize = 4 * MAX_RAW_PROJECTS;
+/// How long a file must have been left alone before its stamp stands for its bytes: longer than the timestamp
+/// granularity of the file systems in use, so a rewrite after the stamp was taken changes it.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A cheap stand-in for a file's contents: its length, modification time and, on Unix, device and inode. A rewrite
 /// that keeps all of them (same length, within the file system's timestamp granularity) goes unnoticed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,10 +135,30 @@ struct FileStamp {
     length: u64,
     modified: Option<std::time::SystemTime>,
     inode: Option<(u64, u64)>,
+    /// Set by [`raw_stamp`] only: when anything about the file last changed, which no program can set back.
+    changed: Option<std::time::SystemTime>,
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::metadata(path).ok()?;
+    Some(stamp_of(&std::fs::metadata(path).ok()?))
+}
+
+/// The stamp of the regular file at `path` when it has [`SETTLED`]; `None` for one changed just now, for a symlink
+/// (whose own stamp says nothing of its target) and for anything else, whose bytes are then read on every open.
+fn raw_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let mut stamp = stamp_of(&metadata);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let since_epoch = std::time::Duration::new(metadata.ctime().try_into().ok()?, metadata.ctime_nsec() as u32);
+        stamp.changed = Some(std::time::UNIX_EPOCH + since_epoch);
+    }
+    let last = stamp.changed.max(stamp.modified)?;
+    last.elapsed().is_ok_and(|elapsed| elapsed >= SETTLED).then_some(stamp)
+}
+
+fn stamp_of(metadata: &std::fs::Metadata) -> FileStamp {
     #[cfg(unix)]
     let inode = {
         use std::os::unix::fs::MetadataExt;
@@ -84,7 +166,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     };
     #[cfg(not(unix))]
     let inode = None;
-    Some(FileStamp { length: metadata.len(), modified: metadata.modified().ok(), inode })
+    FileStamp { length: metadata.len(), modified: metadata.modified().ok(), inode, changed: None }
 }
 
 impl Session {
@@ -187,7 +269,8 @@ impl Session {
     /// Opens the Raw interpretation `request` asserts over a range of the regular file at `path`. Projects are
     /// cached by canonical path and the raw interpretation identity (bytes, profile, mapping, entry and seeds), so
     /// changed bytes or seeds give a fresh project while the same interpretation keeps its memory-only annotations.
-    /// No sidecar or annotation log is read or written.
+    /// No sidecar or annotation log is read or written. A request opened before is found by its selector and the
+    /// file's length, times and inode, without reading or decoding the file again.
     ///
     /// A Cortex-M request that leaves `pointer_tables` unset runs discovery when the project is first opened, and
     /// when it finds fewer than one function per 16 KiB of code or bodies covering under a quarter of it, opens the
@@ -196,29 +279,21 @@ impl Session {
     /// interpretation (`true` when the scan was applied, `false` otherwise) shares its project and annotations.
     /// Concurrent first opens of one request build it once.
     pub fn open_raw(&self, path: &Path, request: &crate::RawProjectRequest) -> Result<Arc<Project>, ApiError> {
-        let image = crate::raw_project::raw_image(path, request)?;
-        let automatic = request.pointer_tables.is_none()
-            && matches!(
-                image.options.profile,
-                rampage_loaders::RawProfile::CortexM
-                    | rampage_loaders::RawProfile::ArmA32
-                    | rampage_loaders::RawProfile::ArmT32
-            );
-        let load = |source| ApiError::Load { path: path.to_owned(), source };
-        let binary = Binary::from_raw_image(image).map_err(load)?;
-        let identity = binary
-            .raw_interpretation_identity()
-            .map_err(load)?
-            .ok_or_else(|| ApiError::Invalid("Raw admission produced no interpretation identity".to_owned()))?;
-        let canonical = path.canonicalize().map_err(|source| ApiError::Load {
-            path: path.to_owned(),
-            source: rampage_loaders::LoadError::Io { path: path.to_owned(), source },
-        })?;
-        let sha256 = if automatic { format!("{}+pointer_tables:auto", identity.sha256) } else { identity.sha256 };
-        let key = (canonical, sha256);
+        let selector = raw_selector(path, request);
+        // Taken before reading, so a write racing the read leaves a stamp the next open finds stale.
+        let stamp = raw_stamp(path);
+        let selected = {
+            let mut state = self.state.lock().expect("session lock");
+            state.selected_raw(&selector, stamp).and_then(|key| cached_raw(&mut state.raw, &key))
+        };
+        if let Some(project) = selected {
+            return project.effective_snapshot();
+        }
+        let (binary, key, automatic) = read_raw(path, request)?;
         let cell = {
             let mut state = self.state.lock().expect("session lock");
-            if let Some(project) = cached_raw(&mut state, &key) {
+            if let Some(project) = cached_raw(&mut state.raw, &key) {
+                state.select_raw(selector, stamp, &key);
                 drop(state);
                 return project.effective_snapshot();
             }
@@ -232,7 +307,7 @@ impl Session {
         let project = {
             let mut state = self.state.lock().expect("session lock");
             state.raw_opening.remove(&key);
-            match cached_raw(&mut state, &key) {
+            let project = match cached_raw(&mut state.raw, &key) {
                 Some(project) => project,
                 None => {
                     state.raw.push((key.clone(), Arc::clone(&project)));
@@ -240,28 +315,53 @@ impl Session {
                     // too.
                     if let Ok(Some(own)) = project.binary.raw_interpretation_identity()
                         && own.sha256 != key.1
-                        && cached_raw(&mut state, &(key.0.clone(), own.sha256.clone())).is_none()
+                        && cached_raw(&mut state.raw, &(key.0.clone(), own.sha256.clone())).is_none()
                     {
                         state.raw.push(((key.0.clone(), own.sha256), Arc::clone(&project)));
                     }
-                    // A project cached under two keys (an automatic request and its interpretation) counts once.
-                    let bytes = |raw: &[(_, Arc<Project>)]| -> usize {
-                        raw.iter()
-                            .enumerate()
-                            .filter(|(index, (_, project))| {
-                                !raw[..*index].iter().any(|(_, earlier)| Arc::ptr_eq(earlier, project))
-                            })
-                            .map(|(_, (_, project))| project.binary.image_bytes().len())
-                            .sum()
-                    };
-                    while state.raw.len() > MAX_RAW_PROJECTS
-                        || (state.raw.len() > 1 && bytes(&state.raw) > MAX_RAW_PROJECT_BYTES)
-                    {
-                        state.raw.remove(0);
-                    }
+                    evict_raw(&mut state.raw, MAX_RAW_PROJECTS);
+                    // The project answers for the image from here on.
+                    state.raw_images.retain(|(cached, _)| *cached != key);
                     project
                 }
-            }
+            };
+            state.select_raw(selector, stamp, &key);
+            project
+        };
+        project.effective_snapshot()
+    }
+
+    /// The project [`Session::open_raw`] gives for `request`, for reading bytes and names only: when it is not open
+    /// yet and opening it would run discovery, the image without discovery, which has no analyst names to find. The
+    /// last few such images are kept.
+    pub fn open_raw_image(&self, path: &Path, request: &crate::RawProjectRequest) -> Result<Arc<Project>, ApiError> {
+        // Only an automatic request runs discovery on opening.
+        if request.pointer_tables.is_some() {
+            return self.open_raw(path, request);
+        }
+        let find = |state: &mut State, key: &RawKey| {
+            cached_raw(&mut state.raw, key).or_else(|| cached_raw(&mut state.raw_images, key))
+        };
+        let selector = raw_selector(path, request);
+        let stamp = raw_stamp(path);
+        let selected = {
+            let mut state = self.state.lock().expect("session lock");
+            state.selected_raw(&selector, stamp).and_then(|key| find(&mut state, &key))
+        };
+        if let Some(project) = selected {
+            return project.effective_snapshot();
+        }
+        let (binary, key, _) = read_raw(path, request)?;
+        let image = Arc::new(self.new_raw_project(binary, &key.0));
+        let project = {
+            let mut state = self.state.lock().expect("session lock");
+            let project = find(&mut state, &key).unwrap_or_else(|| {
+                state.raw_images.push((key.clone(), Arc::clone(&image)));
+                evict_raw(&mut state.raw_images, MAX_RAW_IMAGES);
+                image
+            });
+            state.select_raw(selector, stamp, &key);
+            project
         };
         project.effective_snapshot()
     }
@@ -564,6 +664,31 @@ impl Session {
     }
 }
 
+/// The Raw binary `request` maps from `path`, its key in the session, and whether opening it as a project runs
+/// discovery to decide on the pointer-table scan.
+fn read_raw(path: &Path, request: &crate::RawProjectRequest) -> Result<(Binary, RawKey, bool), ApiError> {
+    let image = crate::raw_project::raw_image(path, request)?;
+    let automatic = request.pointer_tables.is_none()
+        && matches!(
+            image.options.profile,
+            rampage_loaders::RawProfile::CortexM
+                | rampage_loaders::RawProfile::ArmA32
+                | rampage_loaders::RawProfile::ArmT32
+        );
+    let load = |source| ApiError::Load { path: path.to_owned(), source };
+    let binary = Binary::from_raw_image(image).map_err(load)?;
+    let identity = binary
+        .raw_interpretation_identity()
+        .map_err(load)?
+        .ok_or_else(|| ApiError::Invalid("Raw admission produced no interpretation identity".to_owned()))?;
+    let canonical = path.canonicalize().map_err(|source| ApiError::Load {
+        path: path.to_owned(),
+        source: rampage_loaders::LoadError::Io { path: path.to_owned(), source },
+    })?;
+    let sha256 = if automatic { format!("{}+pointer_tables:auto", identity.sha256) } else { identity.sha256 };
+    Ok((binary, (canonical, sha256), automatic))
+}
+
 /// The supervised decompiler worker: `RAMPAGE_WORKER` when set, else a `rampage-worker` file beside the running
 /// executable. `None` means decompilation runs in-process, in the same process as the parsing of the binary.
 pub fn find_decompiler_worker() -> Option<PathBuf> {
@@ -628,3 +753,7 @@ fn warn_of_unsuffixed_image_sidecar(path: &Path, image: ImageAt, binary: &mut Bi
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

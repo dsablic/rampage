@@ -363,6 +363,29 @@ async fn raw_defaults_spellings_and_a_stringified_selector_open_the_explicit_pro
     client.cancel().await.unwrap();
 }
 
+/// inspect_data opened its Raw image outside the session: a name given with `rename` did not resolve in `at`, and a
+/// selector of more than 16 KiB was refused.
+#[tokio::test]
+async fn inspect_data_reads_the_session_project_with_its_names() {
+    let client = connect().await;
+    let path = cortex_m_fixture();
+    let selector = json!({ "profile": "cortex-m", "base_address": "0x8000000" });
+    let inspect = |raw: Value, at: &str| json!({ "path": path, "raw": raw, "at": at, "size": 8 });
+    let (text, failed) = call(&client, "inspect_data", inspect(selector.clone(), "boot_vectors")).await;
+    assert!(failed, "{text}");
+    let renamed = json!({ "path": path, "raw": selector, "address": "0x8000000", "name": "boot_vectors" });
+    let (text, failed) = call(&client, "rename", renamed).await;
+    assert!(!failed, "{text}");
+    let (text, failed) = call(&client, "inspect_data", inspect(selector.clone(), "boot_vectors")).await;
+    assert!(!failed && text.contains("0x20005000"), "{text}");
+    let mut large = selector;
+    large["seeds"] = json!(vec!["0x8000100"; 2000]);
+    assert!(large.to_string().len() > 16_384);
+    let (text, failed) = call(&client, "inspect_data", inspect(large, "0x8000000")).await;
+    assert!(!failed && text.contains("0x20005000"), "{text}");
+    client.cancel().await.unwrap();
+}
+
 /// Suite v4: "file range is outside the regular source" (12 times) said neither the file's size nor the range.
 #[tokio::test]
 async fn a_range_past_the_end_names_the_file_size_the_range_and_the_fix() {

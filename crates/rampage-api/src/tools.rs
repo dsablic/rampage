@@ -878,73 +878,7 @@ pub fn file_tools() -> Vec<FileTool> {
                 4/8-byte words (pointer candidates, plausible floats), without discovery. view summary omits the \
                 hex/ASCII previews. read_data (types) renders typed fields.",
             input_schema: schema::<InspectDataArgs>(),
-            handler: |_, input| {
-                if input.to_string().len() > 16_384 {
-                    return Err("data inspection arguments exceed the input budget".into());
-                }
-                let args: InspectDataArgs = arguments(input)?;
-                let binary = match &args.raw {
-                    Some(raw) => {
-                        if args.arch.is_some() || args.image_offset.is_some() || args.image_length.is_some() {
-                            return Err("`raw` cannot be combined with arch, image_offset or image_length: a Raw \
-                                        project's profile and range select the bytes; nothing was run"
-                                .into());
-                        }
-                        crate::open_raw_binary(&args.path, raw)
-                            .map_err(|error| format!("`raw`: {}", error_chain(&error)))?
-                    }
-                    None => {
-                        let arch = args.arch.map(|arch| arch.parse::<rampage_arch::Arch>()).transpose()?;
-                        let image = match (args.image_offset, args.image_length) {
-                            (Some(offset), length) => {
-                                Some(rampage_loaders::ImageAt::new(offset.0, length.map(|length| length.0)))
-                            }
-                            (None, Some(_)) => return Err("image_length requires image_offset".into()),
-                            (None, None) => None,
-                        };
-                        rampage_loaders::Binary::open_image_metadata(&args.path, image, arch)
-                            .map_err(|error| error_chain(&ApiError::Load { path: args.path, source: error }))?
-                    }
-                };
-                let address = crate::resolve_data_address(&binary, &args.at).map_err(|error| error_chain(&error))?;
-                // A size past the cap reads the cap, and a word width other than 4 or 8 the pointer width; the
-                // result says what was asked for.
-                let requested = args.size.unwrap_or(128);
-                let size = requested.min(crate::MAX_DATA_BYTES);
-                let word_size = args.word_size.filter(|width| matches!(width, 4 | 8));
-                let report = crate::inspect_native_data(&binary, &crate::DataQuery { address, size, word_size })
-                    .map_err(|error| error_chain(&error))?;
-                let zero_fill = report.spans.iter().any(|span| span.status == crate::DataStatus::ZeroFill);
-                let initialised = report.spans.iter().any(|span| {
-                    span.status == crate::DataStatus::Stored && span.permissions.is_some_and(|perms| perms.write)
-                });
-                let value = serde_json::to_value(report).map_err(|error| error.to_string())?;
-                let mut value = project_tool_view(value, ToolViewKind::InspectData, args.view)
-                    .map_err(|error| error_chain(&error))?;
-                if size < requested {
-                    value["truncated"] = serde_json::json!(true);
-                    value["requested_size"] = serde_json::json!(requested);
-                }
-                if let Some(width) = args.word_size.filter(|_| word_size.is_none()) {
-                    value["requested_word_size"] = serde_json::json!(width);
-                }
-                if zero_fill {
-                    value["zero_fill_note"] = serde_json::json!(format!(
-                        "zero-fill (.bss) bytes hold nothing until the program writes them: read_data at {address:#x} \
-                         names the functions that store there and the constants they store"
-                    ));
-                } else if initialised
-                    && let Some(note) = loader_filled_note(&binary, address, address.saturating_add(size as u64))
-                {
-                    value["initial_value_note"] = Value::from(note);
-                } else if initialised {
-                    value["initial_value_note"] = serde_json::json!(format!(
-                        "writable data stored in the file: these are its initial values, which the program may \
-                         change; read_data at {address:#x} names the stores the analysis records there"
-                    ));
-                }
-                Ok(value)
-            },
+            handler: |_, input| inspect_data(&crate::Session::default(), input),
         },
         FileTool {
             effect: Effect::None,
@@ -1415,8 +1349,84 @@ pub const RAW_CAPABLE_TOOLS: [&str; 36] = [
     "read_data",
 ];
 
-/// File tools that take a `raw` selector in place of their native-image arguments, reading the Raw image without a
-/// project.
+/// The `inspect_data` tool on `session`, whose Raw projects give a `raw` call their image and their analyst names.
+pub fn inspect_data(session: &crate::Session, input: Value) -> Result<Value, String> {
+    // A Raw selector may list many regions and seeds; the other tools that take one set it no limit either.
+    let selector = input.get("raw").map_or(0, |raw| raw.to_string().len());
+    if input.to_string().len() - selector > 16_384 {
+        return Err("data inspection arguments exceed the input budget".into());
+    }
+    let args: InspectDataArgs = arguments(input)?;
+    let resolved = |error: ApiError| error_chain(&error);
+    let project;
+    let native;
+    let (binary, address) = match &args.raw {
+        Some(raw) => {
+            if args.arch.is_some() || args.image_offset.is_some() || args.image_length.is_some() {
+                return Err("`raw` cannot be combined with arch, image_offset or image_length: a Raw \
+                            project's profile and range select the bytes; nothing was run"
+                    .into());
+            }
+            if args.at.len() > 4096 {
+                return Err("data address/name exceeds input budget".into());
+            }
+            project =
+                session.open_raw_image(&args.path, raw).map_err(|error| format!("`raw`: {}", error_chain(&error)))?;
+            (&project.binary, project.resolve(&args.at).map_err(resolved)?)
+        }
+        None => {
+            let arch = args.arch.map(|arch| arch.parse::<rampage_arch::Arch>()).transpose()?;
+            let image = match (args.image_offset, args.image_length) {
+                (Some(offset), length) => Some(rampage_loaders::ImageAt::new(offset.0, length.map(|length| length.0))),
+                (None, Some(_)) => return Err("image_length requires image_offset".into()),
+                (None, None) => None,
+            };
+            native = rampage_loaders::Binary::open_image_metadata(&args.path, image, arch)
+                .map_err(|error| error_chain(&ApiError::Load { path: args.path, source: error }))?;
+            let address = crate::resolve_data_address(&native, &args.at).map_err(resolved)?;
+            (&native, address)
+        }
+    };
+    // A size past the cap reads the cap, and a word width other than 4 or 8 the pointer width; the
+    // result says what was asked for.
+    let requested = args.size.unwrap_or(128);
+    let size = requested.min(crate::MAX_DATA_BYTES);
+    let word_size = args.word_size.filter(|width| matches!(width, 4 | 8));
+    let report = crate::inspect_native_data(binary, &crate::DataQuery { address, size, word_size })
+        .map_err(|error| error_chain(&error))?;
+    let zero_fill = report.spans.iter().any(|span| span.status == crate::DataStatus::ZeroFill);
+    let initialised = report
+        .spans
+        .iter()
+        .any(|span| span.status == crate::DataStatus::Stored && span.permissions.is_some_and(|perms| perms.write));
+    let value = serde_json::to_value(report).map_err(|error| error.to_string())?;
+    let mut value =
+        project_tool_view(value, ToolViewKind::InspectData, args.view).map_err(|error| error_chain(&error))?;
+    if size < requested {
+        value["truncated"] = serde_json::json!(true);
+        value["requested_size"] = serde_json::json!(requested);
+    }
+    if let Some(width) = args.word_size.filter(|_| word_size.is_none()) {
+        value["requested_word_size"] = serde_json::json!(width);
+    }
+    if zero_fill {
+        value["zero_fill_note"] = serde_json::json!(format!(
+            "zero-fill (.bss) bytes hold nothing until the program writes them: read_data at {address:#x} \
+             names the functions that store there and the constants they store"
+        ));
+    } else if initialised && let Some(note) = loader_filled_note(binary, address, address.saturating_add(size as u64)) {
+        value["initial_value_note"] = Value::from(note);
+    } else if initialised {
+        value["initial_value_note"] = serde_json::json!(format!(
+            "writable data stored in the file: these are its initial values, which the program may \
+             change; read_data at {address:#x} names the stores the analysis records there"
+        ));
+    }
+    Ok(value)
+}
+
+/// File tools that take a `raw` selector in place of their native-image arguments, run in the session for it (see
+/// [`inspect_data`]).
 pub const RAW_CAPABLE_FILE_TOOLS: [&str; 1] = ["inspect_data"];
 
 /// Whether the tool `name` accepts a Raw Project selector.

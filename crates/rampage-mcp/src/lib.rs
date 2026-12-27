@@ -1369,9 +1369,13 @@ impl RampageServer {
         }
         if let Some(tool) = self.file_tools.iter().find(|tool| tool.name == name) {
             match raw {
-                // A raw-capable file tool reads the Raw image itself, from its own arguments.
-                Some(raw) if tools::raw_capable(name) => {
+                // The session's Raw project holds the decoded image and the names given to it.
+                Some(raw) if name == "inspect_data" => {
                     arguments.insert(RAW.to_owned(), raw);
+                    return match tools::inspect_data(&self.session, Value::Object(arguments)) {
+                        Ok(output) => CallToolResult::success(vec![ContentBlock::text(output.to_string())]),
+                        Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+                    };
                 }
                 Some(_) => return CallToolResult::error(vec![ContentBlock::text(raw_refusal(name))]),
                 None => {}

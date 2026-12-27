@@ -4,6 +4,8 @@
 bytes and candidate words without function discovery, annotation sidecar access, or edits.
 The CLI and MCP use the lightweight retained-binary API, not a Project's eager stub/thunk naming indexes.
 Native metadata opening also skips optional Go/Objective-C symbol-recovery scans; normal loading retains them.
+Over MCP, a call with a `raw` selector reads the session's Raw project when it is open, so `at` takes the names given
+with `rename`; otherwise it reads the image without running discovery.
 A Project also exposes `inspect_data` as a convenience wrapper.
 
 ## Requests

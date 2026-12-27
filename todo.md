@@ -237,10 +237,12 @@ decoded code.
   `from: {region, offset}`, and the reset code is followed by a bounded Thumb interpreter whose copies are reported
   in `raw.scatter_load` and mapped by default; on the run's image all six non-empty copies and fills map and the
   jump target decompiles.
-- [ ] **Raw selectors with decode re-decode on every call**: the session's cache key hashes the decoded bytes, so
-  each call decodes again before it can find the project (key the cache on the selector and source metadata
+- [x] (2026-12-27) **Raw selectors with decode re-decode on every call**: the session's cache key hashes the decoded
+  bytes, so each call decodes again before it can find the project (key the cache on the selector and source metadata
   first). `inspect_data` opens its Raw image outside `Session::open_raw` (a file tool has no session), so analyst
   names do not resolve in `at` and its 16 KiB input budget refuses large selectors; route it through the session.
+  Done: the session remembers what each selector opened with the file's stamp, and `inspect_data` reads the session's
+  project (21 ms a call before for a 6 MiB xz image, under 1 ms now).
 - [x] **Second Haiku run (2026-11-15, after cd681a9).** With the decoded image open as a Raw project, Haiku found
   the startup copy/zero routine, the relocated code's run addresses, the updater's main loop, the sum ranges, and
   USB, MIDI and storage strings, in 63 turns ($0.64). Started from a folder only, it used `list_dir` and got as far.

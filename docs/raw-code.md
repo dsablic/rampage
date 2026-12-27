@@ -526,7 +526,7 @@ These tools take the `raw` selector:
 | --- | --- |
 | Overview and triage | `binary_info`, `triage`, `triage_report`, `find_main`, `function_summary`, `capabilities` |
 | Functions and code | `list_functions`, `disassemble`, `function_graph`, `decompile`, `xrefs`, `search`, `analysis_diagnostics`, `entry_diagnostics` |
-| Data | `list_strings`, `read_data`, `inspect_data` (a file tool) |
+| Data | `list_strings`, `read_data`, `inspect_data` (a file tool; takes the project's names once it is open) |
 | Annotations | `rename`, `set_comment`, `annotate_batch`, `list_annotations`, `undo`, `redo` |
 | Execution | `evaluate_function` (processors the interpreter supports, Cortex-M, MIPS32 and Xtensa among them) |
 | Peripherals | `import_svd`, `peripheral_access`, `peripheral_map` |

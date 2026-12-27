@@ -458,9 +458,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - An ARM code address with the Thumb bit set is read as Thumb only where the code is known to be Thumb (an
   M-profile image, a Thumb range, a mode discovery learned there, or a C++ vtable slot); elsewhere the odd address
   is used as given, with a note.
-- A Raw selector with `decode` decodes its input again on every call before the session finds the project, and
-  `inspect_data` opens Raw images outside the session, so analyst names do not resolve in its `at` and its 16 KiB
-  input budget refuses large selectors.
+- A session finds the project of a Raw selector it opened before by the file's length, times and inode, without
+  reading the file. A file changed less than two seconds ago, or named through a symlink, is read (and decoded) again
+  on each call. So is every file in a new session or CLI run.
 - An Intel HEX or S-record file opens by path alone only when its lowest record run starts with a Cortex-M vector
   table that checks out; any other processor needs the `raw` selector with its profile, and nothing is guessed.
 - The MCP session target (a call without `path`) is per connection and kept in memory only: a new connection, or
