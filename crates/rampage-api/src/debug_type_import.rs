@@ -26,6 +26,9 @@ pub(crate) fn is_signature_seal(text: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct DebugTypesRequest {
     pub pdb: Option<PathBuf>,
+    /// Embedded DWARF types to import, with what they use; empty for all of them, or as many as fit.
+    #[serde(default)]
+    pub types: Vec<String>,
     #[serde(default)]
     pub apply: bool,
     pub review_sha256: Option<String>,
@@ -41,7 +44,7 @@ fn default_limit() -> usize {
 
 impl Default for DebugTypesRequest {
     fn default() -> Self {
-        Self { pdb: None, apply: false, review_sha256: None, offset: 0, limit: default_limit() }
+        Self { pdb: None, types: Vec::new(), apply: false, review_sha256: None, offset: 0, limit: default_limit() }
     }
 }
 
@@ -266,8 +269,9 @@ fn check_manifest(manifest: &DebugTypesManifest) -> Result<(), ApiError> {
                 fact.address == signature.address
                     && fact.type_id == signature.producer_type_id
                     && fact.unsupported.is_empty()
+                    && graph::signature(&producer, &plan, &fact.type_id, &fact.parameter_names)
+                        .is_ok_and(|declaration| declaration == signature.declaration)
             })
-            || graph::signature(&producer, &plan, &signature.producer_type_id)? != signature.declaration
         {
             return Err(invalid("signature is not justified by retained producer evidence"));
         }
@@ -351,9 +355,19 @@ fn validate_signature_entries(project: &Project, annotations: &Annotations) -> R
     Ok(())
 }
 
+/// The loader has read these lists already; only sets of their addresses are built from them.
+const MAX_ENTRY_METADATA: usize = 1 << 20;
+const MAX_IMPORTS: usize = 1 << 16;
+
+fn entry_metadata_exceeds_bounds(binary: &rampage_loaders::Binary) -> bool {
+    [binary.symbols.len(), binary.exports.len(), binary.function_starts.len()]
+        .into_iter()
+        .any(|count| count > MAX_ENTRY_METADATA)
+}
+
 fn signature_entry_witnesses(project: &Project) -> Result<BTreeSet<u64>, ApiError> {
     let binary = &project.binary;
-    if binary.symbols.len() > 8192 || binary.exports.len() > 8192 || binary.function_starts.len() > 8192 {
+    if entry_metadata_exceeds_bounds(binary) {
         return Err(invalid("signature entry metadata exceeds checked replay bounds"));
     }
     let entries: BTreeSet<_> = binary
@@ -428,8 +442,9 @@ fn validate_retained(annotations: &Annotations) -> Result<(), ApiError> {
             return Err(invalid("library references a missing proof"));
         }
     }
+    let proofs = SignatureProofs::read(annotations)?;
     for (&address, text) in annotations.signatures() {
-        signature_declaration_at(text, Some(address), annotations)?;
+        proofs.declaration_at(text, Some(address))?;
     }
     Ok(())
 }
@@ -487,28 +502,34 @@ pub(crate) fn operations(annotations: &Annotations) -> Result<Vec<WorkerOperatio
         .collect())
 }
 
-pub(crate) fn signature_declaration<'a>(text: &'a str, annotations: &Annotations) -> Result<&'a str, ApiError> {
-    signature_declaration_at(text, None, annotations)
-}
+/// The retained proofs, read once for all signatures of a program.
+pub(crate) struct SignatureProofs(Vec<DebugTypesManifest>);
 
-fn signature_declaration_at<'a>(
-    text: &'a str,
-    address: Option<u64>,
-    annotations: &Annotations,
-) -> Result<&'a str, ApiError> {
-    let Some(sealed) = text.strip_prefix(SIGNATURE_MAGIC) else { return Ok(text) };
-    if text.len() > 8192 {
-        return Err(invalid("oversized sealed signature"));
+impl SignatureProofs {
+    pub(crate) fn read(annotations: &Annotations) -> Result<Self, ApiError> {
+        let sealed = annotations.signatures().values().any(|text| text.starts_with(SIGNATURE_MAGIC));
+        Ok(Self(if sealed { manifests(annotations)? } else { Vec::new() }))
     }
-    let (id, declaration) = sealed.split_once('\n').ok_or_else(|| invalid("invalid signature seal"))?;
-    let proofs = manifests(annotations)?;
-    let proof = proofs.iter().find(|proof| proof.id == id).ok_or_else(|| invalid("missing signature proof"))?;
-    if !proof.signatures.iter().any(|signature| {
-        signature.declaration == declaration && address.is_none_or(|address| signature.address == address)
-    }) {
-        return Err(invalid("sealed declaration/address does not match retained proof"));
+
+    /// The C declaration of a stored signature, whose seal a proof must match.
+    pub(crate) fn declaration<'a>(&self, text: &'a str) -> Result<&'a str, ApiError> {
+        self.declaration_at(text, None)
     }
-    Ok(declaration)
+
+    fn declaration_at<'a>(&self, text: &'a str, address: Option<u64>) -> Result<&'a str, ApiError> {
+        let Some(sealed) = text.strip_prefix(SIGNATURE_MAGIC) else { return Ok(text) };
+        if text.len() > 8192 {
+            return Err(invalid("oversized sealed signature"));
+        }
+        let (id, declaration) = sealed.split_once('\n').ok_or_else(|| invalid("invalid signature seal"))?;
+        let proof = self.0.iter().find(|proof| proof.id == id).ok_or_else(|| invalid("missing signature proof"))?;
+        if !proof.signatures.iter().any(|signature| {
+            signature.declaration == declaration && address.is_none_or(|address| signature.address == address)
+        }) {
+            return Err(invalid("sealed declaration/address does not match retained proof"));
+        }
+        Ok(declaration)
+    }
 }
 
 fn seal(proof: &DebugTypesManifest, signature: &DebugTypesSignature) -> String {
@@ -527,15 +548,40 @@ struct Source {
     pdb: Option<rampage_loaders::pdb::PdbProvenance>,
 }
 
+/// The chosen DWARF types; without a choice the whole graph, or as much of it as fits when that is refused.
+fn dwarf_report(project: &Project, types: &[String]) -> Result<DebugTypeReport, ApiError> {
+    let select = |names: &[String]| {
+        let index = project.dwarf_types().map_err(|reason| format!("no DWARF type information: {reason}"))?;
+        index.select(&project.binary, names)
+    };
+    if !types.is_empty() {
+        return select(types).map_err(invalid);
+    }
+    let whole = rampage_loaders::debug::type_graph(&project.binary).map_err(invalid)?;
+    if !whole.types.is_empty() {
+        return Ok(whole);
+    }
+    match select(&[]) {
+        Ok(mut partial) if partial.types.len() > 1 => {
+            partial.warnings.splice(0..0, whole.warnings);
+            Ok(partial)
+        }
+        _ => Ok(whole),
+    }
+}
+
 fn source(project: &Project, request: &DebugTypesRequest) -> Result<Source, ApiError> {
     crate::debug_layout_import::check_backing(project)?;
     let source = if let Some(path) = &request.pdb {
+        if !request.types.is_empty() {
+            return Err(invalid("`types` chooses embedded DWARF types; a PDB is imported whole"));
+        }
         let (report, provenance) =
             rampage_loaders::pdb::matched_types_checked(path, &project.binary).map_err(invalid)?;
         provenance.validate_current().map_err(invalid)?;
         Source { report, pdb: Some(provenance) }
     } else {
-        Source { report: rampage_loaders::debug::type_graph(&project.binary).map_err(invalid)?, pdb: None }
+        Source { report: dwarf_report(project, &request.types)?, pdb: None }
     };
     crate::debug_layout_import::check_backing(project)?;
     Ok(source)
@@ -611,11 +657,9 @@ impl Project {
         validate_options(annotations, options)?;
         let image = rampage_arch::hex::bytes(&crate::debug_layout_import::image_digest(self)?);
         let specifications = crate::debug_layout_import::current_specification_digest()?;
-        if self.binary.symbols.len() > 8192
-            || self.binary.exports.len() > 8192
-            || self.binary.function_starts.len() > 8192
-            || self.binary.imports.len() > 1024
-            || self.binary.import_slots.len() > 1024
+        if entry_metadata_exceeds_bounds(&self.binary)
+            || self.binary.imports.len() > MAX_IMPORTS
+            || self.binary.import_slots.len() > MAX_IMPORTS
             || self.binary.segments.len() > 256
         {
             return Err(invalid("selected image metadata exceeds checked native-work bounds"));
@@ -697,7 +741,7 @@ impl Project {
                 preserved += 1;
                 continue;
             }
-            match graph::signature(producer, &plan, &fact.type_id) {
+            match graph::signature(producer, &plan, &fact.type_id, &fact.parameter_names) {
                 Ok(declaration) => signatures.push(DebugTypesSignature {
                     address: fact.address,
                     declaration,

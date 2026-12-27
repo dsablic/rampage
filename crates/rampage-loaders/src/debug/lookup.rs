@@ -67,10 +67,10 @@ impl SectionData {
 
 /// The DWARF sections a lookup reads; compressed sections are inflated once, the rest borrow the image.
 #[derive(Debug, Default)]
-struct Sections {
-    big_endian: bool,
+pub(super) struct Sections {
+    pub(super) big_endian: bool,
     /// Length of the image the ranges index, checked on every lookup.
-    image_len: usize,
+    pub(super) image_len: usize,
     info: SectionData,
     abbrev: SectionData,
     str: SectionData,
@@ -82,7 +82,7 @@ struct Sections {
 }
 
 impl Sections {
-    fn load(object: &object::File<'_>, image: &[u8]) -> Result<Self, String> {
+    pub(super) fn load(object: &object::File<'_>, image: &[u8]) -> Result<Self, String> {
         let mut sections =
             Sections { big_endian: !object.is_little_endian(), image_len: image.len(), ..Sections::default() };
         let mut total = 0u64;
@@ -132,7 +132,7 @@ impl Sections {
         Ok(sections)
     }
 
-    fn dwarf<'a>(&'a self, image: &'a [u8]) -> Dwarf<DebugReader<'a>> {
+    pub(super) fn dwarf<'a>(&'a self, image: &'a [u8]) -> Dwarf<DebugReader<'a>> {
         let endian = if self.big_endian { RunTimeEndian::Big } else { RunTimeEndian::Little };
         fn slice(data: &[u8], endian: RunTimeEndian) -> DebugReader<'_> {
             EndianSlice::new(data, endian)
@@ -177,29 +177,31 @@ pub struct DwarfIndexStats {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct IndexEntry {
-    die: usize,
-    rank: u8,
+pub(super) struct IndexEntry {
+    pub(super) die: usize,
+    pub(super) rank: u8,
+    /// A struct, class or union.
+    pub(super) record: bool,
 }
 
 /// Name → DIE index over every unit's named types: top-level ones, those in namespaces, and the records and enums
 /// nested in classes. A typedef nested in a class is found through its class instead ([`DieReader::nested`]).
 #[derive(Debug)]
 pub struct DwarfTypeIndex {
-    sections: Sections,
+    pub(super) sections: Sections,
     /// Start of each unit, ascending. Offsets into `.debug_types` continue where `.debug_info` ends, here and in every
     /// DIE offset, so one number names a DIE of either section.
-    units: Vec<usize>,
+    pub(super) units: Vec<usize>,
     /// Length of `.debug_info`, where the numbering of `.debug_types` starts.
-    info_bytes: usize,
+    pub(super) info_bytes: usize,
     /// The DIE each type unit defines, by the unit's signature.
-    signatures: BTreeMap<u64, usize>,
+    pub(super) signatures: BTreeMap<u64, usize>,
     /// Entries per qualified name, in ascending DIE order.
-    names: BTreeMap<String, Vec<IndexEntry>>,
+    pub(super) names: BTreeMap<String, Vec<IndexEntry>>,
     /// Namespace prefixes (`a::b::`) and, for each namespaced indexed DIE, its prefix.
-    prefixes: Vec<String>,
-    scopes: BTreeMap<usize, u32>,
-    stats: DwarfIndexStats,
+    pub(super) prefixes: Vec<String>,
+    pub(super) scopes: BTreeMap<usize, u32>,
+    pub(super) stats: DwarfIndexStats,
 }
 
 #[derive(Default)]
@@ -444,7 +446,7 @@ fn split_scope(name: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn split_keyword(name: &str) -> (Option<gimli::DwTag>, &str) {
+pub(super) fn split_keyword(name: &str) -> (Option<gimli::DwTag>, &str) {
     for (keyword, tag) in [
         ("struct ", gimli::DW_TAG_structure_type),
         ("union ", gimli::DW_TAG_union_type),
@@ -615,7 +617,7 @@ fn skim_children(
                         skim.names.entry(key).or_default()
                     }
                 };
-                entries.push(IndexEntry { die, rank: rank(tag, declaration) });
+                entries.push(IndexEntry { die, rank: rank(tag, declaration), record: record_tag(tag) });
                 skim.stats.named_types += 1;
             }
         }
@@ -776,29 +778,33 @@ pub struct DwarfSelectionStep {
 
 /// The attributes a lookup uses from one DIE.
 #[derive(Debug, Clone)]
-struct Die {
-    offset: usize,
-    tag: gimli::DwTag,
-    name: Option<String>,
-    target: Option<usize>,
+pub(super) struct Die {
+    pub(super) offset: usize,
+    pub(super) tag: gimli::DwTag,
+    pub(super) name: Option<String>,
+    pub(super) target: Option<usize>,
     /// The type unit's DIE that defines what this one declares.
-    definition: Option<usize>,
-    byte_size: Option<u64>,
-    declaration: bool,
-    member_location: Option<u64>,
-    bit_size: Option<u64>,
-    data_bit_offset: Option<u64>,
-    bit_offset: Option<u64>,
-    count: Option<u64>,
-    upper: Option<u64>,
-    lower: Option<u64>,
-    value: Option<i128>,
-    decl_line: Option<u64>,
-    external: bool,
-    address_size: u8,
+    pub(super) definition: Option<usize>,
+    pub(super) byte_size: Option<u64>,
+    pub(super) encoding: Option<gimli::DwAte>,
+    /// A definition's declaration elsewhere (`DW_AT_specification`), which holds what the definition leaves out.
+    pub(super) specification: Option<usize>,
+    pub(super) low_pc: Option<u64>,
+    pub(super) declaration: bool,
+    pub(super) member_location: Option<u64>,
+    pub(super) bit_size: Option<u64>,
+    pub(super) data_bit_offset: Option<u64>,
+    pub(super) bit_offset: Option<u64>,
+    pub(super) count: Option<u64>,
+    pub(super) upper: Option<u64>,
+    pub(super) lower: Option<u64>,
+    pub(super) value: Option<i128>,
+    pub(super) decl_line: Option<u64>,
+    pub(super) external: bool,
+    pub(super) address_size: u8,
 }
 
-struct DieReader<'d, 'a> {
+pub(super) struct DieReader<'d, 'a> {
     dwarf: &'d Dwarf<DebugReader<'a>>,
     index: &'d DwarfTypeIndex,
     units: BTreeMap<usize, Unit<DebugReader<'a>>>,
@@ -815,7 +821,7 @@ type Candidate = (DwarfTypeDefinition, usize, String);
 type ArrayShape = (Die, Vec<Option<u64>>, Option<u64>);
 
 impl<'d, 'a> DieReader<'d, 'a> {
-    fn new(dwarf: &'d Dwarf<DebugReader<'a>>, index: &'d DwarfTypeIndex) -> Self {
+    pub(super) fn new(dwarf: &'d Dwarf<DebugReader<'a>>, index: &'d DwarfTypeIndex) -> Self {
         Self {
             dwarf,
             index,
@@ -832,7 +838,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
         self.work.clone()
     }
 
-    fn exhausted(&self) -> bool {
+    pub(super) fn exhausted(&self) -> bool {
         self.work.dies_read >= MAX_LOOKUP_DIES || self.steps >= MAX_LOOKUP_STEPS
     }
 
@@ -852,7 +858,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
         Ok(())
     }
 
-    fn unit_of(&mut self, die: usize) -> Result<usize, String> {
+    pub(super) fn unit_of(&mut self, die: usize) -> Result<usize, String> {
         let position = self.index.units.partition_point(|&unit| unit <= die);
         let start = *position.checked_sub(1).and_then(|at| self.index.units.get(at)).ok_or("DIE outside every unit")?;
         if !self.units.contains_key(&start) {
@@ -875,7 +881,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
     }
 
     /// Reads one DIE. A declaration that names a type unit's signature reads as the type that unit defines.
-    fn die(&mut self, offset: usize) -> Result<Die, String> {
+    pub(super) fn die(&mut self, offset: usize) -> Result<Die, String> {
         let die = self.stored_die(offset)?;
         match die.definition {
             Some(definition) => self.stored_die(definition),
@@ -900,7 +906,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
         Ok(die)
     }
 
-    fn children(&mut self, offset: usize) -> Result<(Vec<Die>, bool), String> {
+    pub(super) fn children(&mut self, offset: usize) -> Result<(Vec<Die>, bool), String> {
         self.step()?;
         if let Some(children) = self.children.get(&offset) {
             return Ok(children.clone());
@@ -932,7 +938,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
     }
 
     /// Index-like entries for a type nested in a class that the index leaves out: a member typedef.
-    fn nested(&mut self, name: &str) -> Result<Vec<IndexEntry>, String> {
+    pub(super) fn nested(&mut self, name: &str) -> Result<Vec<IndexEntry>, String> {
         let Some((scope, last)) = split_scope(name) else { return Ok(Vec::new()) };
         let mut classes = self.index.names.get(scope).cloned().unwrap_or_default();
         classes.sort_by_key(|entry| (entry.rank, entry.die));
@@ -940,15 +946,32 @@ impl<'d, 'a> DieReader<'d, 'a> {
         for class in classes.iter().take(MAX_LOOKUP_CANDIDATES) {
             for child in self.children(class.die)?.0 {
                 if indexed_tag(child.tag) && child.name.as_deref() == Some(last) {
-                    found.push(IndexEntry { die: child.offset, rank: rank(child.tag, child.declaration) });
+                    found.push(IndexEntry {
+                        die: child.offset,
+                        rank: rank(child.tag, child.declaration),
+                        record: record_tag(child.tag),
+                    });
                 }
             }
         }
         Ok(found)
     }
 
+    /// The functions a compilation unit defines at an address, outside classes and other functions.
+    pub(super) fn functions(&mut self, unit: usize) -> Result<Vec<usize>, String> {
+        let start = self.unit_of(unit)?;
+        let unit = &self.units[&start];
+        let mut found = Vec::new();
+        let mut tree = unit.entries_tree(None).map_err(|error| error.to_string())?;
+        let root = tree.root().map_err(|error| error.to_string())?;
+        if root.entry().tag() == gimli::DW_TAG_compile_unit {
+            unit_functions(root.children(), start, 0, &mut found).map_err(|error| error.to_string())?;
+        }
+        Ok(found)
+    }
+
     /// Follows typedefs and qualifiers to the type that has a layout, with the typedef chain it crossed.
-    fn strip(&mut self, mut die: Die) -> Result<(Die, Vec<String>), String> {
+    pub(super) fn strip(&mut self, mut die: Die) -> Result<(Die, Vec<String>), String> {
         let mut chain = Vec::new();
         for _ in 0..MAX_TYPE_CHAIN {
             if !matches!(
@@ -975,7 +998,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
     }
 
     /// A declaration's complete definition elsewhere in the image, found by name through the index.
-    fn complete(&mut self, die: Die) -> Result<Die, String> {
+    pub(super) fn complete(&mut self, die: Die) -> Result<Die, String> {
         if !die.declaration || !record_tag(die.tag) && die.tag != gimli::DW_TAG_enumeration_type {
             return Ok(die);
         }
@@ -999,7 +1022,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
     }
 
     /// A type's keyword and name, qualified with the namespaces and classes around it.
-    fn spelled(&self, die: &Die) -> String {
+    pub(super) fn spelled(&self, die: &Die) -> String {
         let keyword = match die.tag {
             gimli::DW_TAG_structure_type => "struct ",
             gimli::DW_TAG_union_type => "union ",
@@ -1048,7 +1071,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
         Ok(format!("{prefix}...{suffix}"))
     }
 
-    fn dimensions(&mut self, array: &Die) -> Result<(Vec<Option<u64>>, bool), String> {
+    pub(super) fn dimensions(&mut self, array: &Die) -> Result<(Vec<Option<u64>>, bool), String> {
         let (children, truncated) = self.children(array.offset)?;
         let dimensions = children
             .iter()
@@ -1529,7 +1552,24 @@ fn parse_segment(segment: &str) -> Result<(&str, Vec<u64>), String> {
     Ok((name, indices))
 }
 
-fn record_tag(tag: gimli::DwTag) -> bool {
+fn unit_functions(
+    mut children: gimli::EntriesTreeIter<'_, '_, DebugReader<'_>>,
+    start: usize,
+    depth: usize,
+    found: &mut Vec<usize>,
+) -> gimli::Result<()> {
+    while let Some(child) = children.next()? {
+        let entry = child.entry();
+        if entry.tag() == gimli::DW_TAG_subprogram && entry.attr_value(gimli::DW_AT_low_pc).is_some() {
+            found.push(start + entry.offset().0);
+        } else if entry.tag() == gimli::DW_TAG_namespace && depth < MAX_NAMESPACE_DEPTH {
+            unit_functions(child.children(), start, depth + 1, found)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn record_tag(tag: gimli::DwTag) -> bool {
     matches!(tag, gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type)
 }
 
@@ -1567,6 +1607,9 @@ fn read_die(
         target: None,
         definition: die_signature(entry).and_then(|signature| signatures.get(&signature).copied()),
         byte_size: None,
+        encoding: None,
+        specification: None,
+        low_pc: None,
         declaration: false,
         member_location: None,
         bit_size: None,
@@ -1589,6 +1632,13 @@ fn read_die(
                     .map(|name| String::from_utf8_lossy(name.slice()).into_owned());
             }
             gimli::DW_AT_type => die.target = reference(value),
+            gimli::DW_AT_specification => die.specification = reference(value),
+            gimli::DW_AT_low_pc => die.low_pc = dwarf.attr_address(unit, value).ok().flatten(),
+            gimli::DW_AT_encoding => {
+                if let AttributeValue::Encoding(encoding) = value {
+                    die.encoding = Some(encoding);
+                }
+            }
             gimli::DW_AT_byte_size => die.byte_size = value.udata_value(),
             gimli::DW_AT_declaration => die.declaration = matches!(value, AttributeValue::Flag(true)),
             gimli::DW_AT_external => die.external = matches!(value, AttributeValue::Flag(true)),

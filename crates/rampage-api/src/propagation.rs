@@ -17,6 +17,9 @@ use crate::{ApiError, Project};
 pub const MAX_PROPAGATION_FUNCTIONS: usize = 32;
 pub const MAX_PROPAGATION_EDGES: usize = 256;
 pub const MAX_PROPAGATION_CANDIDATES: usize = 256;
+/// Code the automatic pass may read besides the function decompiled: each neighbour is decompiled at least twice, and
+/// one interpreter loop of 50 KiB alone takes longer than the worker's whole limit.
+const MAX_AUTOMATIC_CODE: u64 = 16 * 1024;
 
 pub(crate) type DerivedHints = BTreeMap<u64, Vec<DerivedTypeHint>>;
 type NativePassResult = (PropagationResult, BTreeSet<u64>, Vec<rampage_decompiler::worker::WorkerOperation>);
@@ -28,6 +31,8 @@ struct PropagationPass<'a> {
     address: u64,
     request: &'a PropagationRequest,
     context: &'a BTreeSet<u64>,
+    /// Neighbours the automatic pass gave up on, with the reason; `None` for a requested propagation.
+    failed: Option<&'a std::cell::RefCell<BTreeMap<u64, String>>>,
     bootstrap: &'a [rampage_decompiler::worker::WorkerOperation],
     cancellation: Option<&'a std::sync::atomic::AtomicBool>,
 }
@@ -224,7 +229,7 @@ fn lazy_context_with_fingerprint(
     if !fresh {
         let request =
             PropagationRequest { address, apply: false, max_functions: 8, max_candidates: MAX_PROPAGATION_CANDIDATES };
-        let derived = project.derive_types(state, options, annotations, address, &request, Some(cancellation));
+        let derived = project.derive_types(state, options, annotations, address, &request, true, Some(cancellation));
         check_cancellation(Some(cancellation))?;
         let mut context = match derived {
             Ok((result, functions)) => {
@@ -289,9 +294,9 @@ fn lazy_context_with_fingerprint(
 
 fn apply_lazy_context(annotations: &Annotations, context: &LazyContext) -> Result<Annotations, ApiError> {
     let mut candidate = annotations.snapshot();
-    for (&function, value) in &context.values {
-        candidate.set(Field::TypeHint, function, value.clone()).map_err(ApiError::Invalid)?;
-    }
+    let changes: Vec<_> =
+        context.values.iter().map(|(&function, value)| (Field::TypeHint, function, value.clone())).collect();
+    candidate.set_batch_validated(&changes, |_| Ok(())).map_err(ApiError::Invalid)?;
     Ok(candidate)
 }
 
@@ -589,16 +594,40 @@ pub(crate) fn hint_operations_in_context(
         .collect())
 }
 
+struct CallContext {
+    functions: BTreeSet<u64>,
+    truncated: bool,
+    /// Neighbours left out because the code budget had no room for them.
+    too_large: BTreeSet<u64>,
+}
+
 fn call_context(project: &Project, root: u64, limit: usize) -> Result<(BTreeSet<u64>, bool), ApiError> {
+    let context = call_context_within(project, root, limit, None)?;
+    Ok((context.functions, context.truncated))
+}
+
+/// The functions around `root` over direct calls; with `code`, only neighbours that fit in that many bytes together.
+fn call_context_within(project: &Project, root: u64, limit: usize, code: Option<u64>) -> Result<CallContext, ApiError> {
+    let mut room = code;
+    let mut too_large = BTreeSet::new();
     let mut context = BTreeSet::new();
     let mut pending = BTreeSet::from([root]);
     let mut edges = BTreeSet::new();
     while let Some(function) = pending.pop_first() {
-        if context.contains(&function) {
+        if context.contains(&function) || too_large.contains(&function) {
             continue;
         }
         if context.len() == limit {
-            return Ok((context, true));
+            return Ok(CallContext { functions: context, truncated: true, too_large });
+        }
+        if let Some(room) = room.as_mut().filter(|_| function != root) {
+            let blocks = project.analysis()?.program.function_at(function).map(|function| &function.blocks);
+            let size = blocks.into_iter().flatten().map(|block| block.end - block.start).sum::<u64>();
+            if size > *room {
+                too_large.insert(function);
+                continue;
+            }
+            *room -= size;
         }
         if !context.insert(function) {
             continue;
@@ -616,7 +645,7 @@ fn call_context(project: &Project, root: u64, limit: usize) -> Result<(BTreeSet<
                 continue;
             }
             if edges.len() > MAX_PROPAGATION_EDGES {
-                return Ok((context, true));
+                return Ok(CallContext { functions: context, truncated: true, too_large });
             }
             if let Some(caller) = caller {
                 pending.insert(caller);
@@ -626,7 +655,7 @@ fn call_context(project: &Project, root: u64, limit: usize) -> Result<(BTreeSet<
             }
         }
     }
-    Ok((context, false))
+    Ok(CallContext { functions: context, truncated: false, too_large })
 }
 
 #[derive(Clone)]
@@ -901,14 +930,16 @@ impl Project {
         let options = state.options.clone().unwrap_or_else(|| crate::decompile::default_options(&self.binary));
         if !request.apply {
             let snapshot = self.read_annotations_lock().read().expect("annotations lock").checked_read_snapshot()?;
-            let (mut result, functions) = self.derive_types(&state, &options, &snapshot, address, request, None)?;
+            let (mut result, functions) =
+                self.derive_types(&state, &options, &snapshot, address, request, false, None)?;
             prepare_hint_receipt(&snapshot, &functions, request.apply, &mut result)?;
             preflight(&result)?;
             return Ok(result);
         }
         let mut annotations = self.annotations.write().expect("annotations lock");
         annotations.locked_staged_checked(|annotations| {
-            let (mut result, functions) = self.derive_types(&state, &options, annotations, address, request, None)?;
+            let (mut result, functions) =
+                self.derive_types(&state, &options, annotations, address, request, false, None)?;
             prepare_hint_receipt(annotations, &functions, request.apply, &mut result)?;
             let mut changes = Vec::new();
             let mut changed_functions = BTreeSet::new();
@@ -972,6 +1003,7 @@ impl Project {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn derive_types(
         &self,
         state: &crate::decompile::DecompilerState,
@@ -979,9 +1011,13 @@ impl Project {
         annotations: &Annotations,
         address: u64,
         request: &PropagationRequest,
+        automatic: bool,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(PropagationResult, BTreeSet<u64>), ApiError> {
-        let (context, truncated) = call_context(self, address, request.max_functions)?;
+        let budget = automatic.then_some(MAX_AUTOMATIC_CODE);
+        let CallContext { functions: context, truncated, too_large } =
+            call_context_within(self, address, request.max_functions, budget)?;
+        let failed = std::cell::RefCell::default();
         let (mut result, functions) = run_native_passes(context.len(), cancellation, |bootstrap| {
             self.derive_types_pass(PropagationPass {
                 state,
@@ -990,6 +1026,7 @@ impl Project {
                 address,
                 request,
                 context: &context,
+                failed: automatic.then_some(&failed),
                 bootstrap,
                 cancellation,
             })
@@ -1003,11 +1040,21 @@ impl Project {
                 .push("direct-call context truncated by function/edge budget; findings are incomplete".into());
             result.limitations.sort();
         }
+        if !too_large.is_empty() {
+            let left_out: Vec<_> = too_large.iter().map(|function| format!("{function:#x}")).collect();
+            result.limitations.push(format!(
+                "types were not carried to or from {}: more code than the automatic pass reads (16 KiB); \
+                 propagate_types reads them",
+                left_out.join(", ")
+            ));
+            result.limitations.sort();
+        }
         Ok((result, functions))
     }
 
     fn derive_types_pass(&self, pass: PropagationPass<'_>) -> Result<NativePassResult, ApiError> {
-        let PropagationPass { state, options, annotations, address, request, context, bootstrap, cancellation } = pass;
+        let PropagationPass { state, options, annotations, address, request, .. } = pass;
+        let PropagationPass { context, failed, bootstrap, cancellation, .. } = pass;
         let fingerprint = source_fingerprint(self, options, annotations)?;
         let explicit = without_hints(annotations)?;
         let import_stubs: BTreeMap<_, _> = rampage_analysis::functions::stub_names(&self.binary)
@@ -1028,6 +1075,9 @@ impl Project {
             context,
             cancellation,
             |function| {
+                if let Some(reason) = failed.and_then(|failed| failed.borrow().get(&function).cloned()) {
+                    return Err(ApiError::NativeTypeHintUnsupported(reason));
+                }
                 self.decompile_annotation_candidate_with_operations(
                     state,
                     options,
@@ -1036,6 +1086,14 @@ impl Project {
                     NativeDecompileContext { operations: bootstrap, admitted: Some(context), cancellation },
                 )
                 .map(|decompilation| decompilation.structure)
+                .map_err(|error| match (failed, error) {
+                    // The function asked for may still decompile well when a neighbour does not.
+                    (Some(failed), ApiError::Unavailable(reason)) if function != address => {
+                        failed.borrow_mut().insert(function, reason.clone());
+                        ApiError::NativeTypeHintUnsupported(reason)
+                    }
+                    (_, error) => error,
+                })
             },
             &mut graph,
         )?;

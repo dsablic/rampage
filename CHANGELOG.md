@@ -1118,6 +1118,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - `get_type` finds C++ types nested in classes in DWARF (`geo::Tree::Node`, member typedefs included), follows types
   that `-fdebug-types-section` puts in type units (DWARF 4 `.debug_types` and DWARF 5), and reads sections compressed
   with zstd. DWARF type names are now given with their namespaces and classes.
+- `import_debug_types` works on large programs. The new `types` argument imports the DWARF types you name with
+  everything they use and the functions that take them, parameter names included; without it, a file past the
+  whole-file budgets gives the types that fit in place of nothing. Bit-fields, unnamed members, base classes and
+  records known by name only are imported too (see [debug types](docs/debug-types.md)).
+- Decompiling a function whose callers or callees have a signature no longer waits for a very large neighbour, which
+  could take the whole time limit and fail the request, and is several times faster after a type import.
+- `type import-debug` (`import_debug_signatures`) reads compressed DWARF sections and files with type units.
 
 ## 1.22.1 (2026-12-05)
 

@@ -180,8 +180,9 @@ pub(super) fn entry_types(
         super::types::validate(text)?;
         entry_result_dependencies(text, maximum, false, &mut widths)?;
     }
+    let proofs = crate::debug_type_import::SignatureProofs::read(annotations)?;
     for text in annotations.signatures().values() {
-        let text = crate::debug_type_import::signature_declaration(text, annotations)?;
+        let text = proofs.declaration(text)?;
         let text = debug_layout_import::signature(text, &layouts)?;
         super::types::validate(text)?;
         entry_result_dependencies(text, maximum, false, &mut widths)?;

@@ -105,6 +105,7 @@ pub(crate) fn retained_fixture(seed: u64) -> RetainedDebugTypesFixture {
                     address: 0x1000,
                     name: Some("fixture_function".into()),
                     type_id: "function".into(),
+                    parameter_names: Vec::new(),
                     origin,
                     unsupported: vec![],
                 }],

@@ -111,6 +111,10 @@ pub enum DebugTypeKind {
         constant: bool,
         volatile: bool,
     },
+    /// A record known by name only: its definition is absent or was left out. Pointers to it are complete types.
+    Opaque {
+        union: bool,
+    },
     /// Raw producer storage descriptor, always preview-only rather than a C object/typedef.
     Bitfield {
         target: DebugTypeId,
@@ -143,7 +147,7 @@ impl DebugTypeKind {
             Self::Function { parameters, return_type, .. } => {
                 std::iter::once(return_type).chain(parameters.iter()).collect()
             }
-            Self::Scalar { .. } | Self::Unsupported { .. } => Vec::new(),
+            Self::Scalar { .. } | Self::Opaque { .. } | Self::Unsupported { .. } => Vec::new(),
         }
     }
 }
@@ -194,6 +198,9 @@ pub struct DebugSignature {
     pub address: u64,
     pub name: Option<String>,
     pub type_id: DebugTypeId,
+    /// The producer's parameter names in order, empty where it gives none; not every reader fills them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameter_names: Vec<String>,
     pub origin: DebugTypeOrigin,
     pub unsupported: Vec<String>,
 }
@@ -209,6 +216,7 @@ mod tests {
             address: u64::MAX,
             name: Some("owned".into()),
             type_id: "type:1".into(),
+            parameter_names: Vec::new(),
             origin: DebugTypeOrigin { source: DebugSourceKind::Dwarf, unit: Some("cu:0".into()), index: 1 },
             unsupported: Vec::new(),
         };

@@ -1413,14 +1413,16 @@ fn validate_layout_operations(
             }
             named_assertion_seen = true;
         }
-        dependent_seen |= matches!(
-            operation,
-            WorkerOperation::Global { .. }
-                | WorkerOperation::Prototype { .. }
-                | WorkerOperation::RuntimePrototype { .. }
-                | WorkerOperation::TypeHints { .. }
-                | WorkerOperation::LocalVariables { .. }
-        );
+        // Prototypes of known library functions come before any library declaration, so they cannot use one.
+        dependent_seen |= library_seen
+            && matches!(
+                operation,
+                WorkerOperation::Global { .. }
+                    | WorkerOperation::Prototype { .. }
+                    | WorkerOperation::RuntimePrototype { .. }
+                    | WorkerOperation::TypeHints { .. }
+                    | WorkerOperation::LocalVariables { .. }
+            );
         if let Some(budget) = budget {
             budget.check()?;
         }

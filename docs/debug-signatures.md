@@ -9,7 +9,9 @@ Supported signatures expand scalar typedefs by encoding/byte width, ordinary poi
 variadic markers. Native parser type names are sanitized. `const` erasure is reported; volatile/restrict
 signatures are skipped because those qualifiers are not preserved by the native declaration parser.
 
-Aggregate layouts, callbacks, recursive/nested pointer types, unsupported scalar encodings, compressed/split
+Sections compressed with zlib or zstd are read, and type units are passed over.
+
+Aggregate layouts, callbacks, recursive/nested pointer types, unsupported scalar encodings, split
 DWARF and external PDB/dSYM files are not inferred. Relocatable-object DWARF addresses are not imported.
 Unsupported types skip the complete dependent signature. Conflicting declarations at one address are skipped;
 no signature is rebound from a debug entry to another containing function.

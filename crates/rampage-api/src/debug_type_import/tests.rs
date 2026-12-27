@@ -156,7 +156,7 @@ fn aggregate_by_value_callbacks_do_not_gain_abi_approval_from_a_successful_decla
     ]);
     let plan = graph::prepare(&facts).unwrap();
     assert!(!plan.accepted.contains("Callback"));
-    assert!(graph::signature(&facts, &plan, "Callback").is_err());
+    assert!(graph::signature(&facts, &plan, "Callback", &[]).is_err());
     assert!(plan.names.contains(&"Record".to_owned()));
 }
 
@@ -531,13 +531,14 @@ fn measured_manifest() -> DebugTypesManifest {
         address: 0x1000,
         name: Some("example".into()),
         type_id: "Callback".into(),
+        parameter_names: Vec::new(),
         origin: facts.types[3].origin.clone(),
         unsupported: Vec::new(),
     });
     let plan = graph::prepare(&facts).unwrap();
     let actual = engine.parse_type_library(&plan.declarations, None).unwrap();
     graph::compare(&facts, &plan, &actual, &default_model).unwrap();
-    let signature = graph::signature(&facts, &plan, "Callback").unwrap();
+    let signature = graph::signature(&facts, &plan, "Callback", &[]).unwrap();
     let mut manifest = DebugTypesManifest {
         id: String::new(),
         review_sha256: String::new(),
@@ -807,7 +808,7 @@ fn pdb_legacy_conventions_project_only_for_the_measured_windows_x64_unified_cont
                 assert_eq!(observed, explicit);
                 assert!(plan.declarations.contains(&format!("typedef {explicit} struct Record *Callback(")));
                 assert!(
-                    graph::signature(&facts, &plan, "Callback")
+                    graph::signature(&facts, &plan, "Callback", &[])
                         .unwrap()
                         .starts_with(&format!("{explicit} struct Record *debug_signature("))
                 );

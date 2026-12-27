@@ -302,7 +302,9 @@ profiles are not default recognition coverage.
 `import_debug_types` reviews embedded-DWARF or explicitly selected identity-matched PDB types into the project
 library, independently checking retained producer constraints against native measurements. Whole-plan review
 hashes bind atomic library/proof/signature edits; pages do not select writes. Unknown producer alignment and
-unsupported bitfields/qualifiers remain explicit. See [checked debug-type import](debug-types.md).
+unsupported bitfields/qualifiers remain explicit. `types` picks DWARF types by name, with what they use and the
+functions that take them, from a program of any size; without it a file past the whole-file budgets gives the types
+that fit. See [checked debug-type import](debug-types.md).
 
 `import_svd` previews, or with `apply: true` stores, a CMSIS-SVD file's peripherals as annotations, replacing an
 earlier import in one undo step. Decompiled register accesses are volatile and read `TIMER0.CR = uVar1 | 0x21;` with a
@@ -432,7 +434,7 @@ member's offset from the start of the type; `byte_offset: "0x80"` returns the in
 `.debug_types+0x...`) and sections compressed with zlib or zstd are read too. The first DWARF lookup on an
 image skims the DIEs that can name a type once into a name index; each lookup then reads only the requested
 type and what its members name (at most 65,536 DIEs and 16 same-named entries), whatever the image size. Use
-it where the whole-image `import_debug_types`/`import_debug_layouts` previews stop at their budgets.
+it to look at a type; `import_debug_types` with `types` imports it for the decompiler.
 
 On a Go binary (go1.16 and later), `get_type` falls back to Go runtime type metadata when neither the library
 nor DWARF has the name, or reads it directly with `source: "go"`. These are the descriptors Go keeps for

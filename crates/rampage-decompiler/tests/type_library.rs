@@ -630,7 +630,7 @@ fn named_assertions_refuse_incomplete_dependencies_conflicts_and_oversized_recor
             "graph" => {
                 forged[0].identity = Some(serde_json::json!({
                     "kind": 4,
-                    "fields": vec![vec![serde_json::json!({"reference": "int4"}); 256]; 17]
+                    "fields": vec![vec![serde_json::json!({"reference": "int4"}); 256]; 130]
                 }));
             }
             "closure" => forged.retain(|ty| ty.name != "Inner"),
@@ -642,6 +642,11 @@ fn named_assertions_refuse_incomplete_dependencies_conflicts_and_oversized_recor
         assert_eq!(engine.type_inventory().unwrap(), expected);
     }
     engine.parse_type_library("struct Forward; typedef struct Forward *Handle;", None).unwrap();
-    assert!(engine.assert_named_types(&language, organization, &engine.type_inventory().unwrap()).is_err());
+    // A record known by name only may be asserted, and must then still have no members.
+    let forward = engine.type_inventory().unwrap();
+    engine.assert_named_types(&language, organization, &forward).unwrap();
+    engine.parse_type_library("struct Forward { int4 value; };", None).unwrap();
+    let completed = engine.assert_named_types(&language, organization, &forward).unwrap_err().to_string();
+    assert!(completed.contains("metadata differs for \"Forward\""), "{completed}");
     engine.assert_named_types(&language, organization, &expected).unwrap();
 }

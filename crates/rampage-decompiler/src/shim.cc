@@ -5059,8 +5059,7 @@ const char *rampage_decomp_assert_named_shape(void *h, const char *name) noexcep
     try {
         Datatype *type = name == nullptr ? nullptr : handle->arch->types->findByName(name);
         if (type == nullptr) throw LowlevelError("Named assertion type does not exist");
-        std::set<Datatype *> seen;
-        rampage::type_library::assertCompleteGraph(type, seen);
+        rampage::type_library::assertCompleteGraph(type);
         return nullptr;
     } catch (const LowlevelError &error) {
         return setError(handle, error.explain.c_str());

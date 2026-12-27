@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gimli::{AttributeValue, Dwarf, EndianSlice, Reader, RunTimeEndian, Section, Unit};
-use object::{CompressionFormat, Object, ObjectKind, ObjectSection};
+use lookup::Sections;
+use object::{Object, ObjectKind, ObjectSection};
 use serde::Serialize;
 
 use crate::warnings::CappedWarnings;
@@ -10,6 +11,7 @@ use crate::{Binary, Format, LoadError};
 
 mod layouts;
 mod lookup;
+mod selected;
 mod type_graph;
 pub use layouts::{
     DebugLayoutField, DebugLayoutLeaf, DebugLayoutMethod, DebugLayoutParameter, DebugLayoutReport, DebugLayoutScalar,
@@ -21,6 +23,7 @@ pub use lookup::{
     DwarfTypeDefinition, DwarfTypeIndex, DwarfTypeLookup, DwarfTypeRequest, MAX_LOOKUP_CANDIDATES, MAX_LOOKUP_DEPTH,
     MAX_LOOKUP_DIES, MAX_LOOKUP_LIMIT, dwarf_type_index,
 };
+pub use selected::MAX_SELECTED_NAMES;
 pub use type_graph::*;
 
 /// Appended where a whole-image DWARF preview stops at its budget: the targeted lookup has no whole-image budget.
@@ -89,7 +92,6 @@ pub fn signatures(binary: &Binary) -> Result<DebugReport, LoadError> {
         report.warn("DWARF addresses in relocatable objects cannot be imported".to_owned());
         return Ok(report);
     }
-    let endian = if object.is_little_endian() { RunTimeEndian::Little } else { RunTimeEndian::Big };
     let mut total: usize = 0;
     for section in object.sections() {
         let name = section.name().unwrap_or_default();
@@ -104,47 +106,14 @@ pub fn signatures(binary: &Binary) -> Result<DebugReport, LoadError> {
         };
         total = size;
     }
-    let dwarf = Dwarf::load(|id| -> Result<DebugReader<'_>, String> {
-        // Line tables and other unrelated sections are not parsed by this preview.
-        let wanted = matches!(
-            id,
-            gimli::SectionId::DebugInfo
-                | gimli::SectionId::DebugAbbrev
-                | gimli::SectionId::DebugStr
-                | gimli::SectionId::DebugLineStr
-                | gimli::SectionId::DebugStrOffsets
-                | gimli::SectionId::DebugAddr
-        );
-        if !wanted {
-            return Ok(EndianSlice::new(&[], endian));
-        }
-        let section = object.section_by_name(id.name()).or_else(|| {
-            let compressed = id.name().replacen(".debug_", ".zdebug_", 1);
-            object.section_by_name(&compressed)
-        });
-        let Some(section) = section else {
-            return Ok(EndianSlice::new(&[], endian));
-        };
-        if section.compressed_file_range().map_err(|error| error.to_string())?.format != CompressionFormat::None {
-            return Err(format!("compressed DWARF section {} is unsupported", id.name()));
-        }
-        let size = usize::try_from(section.size()).map_err(|_| "DWARF section size overflow".to_owned())?;
-        if size > MAX_DEBUG_BYTES {
-            return Err("DWARF exceeds the 64 MiB section-byte limit".to_owned());
-        }
-        let data = section.data().map_err(|error| error.to_string())?;
-        if data.len() > size {
-            return Err("DWARF section data exceeds its declared size".to_owned());
-        }
-        Ok(EndianSlice::new(data, endian))
-    });
-    let dwarf = match dwarf {
-        Ok(dwarf) => dwarf,
+    let sections = match Sections::load(&object, binary.image_bytes()) {
+        Ok(sections) => sections,
         Err(error) => {
             report.warn(error);
             return Ok(report);
         }
     };
+    let dwarf = sections.dwarf(binary.image_bytes());
     if dwarf.debug_info.reader().is_empty() {
         report.warn("no embedded DWARF .debug_info; external debug files are not searched".to_owned());
         return Ok(report);
@@ -245,12 +214,16 @@ fn read_nodes(dwarf: &Dwarf<DebugReader<'_>>) -> Result<BTreeMap<usize, Node>, S
     let mut name_bytes = 0;
     let mut name_work = 0;
     while let Some(header) = units.next().map_err(|error| error.to_string())? {
+        // Type units hold types alone; a signature cannot use a class passed by value anyway.
+        if matches!(header.type_(), gimli::UnitType::Type { .. }) {
+            continue;
+        }
         count += 1;
         if count > MAX_UNITS {
             return Err("DWARF unit limit exceeded (256)".to_owned());
         }
         if !matches!(header.type_(), gimli::UnitType::Compilation | gimli::UnitType::Partial) {
-            return Err("split or type-unit DWARF is unsupported".to_owned());
+            return Err("split DWARF is unsupported".to_owned());
         }
         let unit = signature_unit(dwarf, header)?;
         let mut entries = unit.entries();

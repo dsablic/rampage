@@ -3316,6 +3316,10 @@
         "review_sha256": {
           "type": "null|string",
           "required": false
+        },
+        "types": {
+          "type": "array",
+          "required": false
         }
       }
     },

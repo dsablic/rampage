@@ -117,7 +117,7 @@ fn modified_elf(modify: impl FnOnce(&mut [u8], usize, usize)) -> debug::DebugRep
 }
 
 #[test]
-fn compressed_debug_sections_are_rejected_without_decompression() {
+fn a_compressed_section_claiming_too_much_is_rejected_without_decompression() {
     let report = modified_elf(|bytes, header, data| {
         bytes[header + 8..header + 16].copy_from_slice(&0x800u64.to_le_bytes());
         bytes[data..data + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -126,7 +126,7 @@ fn compressed_debug_sections_are_rejected_without_decompression() {
         bytes[data + 16..data + 24].copy_from_slice(&1u64.to_le_bytes());
     });
     assert!(report.signatures.is_empty());
-    assert!(report.warnings.iter().any(|warning| warning.contains("compressed DWARF")), "{report:?}");
+    assert!(report.warnings.iter().any(|warning| warning.contains("512 MiB")), "{report:?}");
 }
 
 #[test]

@@ -116,8 +116,9 @@ fn plan_with(
     let highest = super::highest_data_address(&project.binary);
     operations.extend(crate::peripherals::volatile_operations(annotations, highest));
     operations.extend(crate::peripherals::decompiler_operations(&peripherals));
+    let proofs = crate::debug_type_import::SignatureProofs::read(annotations)?;
     for (&address, declaration) in annotations.signatures() {
-        let declaration = crate::debug_type_import::signature_declaration(declaration, annotations)?;
+        let declaration = proofs.declaration(declaration)?;
         let declaration = debug_layout_import::signature(declaration, &layouts)?;
         validate(declaration)?;
         reject_late_type_definitions(declaration, &layouts)?;

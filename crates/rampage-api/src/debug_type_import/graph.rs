@@ -67,6 +67,7 @@ fn named(ty: &DebugType) -> bool {
         ty.kind,
         DebugTypeKind::Struct { .. }
             | DebugTypeKind::Union { .. }
+            | DebugTypeKind::Opaque { .. }
             | DebugTypeKind::Enum { .. }
             | DebugTypeKind::Typedef { .. }
             | DebugTypeKind::Function { .. }
@@ -74,8 +75,10 @@ fn named(ty: &DebugType) -> bool {
 }
 
 fn scalar(ty: &DebugType) -> Result<String, ApiError> {
-    let DebugTypeKind::Scalar { encoding, .. } = ty.kind else { return Err(invalid("not a scalar")) };
+    let DebugTypeKind::Scalar { encoding, c_name } = &ty.kind else { return Err(invalid("not a scalar")) };
     let name = match (encoding, ty.byte_size) {
+        // The native `char` is signed, so it stands only for one the producer says is.
+        (DebugScalarEncoding::Signed, Some(1)) if c_name.as_deref() == Some("char") => "char".to_owned(),
         (DebugScalarEncoding::Void, None | Some(0)) => "void".to_owned(),
         (DebugScalarEncoding::Signed, Some(size @ (1 | 2 | 4 | 8))) => format!("int{size}"),
         (DebugScalarEncoding::Unsigned, Some(size @ (1 | 2 | 4 | 8))) => format!("uint{size}"),
@@ -165,6 +168,11 @@ fn local_reasons(ty: &DebugType) -> Vec<String> {
         DebugTypeKind::Function { convention: model, parameters, variadic, .. } => {
             if *variadic || parameters.len() > 128 || convention(model).is_err() {
                 reasons.push("vararg/unsupported convention or parameter budget".to_owned());
+            }
+        }
+        DebugTypeKind::Opaque { .. } => {
+            if ty.byte_size.is_some() || ty.alignment.is_some() {
+                reasons.push("incomplete record states a size or alignment".to_owned());
             }
         }
         DebugTypeKind::Unsupported { description } => reasons.push(description.clone()),
@@ -321,25 +329,17 @@ fn record_reasons(ty: &DebugType, types: &BTreeMap<&str, &DebugType>) -> Vec<Str
     reasons
 }
 
-fn closure(
-    id: &str,
-    types: &BTreeMap<&str, &DebugType>,
-    local: &BTreeMap<String, Vec<String>>,
-    visiting: &mut BTreeSet<String>,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > MAX_DEBUG_DEPTH {
-        return Err("dependency depth exceeds 32".to_owned());
-    }
-    let ty = types.get(id).ok_or_else(|| format!("missing producer dependency {id}"))?;
-    if local.get(id).is_some_and(|reasons| !reasons.is_empty()) {
-        return Err(format!("unsupported producer dependency {id}"));
-    }
-    if !visiting.insert(id.to_owned()) {
-        return Ok(());
-    }
-    for dependency in ty.kind.references() {
-        closure(dependency, types, local, visiting, depth + 1)?
+/// Everything a type reaches must be present and expressible. References may be cyclic and chains long, so this
+/// visits each type once instead of recursing.
+fn closure(id: &str, types: &BTreeMap<&str, &DebugType>, local: &BTreeMap<String, Vec<String>>) -> Result<(), String> {
+    let mut visited = BTreeSet::from([id]);
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        let ty = types.get(id).ok_or_else(|| format!("missing producer dependency {id}"))?;
+        if local.get(id).is_some_and(|reasons| !reasons.is_empty()) {
+            return Err(format!("unsupported producer dependency {id}"));
+        }
+        pending.extend(ty.kind.references().into_iter().map(String::as_str).filter(|id| visited.insert(id)));
     }
     Ok(())
 }
@@ -380,6 +380,45 @@ fn by_value_visit<'a>(
     Ok(())
 }
 
+/// A function's declaration, whose parameters are named as `names` where that is an identifier C can take here.
+fn function_declaration(
+    ty: &DebugType,
+    name: &str,
+    names: &[String],
+    types: &BTreeMap<&str, &DebugType>,
+    emitted: &BTreeMap<String, String>,
+    unified_windows_x64: bool,
+    depth: usize,
+) -> Result<String, ApiError> {
+    let DebugTypeKind::Function { convention: model, parameters, return_type, variadic: false } = &ty.kind else {
+        return Err(invalid("unsupported inline type declaration"));
+    };
+    let taken: BTreeSet<&str> = emitted.values().map(String::as_str).collect();
+    let mut used = BTreeSet::new();
+    let parameters = if parameters.is_empty() {
+        "void".to_owned()
+    } else {
+        parameters
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let numbered = format!("p{index}");
+                let name = names
+                    .get(index)
+                    .filter(|name| !name.strip_prefix('p').is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit())))
+                    .filter(|name| identifier(name) && !taken.contains(name.as_str()) && used.insert(*name))
+                    .unwrap_or(&numbered);
+                declaration(id, name, types, emitted, unified_windows_x64, depth + 1, false)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ")
+    };
+    let convention = projected_convention(model, unified_windows_x64)?;
+    let declarator = format!("{name}({parameters})");
+    let result = declaration(return_type, &declarator, types, emitted, unified_windows_x64, depth + 1, false)?;
+    if convention.is_empty() { Ok(result) } else { Ok(format!("{convention} {result}")) }
+}
+
 fn declaration(
     id: &str,
     name: &str,
@@ -395,8 +434,8 @@ fn declaration(
     let ty = types.get(id).ok_or_else(|| invalid("missing declarator type"))?;
     if !defining && let Some(alias) = emitted.get(id) {
         let prefix = match ty.kind {
-            DebugTypeKind::Struct { .. } => "struct ",
-            DebugTypeKind::Union { .. } => "union ",
+            DebugTypeKind::Struct { .. } | DebugTypeKind::Opaque { union: false } => "struct ",
+            DebugTypeKind::Union { .. } | DebugTypeKind::Opaque { union: true } => "union ",
             DebugTypeKind::Enum { .. } => "enum ",
             _ => "",
         };
@@ -422,30 +461,8 @@ fn declaration(
             }
             declaration(target, name, types, emitted, unified_windows_x64, depth + 1, false)
         }
-        DebugTypeKind::Function { convention: model, parameters, return_type, variadic: false } => {
-            let parameters = if parameters.is_empty() {
-                "void".to_owned()
-            } else {
-                parameters
-                    .iter()
-                    .enumerate()
-                    .map(|(index, id)| {
-                        declaration(id, &format!("p{index}"), types, emitted, unified_windows_x64, depth + 1, false)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(", ")
-            };
-            let convention = projected_convention(model, unified_windows_x64)?;
-            let result = declaration(
-                return_type,
-                &format!("{name}({parameters})"),
-                types,
-                emitted,
-                unified_windows_x64,
-                depth + 1,
-                false,
-            )?;
-            if convention.is_empty() { Ok(result) } else { Ok(format!("{convention} {result}")) }
+        DebugTypeKind::Function { .. } => {
+            function_declaration(ty, name, &[], types, emitted, unified_windows_x64, depth)
         }
         _ => Err(invalid("unsupported inline type declaration")),
     }
@@ -461,8 +478,8 @@ fn ordering_dependencies<'a>(
         return Err(invalid("declaration dependency depth exceeds 32"));
     }
     let ty = types[id];
-    if matches!(ty.kind, DebugTypeKind::Struct { .. } | DebugTypeKind::Union { .. }) {
-        output.insert(id);
+    // The forward tag emitted before this pass is all there is of an incomplete record.
+    if matches!(ty.kind, DebugTypeKind::Opaque { .. }) {
         return Ok(());
     }
     if named(ty) {
@@ -470,7 +487,10 @@ fn ordering_dependencies<'a>(
         return Ok(());
     }
     if let DebugTypeKind::Pointer { target } = &ty.kind
-        && matches!(types[target.as_str()].kind, DebugTypeKind::Struct { .. } | DebugTypeKind::Union { .. })
+        && matches!(
+            types[target.as_str()].kind,
+            DebugTypeKind::Struct { .. } | DebugTypeKind::Union { .. } | DebugTypeKind::Opaque { .. }
+        )
     {
         return Ok(());
     }
@@ -480,28 +500,78 @@ fn ordering_dependencies<'a>(
     Ok(())
 }
 
+/// As [`ordering_dependencies`], but a record is needed only where it is held by value: a `typedef struct A T;`
+/// stands on the forward tag, so a callback of `A` may take a `T *`.
+fn forward_dependencies<'a>(
+    id: &'a str,
+    types: &BTreeMap<&'a str, &'a DebugType>,
+    output: &mut BTreeSet<&'a str>,
+    by_value: bool,
+    depth: usize,
+) -> Result<(), ApiError> {
+    if depth > MAX_DEBUG_DEPTH {
+        return Err(invalid("declaration dependency depth exceeds 32"));
+    }
+    let ty = types[id];
+    match &ty.kind {
+        DebugTypeKind::Struct { .. } | DebugTypeKind::Union { .. } => {
+            if by_value {
+                output.insert(id);
+            }
+        }
+        DebugTypeKind::Typedef { target, .. } => {
+            output.insert(id);
+            if by_value {
+                forward_dependencies(target, types, output, true, depth + 1)?;
+            }
+        }
+        DebugTypeKind::Enum { .. } | DebugTypeKind::Function { .. } => {
+            output.insert(id);
+        }
+        DebugTypeKind::Pointer { target } => forward_dependencies(target, types, output, false, depth + 1)?,
+        DebugTypeKind::Array { element, .. } => forward_dependencies(element, types, output, true, depth + 1)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 fn emit_visit<'a>(
     id: &'a str,
     types: &BTreeMap<&'a str, &'a DebugType>,
     plan: &Plan,
+    forward: bool,
     visiting: &mut BTreeSet<&'a str>,
     done: &mut BTreeSet<&'a str>,
     text: &mut String,
-    depth: usize,
 ) -> Result<(), ApiError> {
     if done.contains(id) {
         return Ok(());
     }
-    if depth > MAX_DEBUG_DEPTH || !visiting.insert(id) {
+    // `visiting` holds the types on the way here.
+    if visiting.len() > MAX_DEBUG_DEPTH || !visiting.insert(id) {
         return Err(invalid("unsupported declaration cycle; no partial type is imported"));
     }
     let ty = types[id];
+    // The forward tag emitted before this pass is all there is of an incomplete record.
+    if matches!(ty.kind, DebugTypeKind::Opaque { .. }) {
+        visiting.remove(id);
+        return Ok(());
+    }
     let mut required = BTreeSet::new();
-    for dependency in ty.kind.references() {
-        ordering_dependencies(dependency, types, &mut required, 0)?;
+    if forward {
+        let by_value = matches!(ty.kind, DebugTypeKind::Struct { .. } | DebugTypeKind::Union { .. });
+        for dependency in ty.kind.references() {
+            forward_dependencies(dependency, types, &mut required, by_value, 0)?;
+        }
+    } else {
+        for dependency in ty.kind.references() {
+            ordering_dependencies(dependency, types, &mut required, 0)?;
+        }
     }
     // Pointers to records need only the forward tags emitted before this pass.
-    if let DebugTypeKind::Struct { members } | DebugTypeKind::Union { members } = &ty.kind {
+    if let DebugTypeKind::Struct { members } | DebugTypeKind::Union { members } = &ty.kind
+        && !forward
+    {
         required.clear();
         for member in members {
             ordering_dependencies(&member.type_id, types, &mut required, 0)?;
@@ -509,7 +579,7 @@ fn emit_visit<'a>(
     }
     for dependency in required {
         if plan.emitted.contains_key(dependency) {
-            emit_visit(dependency, types, plan, visiting, done, text, depth + 1)?;
+            emit_visit(dependency, types, plan, forward, visiting, done, text)?;
         }
     }
     let name = &plan.emitted[id];
@@ -549,6 +619,14 @@ fn emit_visit<'a>(
     }
     visiting.remove(id);
     done.insert(id);
+    Ok(())
+}
+
+fn emit_all(types: &BTreeMap<&str, &DebugType>, plan: &Plan, forward: bool, text: &mut String) -> Result<(), ApiError> {
+    let mut done = BTreeSet::new();
+    for id in plan.emitted.keys() {
+        emit_visit(id, types, plan, forward, &mut BTreeSet::new(), &mut done, text)?;
+    }
     Ok(())
 }
 
@@ -615,7 +693,7 @@ fn prepare_with_policy(report: &DebugTypeReport, unified_windows_x64: bool) -> R
         unified_windows_x64,
     };
     for ty in &report.types {
-        let eligible = closure(&ty.id, &types, &local, &mut BTreeSet::new(), 0)
+        let eligible = closure(&ty.id, &types, &local)
             .map_err(invalid)
             .and_then(|()| by_value_visit(&ty.id, &types, &mut BTreeSet::new(), &mut BTreeSet::new(), 0));
         if let Err(error) = eligible {
@@ -638,15 +716,23 @@ fn prepare_with_policy(report: &DebugTypeReport, unified_windows_x64: bool) -> R
     let mut text = String::new();
     for (id, name) in &plan.emitted {
         match types[id.as_str()].kind {
-            DebugTypeKind::Struct { .. } => text.push_str(&format!("struct {name};\n")),
-            DebugTypeKind::Union { .. } => text.push_str(&format!("union {name};\n")),
+            DebugTypeKind::Struct { .. } | DebugTypeKind::Opaque { union: false } => {
+                text.push_str(&format!("struct {name};\n"))
+            }
+            DebugTypeKind::Union { .. } | DebugTypeKind::Opaque { union: true } => {
+                text.push_str(&format!("union {name};\n"))
+            }
             _ => {}
         }
     }
-    let mut done = BTreeSet::new();
-    for id in plan.emitted.keys() {
-        emit_visit(id, &types, &plan, &mut BTreeSet::new(), &mut done, &mut text, 0)?;
+    // Saved imports are checked against this text, so the first order stays wherever it works.
+    let tags = text.len();
+    let mut ordered = emit_all(&types, &plan, false, &mut text);
+    if ordered.is_err() {
+        text.truncate(tags);
+        ordered = emit_all(&types, &plan, true, &mut text);
     }
+    ordered?;
     plan.names = plan.emitted.values().cloned().collect();
     plan.names.sort();
     plan.declarations = text;
@@ -807,6 +893,12 @@ fn shape(
                 recurse(id, required(parameter, "type")?)?;
             }
         }
+        DebugTypeKind::Opaque { union } => {
+            number(value, "kind", if *union { 3 } else { 4 })?;
+            if required(value, "fields")?.as_array().is_none_or(|fields| !fields.is_empty()) {
+                return Err(invalid("native incomplete record has fields"));
+            }
+        }
         _ => return Err(invalid("unsupported expanded producer shape")),
     }
     Ok(())
@@ -830,13 +922,16 @@ pub(super) fn compare(
             native.iter().find(|ty| ty.name == *name).ok_or_else(|| invalid("native parser omitted an owned root"))?;
         let producer = types[id.as_str()];
         let expected_kind = match producer.kind {
-            DebugTypeKind::Struct { .. } => NamedTypeKind::Struct,
-            DebugTypeKind::Union { .. } => NamedTypeKind::Union,
+            DebugTypeKind::Struct { .. } | DebugTypeKind::Opaque { union: false } => NamedTypeKind::Struct,
+            DebugTypeKind::Union { .. } | DebugTypeKind::Opaque { union: true } => NamedTypeKind::Union,
             DebugTypeKind::Enum { .. } => NamedTypeKind::Enum,
             DebugTypeKind::Typedef { .. } | DebugTypeKind::Function { .. } => NamedTypeKind::Typedef,
             _ => return Err(invalid("unexpected named producer root")),
         };
-        if counterpart.incomplete
+        // An alias of an incomplete record is incomplete too.
+        let opaque = alias_anchor(id, &types, 0)
+            .is_some_and(|anchor| matches!(types[anchor].kind, DebugTypeKind::Opaque { .. }));
+        if counterpart.incomplete != opaque
             || counterpart.kind != expected_kind
             || extent(id, &types, 0).filter(|size| *size > 0).is_some_and(|size| counterpart.size != Some(size))
             || producer.alignment.is_some_and(|alignment| counterpart.alignment.map(u64::from) != Some(alignment))
@@ -873,13 +968,20 @@ pub(super) fn compare(
     Ok(())
 }
 
-pub(super) fn signature(report: &DebugTypeReport, plan: &Plan, id: &str) -> Result<String, ApiError> {
+pub(super) fn signature(
+    report: &DebugTypeReport,
+    plan: &Plan,
+    id: &str,
+    parameter_names: &[String],
+) -> Result<String, ApiError> {
     if !plan.accepted.contains(id) {
         return Err(invalid("signature dependency is preview-only"));
     }
     let types: BTreeMap<_, _> = report.types.iter().map(|ty| (ty.id.as_str(), ty)).collect();
-    if !matches!(types.get(id).map(|ty| &ty.kind), Some(DebugTypeKind::Function { .. })) {
+    let Some(ty) = types.get(id).filter(|ty| matches!(ty.kind, DebugTypeKind::Function { .. })) else {
         return Err(invalid("signature does not reference a producer function type"));
-    }
-    Ok(format!("{};", declaration(id, "debug_signature", &types, &plan.emitted, plan.unified_windows_x64, 0, true)?))
+    };
+    let unified = plan.unified_windows_x64;
+    let text = function_declaration(ty, "debug_signature", parameter_names, &types, &plan.emitted, unified, 0)?;
+    Ok(format!("{text};"))
 }

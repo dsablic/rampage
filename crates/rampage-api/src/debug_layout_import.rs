@@ -119,8 +119,9 @@ fn validate_replay_source_with(project: &Project, annotations: &Annotations, wor
                 return Err(invalid("stored layout bundle does not match the current image/specification context"));
             }
         }
+        let proofs = crate::debug_type_import::SignatureProofs::read(annotations)?;
         for text in annotations.signatures().values().filter(|text| text.starts_with('!')) {
-            let text = crate::debug_type_import::signature_declaration(text, annotations)?;
+            let text = proofs.declaration(text)?;
             signature(text, &layouts)?;
         }
     }

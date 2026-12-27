@@ -1359,3 +1359,23 @@ fn native_global_value_vs_address_propagates_scalar_vs_pointer_not_just_matching
         assert!(!project.annotations().signatures().contains_key(&callee));
     }
 }
+
+#[test]
+fn the_automatic_pass_leaves_out_neighbours_larger_than_its_code_budget() {
+    let project = new_project(Annotations::in_memory());
+    let size = |address| -> u64 {
+        let analysis = project.analysis().unwrap();
+        analysis.program.function_at(address).unwrap().blocks.iter().map(|block| block.end - block.start).sum()
+    };
+    let whole = call_context_within(&project, CALLER, 8, None).unwrap();
+    assert!(whole.functions.len() > 2 && whole.too_large.is_empty(), "{:?}", whole.functions);
+    // The function asked for never counts against the budget.
+    let alone = call_context_within(&project, CALLER, 8, Some(0)).unwrap();
+    assert_eq!(alone.functions, BTreeSet::from([CALLER]));
+    assert!(!alone.too_large.is_empty() && alone.too_large.is_subset(&whole.functions));
+    let smallest = alone.too_large.iter().copied().min_by_key(|&address| size(address)).unwrap();
+    let some = call_context_within(&project, CALLER, 8, Some(size(smallest))).unwrap();
+    assert!(some.functions.len() >= 2 && some.functions.is_subset(&whole.functions));
+    let read: u64 = some.functions.iter().filter(|&&address| address != CALLER).map(|&address| size(address)).sum();
+    assert!(read <= size(smallest));
+}

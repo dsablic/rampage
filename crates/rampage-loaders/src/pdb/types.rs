@@ -730,6 +730,7 @@ fn make_report(
             address,
             name: Some((*name).clone()),
             type_id: ty.id.clone(),
+            parameter_names: Vec::new(),
             origin: origin(procedure.offset, format!("symbols:{}", procedure.module)),
             unsupported,
         };

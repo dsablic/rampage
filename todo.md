@@ -2210,7 +2210,9 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
 
 - [x] DWARF types at scale: `import_debug_types`/`import_debug_layouts` previews stopped on whole-file budgets on a
   7.9 MB SQLite build, so struct layouts were unreachable. Done: `get_type` DWARF fallback with per-request bounds.
-- [ ] Whole-file DWARF import previews still return nothing at this size; make them return partial results.
+- [x] Whole-file DWARF import previews still return nothing at this size; make them return partial results. Done
+  2026-12-27: `import_debug_types` takes `types`, and without them imports what fits. 1,385 imported layouts from the
+  SQLite build and a 34 MB C++ program equal `llvm-dwarfdump`'s. `import_debug_layouts` keeps its whole-file budgets.
 - [x] DWARF lookup: C++ types nested in classes, DWARF 5 type units / `.debug_types`, zstd-compressed sections. Done
   2026-12-27: layouts of 443 of 447 sampled types equal `llvm-dwarfdump`'s in a 34 MB C++ program, with and without
   type units (the rest: three bit-field structs the check misread, one name past the 512-byte limit).

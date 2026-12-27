@@ -157,3 +157,56 @@ fn owned_c_pdb_forward_tags_without_unique_identity_remain_preview_only() {
     assert!(project.annotation_list().debug_types.is_empty());
     assert!(project.annotation_list().type_library.is_empty());
 }
+
+fn selected() -> Project {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/dwarf-types/selected.elf");
+    Project::new(Binary::open(&path).unwrap())
+}
+
+#[test]
+fn chosen_dwarf_types_name_fields_and_parameters_in_c_until_undone() {
+    let project = selected();
+    let at = project.resolve("device_open").unwrap();
+    let plain = project.decompile(at).unwrap().code;
+    let mut request = DebugTypesRequest { types: vec!["Device".into()], ..Default::default() };
+    let preview = project.import_debug_types(&request).unwrap();
+    assert_eq!((preview.applicable_signatures, preview.preserved_signatures), (3, 0));
+    request.apply = true;
+    request.review_sha256 = Some(preview.review_sha256);
+    let applied = project.import_debug_types(&request).unwrap();
+    assert!(applied.applied && applied.imported_signatures == 3, "{applied:?}");
+    let code = project.decompile(at).unwrap().code;
+    for text in [
+        "device_open(Device *device,char *name)",
+        "device->errors = 0;",
+        "device->state != Idle",
+        "device->state = Running;",
+        "device->operations->open)(device,name)",
+    ] {
+        assert!(code.contains(text), "{text}: {code}");
+    }
+    let total = project.decompile(project.resolve("queue_total").unwrap()).unwrap().code;
+    assert!(total.contains("queue = queue->next"), "{total}");
+    let hidden = project.get_type("hidden").unwrap().metadata;
+    assert!(hidden.incomplete && hidden.fields.is_empty(), "{hidden:?}");
+    project.undo().unwrap();
+    assert_eq!(project.decompile(at).unwrap().code, plain);
+}
+
+#[test]
+fn a_file_too_large_for_the_whole_import_previews_the_types_that_fit() {
+    let project = selected();
+    let preview = project.import_debug_types(&DebugTypesRequest::default()).unwrap();
+    assert!(preview.applicable_types > 100 && preview.applicable_signatures > 20, "{preview:?}");
+    assert!(preview.warnings[0].contains("work limit"), "{:?}", preview.warnings);
+    assert!(preview.warnings.iter().any(|warning| warning.starts_with("partial import")), "{:?}", preview.warnings);
+}
+
+#[test]
+fn types_are_chosen_from_dwarf_only_and_an_unknown_one_imports_nothing() {
+    let project = selected();
+    let request = DebugTypesRequest { types: vec!["Device".into(), "Nope".into()], ..Default::default() };
+    assert!(project.import_debug_types(&request).unwrap_err().to_string().contains("\"Nope\""));
+    let request = DebugTypesRequest { pdb: Some("x.pdb".into()), types: vec!["Device".into()], ..Default::default() };
+    assert!(project.import_debug_types(&request).unwrap_err().to_string().contains("embedded DWARF"));
+}

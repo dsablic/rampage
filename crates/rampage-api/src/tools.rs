@@ -2193,11 +2193,33 @@ struct PeripheralMapArgs {
     limit: Option<usize>,
 }
 
+/// One page of a type import, cut to the types that fit; `next_offset` continues after them.
+fn debug_types_view(result: &crate::DebugTypesImport) -> Result<Value, ApiError> {
+    let mut value = serde_json::to_value(result).map_err(|error| ApiError::Invalid(error.to_string()))?;
+    let mut excess = value.to_string().len().saturating_sub(MAX_RESULT_CHARS - 64);
+    if excess > 0
+        && let Some(details) = value["details"].as_array_mut()
+    {
+        while excess > 0
+            && details.len() > 1
+            && let Some(cut) = details.pop()
+        {
+            excess = excess.saturating_sub(cut.to_string().len() + 1);
+        }
+        let next = result.offset + details.len();
+        value["next_offset"] = Value::from(next);
+    }
+    data_typing_view(&value)
+}
+
 #[derive(serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ImportDebugTypesArgs {
     /// Explicit identity-matched PDB path; omit for embedded DWARF. No recorded path or sidecar is followed.
     pdb: Option<String>,
+    /// DWARF types to import by full name (`ns::Name`), with what they use; omit for all, or as many as fit.
+    #[serde(default)]
+    types: Vec<String>,
     /// Apply the complete reviewed library/signature batch. Preview is read-only.
     #[serde(default)]
     apply: bool,
@@ -4560,14 +4582,15 @@ pub fn tools() -> Vec<Tool> {
             |project, args: ImportDebugTypesArgs| {
                 let request = crate::DebugTypesRequest {
                     pdb: args.pdb.map(std::path::PathBuf::from),
+                    types: args.types,
                     apply: args.apply,
                     review_sha256: args.review_sha256,
                     offset: args.offset.unwrap_or(0),
                     limit: args.limit.unwrap_or(DEFAULT_PAGE),
                 };
                 let result = project
-                    .import_debug_types_with_preflight(&request, |result| data_typing_view(result).map(|_| ()))?;
-                data_typing_view(&result)
+                    .import_debug_types_with_preflight(&request, |result| debug_types_view(result).map(|_| ()))?;
+                debug_types_view(&result)
             },
         )
         .annotates(),

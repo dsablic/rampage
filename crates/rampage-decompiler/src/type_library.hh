@@ -308,32 +308,42 @@ inline void emit(Json &json, Datatype *type, const std::map<Datatype *, int4> &p
     json.append("}");
 }
 
-// Assertion-only admission. Inspection remains available for incomplete and unsupported native types.
-inline void assertCompleteGraph(Datatype *type, std::set<Datatype *> &seen, size_t depth = 0) {
-    if (!seen.insert(type).second) return;
-    if (depth > 32 || seen.size() > 4096)
-        throw LowlevelError("Named assertion native graph exceeds depth/node bounds (32/4096)");
-    if (type->isIncomplete() || type->hasBitfields())
-        throw LowlevelError("Named assertion requires complete non-bitfield native types");
-    type_metatype kind = type->getMetatype();
-    if (kind != TYPE_VOID && kind != TYPE_INT && kind != TYPE_UINT && kind != TYPE_BOOL
-        && kind != TYPE_FLOAT && kind != TYPE_CODE && kind != TYPE_PTR && kind != TYPE_ARRAY
-        && kind != TYPE_STRUCT && kind != TYPE_UNION)
-        throw LowlevelError("Named assertion native type kind is unsupported");
-    if (kind != TYPE_VOID && kind != TYPE_CODE
-        && (type->getSize() <= 0 || type->getSize() > 1048576 || type->getAlignment() <= 0))
-        throw LowlevelError("Named assertion native size/alignment is unavailable or unsupported");
-    bounded(type->numDepend());
-    for (int4 i = 0; i < type->numDepend(); ++i)
-        assertCompleteGraph(type->getDepend(i), seen, depth + 1);
-    if (type->getTypedef() != nullptr) assertCompleteGraph(type->getTypedef(), seen, depth + 1);
-    if (kind == TYPE_CODE) {
-        const PrototypePieces *decl = declarationOf(type);
-        if (decl == nullptr || decl->model == nullptr)
-            throw LowlevelError("Named assertion requires a declared callback and native model");
-        bounded(decl->intypes.size());
-        assertCompleteGraph(decl->outtype, seen, depth + 1);
-        for (Datatype *parameter : decl->intypes) assertCompleteGraph(parameter, seen, depth + 1);
+// Assertion-only admission. Inspection remains available for incomplete and unsupported native types. A record known
+// by name only is admitted: C allows it behind pointers alone, and the metadata comparison requires it to stay so.
+// Chains of pointers can be long, so the graph is walked with a worklist.
+inline void assertCompleteGraph(Datatype *root) {
+    std::set<Datatype *> seen;
+    std::vector<Datatype *> pending;
+    auto visit = [&](Datatype *type) {
+        if (!seen.insert(type).second) return;
+        if (seen.size() > 4096) throw LowlevelError("Named assertion native graph exceeds its node bound (4096)");
+        pending.push_back(type);
+    };
+    visit(root);
+    while (!pending.empty()) {
+        Datatype *type = pending.back();
+        pending.pop_back();
+        type_metatype kind = type->getMetatype();
+        if (type->hasBitfields() || (type->isIncomplete() && kind != TYPE_STRUCT && kind != TYPE_UNION))
+            throw LowlevelError("Named assertion requires complete non-bitfield native types");
+        if (kind != TYPE_VOID && kind != TYPE_INT && kind != TYPE_UINT && kind != TYPE_BOOL
+            && kind != TYPE_FLOAT && kind != TYPE_CODE && kind != TYPE_PTR && kind != TYPE_ARRAY
+            && kind != TYPE_STRUCT && kind != TYPE_UNION)
+            throw LowlevelError("Named assertion native type kind is unsupported");
+        if (kind != TYPE_VOID && kind != TYPE_CODE && !type->isIncomplete()
+            && (type->getSize() <= 0 || type->getSize() > 1048576 || type->getAlignment() <= 0))
+            throw LowlevelError("Named assertion native size/alignment is unavailable or unsupported");
+        bounded(type->numDepend());
+        for (int4 i = 0; i < type->numDepend(); ++i) visit(type->getDepend(i));
+        if (type->getTypedef() != nullptr) visit(type->getTypedef());
+        if (kind == TYPE_CODE) {
+            const PrototypePieces *decl = declarationOf(type);
+            if (decl == nullptr || decl->model == nullptr)
+                throw LowlevelError("Named assertion requires a declared callback and native model");
+            bounded(decl->intypes.size());
+            visit(decl->outtype);
+            for (Datatype *parameter : decl->intypes) visit(parameter);
+        }
     }
 }
 
@@ -410,33 +420,37 @@ inline std::string normalize(const std::vector<Token> &tokens, TypeFactory *fact
     return text;
 }
 
-inline void validateGraph(Datatype *type, std::set<Datatype *> &seen, size_t depth = 0) {
-    if (!seen.insert(type).second) return;
-    if (depth > 32 || seen.size() > 4096) throw ParseError("Type graph depth/node limit exceeded");
-    if (type->getSize() > 1048576) throw ParseError("Reachable type size limit exceeded (1 MiB)");
-    if (type->hasBitfields()) throw ParseError("Bitfield type libraries are not supported");
-    if (type->getMetatype() == TYPE_ARRAY) {
-        Datatype *element = static_cast<TypeArray *>(type)->getBase();
-        if (element->isIncomplete() || element->getMetatype() == TYPE_CODE || element->getMetatype() == TYPE_VOID)
-            throw ParseError("Array elements require complete object types");
-    }
-    bounded(type->numDepend());
-    for (int4 i = 0; i < type->numDepend(); ++i) validateGraph(type->getDepend(i), seen, depth + 1);
-    if (type->getTypedef() != nullptr) validateGraph(type->getTypedef(), seen, depth + 1);
-    if (type->getMetatype() == TYPE_CODE) {
-        const PrototypePieces *decl = declarationOf(type);
-        if (decl != nullptr) {
+// Lists of records linked by pointers make long chains, so the graph is walked with a worklist; `seen` bounds it.
+inline void validateGraph(Datatype *root, std::set<Datatype *> &seen) {
+    std::vector<Datatype *> pending;
+    auto visit = [&](Datatype *type) {
+        if (!seen.insert(type).second) return;
+        if (seen.size() > 4096) throw ParseError("Type graph node limit exceeded (4096)");
+        pending.push_back(type);
+    };
+    visit(root);
+    while (!pending.empty()) {
+        Datatype *type = pending.back();
+        pending.pop_back();
+        if (type->getSize() > 1048576) throw ParseError("Reachable type size limit exceeded (1 MiB)");
+        if (type->hasBitfields()) throw ParseError("Bitfield type libraries are not supported");
+        if (type->getMetatype() == TYPE_ARRAY) {
+            Datatype *element = static_cast<TypeArray *>(type)->getBase();
+            if (element->isIncomplete() || element->getMetatype() == TYPE_CODE || element->getMetatype() == TYPE_VOID)
+                throw ParseError("Array elements require complete object types");
+        }
+        bounded(type->numDepend());
+        for (int4 i = 0; i < type->numDepend(); ++i) visit(type->getDepend(i));
+        if (type->getTypedef() != nullptr) visit(type->getTypedef());
+        if (type->getMetatype() != TYPE_CODE) continue;
+        if (const PrototypePieces *decl = declarationOf(type)) {
             bounded(decl->intypes.size());
-            validateGraph(decl->outtype, seen, depth + 1);
-            for (Datatype *parameter : decl->intypes) validateGraph(parameter, seen, depth + 1);
-        } else {
-            const FuncProto *abi = static_cast<TypeCode *>(type)->getPrototype();
-            if (abi != nullptr) {
-                bounded(abi->numParams());
-                validateGraph(abi->getOutputType(), seen, depth + 1);
-                for (int4 i = 0; i < abi->numParams(); ++i)
-                    validateGraph(abi->getParam(i)->getType(), seen, depth + 1);
-            }
+            visit(decl->outtype);
+            for (Datatype *parameter : decl->intypes) visit(parameter);
+        } else if (const FuncProto *abi = static_cast<TypeCode *>(type)->getPrototype()) {
+            bounded(abi->numParams());
+            visit(abi->getOutputType());
+            for (int4 i = 0; i < abi->numParams(); ++i) visit(abi->getParam(i)->getType());
         }
     }
 }

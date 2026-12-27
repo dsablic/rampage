@@ -2095,6 +2095,7 @@ fn shared_report(producer: DebugProducerReport, source_sha256: String) -> crate:
                 address,
                 name: function.original_name,
                 type_id: id,
+                parameter_names: Vec::new(),
                 origin: shared_origin(function.id),
                 unsupported: function.unsupported_reasons,
             });

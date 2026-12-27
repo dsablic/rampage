@@ -31,10 +31,13 @@ fn text(value: &str, empty: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// JSON values over all expected identities; the serialized records are capped at 1 MiB besides.
+const MAX_IDENTITY_NODES: usize = 32_768;
+
 fn identity(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), Error> {
     *nodes += 1;
-    if depth > 32 || *nodes > 4096 {
-        return Err(invalid("identity depth/graph limit exceeded (32/4096)"));
+    if depth > 32 || *nodes > MAX_IDENTITY_NODES {
+        return Err(invalid("identity depth/graph limit exceeded (32/32768)"));
     }
     match value {
         Value::String(value) => text(value, true)?,
@@ -105,7 +108,7 @@ pub(crate) fn validate_named_types(
         if !names.insert(ty.name.as_str()) {
             return Err(invalid("duplicate/conflicting named root"));
         }
-        if ty.incomplete
+        if ty.incomplete && !(ty.size.is_none() && ty.alignment.is_none() && ty.fields.is_empty())
             || ty.fields.len() > MAX_TYPE_ITEMS
             || ty.enum_values.len() > MAX_TYPE_ITEMS
             || ty.dependencies.len() > MAX_TYPE_ITEMS
@@ -123,8 +126,13 @@ pub(crate) fn validate_named_types(
             return Err(invalid("named root requires an expanded native structural identity"));
         }
         let has_no_object_size = matches!(shape.get("kind").and_then(Value::as_u64), Some(11 | 17));
+        // An incomplete record has a tag and no size; the comparison still requires it to stay incomplete.
+        if ty.incomplete && !matches!(shape.get("kind").and_then(Value::as_u64), Some(3 | 4)) {
+            return Err(invalid("incomplete type that is not a record"));
+        }
         if (has_no_object_size && (ty.size.is_some() || ty.alignment.is_some()))
             || (!has_no_object_size
+                && !ty.incomplete
                 && (ty.size.is_none_or(|size| size == 0 || size > MAX_TYPE_JSON_BYTES as u64)
                     || ty.alignment.is_none_or(|alignment| !alignment.is_power_of_two() || alignment > 16)))
         {

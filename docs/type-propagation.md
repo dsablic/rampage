@@ -33,7 +33,9 @@ analyst signatures, preserving user control over import typing.
 
 Ordinary decompilation may derive an ephemeral bounded context from current explicit inputs. Undoing an applied
 hint removes the durable annotation; it does not disable this automatic inference, so the same displayed type
-may be derived again. Exact-entry replay uses only its admitted context and does not launch whole-program
+may be derived again. It reads at most seven functions around the one decompiled, 16 KiB of code together; a
+larger neighbour (an interpreter loop, say) or one that fails to decompile is left out with a note, which
+`propagate_types` does not do. Exact-entry replay uses only its admitted context and does not launch whole-program
 propagation. Unsupported multi-hop wrappers remain explicit limitations rather than forced signatures.
 
 Portable `memcpy` uses the selected pointer/size widths. `recv` distinguishes explicit POSIX context from the
