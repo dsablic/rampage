@@ -157,6 +157,7 @@
     "bin/vcall-classes-arm.elf": "a6e50d98c1d5a8c1b6499724055fd13911fa3093e62ae64f87a7dd6da61395dd",
     "bin/vcall-classes-arm64.elf": "504351fac2cc69f4692e0323f11444b494ecff2e56ab3a601b558ac2e0b39bcd",
     "bin/vcall-classes-x64.elf": "38c87ac524a8e42125aaf6e195693d147d2f46b47ad5789d0618e8cf4acc037f",
+    "bin/vector-lanes-x64.elf": "a49839da37994c8c8b6954c7532dc0d931765c5b3bd73c037e4f49c160b42635",
     "bin/virtual-classes-arm64.macho": "cec0d9cba3c040fffd058ce5e811c61a7b914aa117fbdc98cd76cdea96f2dfbf",
     "firmware/cortex-m3.elf": "3a8f48df0d07de5cd64984d5650b5bfad1d6bc863f245dc708e6ea10cef1a28f",
     "firmware/elf-cortex-m-crc16.elf": "ceb66208d52e312eb62ce09368757c95ca394bfb89c1fdd1a1cc723d50970667",

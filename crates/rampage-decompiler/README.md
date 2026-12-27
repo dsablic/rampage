@@ -32,6 +32,8 @@ table, with repeated entries and entries that are no case, and keep it when the 
 Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherOffset`, `gatherStep`) take a step back from a pointer for
 one below a stack array only as far as its index has not added it; the array's start moved lower in each round of the
 analysis otherwise, without end.
+Alike variables: `funcdata_varnode.cc` (`buildDynamicSymbol`) names each of more than 8 that one instruction makes in
+the same way, as the bytes of a vector, where Ghidra gives up on the function.
 Parameter order: `fspec.cc`/`fspec.hh` order two registers for the same parameter (`xmm0` and `rcx` on Windows) by
 their place in the specification (`ParamEntry::getPosition`), not in memory, which changed from run to run.
 Table entries: `emulateutil.cc` (`getLoadImageValue`) reads only as many bytes as the entry has.

@@ -976,6 +976,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Programs for macOS and iOS that call `time` decompile. The prototype given for `_time` did not parse, and every
   function failed with ``Expected a type at `{` ``: all of `bash` and `ssh`, for example.
 
+- Functions that keep a vector's bytes in variables decompile where they failed with `Unable to find unique hash for
+  varnode`: more than 8 of them changed at one instruction, as in Rust's substring search (`str::contains`).
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

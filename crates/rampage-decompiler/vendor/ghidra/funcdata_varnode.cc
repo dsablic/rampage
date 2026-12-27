@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 // Modified for rampage: a store through an argument register that made or needed no address of its own does not keep
-// the address from being a call's argument.
+// the address from being a call's argument. A variable that no hash tells from others gets a symbol all the same
+// (buildDynamicSymbol).
 #include "funcdata.hh"
 
 namespace ghidra {
@@ -1326,14 +1327,20 @@ void Funcdata::buildDynamicSymbol(Varnode *vn)
   DynamicHash dhash;
 
   dhash.uniqueHash(vn,this);	// Calculate a unique dynamic hash for this varnode
-  if (dhash.getHash() == 0)
-    throw RecovError("Unable to find unique hash for varnode");
+  Address addr = dhash.getAddress();
+  uint8 hash = dhash.getHash();
+  if (hash == 0) {
+    // rampage: more than 8 alike, such as the lanes of a vector instruction (Ghidra: an error). The hash is only for
+    // finding the variable in another decompilation, which nothing does with this one.
+    addr = vn->isWritten() ? vn->getDef()->getAddr() : baseaddr;
+    hash = (uint8)vn->getCreateIndex() + 1;
+  }
 
   Symbol *sym;
   if (vn->isConstant())
-    sym = localmap->addEquateSymbol("",Symbol::force_hex, vn->getOffset(), dhash.getAddress(), dhash.getHash());
+    sym = localmap->addEquateSymbol("",Symbol::force_hex, vn->getOffset(), addr, hash);
   else
-    sym = localmap->addDynamicSymbol("",high->getType(),dhash.getAddress(),dhash.getHash());
+    sym = localmap->addDynamicSymbol("",high->getType(),addr,hash);
   vn->setSymbolEntry(sym->getFirstWholeMap());
 }
 
