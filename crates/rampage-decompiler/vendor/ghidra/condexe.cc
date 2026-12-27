@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: resolveIblockRead() takes the source of a COPY that is computed above the iblock, which
+// testOpRead() lets through, instead of throwing.
 #include "condexe.hh"
 
 namespace ghidra {
@@ -246,7 +248,9 @@ Varnode *ConditionalExecution::resolveIblockRead(PcodeOp *op,int4 inbranch)
     Varnode *vn = op->getIn(0);
     if (vn->isWritten()) {
       PcodeOp *defOp = vn->getDef();
-      if (defOp->code() == CPUI_MULTIEQUAL && defOp->getParent() == iblock)
+      if (defOp->getParent() != iblock)
+	return vn;
+      if (defOp->code() == CPUI_MULTIEQUAL)
 	op = defOp;
     }
     else

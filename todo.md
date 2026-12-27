@@ -2071,8 +2071,9 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       501 functions this changes in three stripped programs, 485 have the structure they have with symbols (68 before).
 - [x] (2026-12-27) 0x10058f38c, 335 instructions long, ran into the memory limit while a very large callee was followed
       for its parameters: not done any more above 65,536 operations (`flowOperations`).
-- [ ] The other 56 or so: most have 3,000 to 29,000 instructions. `Conditional execution: Illegal op in iblock` ends two
-      (0x1010b3684, 0x10165acb0).
+- [x] (2026-12-27) `Conditional execution: Illegal op in iblock` ended two (0x1010b3684, 0x10165acb0): a bug in Ghidra,
+      whose check lets a COPY through that its replacement then refuses (`ConditionalExecution::resolveIblockRead`).
+- [ ] The other 54 or so have 3,000 to 29,000 instructions and run into the time or the memory limit.
 - [ ] Such a call can show the register it jumps through as an argument, where the callee passes registers on
       (`libc_start_main_stage2(…, 0x205a9)` in `hello-thumb.elf`).
 - [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for

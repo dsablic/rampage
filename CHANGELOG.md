@@ -1027,6 +1027,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   parameters and results, and says so in a `WARNING`. Doing it could run into the memory limit, however small the
   caller.
 
+- A function that loads a stack slot between two tests of the same condition and stores it to another one no longer
+  fails with `Conditional execution: Illegal op in iblock`.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

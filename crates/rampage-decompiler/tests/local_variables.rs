@@ -700,3 +700,46 @@ fn the_frame_is_known_behind_a_call_that_probes_the_stack() {
     );
     assert!(sized.contains("sub_110a()"), "{sized}");
 }
+
+/// Between two tests of the same condition, the value of a slot whose address a call was given is loaded; the block
+/// that stores it to another slot lies behind the one where that slot's values meet. Ghidra folds the two tests into
+/// one.
+#[test]
+fn a_slot_loaded_between_two_tests_of_one_condition_is_stored_on_one_path() {
+    let code = [
+        0xa9bf_7bfdu32, // stp x29, x30, [sp, #-0x10]!
+        0xa9bf_53f3,    // stp x19, x20, [sp, #-0x10]!
+        0xd100_83ff,    // sub sp, sp, #0x20
+        0x2a00_03f3,    // mov w19, w0
+        0xaa01_03f4,    // mov x20, x1
+        0x9100_03e0,    // mov x0, sp
+        0x9400_0010,    // bl fill
+        0x3400_0053,    // cbz w19, 1f
+        0xf900_0ff4,    // str x20, [sp, #0x18]
+        0xf940_03e8,    // 1: ldr x8, [sp]
+        0x3500_0153,    // cbnz w19, 3f
+        0xf900_0bff,    // str xzr, [sp, #0x10]
+        0x9100_43e0,    // 2: add x0, sp, #0x10
+        0x9400_0009,    // bl fill
+        0x9100_63e0,    // add x0, sp, #0x18
+        0x9400_0007,    // bl fill
+        0x9100_83ff,    // add sp, sp, #0x20
+        0xa8c1_53f3,    // ldp x19, x20, [sp], #0x10
+        0xa8c1_7bfd,    // ldp x29, x30, [sp], #0x10
+        0xd65f_03c0,    // ret
+        0xf900_0be8,    // 3: str x8, [sp, #0x10]
+        0x17ff_fff7,    // b 2b
+        0xf940_0009,    // fill: ldr x9, [x0]
+        0x9100_0529,    // add x9, x9, #1
+        0xf900_0009,    // str x9, [x0]
+        0xd65f_03c0,    // ret
+    ];
+    let bytes: Vec<u8> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let segment = Segment { base: 0x1000, bytes: &bytes, writable: false };
+    let mut engine = Decompiler::open(Arch::Aarch64, false, &[segment]).unwrap();
+    engine.set_symbol(0x1058, "fill").unwrap();
+    let code = engine.decompile(0x1000, "chosen", false).unwrap();
+    let (loaded, zero) = (code.find("Stack_30 = "), code.find("Stack_30 = 0;"));
+    assert!(loaded < zero && code.contains("if (param_1 == 0) {"), "{code}");
+    assert_eq!((code.matches("if (").count(), code.matches("fill(").count()), (1, 3), "{code}");
+}
