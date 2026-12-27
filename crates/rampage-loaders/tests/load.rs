@@ -257,7 +257,7 @@ fn segment_at_top_of_address_space_is_clipped_not_wrapped() {
         assert!(segment.address.checked_add(segment.size).is_some(), "{segment:?}");
     }
     let segment = &binary.segments[0];
-    assert!(binary.read_to_segment_end(segment.address).is_some());
+    assert!(binary.segment_bytes(segment).is_some());
 }
 
 #[test]

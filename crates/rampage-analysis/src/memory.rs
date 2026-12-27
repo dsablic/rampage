@@ -317,7 +317,7 @@ mod tests {
         let mut binary = Binary::open(library).unwrap();
         let find = |code: &[u8]| {
             let segment = binary.segments.iter().find(|segment| segment.perms.execute).unwrap();
-            let bytes = binary.read_to_segment_end(segment.address).unwrap();
+            let bytes = binary.segment_bytes(segment).unwrap();
             segment.address + bytes.windows(code.len()).position(|window| window == code).unwrap() as u64
         };
         // `adr r3, table` stands 12 bytes before the table; the A32 function opens with `push {r4, lr}`.

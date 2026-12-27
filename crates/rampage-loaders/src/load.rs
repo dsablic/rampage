@@ -1629,10 +1629,14 @@ impl Binary {
         self.raw.is_some() || self.arch == Arch::Xtensa || (self.format == Format::Elf && self.sections.is_empty())
     }
 
-    /// File-backed bytes from `address` to the end of its code range, or `None` when `address` is not code.
+    /// File-backed bytes from `address` to the end of its code range, or `None` when `address` is not code. In a Raw
+    /// image, code regions that adjoin (see [`Binary::read`]) count as one: a function can lie across the border.
     pub fn code_from(&self, address: u64) -> Option<&[u8]> {
         let range = self.code_range_containing(address)?;
         let bytes = self.read_to_segment_end(address)?;
+        if self.raw.is_some() {
+            return Some(bytes);
+        }
         let len = (range.end - address).min(bytes.len() as u64) as usize;
         Some(&bytes[..len])
     }
@@ -1666,12 +1670,33 @@ impl Binary {
         self.symbols.iter().find(|symbol| symbol.name == name)
     }
 
+    /// The end of the last region that follows the one holding `address` without a gap, in memory and in the image's
+    /// bytes, with the same permissions; `None` when none does. An ESP image can split its code or its data so, at
+    /// any byte.
+    fn adjoining_end(&self, address: u64) -> Option<u64> {
+        let first = self.segment_containing(address)?;
+        let mut last = first;
+        while let Some(next) = self.segments.iter().find(|next| {
+            next.file_size > 0
+                && Some(next.address) == last.address.checked_add(last.size)
+                && last.file_size == last.size
+                && next.file_offset == last.file_offset + last.file_size
+                && next.perms == first.perms
+        }) {
+            last = next;
+        }
+        (last != first).then(|| last.address + last.file_size)
+    }
+
     /// Returns `len` file-backed bytes at `address`, or `None` when any part of the range is unmapped or
-    /// lies in a segment's zero-fill tail.
+    /// lies in a segment's zero-fill tail. A range may go on into the next segment only in a Raw image, whose regions
+    /// can adjoin.
     pub fn read(&self, address: u64, len: u64) -> Option<&[u8]> {
         let segment = self.segment_containing(address)?;
         let offset = address - segment.address;
-        if offset.checked_add(len)? > segment.file_size {
+        if offset.checked_add(len)? > segment.file_size
+            && !(self.raw.is_some() && self.adjoining_end(address).is_some_and(|end| len <= end - address))
+        {
             return None;
         }
         let start = usize::try_from(segment.file_offset.checked_add(offset)?).ok()?;
@@ -1731,15 +1756,31 @@ impl Binary {
         !self.rebases.is_empty()
     }
 
-    /// Returns the file-backed bytes from `address` to the end of its segment's file data.
-    /// Truncated files are cut short at the end of the file instead of failing.
+    /// Returns the file-backed bytes from `address` to the end of its segment's file data, and in a Raw image of the
+    /// regions that adjoin it (see [`Binary::read`]). Truncated files are cut short at the end of the file instead of
+    /// failing. To walk every segment once, use [`Binary::segment_bytes`].
     pub fn read_to_segment_end(&self, address: u64) -> Option<&[u8]> {
-        let segment = self.segment_containing(address)?;
+        if self.raw.is_some()
+            && let Some(end) = self.adjoining_end(address)
+        {
+            return self.read(address, end - address);
+        }
+        self.read_in_segment(self.segment_containing(address)?, address)
+    }
+
+    /// The file-backed bytes of `segment` alone, one of this image's.
+    pub fn segment_bytes(&self, segment: &Segment) -> Option<&[u8]> {
+        self.read_in_segment(segment, segment.address)
+    }
+
+    fn read_in_segment(&self, segment: &Segment, address: u64) -> Option<&[u8]> {
         let offset = address - segment.address;
         let in_segment = segment.file_size.checked_sub(offset)?;
         let file_position = segment.file_offset.checked_add(offset)?;
         let in_file = (self.loaded_bytes().len() as u64).checked_sub(file_position)?;
-        self.read(address, in_segment.min(in_file)).filter(|bytes| !bytes.is_empty())
+        let start = usize::try_from(file_position).ok()?;
+        let end = start.checked_add(usize::try_from(in_segment.min(in_file)).ok()?)?;
+        self.loaded_bytes().get(start..end).filter(|bytes| !bytes.is_empty())
     }
 
     /// Recovers function names from an embedded Go `gopclntab` and attaches them as `SymbolKind::Function`

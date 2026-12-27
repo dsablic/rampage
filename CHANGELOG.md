@@ -1037,6 +1037,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   functions that call themselves by their code, instead of listing both versions as added and removed. Between
   MicroPython 1.25 and 1.26 for the ESP32, 183 functions are wrongly listed as added, down from 2,111.
 
+- Code that an ESP image splits between two segments, as MicroPython 1.24 for the ESP32 does, reads as one: the listing
+  and the discovery of the function across the border stopped there, at an instruction reported as `(bad)`. Raw regions
+  given in the order of their addresses, without gaps between them, read so too.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

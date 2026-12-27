@@ -80,7 +80,7 @@ pub(super) fn regions(binary: &Binary) -> Result<Vec<MemoryRegion<'_>>, ApiError
         let bytes = match binary.relocated_segment(segment.address) {
             _ if segment.file_size == 0 => &[][..],
             Some(relocated) => relocated,
-            None => binary.read_to_segment_end(segment.address).unwrap_or(&[]),
+            None => binary.segment_bytes(segment).unwrap_or(&[]),
         };
         let zero_fill = binary.format != Format::Snapshot;
         if bytes.len() as u64 == segment.file_size {

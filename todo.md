@@ -2043,8 +2043,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-27) `diff_firmware` on that pair listed 13 functions as added and 11 as removed where 2 and 1 are; now 3
       and 1 (`pair_alike`, and `<self>` for a call to itself).
 - [ ] The third is a false start: 0x400d29db is a jump target inside `esp_register_shutdown_handler`.
-- [ ] An ESP image can split its code between two segments inside a function (`coex_core_release` in both of these):
-      the instruction across the border reads as `(bad)`, and the function ends there (`Binary::read` is per segment).
+- [x] (2026-12-27) An ESP image can split its code between two segments inside a function (`coex_core_release` in both
+      of these): `Binary::read` and `read_to_segment_end` go on into an adjoining Raw region, and `adjoin_segments` lays
+      the bytes of such segments side by side.
+- [ ] A string that lies across two adjoining DRAM segments (MicroPython 1.22, 1.23 and 1.26 have such segments) is
+      still listed as two: `strings.rs` and the endpoint search walk each segment on its own.
 - [ ] Of the MicroPython 1.24.0 image for the ESP8266, 85 functions have no partner in 1.24.1, where discovery does not
       list them.
 - [ ] 83 of the function starts listed for the MicroPython ESP8266 image are data in its code section.

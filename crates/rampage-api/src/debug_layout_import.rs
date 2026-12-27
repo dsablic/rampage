@@ -150,7 +150,7 @@ fn validate_native_source_work(project: &Project, work: ReplayWork) -> Result<()
         if segment.size == 0 || segment.file_size == 0 || !(segment.perms.read || segment.perms.execute) {
             continue;
         }
-        let bytes = binary.read_to_segment_end(segment.address).map_or(0, <[u8]>::len);
+        let bytes = binary.segment_bytes(segment).map_or(0, <[u8]>::len);
         mapped_bytes = mapped_bytes
             .checked_add(bytes)
             .filter(|&bytes| bytes <= MAX_CHECKED_IMAGE_BYTES)

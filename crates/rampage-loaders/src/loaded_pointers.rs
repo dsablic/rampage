@@ -179,7 +179,7 @@ impl Binary {
                     continue;
                 }
                 let Some(segment) = self.segment_containing(at) else { continue };
-                let Some(stored) = self.read_to_segment_end(segment.address) else { continue };
+                let Some(stored) = self.segment_bytes(segment) else { continue };
                 let bytes = segments.entry(segment.address).or_insert_with(|| stored.to_vec());
                 let start = usize::try_from(at - segment.address).unwrap_or(usize::MAX);
                 let word = start.checked_add(usize::from(width)).and_then(|end| bytes.get_mut(start..end));

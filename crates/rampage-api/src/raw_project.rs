@@ -677,6 +677,33 @@ fn region_kind(kind: RawRegionKindRequest) -> RawRegionKind {
     }
 }
 
+/// Orders `regions` so that the bytes of segments that adjoin in memory adjoin in the image too, in which regions lie
+/// in this order: a linker's section can be split between two segments at any byte, inside a function or an
+/// instruction. Returns the first region of the run that holds the one at `primary`, and leaves the others.
+fn adjoin_segments(regions: &mut Vec<RawRegion>, primary: usize) -> RawRegion {
+    // Where a region with bytes ends, and its kind; the next of its run starts there.
+    let end = |region: &RawRegion| region.bytes.as_ref().map(|_| (region.kind, region.base + region.size));
+    let starts = |region: &RawRegion, at| region.bytes.is_some() && Some((region.kind, region.base)) == at;
+    let mut first = primary;
+    while let Some(before) = regions.iter().position(|region| starts(&regions[first], end(region))) {
+        first = before;
+    }
+    let first = regions.remove(first);
+    let mut at = end(&first);
+    let mut ordered = Vec::with_capacity(regions.len());
+    while !regions.is_empty() {
+        let next = regions.iter().position(|region| starts(region, at)).or_else(|| {
+            // A new run, at the first region left that follows none.
+            regions.iter().position(|region| !regions.iter().any(|before| starts(region, end(before))))
+        });
+        let next = regions.remove(next.unwrap_or(0));
+        at = end(&next);
+        ordered.push(next);
+    }
+    *regions = ordered;
+    first
+}
+
 impl RawProjectRequest {
     fn options(&self, profile: RawProfile, base: u64) -> Result<RawCodeOptions, ApiError> {
         if self.seeds.len() > MAX_RAW_SEEDS {
@@ -1050,7 +1077,7 @@ impl RawProjectRequest {
             })
             .or_else(|| regions.iter().position(|region| region.kind == RawRegionKind::Code))
             .ok_or_else(|| invalid("the app image maps no code segment"))?;
-        let primary = regions.remove(primary);
+        let primary = adjoin_segments(&mut regions, primary);
         let mut requested = self.clone();
         requested.entry = Some(self.entry.unwrap_or(FileOffset(image.entry)));
         let mut options = requested.options(profile, primary.base)?;

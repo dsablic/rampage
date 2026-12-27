@@ -27,7 +27,7 @@ pub fn scan(binary: &Binary, min_len: usize) -> Vec<FoundString> {
     let raw = binary.code_holds_data();
     let mut found = Vec::new();
     for segment in &binary.segments {
-        if let Some(bytes) = binary.read_to_segment_end(segment.address) {
+        if let Some(bytes) = binary.segment_bytes(segment) {
             // A line ending may come before the NUL (`"booting\r\n"`).
             let terminated = |string: &FoundString| {
                 let unit = if string.encoding == Encoding::Utf16Le { 2 } else { 1 };

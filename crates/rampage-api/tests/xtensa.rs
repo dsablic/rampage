@@ -80,6 +80,82 @@ fn discovery_finds_every_function_and_nothing_else() {
     }
 }
 
+/// The segments of the ESP32 application image: load address and bytes.
+fn esp32_segments() -> Vec<(u32, Vec<u8>)> {
+    let image = std::fs::read(format!("{DIR}esp32-app.bin")).unwrap();
+    let word = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
+    let mut at = 24;
+    let segments = (0..image[1]).map(|_| {
+        let (address, start) = (word(at), at + 8);
+        at = start + word(at + 4) as usize;
+        (address, image[start..at].to_vec())
+    });
+    segments.collect()
+}
+
+/// An application image with `segments` in this order and the fixture's header, opened.
+fn esp32_image(segments: &[(u32, &[u8])], label: &str) -> Project {
+    let mut image = std::fs::read(format!("{DIR}esp32-app.bin")).unwrap()[..24].to_vec();
+    (image[1], image[23]) = (segments.len() as u8, 0); // no SHA-256 behind the checksum
+    let mut checksum = 0xef;
+    for (address, bytes) in segments {
+        image.extend(address.to_le_bytes());
+        image.extend((bytes.len() as u32).to_le_bytes());
+        image.extend(*bytes);
+        checksum = bytes.iter().fold(checksum, |sum, byte| sum ^ byte);
+    }
+    image.resize(image.len() + 15 - image.len() % 16, 0);
+    image.push(checksum);
+    let path = std::env::temp_dir().join(format!("rampage-esp32-{label}-{}.bin", std::process::id()));
+    std::fs::write(&path, image).unwrap();
+    let request = serde_json::from_value(serde_json::json!({"profile": "esp32", "format": "esp"})).unwrap();
+    let binary = rampage_api::open_raw_binary(&path, &request);
+    std::fs::remove_file(&path).unwrap();
+    Project::new(binary.unwrap())
+}
+
+/// esptool can split a section between two segments at any byte, with others between them in the file (the IRAM of
+/// MicroPython 1.24 for the ESP32): the code reads as if it were one, whichever half comes first or holds the entry.
+#[test]
+fn code_split_between_two_segments_reads_as_one() {
+    let segments = esp32_segments();
+    let whole: Vec<(u32, &[u8])> = segments.iter().map(|(address, bytes)| (*address, &bytes[..])).collect();
+    let project = esp32_image(&whole, "whole");
+    let expected = rampage_api::program_digest(&project).unwrap();
+    let app_main = truth("esp32-app", "app_main");
+    let code = project.decompile(app_main).unwrap().code;
+    let lines = |project: &Project| -> Vec<(u64, String)> {
+        let lines = project.disassemble(Some(&format!("{app_main:#x}")), 24).unwrap();
+        lines.into_iter().map(|line| (line.address, line.text)).collect()
+    };
+    let listing = lines(&project);
+    let split = |address: u64| {
+        let index = whole
+            .iter()
+            .position(|&(base, bytes)| (u64::from(base)..u64::from(base) + bytes.len() as u64).contains(&address))
+            .unwrap();
+        let (base, bytes) = whole[index];
+        let (first, second) = bytes.split_at((address - u64::from(base)) as usize);
+        let mut others = whole.clone();
+        others.remove(index);
+        ((base, first), (address as u32, second), others)
+    };
+    // app_main at every byte of its first instructions, and the segment holding the entry just before it.
+    for at in (app_main + 1..app_main + 14).chain([project.binary.entry.unwrap()]) {
+        let (first, second, others) = split(at);
+        let orders = [[&[first], &others[..], &[second]].concat(), [&[second], &others[..], &[first]].concat()];
+        for (order, segments) in orders.iter().enumerate() {
+            let project = esp32_image(segments, "split");
+            let label = format!("split at {at:#x}, order {order}");
+            assert_eq!(lines(&project), listing, "{label}");
+            assert_eq!(rampage_api::program_digest(&project).unwrap(), expected, "{label}");
+            if at == app_main + 4 {
+                assert_eq!(project.decompile(app_main).unwrap().code, code, "{label}");
+            }
+        }
+    }
+}
+
 /// Strings are reached through `l32r` literals: each is referenced from the function that loads it.
 #[test]
 fn strings_are_referenced_through_literals() {

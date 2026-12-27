@@ -100,7 +100,7 @@ pub(super) fn preflight_source(project: &Project, control: &ProjectWorkspaceTask
     let mut scanned_bytes = 0usize;
     for segment in &binary.segments {
         control.check()?;
-        if let Some(bytes) = binary.read_to_segment_end(segment.address) {
+        if let Some(bytes) = binary.segment_bytes(segment) {
             scanned_bytes = scanned_bytes.checked_add(bytes.len()).ok_or_else(|| invalid("scan span overflow"))?;
             if scanned_bytes > MAX_PLUGIN_TRIAGE_SOURCE_BYTES {
                 return Err(invalid("overlapping scan spans exceed the plugin source budget"));
@@ -139,7 +139,7 @@ pub(super) fn preflight_analysis(
 pub(super) fn preflight_strings(project: &Project, control: &ProjectWorkspaceTaskControl<'_>) -> Result<(), ApiError> {
     let mut budget = FactBudget::default();
     for segment in &project.binary.segments {
-        let Some(bytes) = project.binary.read_to_segment_end(segment.address) else { continue };
+        let Some(bytes) = project.binary.segment_bytes(segment) else { continue };
         for wide in [false, true] {
             let mut offset = 0;
             while offset < bytes.len() {
