@@ -1683,8 +1683,8 @@ above stay under review until each is approved.
   programs started by other programs at run time (scripts run by services) in directory mode.
 - [ ] Endpoint follow-ups: IPv4 addresses stored as integers in code (immediates passed to `connect`/`sin_addr`);
   `network_code` through one call level (a string passed to a helper that calls `connect`); hex SHA-256 and
-  SHA-1 pins; a CLI route; merging groups across directory pages; a
-  real-firmware precision check (local only).
+  SHA-1 pins; merging groups across directory pages; a real-firmware precision check (local only). (The CLI route,
+  `rampage binary endpoints`, is done.)
 
 - [x] **Android APK and DEX, first slice (1.7.0)** ([plan](docs/plans/2026-11-16-android-dex.md),
   [docs](docs/android.md)). New crate `rampage-dex`: DEX 035–041 (checksums reported, every table bounded),
@@ -1732,11 +1732,6 @@ above stay under review until each is approved.
 
 Queued behind the flywheel work, one at a time; each needs its own design and go-ahead.
 
-- [ ] **Windows corpus for the flywheel.** x86 and x64 PE builds with clang-cl and lld-link against the MSVC CRT
-  and SDK fetched locally by `xwin`, which asks the builder to accept Microsoft's licence. Truth comes from PDBs,
-  and MSVC CRT versions give the train/final split. The recipe pins origins only and nothing is committed.
-  Microsoft's public symbol server and research datasets (BinKit, Cisco Talos `binary_function_similarity`,
-  Assemblage) can serve as outside evaluation sets on the same terms.
 - [ ] **Malware-analysis workflow** (defensive analysis and detection):
   - dump a decrypted stage or module from a debug session and open it as a linked analysis target, instead of
     a classic OEP/import-rebuilding unpacker;
@@ -2305,7 +2300,9 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
   10,000 functions compared in two orders, only the third showed (6 functions in `zsh`).
 - [ ] Return-type contexts can refuse a decompilation: on `embedded-libs-m0`, giving `0x8000058` the signature
   `int4 sub_8000058(xunknown4 param_1)` makes its decompilation fail with "unlocked result type was not retained"
-  (its last call's context, `0x800150e`), on main too.
+  (its last call's context, `0x800150e`), on main too. Not reproduced on 2026-12-27: these steps decompile today and at
+  `c78575c7`, which recorded this, so the condition is missing here. A test comment there says other functions of the
+  image were refused too (`cortex_m_return_contexts_do_not_depend_on_history`): start from those.
 
 ## Objective-C dispatch (2026-11-13)
 
@@ -2577,6 +2574,7 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 
 - [ ] MIPS signatures: mask `lui`/`addiu` HI/LO address pairs. Needs relocation/dataflow to avoid false matches
   (without it, a masked constant could collide two different functions); do it relocation-gated, not heuristic.
+  Needs a cross-program fixture.
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
 - [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6); fold catch-resume points back into parents; x86 SEH
@@ -2601,7 +2599,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.md#heuristic-flywheel-propose---measure---gate---promote).
 
 - [ ] Additional bound/comparison forms (including `BC.cond`) and broader compiled scheduling acceptance.
-- [ ] Masking for 32-bit ARM literal pools and MIPS `lui`/`addiu` pairs, once a cross-program fixture exists.
+- [ ] Masking for 32-bit ARM literal pools, once a cross-program fixture exists (Thumb's are masked since scheme 3; MIPS
+  `lui`/`addiu` pairs have their entry under "Pending follow-ups from this wave").
 - [ ] Tool-ID remaining: Zig on stripped builds and PEs, Clang on Mach-O/PE (no producer record), the whole-file
   "rustc version" rule (tentative; scope or drop), real NSIS/Inno Setup installer fixtures, a Zig-language Mach-O
   fixture.

@@ -1794,3 +1794,14 @@ Committed-foundation validation includes full debug/release suites, warnings-den
 CLI/API/MCP regressions, malformed-input bounds, native/compiled fixtures, exporter tests, the opt-in live
 capture test, debugger-cleanup regressions, Ruff/ty and independent reviews. The earlier full-debug timeout
 was the one-time vendored C++ build; subsequent debug/release workspace suites passed.
+
+## Windows corpus for the flywheel (archived 2026-12-27)
+
+Built: `tools/flywheel/fetch-windows.sh` and `build-windows.sh`, recipe `corpus-windows.json`
+([plan](2026-12-06-windows-corpus.md)). What is left of the Windows track has entries of its own in todo.md.
+
+- [x] **Windows corpus for the flywheel.** x86 and x64 PE builds with clang-cl and lld-link against the MSVC CRT
+  and SDK fetched locally by `xwin`, which asks the builder to accept Microsoft's licence. Truth comes from PDBs,
+  and MSVC CRT versions give the train/final split. The recipe pins origins only and nothing is committed.
+  Microsoft's public symbol server and research datasets (BinKit, Cisco Talos `binary_function_similarity`,
+  Assemblage) can serve as outside evaluation sets on the same terms.
