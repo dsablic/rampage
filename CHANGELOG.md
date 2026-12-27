@@ -1115,6 +1115,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   range.
 - In x64 and ARM64 Windows programs the address a `catch` block resumes at no longer becomes a function of its own; the
   code belongs to the function around it again.
+- `get_type` finds C++ types nested in classes in DWARF (`geo::Tree::Node`, member typedefs included), follows types
+  that `-fdebug-types-section` puts in type units (DWARF 4 `.debug_types` and DWARF 5), and reads sections compressed
+  with zstd. DWARF type names are now given with their namespaces and classes.
 
 ## 1.22.1 (2026-12-05)
 

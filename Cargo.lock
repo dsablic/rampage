@@ -4900,6 +4900,7 @@ dependencies = [
  "rampage-arch",
  "rampage-swift-demangle",
  "rustix 1.1.5",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.11.0",

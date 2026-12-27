@@ -2211,7 +2211,9 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
 - [x] DWARF types at scale: `import_debug_types`/`import_debug_layouts` previews stopped on whole-file budgets on a
   7.9 MB SQLite build, so struct layouts were unreachable. Done: `get_type` DWARF fallback with per-request bounds.
 - [ ] Whole-file DWARF import previews still return nothing at this size; make them return partial results.
-- [ ] DWARF lookup: C++ types nested in classes, DWARF 5 type units / `.debug_types`, zstd-compressed sections.
+- [x] DWARF lookup: C++ types nested in classes, DWARF 5 type units / `.debug_types`, zstd-compressed sections. Done
+  2026-12-27: layouts of 443 of 447 sampled types equal `llvm-dwarfdump`'s in a 34 MB C++ program, with and without
+  type units (the rest: three bit-field structs the check misread, one name past the 512-byte limit).
 - [x] Persistent analysis store (roadmap 6.2, first half): SQLite cache of discovery, keyed by every analysis
   input and the rampage build, with an `ANALYSIS_VERSION` golden test. Open: caching signatures and strings if they
   matter, incremental re-analysis after edits, deleting a rejected store automatically.

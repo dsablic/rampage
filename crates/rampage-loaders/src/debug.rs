@@ -389,13 +389,28 @@ fn signature_unit<'a>(
     dwarf: &Dwarf<DebugReader<'a>>,
     header: gimli::UnitHeader<DebugReader<'a>>,
 ) -> Result<Unit<DebugReader<'a>>, String> {
-    // Construct only the context needed for indexed strings/addresses, without line-table allocation.
+    let abbreviations = unit_abbreviations(dwarf, &header)?;
+    unit_with(dwarf, header, abbreviations)
+}
+
+fn unit_abbreviations<'a>(
+    dwarf: &Dwarf<DebugReader<'a>>,
+    header: &gimli::UnitHeader<DebugReader<'a>>,
+) -> Result<Arc<gimli::Abbreviations>, String> {
+    let offset = header.debug_abbrev_offset();
+    validate_abbreviations(dwarf, offset).map_err(|error| error.to_string())?;
+    Ok(Arc::new(dwarf.debug_abbrev.abbreviations(offset).map_err(|error| error.to_string())?))
+}
+
+/// Constructs only the context needed for indexed strings and addresses, without line-table allocation.
+fn unit_with<'a>(
+    dwarf: &Dwarf<DebugReader<'a>>,
+    header: gimli::UnitHeader<DebugReader<'a>>,
+    abbreviations: Arc<gimli::Abbreviations>,
+) -> Result<Unit<DebugReader<'a>>, String> {
     let encoding = header.encoding();
-    validate_abbreviations(dwarf, header.debug_abbrev_offset()).map_err(|error| error.to_string())?;
     let mut unit = Unit {
-        abbreviations: Arc::new(
-            dwarf.debug_abbrev.abbreviations(header.debug_abbrev_offset()).map_err(|error| error.to_string())?,
-        ),
+        abbreviations,
         name: None,
         comp_dir: None,
         low_pc: 0,
@@ -416,7 +431,7 @@ fn signature_unit<'a>(
             .next_dfs()
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "missing DWARF unit DIE".to_owned())?;
-        if !matches!(root.tag(), gimli::DW_TAG_compile_unit | gimli::DW_TAG_partial_unit) {
+        if !matches!(root.tag(), gimli::DW_TAG_compile_unit | gimli::DW_TAG_partial_unit | gimli::DW_TAG_type_unit) {
             return Err("missing DWARF unit DIE".to_owned());
         }
         let mut attribute_names = std::collections::BTreeSet::new();

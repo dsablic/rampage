@@ -12,6 +12,7 @@ mod debug_cpp_layouts;
 mod debug_cpp_virtuals;
 mod debug_layouts;
 mod dotnet;
+mod dwarf_types;
 mod embedded;
 mod gopclntab;
 mod gotypes;

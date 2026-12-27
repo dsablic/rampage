@@ -1,20 +1,21 @@
 //! Indexed, per-request bounded DWARF type layout lookup.
 //!
-//! One linear skim of the top-level DIEs builds a name → DIE index; that is the only whole-file pass and callers
-//! keep the index for the image's lifetime. A lookup then reads only the DIEs of the requested type, its members
-//! and the type chains they name, under a per-request budget that does not grow with the number of units or
+//! One linear skim of the DIEs that can name a type builds a name → DIE index; that is the only whole-file pass
+//! and callers keep the index for the image's lifetime. A lookup then reads only the DIEs of the requested type, its
+//! members and the type chains they name, under a per-request budget that does not grow with the number of units or
 //! types in the image. Nothing is imported, applied or checked against a native layout: this is producer
 //! evidence, read-only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::Range;
+use std::sync::Arc;
 
-use gimli::{AttributeValue, Dwarf, EndianSlice, RunTimeEndian, Unit, UnitOffset};
+use gimli::{AttributeValue, Dwarf, EndianSlice, RunTimeEndian, Section, Unit, UnitOffset};
 use object::{CompressionFormat, Object, ObjectKind, ObjectSection};
 use serde::Serialize;
 
-use super::{DebugReader, bounded_name_limit, signature_unit};
+use super::{DebugReader, bounded_name_limit, unit_abbreviations, unit_with};
 use crate::Binary;
 
 /// Decompressed DWARF sections kept for an index's lifetime.
@@ -39,7 +40,7 @@ const MAX_PREFIX: usize = 1024;
 const MAX_KEY_BYTES: usize = 128 * 1024 * 1024;
 /// Cached or not, DIE and child-list visits one lookup may make; bounds walks over cyclic or self-similar types.
 const MAX_LOOKUP_STEPS: usize = 4_000_000;
-/// A `DW_AT_type` the lookup cannot follow (a `DW_FORM_ref_sig8` type-unit signature).
+/// A `DW_AT_type` the lookup cannot follow (a signature no type unit in the image has).
 const UNRESOLVED: usize = usize::MAX;
 
 /// One DWARF section: a range of the image it was loaded from, or inflated bytes kept for the index's lifetime.
@@ -76,6 +77,8 @@ struct Sections {
     line_str: SectionData,
     str_offsets: SectionData,
     addr: SectionData,
+    /// DWARF 4 type units. Their DIEs are numbered from the end of `.debug_info` (see [`DwarfTypeIndex::units`]).
+    types: SectionData,
 }
 
 impl Sections {
@@ -90,6 +93,7 @@ impl Sections {
             (gimli::SectionId::DebugLineStr, &mut sections.line_str),
             (gimli::SectionId::DebugStrOffsets, &mut sections.str_offsets),
             (gimli::SectionId::DebugAddr, &mut sections.addr),
+            (gimli::SectionId::DebugTypes, &mut sections.types),
         ] {
             let macho = if id == gimli::SectionId::DebugStrOffsets {
                 "__debug_str_offs".to_owned()
@@ -115,16 +119,12 @@ impl Sections {
                     SectionData::Image(range)
                 }
                 CompressionFormat::Zlib => {
-                    let size = usize::try_from(compressed.uncompressed_size).map_err(|_| "DWARF size overflow")?;
-                    let mut data = Vec::with_capacity(size);
-                    flate2::read::ZlibDecoder::new(compressed.data)
-                        .take(compressed.uncompressed_size + 1)
-                        .read_to_end(&mut data)
+                    SectionData::Owned(inflate(id, flate2::read::ZlibDecoder::new(compressed.data), &compressed)?)
+                }
+                CompressionFormat::Zstandard => {
+                    let decoder = ruzstd::decoding::StreamingDecoder::new(compressed.data)
                         .map_err(|error| format!("{}: {error}", id.name()))?;
-                    if data.len() != size {
-                        return Err(format!("{}: decompressed size differs from its header", id.name()));
-                    }
-                    SectionData::Owned(data)
+                    SectionData::Owned(inflate(id, decoder, &compressed)?)
                 }
                 _ => return Err(format!("{}: unsupported DWARF section compression", id.name())),
             };
@@ -144,9 +144,24 @@ impl Sections {
             debug_line_str: slice(self.line_str.bytes(image), endian).into(),
             debug_str_offsets: slice(self.str_offsets.bytes(image), endian).into(),
             debug_addr: slice(self.addr.bytes(image), endian).into(),
+            debug_types: slice(self.types.bytes(image), endian).into(),
             ..Dwarf::default()
         }
     }
+}
+
+/// Reads a compressed section, which must decompress to exactly the size its header gives.
+fn inflate(id: gimli::SectionId, decoder: impl Read, section: &object::CompressedData<'_>) -> Result<Vec<u8>, String> {
+    let size = usize::try_from(section.uncompressed_size).map_err(|_| "DWARF size overflow")?;
+    let mut data = Vec::new();
+    decoder
+        .take(section.uncompressed_size + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("{}: {error}", id.name()))?;
+    if data.len() != size {
+        return Err(format!("{}: decompressed size differs from its header", id.name()));
+    }
+    Ok(data)
 }
 
 /// What the one-time index skim did.
@@ -167,11 +182,18 @@ struct IndexEntry {
     rank: u8,
 }
 
-/// Name → DIE index over every unit's top-level (and namespace-nested) named types.
+/// Name → DIE index over every unit's named types: top-level ones, those in namespaces, and the records and enums
+/// nested in classes. A typedef nested in a class is found through its class instead ([`DieReader::nested`]).
 #[derive(Debug)]
 pub struct DwarfTypeIndex {
     sections: Sections,
+    /// Start of each unit, ascending. Offsets into `.debug_types` continue where `.debug_info` ends, here and in every
+    /// DIE offset, so one number names a DIE of either section.
     units: Vec<usize>,
+    /// Length of `.debug_info`, where the numbering of `.debug_types` starts.
+    info_bytes: usize,
+    /// The DIE each type unit defines, by the unit's signature.
+    signatures: BTreeMap<u64, usize>,
     /// Entries per qualified name, in ascending DIE order.
     names: BTreeMap<String, Vec<IndexEntry>>,
     /// Namespace prefixes (`a::b::`) and, for each namespaced indexed DIE, its prefix.
@@ -182,6 +204,9 @@ pub struct DwarfTypeIndex {
 
 #[derive(Default)]
 struct Skim {
+    signatures: BTreeMap<u64, usize>,
+    /// Names of the types that type units define: a declaration that refers to one by signature may carry no name.
+    signature_names: BTreeMap<u64, String>,
     names: BTreeMap<String, Vec<IndexEntry>>,
     prefixes: Vec<String>,
     prefix_ids: BTreeMap<String, u32>,
@@ -229,32 +254,54 @@ impl DwarfTypeIndex {
     fn build(sections: Sections, image: &[u8]) -> Result<Self, String> {
         let mut skim = Skim::default();
         let mut units = Vec::new();
+        let info_bytes = sections.info.bytes(image).len();
         {
             let dwarf = sections.dwarf(image);
-            let mut headers = dwarf.units();
+            let mut headers = Vec::new();
+            let mut info = dwarf.units();
+            let mut types = dwarf.type_units();
+            let mut in_types = false;
             loop {
-                let header = match headers.next() {
-                    Ok(Some(header)) => header,
-                    Ok(None) => break,
+                let next = if in_types { types.next() } else { info.next() };
+                match next {
+                    Ok(Some(header)) => {
+                        let start = header.offset().0 + if in_types { info_bytes } else { 0 };
+                        headers.push((start, header));
+                        continue;
+                    }
+                    Ok(None) => {}
                     Err(error) => {
-                        if units.is_empty() {
+                        if headers.is_empty() {
                             return Err(format!("DWARF unit header: {error}"));
                         }
                         skim.stats.skipped_units += 1;
-                        break;
                     }
-                };
-                skim.stats.units += 1;
-                units.push(header.offset().0);
-                if !matches!(header.type_(), gimli::UnitType::Compilation | gimli::UnitType::Partial) {
-                    skim.stats.skipped_units += 1;
-                    continue;
                 }
-                let Ok(unit) = signature_unit(&dwarf, header) else {
-                    skim.stats.skipped_units += 1;
-                    continue;
-                };
-                if skim_unit(&dwarf, &unit, &mut skim).is_err() {
+                if in_types {
+                    break;
+                }
+                in_types = true;
+            }
+            units.extend(headers.iter().map(|&(start, _)| start));
+            skim.stats.units = headers.len();
+            let mut opener = UnitOpener { dwarf: &dwarf, table: None };
+            for (start, header) in &headers {
+                let gimli::UnitType::Type { type_signature, type_offset } = header.type_() else { continue };
+                let Ok(unit) = opener.open(header) else { continue };
+                let Ok(entry) = unit.entry(type_offset) else { continue };
+                skim.signatures.insert(type_signature.0, start + type_offset.0);
+                if let Some(name) = die_name(&dwarf, &unit, &entry) {
+                    skim.signature_names.insert(type_signature.0, name);
+                }
+            }
+            for (start, header) in &headers {
+                let readable = matches!(
+                    header.type_(),
+                    gimli::UnitType::Compilation | gimli::UnitType::Partial | gimli::UnitType::Type { .. }
+                );
+                let skimmed = readable
+                    && opener.open(header).is_ok_and(|unit| skim_unit(&dwarf, &unit, *start, &mut skim).is_ok());
+                if !skimmed {
                     skim.stats.skipped_units += 1;
                 }
                 if skim.full {
@@ -265,6 +312,8 @@ impl DwarfTypeIndex {
         Ok(DwarfTypeIndex {
             sections,
             units,
+            info_bytes,
+            signatures: skim.signatures,
             names: skim.names,
             prefixes: skim.prefixes,
             scopes: skim.scopes,
@@ -276,15 +325,14 @@ impl DwarfTypeIndex {
         &self.stats
     }
 
-    /// Indexed names containing `text`, for a not-found hint.
+    /// Indexed names containing `text`, for a not-found hint: first the types called `text` in some scope.
     pub fn suggestions(&self, text: &str) -> Vec<String> {
         let lower = text.to_ascii_lowercase();
-        self.names
-            .keys()
-            .filter(|name| name.to_ascii_lowercase().contains(&lower))
-            .take(MAX_SUGGESTIONS)
-            .cloned()
-            .collect()
+        let suffix = format!("::{text}");
+        let scoped = self.names.keys().filter(|name| name.ends_with(&suffix));
+        let containing =
+            self.names.keys().filter(|name| !name.ends_with(&suffix) && name.to_ascii_lowercase().contains(&lower));
+        scoped.chain(containing).take(MAX_SUGGESTIONS).cloned().collect()
     }
 
     /// Reads one named type's layout(s). Work is bounded by [`MAX_LOOKUP_DIES`] and [`MAX_LOOKUP_CANDIDATES`].
@@ -303,9 +351,12 @@ impl DwarfTypeIndex {
             return Err(format!("limit exceeds {MAX_LOOKUP_LIMIT}"));
         }
         let (keyword, name) = split_keyword(request.name.trim());
-        let entries: Vec<IndexEntry> = self.names.get(name).cloned().unwrap_or_default();
         let dwarf = self.sections.dwarf(image);
         let mut reader = DieReader::new(&dwarf, self);
+        let entries: Vec<IndexEntry> = match self.names.get(name) {
+            Some(entries) => entries.clone(),
+            None => reader.nested(name)?,
+        };
         let mut result = DwarfTypeLookup {
             source: "dwarf",
             name: request.name.clone(),
@@ -328,7 +379,7 @@ impl DwarfTypeIndex {
                 Ok(Some(candidate)) => candidate,
                 Ok(None) => continue,
                 Err(error) => {
-                    result.warnings.push(format!("DIE {:#x}: {error}", entry.die));
+                    result.warnings.push(format!("DIE {}: {error}", self.location(entry.die)));
                     if reader.exhausted() {
                         break;
                     }
@@ -366,6 +417,31 @@ impl DwarfTypeIndex {
         result.work = reader.work();
         Ok(result)
     }
+
+    /// How a DIE offset is shown: an offset into `.debug_info`, or `.debug_types+` and an offset into that section.
+    fn location(&self, die: usize) -> String {
+        match die.checked_sub(self.info_bytes) {
+            Some(offset) => format!(".debug_types+{offset:#x}"),
+            None => format!("{die:#x}"),
+        }
+    }
+}
+
+/// Splits `a::B<c::D>::E` into `a::B<c::D>` and `E`; a separator inside template arguments does not count.
+fn split_scope(name: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (at, byte) in name.bytes().enumerate().rev() {
+        match byte {
+            b'>' | b')' => depth += 1,
+            b'<' | b'(' => depth -= 1,
+            b':' if depth == 0 && at > 0 && name.as_bytes()[at - 1] == b':' => {
+                let (scope, last) = (&name[..at - 1], &name[at + 1..]);
+                return (!scope.is_empty() && !last.is_empty()).then_some((scope, last));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_keyword(name: &str) -> (Option<gimli::DwTag>, &str) {
@@ -382,17 +458,118 @@ fn split_keyword(name: &str) -> (Option<gimli::DwTag>, &str) {
     (None, name)
 }
 
-fn skim_unit(dwarf: &Dwarf<DebugReader<'_>>, unit: &Unit<DebugReader<'_>>, skim: &mut Skim) -> gimli::Result<()> {
+fn die_name(
+    dwarf: &Dwarf<DebugReader<'_>>,
+    unit: &Unit<DebugReader<'_>>,
+    entry: &gimli::DebuggingInformationEntry<DebugReader<'_>>,
+) -> Option<String> {
+    entry
+        .attr_value(gimli::DW_AT_name)
+        .and_then(|value| bounded_name_limit(dwarf, unit, value, MAX_NAME).ok())
+        .map(|name| String::from_utf8_lossy(name.slice()).into_owned())
+}
+
+/// The type-unit signature a declaration refers to.
+fn die_signature(entry: &gimli::DebuggingInformationEntry<DebugReader<'_>>) -> Option<u64> {
+    match entry.attr_value(gimli::DW_AT_signature) {
+        Some(AttributeValue::DebugTypesRef(signature)) => Some(signature.0),
+        _ => None,
+    }
+}
+
+/// C has no nested types: a struct declared inside another belongs to the enclosing scope, and producers put it
+/// there.
+fn nests_types(language: Option<AttributeValue<DebugReader<'_>>>) -> bool {
+    !matches!(
+        language,
+        Some(AttributeValue::Language(
+            gimli::DW_LANG_C | gimli::DW_LANG_C89 | gimli::DW_LANG_C99 | gimli::DW_LANG_C11 | gimli::DW_LANG_C17
+        ))
+    )
+}
+
+fn skim_unit(
+    dwarf: &Dwarf<DebugReader<'_>>,
+    unit: &Unit<DebugReader<'_>>,
+    start: usize,
+    skim: &mut Skim,
+) -> gimli::Result<()> {
     let mut tree = unit.entries_tree(None)?;
     let root = tree.root()?;
-    skim_children(dwarf, unit, root.children(), None, 0, skim)
+    let nested = nests_types(root.entry().attr_value(gimli::DW_AT_language));
+    let context = SkimUnit { dwarf, unit, start, nested };
+    skim_children(&context, root.children(), &mut Scope::default(), 0, skim)
+}
+
+/// Opens units, reusing the last abbreviation table: units of one object file share a table and follow each other.
+struct UnitOpener<'d, 'a> {
+    dwarf: &'d Dwarf<DebugReader<'a>>,
+    table: Option<(usize, Arc<gimli::Abbreviations>)>,
+}
+
+impl<'a> UnitOpener<'_, 'a> {
+    fn open(&mut self, header: &gimli::UnitHeader<DebugReader<'a>>) -> Result<Unit<DebugReader<'a>>, String> {
+        let offset = header.debug_abbrev_offset().0;
+        let abbreviations = match &self.table {
+            Some((held, abbreviations)) if *held == offset => Arc::clone(abbreviations),
+            _ => {
+                let abbreviations = unit_abbreviations(self.dwarf, header)?;
+                self.table = Some((offset, Arc::clone(&abbreviations)));
+                abbreviations
+            }
+        };
+        unit_with(self.dwarf, *header, abbreviations)
+    }
+}
+
+struct SkimUnit<'d, 'a> {
+    dwarf: &'d Dwarf<DebugReader<'a>>,
+    unit: &'d Unit<DebugReader<'a>>,
+    start: usize,
+    /// Classes of this unit's language can hold types.
+    nested: bool,
+}
+
+/// The namespace or class whose children are being skimmed.
+#[derive(Default)]
+struct Scope {
+    /// Its qualified prefix (`a::B::`), until the first type inside it needs an id.
+    pending: Option<String>,
+    id: Option<u32>,
+    is_class: bool,
+}
+
+impl Scope {
+    fn prefix<'s>(&'s self, skim: &'s Skim) -> &'s str {
+        match (&self.pending, self.id) {
+            (Some(prefix), _) => prefix,
+            (None, Some(id)) => &skim.prefixes[id as usize],
+            (None, None) => "",
+        }
+    }
+
+    /// The prefix's id, assigned on first use: most classes hold no types and need none.
+    fn intern(&mut self, skim: &mut Skim) -> gimli::Result<Option<u32>> {
+        if let Some(prefix) = self.pending.take() {
+            self.id = Some(match skim.prefix_ids.get(&prefix) {
+                Some(&id) => id,
+                None => {
+                    let id = u32::try_from(skim.prefixes.len()).map_err(|_| gimli::Error::TooManyIterations)?;
+                    skim.key_bytes = skim.key_bytes.saturating_add(2 * prefix.len());
+                    skim.prefix_ids.insert(prefix.clone(), id);
+                    skim.prefixes.push(prefix);
+                    id
+                }
+            });
+        }
+        Ok(self.id)
+    }
 }
 
 fn skim_children(
-    dwarf: &Dwarf<DebugReader<'_>>,
-    unit: &Unit<DebugReader<'_>>,
+    context: &SkimUnit<'_, '_>,
     mut children: gimli::EntriesTreeIter<'_, '_, DebugReader<'_>>,
-    scope: Option<u32>,
+    scope: &mut Scope,
     depth: usize,
     skim: &mut Skim,
 ) -> gimli::Result<()> {
@@ -400,57 +577,67 @@ fn skim_children(
         skim.stats.dies_skimmed += 1;
         let entry = child.entry();
         let tag = entry.tag();
-        let name = entry
-            .attr_value(gimli::DW_AT_name)
-            .and_then(|value| bounded_name_limit(dwarf, unit, value, MAX_NAME).ok())
-            .map(|name| String::from_utf8_lossy(name.slice()).into_owned());
-        let prefix = scope.map_or("", |scope| skim.prefixes[scope as usize].as_str());
-        if tag == gimli::DW_TAG_namespace {
-            let nested = format!("{prefix}{}::", name.as_deref().unwrap_or("(anonymous namespace)"));
-            if depth >= MAX_NAMESPACE_DEPTH || nested.len() > MAX_PREFIX {
-                skim.stats.truncated = true;
-                continue;
-            }
-            let id = match skim.prefix_ids.get(&nested) {
-                Some(&id) => id,
-                None => {
-                    let id = u32::try_from(skim.prefixes.len()).map_err(|_| gimli::Error::TooManyIterations)?;
-                    skim.key_bytes = skim.key_bytes.saturating_add(2 * nested.len());
-                    skim.prefix_ids.insert(nested.clone(), id);
-                    skim.prefixes.push(nested);
-                    id
+        let namespace = tag == gimli::DW_TAG_namespace;
+        if !namespace && !indexed_tag(tag) {
+            continue;
+        }
+        let signature = die_signature(entry);
+        let name = die_name(context.dwarf, context.unit, entry)
+            .or_else(|| skim.signature_names.get(&signature?).cloned())
+            .filter(|name| !name.is_empty());
+        // The definition of a declaration with a known signature is indexed in its type unit.
+        let elsewhere = signature.is_some_and(|signature| skim.signatures.contains_key(&signature));
+        if !namespace
+            && !elsewhere
+            && let Some(name) = &name
+        {
+            // Every class template instance repeats its member typedefs, so those are found through the class.
+            let member_typedef = context.nested && tag == gimli::DW_TAG_typedef && scope.is_class;
+            if !member_typedef {
+                let key = format!("{}{name}", scope.prefix(skim));
+                if skim.stats.named_types >= MAX_INDEX_ENTRIES
+                    || skim.key_bytes.saturating_add(key.len()) > MAX_KEY_BYTES
+                {
+                    skim.stats.truncated = true;
+                    skim.full = true;
+                    return Ok(());
                 }
-            };
-            skim_children(dwarf, unit, child.children(), Some(id), depth + 1, skim)?;
-            if skim.full {
-                return Ok(());
+                let declaration =
+                    matches!(entry.attr_value(gimli::DW_AT_declaration), Some(AttributeValue::Flag(true)));
+                let die = context.start + entry.offset().0;
+                if let Some(scope) = scope.intern(skim)? {
+                    skim.scopes.insert(die, scope);
+                }
+                let entries = match skim.names.get_mut(&key) {
+                    Some(entries) => entries,
+                    None => {
+                        skim.key_bytes += key.len();
+                        skim.names.entry(key).or_default()
+                    }
+                };
+                entries.push(IndexEntry { die, rank: rank(tag, declaration) });
+                skim.stats.named_types += 1;
             }
+        }
+        if !(namespace || context.nested && record_tag(tag) && entry.has_children()) {
             continue;
         }
-        if !indexed_tag(tag) {
+        let name = match &name {
+            Some(name) => name.as_str(),
+            None if namespace => "(anonymous namespace)",
+            None => continue,
+        };
+        let nested = format!("{}{name}::", scope.prefix(skim));
+        if depth >= MAX_NAMESPACE_DEPTH || nested.len() > MAX_PREFIX {
+            // An over-long class name hides only the types nested in it, which few classes have.
+            skim.stats.truncated |= namespace;
             continue;
         }
-        let Some(name) = name.filter(|name| !name.is_empty()) else { continue };
-        let key = format!("{prefix}{name}");
-        if skim.stats.named_types >= MAX_INDEX_ENTRIES || skim.key_bytes.saturating_add(key.len()) > MAX_KEY_BYTES {
-            skim.stats.truncated = true;
-            skim.full = true;
+        let mut inner = Scope { pending: Some(nested), id: None, is_class: !namespace };
+        skim_children(context, child.children(), &mut inner, depth + 1, skim)?;
+        if skim.full {
             return Ok(());
         }
-        let declaration = matches!(entry.attr_value(gimli::DW_AT_declaration), Some(AttributeValue::Flag(true)));
-        let die = entry.offset().0 + unit.header.offset().0;
-        if let Some(scope) = scope {
-            skim.scopes.insert(die, scope);
-        }
-        let entries = match skim.names.get_mut(&key) {
-            Some(entries) => entries,
-            None => {
-                skim.key_bytes += key.len();
-                skim.names.entry(key).or_default()
-            }
-        };
-        entries.push(IndexEntry { die, rank: rank(tag, declaration) });
-        skim.stats.named_types += 1;
     }
     Ok(())
 }
@@ -503,7 +690,7 @@ pub struct DwarfTypeDefinition {
     pub byte_size: Option<u64>,
     /// False for a declaration with no definition among the examined entries.
     pub complete: bool,
-    /// `.debug_info` offset of the defining DIE.
+    /// Offset of the defining DIE in `.debug_info`, or `.debug_types+` and its offset there.
     pub die_offset: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
@@ -594,6 +781,8 @@ struct Die {
     tag: gimli::DwTag,
     name: Option<String>,
     target: Option<usize>,
+    /// The type unit's DIE that defines what this one declares.
+    definition: Option<usize>,
     byte_size: Option<u64>,
     declaration: bool,
     member_location: Option<u64>,
@@ -667,16 +856,34 @@ impl<'d, 'a> DieReader<'d, 'a> {
         let position = self.index.units.partition_point(|&unit| unit <= die);
         let start = *position.checked_sub(1).and_then(|at| self.index.units.get(at)).ok_or("DIE outside every unit")?;
         if !self.units.contains_key(&start) {
-            let header =
-                self.dwarf.debug_info.header_from_offset(gimli::DebugInfoOffset(start)).map_err(|e| e.to_string())?;
-            let unit = signature_unit(self.dwarf, header)?;
+            let header = match start.checked_sub(self.index.info_bytes) {
+                None => self.dwarf.debug_info.header_from_offset(gimli::DebugInfoOffset(start)),
+                Some(offset) => {
+                    let mut types = *self.dwarf.debug_types.reader();
+                    gimli::Reader::skip(&mut types, offset)
+                        .and_then(|()| gimli::DebugTypes::from(types).units().next())
+                        .and_then(|header| header.ok_or(gimli::Error::NoEntryAtGivenOffset(offset as u64)))
+                }
+            }
+            .map_err(|error| error.to_string())?;
+            let abbreviations = unit_abbreviations(self.dwarf, &header)?;
+            let unit = unit_with(self.dwarf, header, abbreviations)?;
             self.work.units_opened += 1;
             self.units.insert(start, unit);
         }
         Ok(start)
     }
 
+    /// Reads one DIE. A declaration that names a type unit's signature reads as the type that unit defines.
     fn die(&mut self, offset: usize) -> Result<Die, String> {
+        let die = self.stored_die(offset)?;
+        match die.definition {
+            Some(definition) => self.stored_die(definition),
+            None => Ok(die),
+        }
+    }
+
+    fn stored_die(&mut self, offset: usize) -> Result<Die, String> {
         self.step()?;
         if offset == UNRESOLVED {
             return Err("type signature reference (DW_FORM_ref_sig8) is unresolved".into());
@@ -688,7 +895,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
         let start = self.unit_of(offset)?;
         let unit = &self.units[&start];
         let entry = unit.entry(UnitOffset(offset - start)).map_err(|error| error.to_string())?;
-        let die = read_die(self.dwarf, unit, start, &entry);
+        let die = read_die(self.dwarf, unit, start, &self.index.signatures, &entry);
         self.dies.insert(offset, die.clone());
         Ok(die)
     }
@@ -715,13 +922,29 @@ impl<'d, 'a> DieReader<'d, 'a> {
                 return Err(format!("lookup read its {MAX_LOOKUP_DIES}-DIE budget"));
             }
             self.work.dies_read += 1;
-            dies.push(read_die(self.dwarf, unit, start, child.entry()));
+            dies.push(read_die(self.dwarf, unit, start, &self.index.signatures, child.entry()));
         }
         for die in &dies {
             self.dies.entry(die.offset).or_insert_with(|| die.clone());
         }
         self.children.insert(offset, (dies.clone(), truncated));
         Ok((dies, truncated))
+    }
+
+    /// Index-like entries for a type nested in a class that the index leaves out: a member typedef.
+    fn nested(&mut self, name: &str) -> Result<Vec<IndexEntry>, String> {
+        let Some((scope, last)) = split_scope(name) else { return Ok(Vec::new()) };
+        let mut classes = self.index.names.get(scope).cloned().unwrap_or_default();
+        classes.sort_by_key(|entry| (entry.rank, entry.die));
+        let mut found = Vec::new();
+        for class in classes.iter().take(MAX_LOOKUP_CANDIDATES) {
+            for child in self.children(class.die)?.0 {
+                if indexed_tag(child.tag) && child.name.as_deref() == Some(last) {
+                    found.push(IndexEntry { die: child.offset, rank: rank(child.tag, child.declaration) });
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Follows typedefs and qualifiers to the type that has a layout, with the typedef chain it crossed.
@@ -775,6 +998,23 @@ impl<'d, 'a> DieReader<'d, 'a> {
         Ok(die)
     }
 
+    /// A type's keyword and name, qualified with the namespaces and classes around it.
+    fn spelled(&self, die: &Die) -> String {
+        let keyword = match die.tag {
+            gimli::DW_TAG_structure_type => "struct ",
+            gimli::DW_TAG_union_type => "union ",
+            gimli::DW_TAG_enumeration_type => "enum ",
+            gimli::DW_TAG_class_type => "class ",
+            _ => "",
+        };
+        let scope = self.index.scopes.get(&die.offset).map_or("", |&scope| &self.index.prefixes[scope as usize]);
+        match &die.name {
+            Some(name) => format!("{keyword}{scope}{name}"),
+            None if keyword.is_empty() => "<unnamed>".into(),
+            None => format!("{keyword}<anonymous>"),
+        }
+    }
+
     fn type_name(&mut self, target: Option<usize>) -> Result<String, String> {
         let mut suffix = String::new();
         let mut prefix = String::new();
@@ -801,7 +1041,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
                     }
                 }
                 gimli::DW_TAG_subroutine_type => return Ok(format!("{prefix}fn(..){suffix}")),
-                _ => return Ok(format!("{prefix}{}{suffix}", spelled(&die))),
+                _ => return Ok(format!("{prefix}{}{suffix}", self.spelled(&die))),
             }
             next = die.target;
         }
@@ -938,12 +1178,8 @@ impl<'d, 'a> DieReader<'d, 'a> {
         {
             return Ok(None);
         }
-        let via_typedef = (!typedefs.is_empty()).then(|| {
-            let mut chain = typedefs.join(" -> ");
-            chain.push_str(" -> ");
-            chain.push_str(&spelled(&resolved));
-            chain
-        });
+        let type_name = self.type_name(Some(resolved.offset))?;
+        let via_typedef = (!typedefs.is_empty()).then(|| format!("{} -> {type_name}", typedefs.join(" -> ")));
         let byte_size = self.size_of(&resolved)?;
         let complete = !resolved.declaration;
         let unit_name = {
@@ -959,11 +1195,11 @@ impl<'d, 'a> DieReader<'d, 'a> {
         };
         let mut definition = DwarfTypeDefinition {
             kind: kind(resolved.tag),
-            type_name: spelled(&resolved),
+            type_name,
             via_typedef,
             byte_size,
             complete,
-            die_offset: format!("{:#x}", resolved.offset),
+            die_offset: self.index.location(resolved.offset),
             unit: unit_name,
             decl_line: resolved.decl_line,
             occurrences: 1,
@@ -1060,7 +1296,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
             }
             let (offset, member, die) = self
                 .find_member(&current, name, &mut BTreeSet::new())?
-                .ok_or_else(|| format!("no member {name:?} in {}", spelled(&current)))?;
+                .ok_or_else(|| format!("no member {name:?} in {}", self.spelled(&current)))?;
             base = checked_add(base, offset)?;
             let mut member = member;
             let mut target = die.target;
@@ -1158,7 +1394,7 @@ impl<'d, 'a> DieReader<'d, 'a> {
 
     fn select_offset(&mut self, record: &Die, at: u64) -> Result<Option<DwarfMemberSelection>, String> {
         if self.size_of(record)?.is_some_and(|size| at >= size) {
-            return Err(format!("byte_offset {at:#x} is past the end of {}", spelled(record)));
+            return Err(format!("byte_offset {at:#x} is past the end of {}", self.spelled(record)));
         }
         let mut current = record.clone();
         let mut remaining = at;
@@ -1311,31 +1547,17 @@ fn kind(tag: gimli::DwTag) -> String {
     }
 }
 
-fn spelled(die: &Die) -> String {
-    let keyword = match die.tag {
-        gimli::DW_TAG_structure_type => "struct ",
-        gimli::DW_TAG_union_type => "union ",
-        gimli::DW_TAG_enumeration_type => "enum ",
-        gimli::DW_TAG_class_type => "class ",
-        _ => "",
-    };
-    match &die.name {
-        Some(name) => format!("{keyword}{name}"),
-        None if keyword.is_empty() => "<unnamed>".into(),
-        None => format!("{keyword}<anonymous>"),
-    }
-}
-
 fn read_die(
     dwarf: &Dwarf<DebugReader<'_>>,
     unit: &Unit<DebugReader<'_>>,
     start: usize,
+    signatures: &BTreeMap<u64, usize>,
     entry: &gimli::DebuggingInformationEntry<DebugReader<'_>>,
 ) -> Die {
     let reference = |value: AttributeValue<DebugReader<'_>>| match value {
         AttributeValue::UnitRef(offset) => Some(start + offset.0),
         AttributeValue::DebugInfoRef(offset) => Some(offset.0),
-        AttributeValue::DebugTypesRef(_) => Some(UNRESOLVED),
+        AttributeValue::DebugTypesRef(signature) => Some(signatures.get(&signature.0).copied().unwrap_or(UNRESOLVED)),
         _ => None,
     };
     let mut die = Die {
@@ -1343,6 +1565,7 @@ fn read_die(
         tag: entry.tag(),
         name: None,
         target: None,
+        definition: die_signature(entry).and_then(|signature| signatures.get(&signature).copied()),
         byte_size: None,
         declaration: false,
         member_location: None,
@@ -1701,7 +1924,7 @@ mod tests {
         let index = built(info);
         let holder = index.lookup(&[], &request("Holder")).unwrap();
         assert_eq!(holder.definitions[0].members[0].byte_size, Some(12), "{:?}", holder.definitions[0].members);
-        assert_eq!(holder.definitions[0].members[0].type_name, "struct Foo");
+        assert_eq!(holder.definitions[0].members[0].type_name, "struct ns::Foo");
         let qualified = index.lookup(&[], &request("ns::Foo")).unwrap();
         assert_eq!(qualified.definitions[0].byte_size, Some(12));
         assert_eq!(index.lookup(&[], &request("Foo")).unwrap().definitions[0].byte_size, Some(8));
@@ -1760,5 +1983,14 @@ mod tests {
         let lookup = one(asm).lookup(&[], &request("signed_ref")).unwrap();
         let remote = &lookup.definitions[0].members[0];
         assert_eq!((remote.type_name.as_str(), remote.byte_size), ("<unresolved>", None));
+    }
+
+    #[test]
+    fn scopes_split_outside_template_arguments() {
+        assert_eq!(split_scope("a::B<c::D>::E"), Some(("a::B<c::D>", "E")));
+        assert_eq!(split_scope("a::B<c::D>"), Some(("a", "B<c::D>")));
+        for name in ["B<c::D>", "plain", "::global", "a::", ":"] {
+            assert_eq!(split_scope(name), None, "{name}");
+        }
     }
 }
