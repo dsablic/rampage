@@ -78,7 +78,7 @@ fn diff_builds_needs_and_uses_other() {
     report(&["diff-builds", &elf, "--other", &path("hello-x64-dyn.elf")])
         .success()
         .stdout(predicates::str::contains("compared with: Elf x86_64"))
-        .stdout(predicates::str::contains("`add` has the same masked hash"));
+        .stdout(predicates::str::contains("`add` is byte-identical"));
 }
 
 #[test]

@@ -1,4 +1,5 @@
-//! One-to-one function matching between two builds of the same program, for `transfer_annotations`.
+//! One-to-one function matching between two builds of the same program, for `transfer_annotations`, `diff_firmware`
+//! and `diff_builds`.
 //!
 //! Matches are made in stages, each only between functions no earlier stage matched, and each only where the
 //! evidence is unique on both sides (ambiguity is reported, never resolved by guessing):
@@ -127,7 +128,7 @@ pub(crate) struct Function {
     /// The symbol, export or stub name, when the binary has one that is not a default name.
     pub(crate) symbol: Option<String>,
     exact: Option<u64>,
-    masked: Option<FunctionHash>,
+    pub(crate) masked: Option<FunctionHash>,
     strings: BTreeSet<String>,
     /// Data references made from inside the body: (offset of the referencing instruction, target).
     pub(crate) data_refs: Vec<(u64, u64)>,

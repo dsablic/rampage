@@ -444,7 +444,8 @@ fn diff_builds_matches_add_across_static_and_dynamic_builds() {
     assert!(report.other.is_some());
     let identical = section(&report, "Identical functions");
     let add = identical.findings.iter().find(|finding| finding.observation.contains("`add`")).unwrap();
-    assert_eq!(add.confidence, FindingConfidence::High);
+    assert_eq!(add.confidence, FindingConfidence::Observed);
+    assert!(add.observation.contains("is byte-identical"), "{add:#?}");
     assert_eq!(add.address, Some(0x1001900));
     assert!(add.evidence[0].ends_with("0x1001510"), "{add:#?}");
     let imports = section(&report, "Import differences");
@@ -464,6 +465,70 @@ fn diff_builds_pairs_stripped_functions_by_hash() {
     assert!(has_observation(matched, "`open_connection` and `sub_1001730`"), "{:?}", observations(matched));
     assert!(section(&report, "Changed functions").findings.is_empty());
     assert!(section(&report, "Import differences").findings.is_empty());
+}
+
+/// The address of `name` in a build of update.c, from the twin that keeps its symbols.
+fn update_address(version: u32, name: &str) -> u64 {
+    open(local_fixture(&format!("update-v{version}-x64-sym.elf"))).resolve(name).unwrap()
+}
+
+/// update.c says what changed. The builds are stripped, so changed functions pair by a string or their callers.
+#[test]
+fn diff_builds_pairs_changed_functions_of_stripped_builds() {
+    let base = open(local_fixture("update-v1-x64.elf"));
+    let report = base.diff_builds(&local_fixture("update-v2-x64.elf"), ReportLimits::default()).unwrap();
+    assert_well_formed(&report);
+    let changed = section(&report, "Changed functions");
+    let pairs: Vec<_> = changed.findings.iter().map(|f| (f.address.unwrap(), f.confidence, &f.evidence)).collect();
+    assert_eq!(pairs.len(), 2, "{pairs:#?}");
+    // The surer pair comes first.
+    let expected = [
+        ("read_header", FindingConfidence::Medium, "paired by unique_string (confidence 0.8)"),
+        ("scale", FindingConfidence::Low, "paired by call_position (confidence 0.6)"),
+    ];
+    for (&(address, confidence, evidence), (name, sure, by)) in pairs.iter().zip(expected) {
+        let (old, new) = (update_address(1, name), update_address(2, name));
+        assert_eq!((address, confidence), (old, sure), "{name}");
+        assert_eq!((evidence[0].as_str(), evidence[2].as_str()), (format!("{old:#x} -> {new:#x}").as_str(), by));
+    }
+    // The next steps open both sides at addresses, as neither has a name.
+    let step = |index: usize| report.next_steps[index].arguments["at"].as_str().unwrap().to_owned();
+    assert_eq!(step(0), format!("{:#x}", update_address(1, "read_header")));
+    assert_eq!(step(1), format!("{:#x}", update_address(2, "read_header")));
+
+    let checksum = section(&report, "Functions matched by hash");
+    assert_eq!(checksum.findings.len(), 1);
+    assert_eq!(checksum.findings[0].address, Some(update_address(1, "checksum")));
+
+    // The twins cannot be told apart and say so; only `legacy` and `audit` really went and came.
+    for (title, version, gone) in [("Removed functions", 1, "legacy"), ("Added functions", 2, "audit")] {
+        let rows = section(&report, title);
+        let mut addresses: Vec<u64> = rows.findings.iter().map(|finding| finding.address.unwrap()).collect();
+        addresses.sort_unstable();
+        let mut expected = [gone, "first", "second"].map(|name| update_address(version, name));
+        expected.sort_unstable();
+        assert_eq!(addresses, expected, "{title}");
+        for finding in &rows.findings {
+            let twin = finding.address != Some(update_address(version, gone));
+            assert_eq!(finding.observation.contains("one of 2 functions that could be any of 2"), twin, "{finding:?}");
+        }
+    }
+}
+
+/// A name the analyst gave a function here pairs it with the function of that name in a build with symbols.
+#[test]
+fn diff_builds_pairs_a_name_given_here_with_a_symbol_there() {
+    let scratch = Scratch::new("rampage-diff-named");
+    let copy = scratch.0.join("update-v1-x64.elf");
+    std::fs::copy(local_fixture("update-v1-x64.elf"), &copy).unwrap();
+    let base = open(copy);
+    let twin = update_address(1, "second");
+    base.rename(twin, Some("second")).unwrap();
+    let report = base.diff_builds(&local_fixture("update-v2-x64-sym.elf"), ReportLimits::default()).unwrap();
+    let identical = section(&report, "Identical functions");
+    let second = identical.findings.iter().find(|finding| finding.address == Some(twin)).unwrap();
+    assert!(second.evidence[0].ends_with(&format!("-> {:#x}", update_address(2, "second"))), "{second:?}");
+    assert!(second.evidence[2].contains("given_name"), "{second:?}");
 }
 
 #[test]

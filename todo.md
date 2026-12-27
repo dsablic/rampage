@@ -2322,8 +2322,8 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
 
 - [x] One-to-one build matching with per-method confidence and `transfer_annotations` (preview/apply, provenance,
   conflicts). zlib 1.2.13 → 1.3 acceptance met with zero false matches.
-- [ ] Switch `diff_builds` to the new matcher; CFG-shape similarity for changed functions; a single undo for
-  transfers larger than one batch.
+- [x] (2026-12-27) `diff_builds` uses the new matcher.
+- [ ] CFG-shape similarity for changed functions; a single undo for transfers larger than one batch.
 
 ## Head-to-head suite v3: tasks where Ghidra is strong (run and published 2026-11-14)
 

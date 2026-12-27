@@ -1079,6 +1079,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Imported peripherals of an annotation log that was replaced on disk are dropped with its other annotations, and a log
   replaced by a longer one under the same file number is read from its start.
 
+- `diff_builds` pairs functions as `transfer_annotations` does, by strings and calls as well as names and hashes, so it
+  finds the changed functions of stripped builds instead of listing them as added and removed. Between stripped builds
+  of zlib 1.2.13 and 1.3, 2 functions are left unpaired on x86-64 and 1 on AArch64 (10 and 12 before). Each pair says
+  what made it and how sure it is, and an unpaired function says when its evidence fits several. The section
+  "Functions matched by name only" is now "Functions matched, bodies not compared".
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes
