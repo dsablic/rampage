@@ -505,9 +505,17 @@ fn name_static_cpp_as_procedures(binary: &mut Binary, object_bytes: &[u8]) {
     }
 }
 
-/// A COFF object loaded again with its symbols named as a library member's are ([`name_static_cpp_as_procedures`],
-/// [`undecorate_x86_coff`]), so a single `.obj` and a `.lib` holding it give the same names; `None` for anything
-/// else, or an object neither changes (x64 without C++ symbols).
+/// Names the functions of a COFF object as rows do: C functions without their x86 decoration
+/// ([`undecorate_x86_coff`]), static C++ ones by their procedure name ([`name_static_cpp_as_procedures`]). In this
+/// order, since a procedure name has no decoration: an underscore it starts with (`__scrt_common_main_seh`) is its own.
+fn name_as_rows_do(binary: &mut Binary, object_bytes: &[u8]) {
+    undecorate_x86_coff(binary);
+    name_static_cpp_as_procedures(binary, object_bytes);
+}
+
+/// A COFF object loaded again with its symbols named as a library member's are ([`name_as_rows_do`]), so a single
+/// `.obj` and a `.lib` holding it give the same names; `None` for anything else, or an object neither changes (x64
+/// without C++ symbols).
 fn renamed_coff_object(binary: &Binary) -> Option<Binary> {
     if binary.format != rampage_loaders::Format::Pe || binary.relocated().is_none() {
         return None;
@@ -518,8 +526,7 @@ fn renamed_coff_object(binary: &Binary) -> Option<Binary> {
     }
     let bytes = binary.image_bytes();
     let mut object = Binary::from_owned_native_bytes(bytes.to_vec(), binary.arch).ok()?;
-    name_static_cpp_as_procedures(&mut object, bytes);
-    undecorate_x86_coff(&mut object);
+    name_as_rows_do(&mut object, bytes);
     Some(object)
 }
 
@@ -623,7 +630,7 @@ fn library_report(members: usize) -> LibrarySignatureReport {
 type MemberVisitor<'a> = dyn FnMut(&Project, &BTreeMap<u64, u64>, &str, &[u8]) -> Result<usize, ApiError> + 'a;
 
 /// Loads every relocatable object of the static library at `path` in archive order, named as rows name functions
-/// ([`name_static_cpp_as_procedures`], [`undecorate_x86_coff`]), analyses it and passes it to `visit`, which
+/// ([`name_as_rows_do`]), analyses it and passes it to `visit`, which
 /// returns how many named functions it took (with the member's own bytes); a member giving none is counted as skipped. Members of another
 /// architecture than the first one loaded are skipped. Fills `report` and returns the architecture.
 fn each_library_object(
@@ -670,8 +677,7 @@ fn each_library_object(
             skip("not a relocatable object");
             continue;
         }
-        name_static_cpp_as_procedures(&mut binary, bytes);
-        undecorate_x86_coff(&mut binary);
+        name_as_rows_do(&mut binary, bytes);
         if chosen.is_some_and(|chosen| chosen != binary.arch) {
             skip("another architecture");
             continue;
@@ -1044,6 +1050,17 @@ mod x86_coff_tests {
         let program = crate::Project::new(Binary::open(fixture("peprog-x86.obj")).unwrap());
         let json = program.build_signatures().to_json();
         assert!(json.contains("\"pe_entry\"") && !json.contains("_pe_entry"), "x86 C names are undecorated");
+    }
+
+    /// A static C++ function's procedure name is taken as it is, its own underscores with it; a C function's symbol
+    /// loses the one x86 adds.
+    #[test]
+    fn a_static_function_keeps_the_underscores_of_its_own_name() {
+        let object = crate::Project::new(Binary::open(fixture("pestatic-x86.obj")).unwrap());
+        let json = object.build_signatures().to_json();
+        for name in ["\"__own_underscores\"", "\"__c_underscores\"", "\"pe_static\""] {
+            assert!(json.contains(name), "{name} is missing: {json}");
+        }
     }
 
     /// Without CodeView a static C++ function has no procedure name to take, and keeps its decorated symbol.

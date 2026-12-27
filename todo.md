@@ -1893,6 +1893,7 @@ fixture for each item. Start with 0.1 and 0.2.
    20,328). PDB truth now scores any public name of an address as right (the `write`/`_write` alias was a scoring
    bug). Names: every name the libraries' symbol tables and debug records give ship (maintainer, 2026-12-06,
    option (a)); external names only (`--hash-names external`, held-out recall 0.4822) was not taken.
+   (Slices 5 and 6, below, fixed what the next lines count: precision is 0.9945 there and 0.9986 on a fresh set.)
    Slice 4 (acceptance) measured 2026-12-06 on 294 Assemblage cl.exe/link.exe builds, scored against their own
    PDBs (`rampage-eval pe-names`, `tools/flywheel/msvc_acceptance.py`); recounted after review.
    - **Precision is 0.9280, under the 99% criterion.** Runtime recall is 0.31: `/MT` 0.30 (0.41 without
@@ -1932,8 +1933,10 @@ fixture for each item. Start with 0.1 and 0.2.
    - [x] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none): the
      functions only relocated words name are followed now (2026-12-27). 225 of 5,608 are missed (4%), 116 of them
      referred to by nothing. Fixture `relocated-tables-x86`.
-   - [ ] Rescore the held-out CRT split (11,731 functions were not discovered) and `RayTracer.exe` with the x86
-     functions discovery finds now; the corpus is not on this machine.
+   - [ ] Rescore `RayTracer.exe` and the rest of Assemblage with the x86 functions discovery finds now; the set is not on
+     this machine. The held-out CRT split is done: x86 recall 0.6334 (was 0.4969).
+   - [ ] Truth for static functions of the CRT archives, which xwin ships without a PDB: 132 right held-out names count
+     as false (`pre_c_initialization`). The linker's map names them.
    - [ ] Call-graph propagation names `_handle_nan` `atan` (x64, 8 per split) when the PAT arm seeds it; the
      hashed rows do not (no training false name), so it no longer blocks anything.
    - [ ] Hashed rows from binaries alone give 58 held-out false names, not yet classified (that source is not

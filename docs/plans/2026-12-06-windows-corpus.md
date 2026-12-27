@@ -1298,3 +1298,19 @@ because of the UCRT gap.
 
 A pinned download whose digest differs stops the build. A missing `xwin` cache is an error that names the command
 to run. A PDB that does not match its PE is refused by the existing GUID and age check.
+
+## x86 after discovery follows relocated words (2026-12-27)
+
+Discovery of 32-bit programs now starts functions at the addresses relocated words hold (CHANGELOG). On the recipe's
+x86 training and held-out splits rebuilt with LLVM 23.1.8 (`libid-54aa1739a774`, 216 binaries; the final split was
+neither built nor read), held-out runtime recall is 0.6334 (0.4969 at slice 6, whose corpus had another LLVM).
+
+The functions found now showed 25 wrong names: `undecorate_x86_coff` ran after `name_static_cpp_as_procedures` and took
+the first underscore off a procedure name, which has no decoration (`_scrt_common_main_seh`). The rows were corrected
+in place, since only these change: the names and callee keys of every body in the training archives were computed with
+the old and the new order, and the 25 names and 10 keys that differ replaced (`hashes-69dfb9868e3f`; one key was there
+already). Held out +12 right and −12 false; the only rule that failed was the least F1 gain, accepted with its reason.
+
+The scorer still counts 132 held-out names as false where the PDB names nothing (`pre_c_initialization`,
+`__scrt_common_main_seh`). The linker's map shows them right: xwin's `libcmt.lib` comes without the PDB that would name
+its static functions. Truth could read them from the map.

@@ -8,7 +8,8 @@
 # pelib-<arch>.names.json (the library's functions and archive, as build-windows.sh lists a runtime's archives) and
 # pelib-<arch>.lib, the archive itself (the deterministic arm's archive source and the signature builder's tests),
 # pelibxx-<arch>.obj (its C++ member as a single object) and pelibxx-nodebug-<arch>.lib (that member built without
-# CodeView, whose static functions keep their decorated names).
+# CodeView, whose static functions keep their decorated names). pestatic-x86.obj is pestatic.cpp alone, for how rows
+# spell static functions; `build.sh pestatic` rebuilds only that.
 #
 # Licence: nothing from the Microsoft CRT or Windows SDK goes in. No source includes a header, the link uses
 # /nodefaultlib with its own entry point, and nothing is imported. Sources are compiled by relative name with
@@ -28,7 +29,14 @@ trap 'rm -rf "$work"' EXIT
 
 cd "$work"
 ln -s "$linker" lld-link
-cp "$source_dir/pelib.c" "$source_dir/pelibxx.cpp" "$source_dir/peprog.c" .
+cp "$source_dir/pelib.c" "$source_dir/pelibxx.cpp" "$source_dir/peprog.c" "$source_dir/pestatic.cpp" .
+
+"$clang_cl" --target=i686-pc-windows-msvc /c /O2 /GS- /Z7 /Zl /Gy /Brepro -gno-codeview-command-line \
+    -fdebug-compilation-dir=/rampage/flywheel-pe -Xclang -object-file-name=/rampage/flywheel-pe/pestatic-x86.obj \
+    /Fo:pestatic-x86.obj -- pestatic.cpp
+python3 -I "$source_dir/../../scrub-paths.py" --check pestatic-x86.obj
+cp pestatic-x86.obj "$source_dir/"
+[[ "${1:-}" != pestatic ]] || exit 0
 
 build() {
     local arch=$1 target=$2 machine=$3 base=$4

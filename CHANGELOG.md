@@ -1054,6 +1054,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   jump counts as one where it makes a frame of its own. Of 5,608 functions in eight programs linked with the static
   runtime of Visual Studio 2022, 225 are missed, down from 1,075; of those left, half are referred to by nothing.
 
+- 25 names of static functions in 32-bit Windows programs keep the underscore they start with (`__scrt_common_main_seh`,
+  not `_scrt_common_main_seh`), and `function build-signatures` no longer takes it off such functions of a `.lib` or
+  `.obj`. With the functions discovery finds now, 65% of the C runtime's functions in 32 such programs get their name,
+  up from 55%.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes
