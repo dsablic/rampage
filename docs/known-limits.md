@@ -421,6 +421,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   Neither are 64-bit MIPS ones, whose relocations are not read, MIPS16e ones, or a small function that jumps away
   through a register when its pointer lies in an unbroken run with a computed `goto`'s labels. An image that is not
   position-independent has no relocations to say which of its words are pointers.
+- In a 32-bit Windows program without symbols, functions only relocated words name are found too. Not found are those
+  nothing refers to (code the linker kept with its object file, 2% of the functions of a program with the static C
+  runtime), what only those call, a function without a frame reached only by a jump (listed as part of the one that
+  jumps), and those of a program linked without base relocations (`/FIXED`), whose words nothing marks as pointers.
+  The block of a `__finally` is listed as a function: the compiler calls it.
 - Code that only a function pointer or a computed address reaches stays undiscovered on Raw Cortex-M unless a
   pointer table, data record or inferred CRC routine seeds it; `xrefs` to a function then finds no caller and its
   `notes` name any Thumb `bl` in undiscovered code that targets it. `lock_mechanisms` analyses only the functions

@@ -1929,8 +1929,11 @@ fixture for each item. Start with 0.1 and 0.2.
    - [ ] The 2 final-split false names (x86 `msvc-crt`), unread by design: look for them on the acceptance set.
    - [ ] `/MD` binaries: held-out recall 0.38 against 0.63 for `/MT`.
    - [ ] Call-graph name relations for the MSVC runtime (allowed as data; not built).
-   - [ ] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none);
-     11,731 held-out CRT functions are not discovered.
+   - [x] x86 discovery misses 20% of a statically linked MSVC runtime (647 of 3,249 functions; x64 none): the
+     functions only relocated words name are followed now (2026-12-27). 225 of 5,608 are missed (4%), 116 of them
+     referred to by nothing. Fixture `relocated-tables-x86`.
+   - [ ] Rescore the held-out CRT split (11,731 functions were not discovered) and `RayTracer.exe` with the x86
+     functions discovery finds now; the corpus is not on this machine.
    - [ ] Call-graph propagation names `_handle_nan` `atan` (x64, 8 per split) when the PAT arm seeds it; the
      hashed rows do not (no training false name), so it no longer blocks anything.
    - [ ] Hashed rows from binaries alone give 58 held-out false names, not yet classified (that source is not

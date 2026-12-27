@@ -20,6 +20,7 @@ mod xtensa;
 use serde::{Deserialize, Serialize};
 
 pub use operand::{MemoryOperand, OperandEvidence, OperandKind};
+pub use x86::entry::{EntryStep, X86Entry};
 pub use xtensa::XtensaDisassembler;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

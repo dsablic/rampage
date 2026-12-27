@@ -110,7 +110,8 @@ What it says:
   training checks are for.
 - **About 900 runtime functions stay unnamed even with the same version's rows.** Slice 2 classifies them (too
   short for a row, folded, link-time code that no archive holds, ambiguous) before choosing what to do.
-- **x86 discovery misses 20% of the static runtime** (647 of 3,249), none on x64, which has unwind data. A
+- **x86 discovery misses 20% of the static runtime** (647 of 3,249), none on x64, which has unwind data (225 of 5,608
+  since 2026-12-27, when discovery began to follow the relocated words of 32-bit programs). A
   follow-up for discovery, recorded and not scheduled.
 
 ## Slice 1: corpus build (done 2026-12-06)

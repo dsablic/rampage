@@ -1049,6 +1049,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.
 
+- Functions of 32-bit Windows programs that only a relocated word names, in data or in an instruction, are found without
+  symbols, and so is what only they reach: the C runtime's initialisers, callbacks, methods. A function reached only by a
+  jump counts as one where it makes a frame of its own. Of 5,608 functions in eight programs linked with the static
+  runtime of Visual Studio 2022, 225 are missed, down from 1,075; of those left, half are referred to by nothing.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

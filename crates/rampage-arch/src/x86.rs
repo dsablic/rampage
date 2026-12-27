@@ -5,6 +5,7 @@ use iced_x86::{
 
 use crate::{Disassembler, Facts, Flow, Insn, JumpTable, OperandEvidence, RegisterFacts};
 
+pub(crate) mod entry;
 mod operands;
 pub(crate) mod switch;
 

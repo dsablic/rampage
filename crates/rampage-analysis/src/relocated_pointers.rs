@@ -1,21 +1,24 @@
-//! Function starts only an ELF image's relocated data names, on 32-bit ARM and MIPS, whose C code mostly has no
-//! unwind table that lists its functions: method tables, callbacks in structures. The dynamic relocations say which
-//! words hold addresses, so no number is taken for one, but a word may still point into the middle of a function (the
-//! labels of a computed `goto`) or at data among the code.
+//! Function starts only an image's relocated words name, where code mostly has no unwind table that lists its
+//! functions: method tables, callbacks in structures, the initialisers a runtime calls through a table. That is ELF on
+//! 32-bit ARM and MIPS, and PE on 32-bit x86, whose instructions hold relocated addresses too (`push offset f`). The
+//! relocations say which words hold addresses, so no number is taken for one, but a word may still point into the
+//! middle of a function (the labels of a computed `goto` or a `switch`, the handlers of a `__try`) or at data among
+//! the code.
 //!
 //! What a word points at decides. Code that moves the stack pointer down before it reads a callee-saved register it
 //! has not saved is a function's entry; where it pushes the return address, or computes `$gp` from its own address, it
 //! is one whatever discovery finds, so it is known from the start. Code that reaches its end without either (a leaf, a
 //! tail call) is one unless a word in the same unbroken run points at code no entry can hold, as some label of an
 //! interpreter's table always does. Code that calls or jumps away through a register with nothing saved could be a
-//! label's or a wrapper's: it counts beside a function already found, and where the word stands alone.
+//! label's or a wrapper's: it counts beside a function already found, and where the word stands alone. x86 code shows
+//! what it is by [`rampage_arch::X86Entry`]'s rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rampage_arch::{Arch, Disassembler, Flow};
+use rampage_arch::{Arch, Disassembler, EntryStep, Flow, X86Entry};
 use rampage_loaders::{Binary, Format, exidx_allows};
 
-use crate::discover::Program;
+use crate::discover::{Block, Program, XrefKind};
 use crate::entry_frame::EntryFrame;
 use crate::vtable_writers::ends_flow;
 
@@ -28,9 +31,14 @@ const MAX_WALK: usize = 256;
 
 /// Whether the pass reads `binary`.
 pub(crate) fn applies(binary: &Binary) -> bool {
-    binary.format == Format::Elf
-        && (binary.arch == Arch::Arm && !binary.m_profile() || binary.arch == Arch::Mips)
-        && binary.has_dynamic_section()
+    match binary.format {
+        Format::Elf => {
+            (binary.arch == Arch::Arm && !binary.m_profile() || binary.arch == Arch::Mips)
+                && binary.has_dynamic_section()
+        }
+        Format::Pe => binary.arch == Arch::X86,
+        _ => false,
+    }
 }
 
 struct Pointer {
@@ -64,6 +72,7 @@ enum Verdict {
 impl RelocatedPass {
     pub(crate) fn new(binary: &Binary) -> Self {
         let arm = binary.arch == Arch::Arm;
+        let any_address = binary.arch == Arch::X86;
         let width = u64::from(binary.stored_pointer_size().unwrap_or(4));
         let mips16 = binary.mips16_ranges();
         let mut pointers: Vec<Pointer> = Vec::new();
@@ -72,12 +81,12 @@ impl RelocatedPass {
         for (slot, value) in binary.loaded_pointers().words {
             let thumb = arm && value & 1 != 0;
             let target = if thumb { value & !1 } else { value };
-            if !binary.is_code(target) || !thumb && target & 3 != 0 {
+            if !binary.is_code(target) || !thumb && !any_address && target & 3 != 0 {
                 continue;
             }
             // A MIPS GOT's local entries hold the pages addresses are formed from.
             let offset_table = binary.in_global_offset_table(slot);
-            if !arm && offset_table || mips16.iter().any(|range| range.contains(&target)) {
+            if !arm && !any_address && offset_table || mips16.iter().any(|range| range.contains(&target)) {
                 continue;
             }
             if previous != Some(slot.wrapping_sub(width)) {
@@ -144,7 +153,9 @@ impl RelocatedPass {
             let verdict = *verdicts.entry((pointer.target, pointer.thumb)).or_insert_with(|| {
                 let verdict = judge.verdict(pointer.target, pointer.thumb);
                 // A function that seems to run on into another (past a call that never returns) holds its start.
-                let held = held.contains(&pointer.target) && verdict != Verdict::Proven;
+                // So does x86 code that saves a register and reuses it, whatever block seems to run into it.
+                let saves = binary.arch == Arch::X86 && verdict == Verdict::Entry;
+                let held = held.contains(&pointer.target) && verdict != Verdict::Proven && !saves;
                 if held || !exidx_allows(&binary.arm_exidx_ranges, pointer.target) { Verdict::Inside } else { verdict }
             });
             if verdict == Verdict::Inside {
@@ -162,7 +173,12 @@ impl RelocatedPass {
                 .collect();
             found.into_iter().collect()
         };
-        let entries = taken(&|_, verdict| matches!(verdict, Verdict::Proven | Verdict::Entry));
+        let mut entries = taken(&|_, verdict| matches!(verdict, Verdict::Proven | Verdict::Entry));
+        if binary.arch == Arch::X86 {
+            entries.extend(judge.tail_called(program).into_iter().map(|to| (to, false)));
+            entries.sort_unstable();
+            entries.dedup();
+        }
         if !entries.is_empty() {
             return entries;
         }
@@ -189,6 +205,9 @@ fn opening(frame: &EntryFrame) -> Option<Verdict> {
 impl Judge<'_> {
     fn verdict(&mut self, target: u64, thumb: bool) -> Verdict {
         let mips = self.binary.arch == Arch::Mips;
+        if self.binary.arch == Arch::X86 {
+            return self.x86_verdict(target);
+        }
         let mut frame = match (mips, thumb) {
             (true, _) => EntryFrame::mips(),
             (false, true) => EntryFrame::thumb(),
@@ -235,9 +254,80 @@ impl Judge<'_> {
         Verdict::Unsure
     }
 
+    /// The code that builds a frame of its own and that `program`'s functions reach only by an unconditional jump,
+    /// none running on into it: a function they tail-call, not a block of theirs.
+    fn tail_called(&mut self, program: &Program) -> Vec<u64> {
+        let mut jumps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && !self.known.contains(&xref.to)) {
+            jumps.entry(xref.to).or_default().push(xref.from);
+        }
+        jumps.retain(|&to, _| self.verdict(to, false) == Verdict::Proven);
+        jumps.retain(|&to, sources| {
+            sources
+                .iter()
+                .all(|&from| matches!(self.decode(from, false), Some((Flow::Jump(target), false, _)) if target == to))
+        });
+        for block in program.functions.iter().flat_map(|function| &function.blocks) {
+            if jumps.contains_key(&block.end) && self.runs_on(program, block) {
+                jumps.remove(&block.end);
+            }
+        }
+        jumps.into_keys().collect()
+    }
+
+    /// Whether the code of `block` goes on behind it.
+    fn runs_on(&mut self, program: &Program, block: &Block) -> bool {
+        let mut at = block.start;
+        while let Some((flow, conditional, len)) = self.decode(at, false).filter(|&(.., len)| len != 0) {
+            if at + len >= block.end {
+                return !ends_flow(flow, conditional) && program.noreturn_calls.binary_search(&at).is_err();
+            }
+            at += len;
+        }
+        true
+    }
+
+    /// [`Self::verdict`] of 32-bit x86 code.
+    fn x86_verdict(&mut self, target: u64) -> Verdict {
+        let binary = self.binary;
+        let mut entry = X86Entry::default();
+        let mut jumped = false;
+        let mut at = target;
+        for _ in 0..MAX_WALK {
+            let (Some(bytes), Some((flow, _, len))) = (binary.code_from(at), self.decode(at, false)) else {
+                return Verdict::Inside;
+            };
+            match entry.step(&bytes[..bytes.len().min(16)], at, |callee| binary.code_from(callee)) {
+                EntryStep::Possible => {}
+                EntryStep::PastEnd => return Verdict::Unsure,
+                EntryStep::Impossible => return Verdict::Inside,
+            }
+            match (entry.proven(), entry.opened()) {
+                (false, false) => {}
+                // The frame of a function this code tail-calls, as a `switch` case may.
+                _ if jumped => return Verdict::Unsure,
+                (true, _) => return Verdict::Proven,
+                (false, true) => return Verdict::Entry,
+            }
+            at += len;
+            match flow {
+                Flow::Return if entry.may_return() => return Verdict::Leaf,
+                Flow::Return | Flow::Invalid => return Verdict::Inside,
+                Flow::Jump(to) if (target..at).contains(&to) || self.known.contains(&to) => return Verdict::Leaf,
+                Flow::Jump(to) if (at..target + MAX_FORWARD).contains(&to) => {
+                    at = to;
+                    jumped = true;
+                }
+                Flow::Jump(_) | Flow::IndirectJump | Flow::Halt => return Verdict::Unsure,
+                _ => {}
+            }
+        }
+        Verdict::Unsure
+    }
+
     fn decode(&mut self, at: u64, thumb: bool) -> Option<(Flow, bool, u64)> {
         let bytes = self.binary.code_from(at)?;
-        let bytes = &bytes[..bytes.len().min(8)];
+        let bytes = &bytes[..bytes.len().min(16)];
         self.decoder.set_code_modes(&[(at, thumb)]);
         self.decoder.begin_run();
         let insn = self.decoder.decode(bytes, at);

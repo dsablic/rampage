@@ -1,5 +1,5 @@
 {
-  "version": 42,
+  "version": 43,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "eb143b3244958cc4023ccd033d7d4682898626e2dd0c9ca1321b6479acba26ab",
@@ -116,7 +116,7 @@
     "bin/own-calls-x64.so": "537bf09ce50f841a4c4ec4a0e3648f0f7f695723923eaa89a7e1b7ffd9aa6e77",
     "bin/passed-args-arm.elf": "150a5d56dde807016283ad240d1fe7bdc8248a44854fdf7f97653633556f605c",
     "bin/pe-metadata-x64.exe": "63572f3d99406c2667236f0e0addbfb28962ec297473a41fbfb5a48a0ac1d6d1",
-    "bin/pe-metadata-x86.exe": "1cf7685569876d981aaa35b7b8f08baba54dd5e676afc795fa8c446f2a14a3c5",
+    "bin/pe-metadata-x86.exe": "8fa9df74bd67739068385e9da8d5f4ab3ce171228da073febf698e1f4770a730",
     "bin/pop-return-arm.elf": "e7e02ca650ddf9f4b11a8efb9ba325b34b2e3e386d0c1436aa033bd2320ea730",
     "bin/pop-return-thumb.elf": "c24f86f3c0d5747815be1b892f69efc30ec84338bb06148fca2c09249fb57967",
     "bin/pyinstaller-27.macho": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
@@ -127,6 +127,8 @@
     "bin/relocated-tables-mips.so": "54b119b187afefaa951174623bb5af19eb539a405a194d5f703a02f514eb967d",
     "bin/relocated-tables-thumb-symbols.so": "e096f01ea06bdb89bfb746230e1365db4eaec8eac4f1ccc8a7529ed420cf64a3",
     "bin/relocated-tables-thumb.so": "9da0e9c781972b0de349e0bdb7508963b4e8097db101f07794ef97f049ef44b0",
+    "bin/relocated-tables-x86-symbols.exe": "83d1f08bb5b242c8316bf2ad433901b740758815bcf15aea41281d4c3142cd70",
+    "bin/relocated-tables-x86.exe": "83d1f08bb5b242c8316bf2ad433901b740758815bcf15aea41281d4c3142cd70",
     "bin/slow-functions-x64.elf": "9ca48eef87363429b3cc42aa065f91381eb6130ee00179150d5eff34f612e5ce",
     "bin/stack-args-arm.elf": "4716280b1d8141e523fdfba9235a03e707ba3290c1c8ff6f40e316faafb2a537",
     "bin/stack-args-mips.elf": "8602b000083dc82865da138a283443042ba414b773afc6fade84ca141262a79a",
