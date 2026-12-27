@@ -2066,6 +2066,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       each function with a frame of 4 KiB or more in macOS programs for x86-64 (`JumpSleigh::stackProbe`).
 - [x] (2026-12-27) A jump through a table of functions was a switch with their code as its cases
       (`FlowWalk::callsFunctions`): `libaom`'s `av1_lowbd_fwd_txfm_neon` took 5 GB for 13 instructions.
+- [x] (2026-12-27) Of 36,592 functions in `uv` (stripped, 32 MB), 67 did not decompile, ten of them with 2 to 451
+      instructions: they jump to functions that nothing calls, whose code was followed (`tail_calls::makes_frame`). Of
+      501 functions this changes in three stripped programs, 485 have the structure they have with symbols (68 before).
+- [ ] The other 57 or so: most have 3,000 to 29,000 instructions. `Conditional execution: Illegal op in iblock` ends two
+      (0x1010b3684, 0x10165acb0), and 0x10058f38c, 335 instructions long, runs into the memory limit.
 - [ ] Such a call can show the register it jumps through as an argument, where the callee passes registers on
       (`libc_start_main_stage2(…, 0x205a9)` in `hello-thumb.elf`).
 - [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for

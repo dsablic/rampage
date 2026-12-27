@@ -1019,6 +1019,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `switch` with the code of every function in the table, and `libaom`'s `av1_lowbd_fwd_txfm_neon`, 13 instructions long,
   ran into the memory limit.
 
+- In files without symbols, a function that nothing calls and others only jump to shows as a call where they do, if it
+  starts by making a frame. The C went on with its code instead, and with that of the functions it jumps to: in a
+  stripped `vim` for x86-64, 328 of 6,740 functions change and have 14,352 lines, down from 47,684.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

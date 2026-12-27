@@ -87,6 +87,23 @@ fn a_jump_after_an_early_return_shows_as_a_call() {
     }
 }
 
+/// Without symbols, a function that nothing calls and others only jump to is one of its own if it starts by making a
+/// frame: `__libc_start_main` of musl, and `__tmainCRTStartup` of MinGW, both reached from the entry's function.
+#[test]
+fn a_jump_to_a_function_without_a_name_shows_as_a_call() {
+    for (file, function, call) in [
+        ("musl-static-x86_64.elf", 0x1002b26, "sub_1002df2(sub_1002b50,*param_1,param_1 + 2,sub_1002c45,"),
+        ("musl-static-aarch64.elf", 0x1012310, "sub_1012644(sub_1012338,*param_1,param_1 + 2,"),
+        ("hello-x64.exe", 0x140001410, "sub_140001060();"),
+    ] {
+        let path = format!("{}/../../tests/fixtures/bin/{file}", env!("CARGO_MANIFEST_DIR"));
+        let project = Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let code = project.decompile(function).unwrap().code;
+        assert!(code.contains(call), "{file}: {code}");
+        assert!(code.lines().count() < 16, "{file}: the callee's body is shown: {code}");
+    }
+}
+
 /// musl's `strerror` ends in a jump to a function whose result is looked up for it, without any type hints: that must
 /// not be held to the shape the callee would have been given with some.
 #[test]

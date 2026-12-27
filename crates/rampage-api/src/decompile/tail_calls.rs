@@ -7,9 +7,9 @@ use rampage_analysis::discover::{Program, XrefKind};
 use rampage_arch::Arch;
 use rampage_loaders::{Binary, SymbolKind};
 
-/// The functions a direct jump from another function calls, in address order: those something calls, and those the
-/// image names (a symbol, an export, an import's stub or extern: `named`). A function that is only ever jumped to and
-/// has no name may be a piece of the one that jumps, on its frame, so its code is still followed.
+/// The functions a direct jump from another function calls, in address order: those something calls, those the image
+/// names (a symbol, an export, an import's stub or extern: `named`), and those that start by making a frame. Any other
+/// that is only ever jumped to may be a piece of the one that jumps, on its frame, so its code is still followed.
 pub(super) fn called_functions(binary: &Binary, program: &Program, named: &BTreeMap<u64, String>) -> Vec<u64> {
     let called: BTreeSet<u64> =
         program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Call).map(|xref| xref.to).collect();
@@ -23,7 +23,8 @@ pub(super) fn called_functions(binary: &Binary, program: &Program, named: &BTree
     named
         .iter()
         .filter(|(address, name)| {
-            called.contains(address) || !name.is_empty() && is_function_of_its_own(name) && !pieces.contains(address)
+            let own = if name.is_empty() { makes_frame(binary, **address) } else { is_function_of_its_own(name) };
+            called.contains(address) || own && !pieces.contains(address)
         })
         .map(|(&address, _)| address)
         .collect()
@@ -35,6 +36,32 @@ pub(super) fn called_functions(binary: &Binary, program: &Program, named: &BTree
 pub(super) fn separate_functions(binary: &Binary, called: &[u64], named: &BTreeMap<u64, String>) -> Vec<u64> {
     let is_named = |address: &u64| named.get(address).is_some_and(|name| !name.is_empty());
     called.iter().copied().filter(|address| is_named(address) || starts_with_prologue(binary, *address)).collect()
+}
+
+/// Whether the first instruction at `address` moves the stack pointer down or saves registers below it.
+fn makes_frame(binary: &Binary, address: u64) -> bool {
+    let code = |length| binary.read(address, length);
+    let moves = match binary.arch {
+        // sub sp, sp, #n; stp x, y, [sp, #-n]!; str x, [sp, #-n]!
+        Arch::Aarch64 => {
+            let word = code(4).and_then(|bytes| Some(u32::from_le_bytes(*bytes.first_chunk()?)));
+            word.is_some_and(|word| {
+                word & 0xff80_03ff == 0xd100_03ff
+                    || word & 0xffe0_03e0 == 0xa9a0_03e0
+                    || word & 0xfff0_0fe0 == 0xf810_0fe0
+            })
+        }
+        // push rbx, rbp, rsi, rdi; sub esp, n
+        Arch::X86 | Arch::X86_64 if code(1).is_some_and(|bytes| matches!(bytes[0], 0x53 | 0x55..=0x57)) => true,
+        Arch::X86 => code(2).is_some_and(|bytes| matches!(bytes[..2], [0x81 | 0x83, 0xec])),
+        // push r12 to r15; sub rsp, n
+        Arch::X86_64 => {
+            code(2).is_some_and(|bytes| matches!(bytes[..2], [0x41, 0x54..=0x57]))
+                || code(3).is_some_and(|bytes| matches!(bytes[..3], [0x48, 0x81 | 0x83, 0xec]))
+        }
+        _ => false,
+    };
+    moves || starts_with_prologue(binary, address)
 }
 
 /// Whether the first instruction at `address` makes a frame or saves the return address, as only a function's first
