@@ -55,7 +55,8 @@ Ghidra turns a jump to it into a return, and its comment database leaves out the
 
 `giveSwitchCases` (`src/extensions.hh`) compares the switches Ghidra found after each walk through the flow with those
 discovery resolved (`switch_cases`). Where Ghidra has no table or one with other targets, it follows the flow again with
-discovery's cases as an override.
+discovery's cases as an override. It does not get to follow such other targets first (`FlowWalk::checkTables`): a table
+read past its end leads into other functions, and their tables further on, up to the memory limit.
 
 `src/flow_walk.hh` decides which jumps are calls and which calls do not return, for which `FlowInfo` has no virtual
 method. The translator hands it each instruction's p-code before Ghidra gets it (`rampage::followFlow` and

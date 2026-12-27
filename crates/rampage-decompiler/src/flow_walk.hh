@@ -31,6 +31,8 @@ struct FunctionEntries {
                                                   const ghidra::Address &entry) const = 0;
     // Where the indirect jump at `site` in the function at `caller` was found to go, to a function; null if not known.
     virtual const ghidra::Address *resolvedJump(const ghidra::Address &caller, const ghidra::Address &site) const = 0;
+    // Whether the table Ghidra recovered for a jump of `function` has a target that is no case of the switch there.
+    virtual bool contradictsCases(const ghidra::Address &function, const ghidra::JumpTable &table) const = 0;
 };
 
 // One p-code operation as the translator emits it.
@@ -83,6 +85,7 @@ class FlowWalk {
     ghidra::Address calledFrom;  // the last call instruction, while only nops have followed it
     ghidra::Address calledTo;  // the address after that call and the nops
     std::vector<ghidra::Address> halts;  // instructions given a RETURN that is none
+    ghidra::int4 checkedTables = 0;
 
     static bool isConstant(const ghidra::VarnodeData &value) {
         return value.space->getType() == ghidra::IPTR_CONSTANT;
@@ -272,6 +275,14 @@ public:
     FlowWalk &operator=(const FlowWalk &) = delete;
 
     bool changes() const { return wanted; }
+
+    // Ends the walk before it follows a table with a target that is none of the switch's known cases. A table read past
+    // its end leads into other functions, whose tables lead further on, up to the memory limit.
+    void checkTables() {
+        for (; checkedTables < data.numJumpTables(); ++checkedTables)
+            if (entries.contradictsCases(data.getAddress(), *data.getJumpTable(checkedTables)))
+                throw ghidra::LowlevelError("Switch has other cases");
+    }
 
     // Changes the p-code of the instruction at `address`, which Ghidra visits now.
     void visit(std::vector<RawOperation> &operations, const ghidra::Address &address, const ghidra::Address &next) {

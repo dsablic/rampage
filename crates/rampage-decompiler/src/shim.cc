@@ -441,6 +441,7 @@ public:
     }
 
     int4 oneInstruction(PcodeEmit &emit, const Address &address) const override {
+        if (walk != nullptr) walk->checkTables();
         if (walk == nullptr || !walk->changes()) return translate(emit, address);
         rampage::RawInstruction raw;
         const int4 length = translate(raw, address);

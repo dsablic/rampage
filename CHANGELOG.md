@@ -995,6 +995,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `regex_syntax` has its 34 cases and 228 lines, up from none and 11, and `fillAMDGCNFeatureMap` of `clang-format` 1,160
   lines, up from 30. On x86-64 and AArch64 such a table ends with its section as well.
 
+- Small functions with a switch no longer end with `decompiler worker memory exceeds 1073741824 bytes`. Ghidra read the
+  table past its end and followed the targets it found there into other functions, and the tables of those further on,
+  before the known cases replaced them. It now stops at the first such table. Of 7,061 functions in an AArch64 `rustup`,
+  8 do not decompile, down from 37.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

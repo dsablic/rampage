@@ -173,6 +173,24 @@ public:
         std::vector<ghidra::uintb> targets;
     };
     std::map<ghidra::uintb, std::vector<SwitchCases>> switchCases;
+    // Whether Ghidra found no target of the table that the known cases lack. An override holds the known ones.
+    static bool agrees(const SwitchCases &cases, const ghidra::JumpTable &table) {
+        if (table.isOverride()) return true;
+        for (ghidra::int4 entry = 0; entry < table.numEntries(); ++entry) {
+            const ghidra::uintb target = table.getAddressByIndex(entry).getOffset();
+            if (target == cases.jump
+                || std::find(cases.targets.begin(), cases.targets.end(), target) == cases.targets.end())
+                return false;
+        }
+        return table.numEntries() != 0;
+    }
+    bool contradictsCases(const ghidra::Address &function, const ghidra::JumpTable &table) const override {
+        const auto switches = switchCases.find(function.getOffset());
+        return switches != switchCases.end()
+            && std::any_of(switches->second.begin(), switches->second.end(), [&](const SwitchCases &cases) {
+                   return cases.jump == table.getOpAddress().getOffset() && !agrees(cases, table);
+               });
+    }
     const ghidra::Address *resolvedJump(const ghidra::Address &caller, const ghidra::Address &site) const override {
         const auto jumps = resolvedJumps.find(caller);
         if (jumps == resolvedJumps.end()) return nullptr;
@@ -233,14 +251,10 @@ inline bool giveSwitchCases(ghidra::Funcdata &data, const ExtendedArchitecture &
         std::vector<Address> targets;
         for (const uintb target : cases.targets)
             targets.push_back(target == cases.jump ? Address() : Address(code, target));
-        const std::set<Address> known(targets.begin(), targets.end());
         bool agrees = false;
         for (int4 i = 0; i < data.numJumpTables(); ++i) {
             const JumpTable *table = data.getJumpTable(i);
-            if (table->getOpAddress() != jump) continue;
-            agrees = table->isOverride() || table->numEntries() != 0;
-            for (int4 entry = 0; agrees && !table->isOverride() && entry < table->numEntries(); ++entry)
-                agrees = known.count(table->getAddressByIndex(entry)) != 0;
+            if (table->getOpAddress() == jump) agrees = ExtendedArchitecture::agrees(cases, *table);
         }
         if (!agrees) wanted.emplace(jump, std::move(targets));
     }
@@ -269,7 +283,7 @@ template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) 
         try {
             Scope scope(arch.flowWalk(), &walk);
             follow();
-        } catch (const ghidra::LowlevelError &) {  // Such as cases outside the code
+        } catch (const ghidra::LowlevelError &) {  // Such as from checkTables, or cases outside the code
             if (giveSwitchCases(data, arch, given)) continue;
             throw;
         }

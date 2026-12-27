@@ -2047,8 +2047,13 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       table or one with other targets, also for comparisons too far from the jump. `rpds` and `orjson`: all 16 right.
 - [x] (2026-12-27) The same on AArch64 (`ldrb`/`ldrh` from the table, `add`, `br`), a quarter of the table jumps in
       Rust programs. Of 82 generated functions 4 had the right cases, and all have now, as ELF and as Mach-O.
-- [ ] Of 7,061 functions in an AArch64 `rustup`, 31 do not decompile: the worker takes more than 1 GiB (small ones too,
-      such as `<pulldown_cmark::parse::ItemBody as Debug>::fmt`). Not looked at yet.
+- [x] (2026-12-27) Of 7,061 functions in an AArch64 `rustup`, 37 did not decompile, most of them for more than 1 GiB
+      of memory: Ghidra followed tables read past their end into other functions (`FlowWalk::checkTables`). 8 are left.
+- [ ] Those 8: `hyper`'s `Lazy::poll` still takes more than 1 GiB, 4 run into the time limit (`regex`'s
+      `ExecBuilder::build`), 2 crash the worker with SIGSEGV (`pulldown_cmark`'s `Parser::new`), and one ends with
+      `Overlapping input varnodes` (`Parser::handle_inline_pass1`).
+- [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then
+      `and x9, x9, #0xff` for the table) counts as one without a bound in discovery (`h2`'s `State::is_recv_headers`).
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
       `{time_t}` of its prototype.
 - [x] (2026-12-27) `<&str as Pattern>::is_contained_in` (Rust) did not decompile: `Unable to find unique hash for

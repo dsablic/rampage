@@ -267,6 +267,40 @@ fn cases_given_for_a_switch_ghidra_finds_change_nothing() {
     assert_eq!(own, given);
 }
 
+/// A table read past its end leads into other functions. Ghidra stops before it follows them: here the first of a few
+/// hundred blocks, each with a switch that leads to the next and that it would recover on the flow of all before.
+#[test]
+fn a_table_read_past_its_end_is_not_followed() {
+    const BLOCKS: usize = 500;
+    const ENTRY: [u8; 11] = [0x40, 0x0f, 0xb6, 0xc7, 0xff, 0x24, 0xc5, 0, 0x80, 0, 0]; // jmp [0x8000 + 8 * dil]
+    let mut code = vec![0xcc; 0x40 + BLOCKS * 32];
+    code[..ENTRY.len()].copy_from_slice(&ENTRY);
+    code[0x20..0x26].copy_from_slice(&[0xb8, 0x11, 0, 0, 0, 0xc3]);
+    code[0x30..0x36].copy_from_slice(&[0xb8, 0x22, 0, 0, 0, 0xc3]);
+    let mut table = vec![0x1020_u64, 0x1030, 0x1040, 0];
+    for block in 0..BLOCKS {
+        let at = 0x40 + block * 32;
+        for load in 0..4 {
+            // add rdx, [rdi + 8 * load]
+            code[at + load * 4..][..4].copy_from_slice(&[0x48, 0x03, 0x57, 8 * load as u8]);
+        }
+        code[at + 16..][..ENTRY.len()].copy_from_slice(&ENTRY);
+        code[at + 23..][..4].copy_from_slice(&(0x8000 + 8 * table.len() as u32).to_le_bytes());
+        let next = if block + 1 < BLOCKS { 0x1000 + at as u64 + 32 } else { 0x1030 };
+        table.extend([next, 0x1020, 0]);
+    }
+    table.resize(table.len() + 0x100, 0);
+    let table: Vec<u8> = table.into_iter().flat_map(u64::to_le_bytes).collect();
+    let regions = [region(0x1000, code.leak(), true), region(0x8000, table.leak(), false)];
+    let mut decompiler = Decompiler::open_regions(Arch::X86_64, false, &regions).unwrap();
+    decompiler.set_switch_cases(&[(0x1000, 0x1004, vec![0x1020, 0x1030])]).unwrap();
+    let start = std::time::Instant::now();
+    decompiler.decompile(0x1000, "fixture", false).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(decompiler.structured_result().unwrap().jump_tables[0].targets, [0x1020, 0x1030]);
+    assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+}
+
 #[test]
 fn unusable_switch_cases_are_refused() {
     let mut decompiler = unbounded_switch();
