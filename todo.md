@@ -2027,10 +2027,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-27) `diff_firmware` on Xtensa: code that only moved counted as changed (F2: 546 against 12). The
       listing cap was most of it; the rest were pool constants (pointers read as text, strings left out of the file,
       the pointer's own bytes) and like functions paired crosswise. Two releases of a public ESP32 firmware with
-      10,500 functions: 3,514 changed before, 136 now. The MicroPython pair of F2 was out of reach for a rerun.
+      10,500 functions: 3,514 changed before, 136 now. The MicroPython pair of F2: 29, was 546
+      ([rerun](docs/benchmarks/acceptance-2026-11-20.md#rerun-of-f2-x6-and-task-6-2026-12-27)).
 - [x] (2026-12-27) ESP8266 IROM function recall, 61% (X6): functions only a pointer table names (command handlers), and
       no more false starts at a literal ahead of a prologue. Tasmota 16.1.0 against its linker map: 88% to 97% of the
-      global functions. The MicroPython image of X6 was out of reach for a rerun.
+      global functions. The MicroPython image of X6: 93% of its functions.
 - [x] (2026-12-26) `privacy_surface`: AndroidX `AccessibilityNodeInfo.getText` is not screen capture (A3). It counts
       only where the app has an `AccessibilityService`, as R8 may rename the library. Simple Flashlight has none left.
 - [x] (2026-12-26) `dex_metadata`: declared-permission protection level by name. `aapt2` 9.5.3 on Simple Flashlight
@@ -2038,7 +2039,12 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       `exported` and `permission` (A2).
 - [x] (2026-12-26) `binary_info`: report the MIPS ISA revision (agent task 3): `mips`, with the ABI, floating point and
       extensions, from `e_flags` and the abiflags record.
-- [ ] Rerun agent task 6 to confirm the `diff_builds` hint leads to `diff_firmware`.
+- [x] (2026-12-27) Rerun agent task 6: the `diff_builds` hint leads to `diff_firmware`, and the answer is right.
+- [ ] `diff_firmware` on that pair lists 13 functions as added and 11 as removed where 2 and 1 are: `_compilecode`,
+      `framebuf_ellipse`, `esp_mmu_map_init` and others are on both lists, unpaired, most of them with the same size.
+- [ ] 83 of the function starts listed for the MicroPython ESP8266 image are data in its code section.
+- [ ] `tools/acceptance/derive_truth.py` takes every symbol in a code section for a function: 1,560 of the 4,731 it
+      gives for the ESP8266 image are data (`function_symbols`: read the symbol's type).
 - [x] (2026-12-27) Sorting functions of Rust's standard library ended at the time or memory limit: a step back in the
       index of a stack buffer moved the buffer lower in every round (`AliasChecker::gatherOffset`).
 - [x] (2026-12-27) Table jumps with no bounds check (Rust leaves it out for an enum: `movzx eax, byte [..]; lea; movsxd;
@@ -2073,7 +2079,8 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       for its parameters: not done any more above 65,536 operations (`flowOperations`).
 - [x] (2026-12-27) `Conditional execution: Illegal op in iblock` ended two (0x1010b3684, 0x10165acb0): a bug in Ghidra,
       whose check lets a COPY through that its replacement then refuses (`ConditionalExecution::resolveIblockRead`).
-- [ ] The other 54 or so have 3,000 to 29,000 instructions and run into the time or the memory limit.
+- [ ] The other 54 or so have 3,000 to 29,000 instructions and run into the time or the memory limit, which
+      `--timeout-ms` and `--memory-mib` raise.
 - [ ] Such a call can show the register it jumps through as an argument, where the callee passes registers on
       (`libc_start_main_stage2(…, 0x205a9)` in `hello-thumb.elf`).
 - [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for

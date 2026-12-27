@@ -91,12 +91,15 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 PROFILES = ("mcp", "code")
 
-# Claude Code's built-in plugins as of 2.1.335 (`cc-plugin-verbs` added); any other plugin came from user configuration. A built-in plugin
+# Claude Code's built-in plugins as of 2.1.358 (`cc-plugin-flag` and `cc-plugin-flag-gate` added); any other plugin came
+# from user configuration. A built-in plugin
 # that added a tool would still fail the run through the tools check.
 BUILTIN_PLUGINS = frozenset(
     {
         "cc-plugin-agents-md",
         "cc-plugin-easel",
+        "cc-plugin-flag",
+        "cc-plugin-flag-gate",
         "cc-plugin-plugin-authoring",
         "cc-plugin-privacy",
         "cc-plugin-sec-default",

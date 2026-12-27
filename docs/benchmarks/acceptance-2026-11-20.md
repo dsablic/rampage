@@ -353,3 +353,19 @@ What remains from this rerun:
 - MIPS16e functions reached only through a lone pointer in data, or through structures of method pointers (rpcd
   plugins such as `luci.so` list 5 functions), are not found.
 - MIPS position-independent switch tables and function pointers in relocated data (M1), as before.
+
+## Rerun of F2, X6 and task 6 (2026-12-27)
+
+A release build of `main` after 1.22.1, on the same MicroPython files.
+
+**F2.** 29 functions are reported changed (546 before; the bar is under 100). **Pass.** 13 are listed as added and 11
+as removed, where the truth has 2 and 1; all 3 are among them. The others were not paired: most are on both lists.
+
+**X6.** 3,399 functions listed, 3,021 of them at one of the truth's 4,731 addresses (64%, was 61%). That truth was wrong:
+1,560 of the addresses are data that the build places in the code section. Of the 3,168 addresses the ELF file marks as
+functions, 2,938 are found (93%): 183 of 192 in IRAM and 2,755 of 2,976 in IROM. 83 starts are at data. **Recorded.**
+
+**Task 6** (`claude-haiku-5-5`, one repetition, set up as before; Claude Code 2.1.358): 0x4013a174, which is
+`ledc_find_suitable_duty_resolution`, one of the two right answers, in 7 calls for $0.0058. The agent called
+`diff_builds` first, followed its error to `enable_tools` and `diff_firmware`, and set the added functions that look like
+moved ones aside itself.
