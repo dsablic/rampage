@@ -659,6 +659,81 @@ fn esp32_code_that_only_moved_is_not_changed() {
     assert_unchanged(&diff(&old, &old));
 }
 
+/// An A32 image: an entry that calls each of `functions`, which follow it in order.
+fn arm_image(functions: &[&[u32]]) -> Vec<u8> {
+    let mut at = functions.len() + 2;
+    let mut code = vec![0xe92d_4010]; // push {r4, lr}
+    for function in functions {
+        code.push(0xeb00_0000 | u32::try_from(at - code.len() - 2).unwrap()); // bl function
+        at += function.len();
+    }
+    code.push(0xe8bd_8010); // pop {r4, pc}
+    code.extend(functions.iter().copied().flatten());
+    code.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+/// Compares two of them, loaded at 0x8000.
+fn diff_arm(scratch: &Scratch, old: &[u8], new: &[u8]) -> Value {
+    let mut query = query(&scratch.write("old.bin", old), &scratch.write("new.bin", new));
+    let raw = |image: &[u8]| {
+        Some(json!({"profile": "arm", "offset": 0, "length": image.len(), "base_address": "0x8000", "entry": "0x8000"}))
+    };
+    (query.old.raw, query.new.raw) = (raw(old), raw(new));
+    run(&query)
+}
+
+/// The old and new addresses of the pairs in `rows` that `method` made.
+fn paired_by<'a>(rows: &'a Value, method: &str) -> Vec<(&'a str, &'a str)> {
+    let rows = rows.as_array().unwrap().iter().filter(|row| row["method"] == method);
+    rows.map(|row| (row["old"].as_str().unwrap(), row["new"].as_str().unwrap())).collect()
+}
+
+/// Two functions that call themselves and differ in one constant change places, and the literals behind them move: a
+/// call to itself reads the same in both versions, so each is found again.
+#[test]
+fn a_recursive_function_that_only_moved_is_not_changed() {
+    let recursive = |n: u32, gap: usize| {
+        // push {r4, lr}; ldr r3, literal; add r0, r0, r3; subs r0, r0, #n; blne itself; pop {r4, pc}; literal
+        let literal = 0xe59f_300c + 4 * u32::try_from(gap).unwrap();
+        let body = [0xe92d_4010, literal, 0xe080_0003, 0xe250_0000 | n, 0x1bff_fffa, 0xe8bd_8010];
+        [&body[..], &vec![0; gap], &[0x12345]].concat()
+    };
+    let leaf = |n: u32| [vec![0xe280_0000 | n; 3], vec![0xe12f_ff1e]].concat();
+    let old = arm_image(&[&leaf(1), &recursive(1, 0), &recursive(2, 0), &leaf(2)]);
+    let new = arm_image(&[&leaf(1), &recursive(2, 1), &recursive(1, 1), &leaf(2)]);
+    let result = diff_arm(&Scratch::new("rampage-diff-recursive"), &old, &new);
+    let code = &result["components"][0]["code"];
+    let pairs = paired_by(&code["unchanged"], "identical_normalised_body");
+    assert_eq!(pairs, [("0x8028", "0x8048"), ("0x8044", "0x8028")], "{code:#}");
+    assert_eq!((&code["functions"]["added"], &code["functions"]["removed"]), (&json!(0), &json!(0)), "{code:#}");
+}
+
+/// Two leaves that both changed fit the same evidence, so nothing unique pairs them: how much of them is the same, and
+/// the function each lies next to, does. A function that is really new stays one.
+#[test]
+fn changed_functions_pair_by_likeness_and_place_and_a_new_one_is_added() {
+    // add r0, r0, #n; ...; bx lr
+    let same = |n: u32| [vec![0xe280_0000 | n; 3], vec![0xe12f_ff1e]].concat();
+    // ldr r2, [r0]; eor/orr r2, r2, r1; add r2, r2, #n; str r2, [r0]; ...; bx lr
+    let leaf = |operation: u32, n: u32, more: &[u32]| {
+        let body = [0xe590_2000, operation, 0xe282_2000 | n, 0xe580_2000, 0xe590_3004, 0xe083_3002, 0xe580_3004];
+        [&body[..], more, &[0xe12f_ff1e]].concat()
+    };
+    let (exclusive, inclusive) = (0xe022_2001, 0xe182_2001);
+    let (one, two, three) = (same(1), same(2), same(3));
+    let new = [0xe3a0_3000, 0xe4d0_2001, 0xe352_0000, 0x1083_3002, 0x1aff_fffb, 0xe1a0_0003, 0xe12f_ff1e];
+    let old = arm_image(&[&one, &leaf(exclusive, 1, &[]), &two, &leaf(inclusive, 2, &[]), &three]);
+    let changed = [leaf(exclusive, 5, &[0xe580_1008]), leaf(inclusive, 6, &[0xe580_100c])];
+    let newer = arm_image(&[&one, &new, &changed[0], &two, &changed[1], &three]);
+    let scratch = Scratch::new("rampage-diff-alike");
+    let result = diff_arm(&scratch, &old, &newer);
+    let code = &result["components"][0]["code"];
+    let pairs = paired_by(&code["changed"], "similar_body");
+    assert_eq!(pairs, [("0x802c", "0x804c"), ("0x805c", "0x8080")], "{code:#}");
+    assert_eq!(values(&code["added"], "new"), ["0x8030"], "{code:#}");
+    assert_eq!(code["functions"]["removed"], 0, "{code:#}");
+}
+
 /// A ustar archive holding `members` (name, content).
 fn tar(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();

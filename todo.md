@@ -2040,8 +2040,13 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-26) `binary_info`: report the MIPS ISA revision (agent task 3): `mips`, with the ABI, floating point and
       extensions, from `e_flags` and the abiflags record.
 - [x] (2026-12-27) Rerun agent task 6: the `diff_builds` hint leads to `diff_firmware`, and the answer is right.
-- [ ] `diff_firmware` on that pair lists 13 functions as added and 11 as removed where 2 and 1 are: `_compilecode`,
-      `framebuf_ellipse`, `esp_mmu_map_init` and others are on both lists, unpaired, most of them with the same size.
+- [x] (2026-12-27) `diff_firmware` on that pair listed 13 functions as added and 11 as removed where 2 and 1 are; now 3
+      and 1 (`pair_alike`, and `<self>` for a call to itself).
+- [ ] The third is a false start: 0x400d29db is a jump target inside `esp_register_shutdown_handler`.
+- [ ] An ESP image can split its code between two segments inside a function (`coex_core_release` in both of these):
+      the instruction across the border reads as `(bad)`, and the function ends there (`Binary::read` is per segment).
+- [ ] Of the MicroPython 1.24.0 image for the ESP8266, 85 functions have no partner in 1.24.1, where discovery does not
+      list them.
 - [ ] 83 of the function starts listed for the MicroPython ESP8266 image are data in its code section.
 - [ ] `tools/acceptance/derive_truth.py` takes every symbol in a code section for a function: 1,560 of the 4,731 it
       gives for the ESP8266 image are data (`function_symbols`: read the symbol's type).

@@ -168,19 +168,23 @@ then:
   newly paired callees make their callers comparable;
 - leftovers that alone reference one string in each version pair (`unique_string`, 0.8); strings here include the
   NUL-terminated ones firmware keeps beside its code;
+- what is then left pairs by how much of the two normalised listings is the same (`similar_body`, 0.7): at least 70%, or
+  50% for functions next to the same paired one, the most alike first. On five version steps of MicroPython, 95% of
+  these pairs were right; the others hide a function that is really new behind a changed one, so check such a pair
+  (`function`) before relying on it;
 - a pair the matcher calls changed is unchanged (`same_after_normalisation`) when its normalised listings are
   equal;
 - a pair the matcher calls unchanged is changed when it loads from a literal pool and its normalised listings
   differ: a pool after the body is not part of the bytes the matcher compares, so a constant changed there (a
   timeout, a limit, a key length) shows only through the load.
 
-A normalised listing reads the function block by block (so padding and literals between blocks are skipped),
-names call and branch targets by the older version's function names (a callee that only moved reads the same; one
-only in the newer version reads `new:NAME`), turns other mapped addresses into `<addr>`, appends to each
-literal load the value it loads (`ldr r2, <addr> = 0x54321`; a function by its label, a string by its text, another
-address as `<addr>`), and reads a `movw`/`movt` pair that forms an address as that address with the string
-there. Width suffixes (`.n`, `.w`) are dropped. Strings, endpoints and version identifiers are compared as sets, so
-moving one is no change.
+A normalised listing reads the function block by block (so padding and literals between blocks are skipped), names
+call and branch targets by the older version's function names (`<self>` for the function itself; a callee that only
+moved reads the same; one only in the newer version reads `new:NAME`), turns other mapped addresses into `<addr>`,
+appends to each literal load the value it loads (`ldr r2, <addr> = 0x54321`; a function by its label, a string by its
+text, another address as `<addr>`), and reads a `movw`/`movt` pair that forms an address as that address with the
+string there. Width suffixes (`.n`, `.w`) are dropped. Strings, endpoints and version identifiers are compared as
+sets, so moving one is no change.
 
 ## One function, side by side
 

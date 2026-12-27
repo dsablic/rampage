@@ -7,12 +7,16 @@
 //! 3. Then by identical normalised listings (below), repeated while callees pairing lets callers pair.
 //! 4. Then by a string (of at least six characters, found anywhere in the image) that exactly one leftover
 //!    function references in each version.
-//! 5. A pair `build_match` calls changed (neither bytes nor masked hash equal) is unchanged when its normalised
+//! 5. What is then left is paired by how much of the normalised listings is the same, less of it where a function lies
+//!    next to the same paired one in both versions: linkers keep the order. Such a pair counts as changed, until:
+//! 6. A pair `build_match` calls changed (neither bytes nor masked hash equal) is unchanged when its normalised
 //!    listings are equal: each instruction with call and branch targets read as the older version's function names,
 //!    other addresses as `<addr>`, and PC-relative loads as what they load. A literal pool whose pointer moved, or a
 //!    branch to a function that moved, is then no change.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 use rampage_analysis::discover::XrefKind;
@@ -38,6 +42,17 @@ const MIN_TAIL: usize = 4;
 const MAX_LEFT_OUT: u64 = 0x1_0000;
 /// Rounds of pairing changed functions anew by their listings.
 const REPAIR_ROUNDS: usize = 4;
+/// The share of two listings that is the same from which two leftover functions pair, anywhere in the image and next to
+/// the same paired function. Chosen on three version steps of MicroPython for the ESP32 and ESP8266; on five others,
+/// 1,934 of 2,042 such pairs were right.
+const ALIKE: f64 = 0.7;
+const ALIKE_IN_PLACE: f64 = 0.5;
+/// What each paired neighbour in common adds, where a function is like several.
+const IN_PLACE: f64 = 0.1;
+/// Functions of fewer instructions pair only in place: many are alike.
+const MIN_ALIKE: usize = 6;
+/// Leftovers of the two versions compared with each other; past this, only those in place.
+const MAX_ALIKE: usize = 16_000_000;
 
 pub(crate) static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"0x[0-9a-fA-F]+").expect("hex pattern"));
 
@@ -331,6 +346,11 @@ struct Listings<'a> {
 
 impl Listings<'_> {
     fn text(&mut self, old: bool, address: u64, labels: &Labels) -> Option<Vec<String>> {
+        self.text_with(old, address, &|target| labels.label(old, target))
+    }
+
+    /// The listing of the function at `address`, with `label` for the functions it names.
+    fn text_with(&mut self, old: bool, address: u64, label: &dyn Fn(u64) -> Option<String>) -> Option<Vec<String>> {
         let (code, cache) = if old { (&self.old, &mut self.lines_old) } else { (&self.new, &mut self.lines_new) };
         if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(address) {
             if self.budget == 0 {
@@ -343,7 +363,10 @@ impl Listings<'_> {
         if lines.is_empty() {
             return None;
         }
-        Some(code.normalised(lines, &|target| labels.label(old, target)))
+        // A function that calls itself reads the same in both versions, paired or not.
+        Some(
+            code.normalised(lines, &|target| if target == address { Some("<self>".to_owned()) } else { label(target) }),
+        )
     }
 }
 
@@ -590,6 +613,7 @@ pub(crate) fn match_pair(old: &Project, new: &Project) -> Result<Matched, String
     }
 
     pair_anew(&mut pairs, &mut removed, &mut added, &mut labels, &mut listings);
+    pair_alike(&mut pairs, &mut removed, &mut added, &mut labels, &mut listings, &mut notes);
     find_twins(&added, &sizes_old, &sizes_new, &mut labels, &mut listings);
 
     // Changes `build_match` saw that normalisation explains away.
@@ -738,6 +762,117 @@ fn pair_anew(
         pairs.retain(|pair| !alone.contains(&pair.old));
         for new in added.iter() {
             labels.new_to_old.remove(new);
+        }
+    }
+}
+
+/// A listing to compare with others: a hash of each instruction, and of each mnemonic, sorted.
+struct Shape {
+    address: u64,
+    lines: Vec<u64>,
+    mnemonics: Vec<u64>,
+    /// The paired functions before and after it, by their address in the newer version.
+    neighbours: [Option<u64>; 2],
+}
+
+impl Shape {
+    fn new(address: u64, text: &[String], neighbours: [Option<u64>; 2]) -> Self {
+        let sorted = |parts: &mut dyn Iterator<Item = &str>| {
+            let mut hashes: Vec<u64> = parts
+                .map(|part| {
+                    let mut hasher = DefaultHasher::new();
+                    part.hash(&mut hasher);
+                    hasher.finish()
+                })
+                .collect();
+            hashes.sort_unstable();
+            hashes
+        };
+        let lines = sorted(&mut text.iter().map(String::as_str));
+        let mnemonics = sorted(&mut text.iter().map(|line| line.split(' ').next().unwrap_or(line)));
+        Self { address, lines, mnemonics, neighbours }
+    }
+
+    /// How much of the two listings is the same, from 0 to 1: the mean over whole instructions, which other registers
+    /// change, and mnemonics.
+    fn likeness(&self, other: &Self) -> f64 {
+        let shared = |a: &[u64], b: &[u64]| {
+            let (mut i, mut j, mut same) = (0, 0, 0usize);
+            while i < a.len() && j < b.len() {
+                match a[i].cmp(&b[j]) {
+                    Ordering::Less => i += 1,
+                    Ordering::Greater => j += 1,
+                    Ordering::Equal => (i, j, same) = (i + 1, j + 1, same + 1),
+                }
+            }
+            2.0 * same as f64 / (a.len() + b.len()) as f64
+        };
+        f64::midpoint(shared(&self.lines, &other.lines), shared(&self.mnemonics, &other.mnemonics))
+    }
+}
+
+/// Pairs what is left by how alike the listings are and whether the functions next to them are paired with each other,
+/// the most alike first.
+fn pair_alike(
+    pairs: &mut Vec<Pair>,
+    removed: &mut BTreeSet<u64>,
+    added: &mut BTreeSet<u64>,
+    labels: &mut Labels,
+    listings: &mut Listings,
+    notes: &mut Vec<String>,
+) {
+    let by_old: BTreeMap<u64, u64> = pairs.iter().map(|pair| (pair.old, pair.new)).collect();
+    let by_new: BTreeMap<u64, u64> = pairs.iter().map(|pair| (pair.new, pair.new)).collect();
+    let mut shapes = |old: bool, leftovers: &BTreeSet<u64>, paired: &BTreeMap<u64, u64>| -> Vec<Shape> {
+        // Which leftover function a call reaches is not known to be the same or another.
+        let label = |target: u64| match leftovers.contains(&target) {
+            true => Some("<fn>".to_owned()),
+            false => labels.label(old, target),
+        };
+        let shape = |&address: &u64| {
+            let text = listings.text_with(old, address, &label)?;
+            let before = paired.range(..address).next_back().map(|(_, &new)| new);
+            let after = paired.range(address..).next().map(|(_, &new)| new);
+            Some(Shape::new(address, &text, [before, after]))
+        };
+        leftovers.iter().filter_map(shape).collect()
+    };
+    let (olds, news) = (shapes(true, removed, &by_old), shapes(false, added, &by_new));
+    let everywhere = olds.len().saturating_mul(news.len()) <= MAX_ALIKE;
+    if !everywhere {
+        notes.push(
+            "too many functions were left to compare each with each: a changed function that also moved among its \
+             neighbours may be listed as added and removed"
+                .to_owned(),
+        );
+    }
+    let mut found: Vec<(f64, u64, u64)> = Vec::new();
+    for old in &olds {
+        for new in &news {
+            let in_place =
+                (0..2).filter(|&side| old.neighbours[side].is_some_and(|by| new.neighbours[side] == Some(by)));
+            let in_place = in_place.count();
+            let (short, long) = (old.lines.len().min(new.lines.len()), old.lines.len().max(new.lines.len()));
+            let least = if in_place > 0 { ALIKE_IN_PLACE } else { ALIKE };
+            // At best, all of the shorter one is in the longer one.
+            if in_place == 0 && (!everywhere || short < MIN_ALIKE)
+                || 2 * short < (least * (short + long) as f64) as usize
+            {
+                continue;
+            }
+            let likeness = old.likeness(new);
+            if likeness >= least {
+                found.push((likeness + IN_PLACE * in_place as f64, old.address, new.address));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    for (_, old, new) in found {
+        if removed.contains(&old) && added.contains(&new) {
+            removed.remove(&old);
+            added.remove(&new);
+            labels.pair(old, new);
+            pairs.push(Pair { old, new, method: "similar_body", confidence: 0.7, changed: true, normalised: false });
         }
     }
 }

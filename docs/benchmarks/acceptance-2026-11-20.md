@@ -360,6 +360,8 @@ A release build of `main` after 1.22.1, on the same MicroPython files.
 
 **F2.** 29 functions are reported changed (546 before; the bar is under 100). **Pass.** 13 are listed as added and 11
 as removed, where the truth has 2 and 1; all 3 are among them. The others were not paired: most are on both lists.
+With functions paired by likeness (`similar_body`, later the same day), 31 are changed, 3 added and 1 removed: the 3 of
+the truth, and one false function start.
 
 **X6.** 3,399 functions listed, 3,021 of them at one of the truth's 4,731 addresses (64%, was 61%). That truth was wrong:
 1,560 of the addresses are data that the build places in the code section. Of the 3,168 addresses the ELF file marks as
