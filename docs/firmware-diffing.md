@@ -23,7 +23,7 @@ Each side is taken apart into components, whatever form it has:
 | An executable (ELF, PE, Mach-O; any architecture a loader opens) | `image` |
 | A headerless Cortex-M flash image (vector table at offset 0) | `image`, a Raw project at the best load address |
 | An update container whose header describes compressed payloads | `stream:0`, `stream:1`, ...: each decoded (LZSS, LZ4 block) and opened as Cortex-M code at the best load address |
-| An ESP32/ESP8266 flash dump | `esp:bootloader`, `esp:partition_table`, and one `esp:LABEL` per partition; app partitions are read as Xtensa code. A dump saved from flash 0x1000 (it starts with an ESP32 or ESP32-S2 bootloader) has its partition offsets mapped 0x1000 bytes lower in the file |
+| An ESP32/ESP8266 flash dump | `esp:bootloader`, `esp:partition_table`, and one `esp:LABEL` per partition; app partitions are read as Xtensa code. Without a partition table, an ESP8266 application behind its loader (at 0x1000) is `esp:app`. A dump saved from flash 0x1000 (it starts with an ESP32 or ESP32-S2 bootloader) has its partition offsets mapped 0x1000 bytes lower in the file |
 | An ESP app image | `image` |
 | A filesystem image `fs_list` reads (SquashFS, ext2/3/4, UBI/UBIFS, Android sparse and OTA payloads, cpio, tar, ZIP) | `fs`, then each changed file inside it as `fs::PATH::ID` |
 | An APK | `fs`, with its manifest, permissions, components, native libraries, classes and capture APIs compared |

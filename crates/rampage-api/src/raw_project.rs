@@ -1610,7 +1610,7 @@ pub fn esp_guidance(path: &Path) -> Option<String> {
             ));
         }
         // Each application partition's header is read where the table puts it.
-        let apps: Vec<String> = layout
+        let mut apps: Vec<String> = layout
             .partition_table
             .iter()
             .flat_map(|table| &table.partitions)
@@ -1622,6 +1622,10 @@ pub fn esp_guidance(path: &Path) -> Option<String> {
             })
             .map(|(partition, offset)| format!("{} with {}", partition.label, esp_selector(offset)))
             .collect();
+        if let Some(offset) = layout.application {
+            parts.push(format!("the application it starts at {offset:#x}"));
+            apps.push(format!("the one at {offset:#x} with {}", esp_selector(offset)));
+        }
         let open = match (apps.is_empty(), &layout.bootloader) {
             (false, _) => format!("read each application with `raw`: {}", apps.join("; ")),
             (true, Some(bootloader)) => format!("read the boot image with {}", esp_selector(bootloader.offset)),

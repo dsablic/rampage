@@ -271,7 +271,9 @@ or, without one, when every entry lies on a 4 KiB boundary with a known type and
 erased flash follows the last; the bootloader of a flash dump only when its digests hold. Partition offsets are
 flash offsets. A dump that starts with an ESP32 or ESP32-S2 bootloader (as release files written to flash at 0x1000
 do) starts at flash 0x1000, so its partition table is read at file 0x7000 and each partition 0x1000 bytes before
-its flash offset; `file_layout`, `diff_firmware` and the open error's guidance say so. Flash encryption itself is not
+its flash offset; `file_layout`, `diff_firmware` and the open error's guidance say so. An ESP8266 image without a
+partition table may hold a small loader at 0 and the application at 0x1000 (Arduino's eboot, as in Tasmota): each is
+named, `esp:bootloader` and `esp:app` in `diff_firmware`. Flash encryption itself is not
 undone: an encrypted partition's bytes are ciphertext.
 
 ## Managed assemblies

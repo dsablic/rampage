@@ -217,6 +217,32 @@ fn headerless_hints_name_the_esp_selector() {
     assert!(hint.starts_with("The file starts with an ESP32 app image"), "{hint}");
 }
 
+/// Acceptance (Tasmota: Arduino's eboot loader at 0, the application in the next sector): the hint gave the loader
+/// alone, and file_layout took the application for the bootloader.
+#[test]
+fn an_esp8266_loader_and_the_application_behind_it_are_told_apart() {
+    let boot = std::fs::read(format!("{DIR}esp8266-app-0x00000.bin")).unwrap();
+    let mut flash = boot.clone();
+    flash.resize(0x1000, 0xff);
+    flash.extend(boot);
+    let path = std::env::temp_dir().join(format!("rampage-esp8266-eboot-{}.bin", std::process::id()));
+    std::fs::write(&path, &flash).unwrap();
+    let hint = rampage_api::headerless_guidance_for(&path);
+    let layout = rampage_api::file_layout(&path, &rampage_api::FileLayoutRequest::default());
+    std::fs::remove_file(&path).unwrap();
+    assert!(hint.contains("an ESP8266 bootloader image at 0x0 and the application it starts at 0x1000"), "{hint}");
+    assert!(
+        hint.contains(
+            "the one at 0x1000 with \"raw\":{\"profile\":\"xtensa\",\"format\":\"esp\",\"offset\":\"0x1000\"}"
+        ),
+        "{hint}"
+    );
+    let hints = layout.unwrap().hints;
+    let images: Vec<_> =
+        hints.iter().filter(|hint| hint.kind.starts_with("esp_")).map(|hint| (hint.kind, hint.offset)).collect();
+    assert_eq!(images, [("esp_bootloader", 0), ("esp_app_image", 0x1000)]);
+}
+
 /// Acceptance (MicroPython's ESP32 release files start at flash 0x1000; an agent looked for the application at the
 /// table's 0x10000 and found no image): on esp32-flash.bin cut to start at its bootloader, the open guidance and
 /// file_layout give the application at file 0xf000 and say the dump starts at flash 0x1000.

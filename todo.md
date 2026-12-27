@@ -2050,8 +2050,8 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       `{time_t}` of its prototype.
 - [x] (2026-12-27) `<&str as Pattern>::is_contained_in` (Rust) did not decompile: `Unable to find unique hash for
       varnode`, for the 16 bytes of a vector that change at one instruction (`Funcdata::buildDynamicSymbol`).
-- [ ] An ESP8266 image with the eboot loader first (Arduino, Tasmota): the hint of `binary_info` names offset 0x0 only,
-      the application image is at 0x1000.
+- [x] (2026-12-27) An ESP8266 image with the eboot loader first (Arduino, Tasmota): the hint of `binary_info` named
+      offset 0x0 only, and `file_layout` and `diff_firmware` took the application at 0x1000 for the bootloader.
 - [ ] Go string headers in externally linked ELF PIE images could use the addresses the loader writes (known limits).
 - [ ] A decompiler worker goes on, up to its own limits, when the process that started it is killed by a signal.
 - [x] (2026-12-27) `check_claim` on a Cortex-M function whose table lives in SRAM it fills lazily came back unknown

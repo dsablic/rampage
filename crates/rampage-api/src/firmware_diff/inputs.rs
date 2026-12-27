@@ -444,6 +444,11 @@ fn esp_layout(path: &Path, bytes: &[u8], layout: &mut Layout) -> bool {
     {
         layout.components.push(component);
     }
+    if let Some(offset) = flash.application
+        && let Some(component) = app("esp:app".to_owned(), "esp_app", offset)
+    {
+        layout.components.push(component);
+    }
     let Some(table) = &flash.partition_table else { return true };
     let start = usize::try_from(table.offset).unwrap_or(usize::MAX);
     let mut component = Component::new("esp:partition_table", "partition_table", Opener::Data)

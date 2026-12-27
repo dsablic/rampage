@@ -614,6 +614,10 @@ pub struct EspFlashLayout {
     /// bootloader (written to flash at 0x1000), else 0. Partition offsets are flash offsets; the bootloader's and
     /// the partition table's `offset` are file offsets.
     pub flash_base: u64,
+    /// Where the application is that an ESP8266 boot loader without a partition table (Arduino's eboot, as in
+    /// Tasmota) copies to RAM and starts: the image in the sector after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application: Option<u64>,
 }
 
 impl EspFlashLayout {
@@ -633,7 +637,8 @@ impl EspFlashLayout {
 }
 
 /// Reads a flash dump's layout: a bootloader image at 0x1000 (ESP32, ESP32-S2) or 0 (ESP32-S3, ESP8266), and a
-/// partition table at 0x8000 or at another 4 KiB boundary below 0x10000 (CONFIG_PARTITION_TABLE_OFFSET). A dump
+/// partition table at 0x8000 or at another 4 KiB boundary below 0x10000 (CONFIG_PARTITION_TABLE_OFFSET), or for an
+/// ESP8266 the application at 0x1000 ([`EspFlashLayout::application`]). A dump
 /// whose first byte is an ESP32 or ESP32-S2 bootloader starts at flash 0x1000 ([`EspFlashLayout::flash_base`]), so
 /// its partition table is looked for 0x1000 bytes earlier in the file. `None` when neither is there.
 pub fn flash_layout(bytes: &[u8]) -> Option<EspFlashLayout> {
@@ -641,7 +646,9 @@ pub fn flash_layout(bytes: &[u8]) -> Option<EspFlashLayout> {
     let bootloader = [0x1000usize, 0]
         .into_iter()
         .filter(|&offset| looks_like_app_image(bytes, offset))
-        .find_map(|offset| parse_app_image(bytes, offset as u64).ok().filter(EspImage::digests_valid));
+        .filter_map(|offset| parse_app_image(bytes, offset as u64).ok().filter(EspImage::digests_valid))
+        // An ESP8266 always starts what is at 0: its image at 0x1000 is an application.
+        .find(|image| image.offset == 0 || image.chip != EspChip::Esp8266);
     let flash_base = match &bootloader {
         Some(image) if image.offset == 0 && matches!(image.chip, EspChip::Esp32 | EspChip::Esp32S2) => 0x1000,
         _ => 0,
@@ -650,12 +657,20 @@ pub fn flash_layout(bytes: &[u8]) -> Option<EspFlashLayout> {
     let partition_table = std::iter::once(default_table)
         .chain((0x1000..0x10000).step_by(0x1000).filter(|&offset| offset != default_table))
         .find_map(|offset| parse_partition_table(bytes, offset));
+    let application = bootloader
+        .as_ref()
+        .filter(|image| partition_table.is_none() && image.chip == EspChip::Esp8266 && image.length <= 0x1000)
+        .filter(|_| looks_like_app_image(bytes, 0x1000) && image_chip(bytes, 0x1000) == Some(EspChip::Esp8266))
+        .map(|_| 0x1000);
     // An image at 0 alone is an app image (or an ESP8266 boot image), not evidence of a flash layout.
-    if partition_table.is_none() && bootloader.as_ref().is_none_or(|image| image.offset != 0x1000) {
+    if partition_table.is_none()
+        && application.is_none()
+        && bootloader.as_ref().is_none_or(|image| image.offset != 0x1000)
+    {
         return None;
     }
     let chip = bootloader.as_ref().map_or(EspChip::Esp32, |image| image.chip);
-    let mut layout = EspFlashLayout { chip, bootloader, partition_table, flash_base };
+    let mut layout = EspFlashLayout { chip, bootloader, partition_table, flash_base, application };
     // Without a bootloader whose digests hold, a table at file 0x7000 (flash 0x8000 in a dump from 0x1000) whose
     // application partitions hold app images only 0x1000 bytes early says the same.
     if layout.bootloader.is_none()

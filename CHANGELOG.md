@@ -979,6 +979,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Functions that keep a vector's bytes in variables decompile where they failed with `Unable to find unique hash for
   varnode`: more than 8 of them changed at one instruction, as in Rust's substring search (`str::contains`).
 
+- For an ESP8266 image with a small loader at 0 and the application at 0x1000 (Arduino's eboot, as in Tasmota), the
+  hint for opening it names the application too. It named the loader alone, and `file_layout` and `diff_firmware` took
+  the application for the bootloader; `diff_firmware` now has `esp:bootloader` and `esp:app`.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

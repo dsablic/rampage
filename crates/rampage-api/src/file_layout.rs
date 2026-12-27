@@ -441,6 +441,9 @@ fn esp_hints(bytes: &[u8]) -> Vec<LayoutHint> {
             hints.push(hint("esp_app_image", offset, evidence));
         }
     }
+    if let Some(image) = layout.application.and_then(&mut parse) {
+        hints.push(hint("esp_app_image", image.offset, image_evidence(&image)));
+    }
     hints
 }
 
