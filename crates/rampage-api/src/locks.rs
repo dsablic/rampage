@@ -27,7 +27,7 @@ mod labels;
 #[cfg(test)]
 mod tests;
 
-use flow::{Effect, FunctionFlow, Lifter, Source, Taint, Val};
+use flow::{Effect, FunctionFlow, Lifter, Source, Summaries, Taint, Val};
 use labels::Label;
 
 /// Instructions lifted across all analyzed functions before the analysis stops.
@@ -218,7 +218,7 @@ struct Context<'p> {
     project: &'p Project,
     firmware: bool,
     flows: BTreeMap<u64, FunctionFlow>,
-    summaries: HashMap<u64, u64>,
+    summaries: Summaries,
     callees: BTreeMap<u64, BTreeSet<u64>>,
     callers: BTreeMap<u64, BTreeSet<u64>>,
     /// Function to the crypto constants it references: (kind, algorithm).
@@ -808,9 +808,7 @@ impl Project {
         let starts: Vec<u64> = program.functions.iter().map(|function| function.address).collect();
         let mut noreturn = program.noreturn.clone();
         noreturn.sort_unstable();
-        // Callees first, so each call knows which arguments the callee's result derives from.
-        let mut flows = BTreeMap::new();
-        let mut summaries: HashMap<u64, u64> = HashMap::new();
+        let mut lifted = Vec::new();
         for address in post_order(&candidates, &callees) {
             let Ok(index) = program.functions.binary_search_by_key(&address, |function| function.address) else {
                 continue;
@@ -820,11 +818,11 @@ impl Project {
                 coverage.incomplete = true;
                 break;
             };
-            let scope = flow::Scope { function, starts: &starts, summaries: &summaries };
-            let analyzed = lifter.analyze(&scope, blocks);
-            summaries.insert(address, analyzed.parameters);
-            flows.insert(address, analyzed);
+            lifted.push((function, blocks));
         }
+        let addresses: Vec<u64> = lifted.iter().map(|(function, _)| function.address).collect();
+        let (flows, summaries) = lifter.tracer.analyze_all(lifted, &starts);
+        let flows: BTreeMap<u64, FunctionFlow> = addresses.into_iter().zip(flows).collect();
 
         // Tables the analyzed code forms or loads the address of (literal pools, movw/movt pairs).
         for (address, flow) in &flows {
@@ -1847,8 +1845,7 @@ fn add_flag_consumers(
                             coverage.incomplete = true;
                             continue;
                         };
-                        let scope = flow::Scope { function, starts, summaries: &context.summaries };
-                        local = lifter.analyze(&scope, blocks);
+                        local = lifter.tracer.analyze_after(&context.summaries, function, starts, blocks);
                         &local
                     }
                 };

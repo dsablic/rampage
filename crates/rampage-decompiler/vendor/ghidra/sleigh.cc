@@ -485,6 +485,19 @@ DisassemblyCache::DisassemblyCache(Translate *trans,ContextCache *ccache,AddrSpa
   initialize(cachesize,windowsize);		// Set default settings for the cache
 }
 
+/// Every ParserContext goes back to having parsed nothing, at an invalid address that no lookup matches
+void DisassemblyCache::clear(void)
+
+{
+  for(int4 i=0;i<minimumreuse;++i) {
+    list[i]->setAddr(Address());
+    list[i]->setNaddr(Address());
+    list[i]->setCalladdr(Address());
+    list[i]->setParserState(ParserContext::uninitialized);
+  }
+  nextfree = 0;
+}
+
 /// Return a (possibly cached) ParserContext that is associated with \e addr
 /// If n different calls to this interface are made with n different Addresses, if
 ///    - n <= minimumreuse   AND
@@ -554,12 +567,13 @@ void Sleigh::reset(LoadImage *ld,ContextDatabase *c_db)
 void Sleigh::clearCache(void)
 
 {
-  unique_ptr<ContextCache> nextCache(new ContextCache(context_db));
-  unique_ptr<DisassemblyCache> nextDiscache(buildDisassemblyCache(nextCache.get()));
+  // In place: a decoder that forgets everything before every instruction cannot afford to build the caches again
   pcode_cache.clear();
-  clearForDelete();
-  cache = nextCache.release();
-  discache = nextDiscache.release();
+  *cache = ContextCache(context_db);
+  if (discache == (DisassemblyCache *)0)
+    discache = buildDisassemblyCache(cache);
+  else
+    discache->clear();
 }
 
 DisassemblyCache *Sleigh::buildDisassemblyCache(ContextCache *contextCache)

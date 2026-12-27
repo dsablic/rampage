@@ -119,6 +119,7 @@ class DisassemblyCache {
 public:
   DisassemblyCache(Translate *trans,ContextCache *ccache,AddrSpace *cspace,int4 cachesize,int4 windowsize);	///< Constructor
   ~DisassemblyCache(void) { free(); }	///< Destructor
+  void clear(void);		///< Forget every parsed instruction
   ParserContext *getParserContext(const Address &addr);		///< Get the parser for a particular Address
 };
 

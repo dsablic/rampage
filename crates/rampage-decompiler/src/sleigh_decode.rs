@@ -371,6 +371,8 @@ pub struct SleighDecoder {
     last_unknown_gate: Option<UnknownGate>,
     last_valid_decode_site: Option<u64>,
     metadata: ProfileMetadata,
+    /// Where the shim writes each decode: everything but the ops, and the ops it counts.
+    record: Box<NativeResult>,
     /// The overflow ops of extended decoding, allocated on first use and reused: the shim writes each slot it uses
     /// before filling it.
     extra_ops: Vec<NativeOp>,
@@ -530,6 +532,8 @@ impl SleighDecoder {
             last_unknown_gate: None,
             last_valid_decode_site: None,
             metadata,
+            // SAFETY: NativeResult holds only integers and fixed arrays of integers, so all-zero is a valid value.
+            record: unsafe { Box::<NativeResult>::new_zeroed().assume_init() },
             extra_ops: Vec::new(),
         })
     }
@@ -563,14 +567,12 @@ impl SleighDecoder {
 
     /// The supplied bytes are the entire backed executable window, with no implicit zero-fill mapping.
     pub fn decode_instruction(&mut self, bytes: &[u8], address: u64) -> DecodedInstruction {
-        let mut output = Box::<NativeResult>::new_uninit();
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        // SAFETY: C initializes the complete fixed-size result, copies bounded input, and keeps no Rust pointers.
+        // SAFETY: C writes only the fixed-size result, copies bounded input, and keeps no Rust pointers.
         unsafe {
-            rampage_sleigh_decode(self.handle, address, bytes.as_ptr(), bytes.len(), output.as_mut_ptr());
+            rampage_sleigh_decode(self.handle, address, bytes.as_ptr(), bytes.len(), &mut *self.record);
         }
-        let output = unsafe { output.assume_init() };
-        let decoded = convert(self.profile.id, address, &output, &[]);
+        let decoded = convert(self.profile.id, address, &self.record, &[]);
         self.last_valid_decode_site = (decoded.status == DecodeStatus::Valid).then_some(decoded.address);
         self.last_unknown_gate = decoded.unknown_gate.clone().filter(|gate| {
             decoded.status == DecodeStatus::Valid && gate.address == decoded.address && gate.profile == self.profile.id
@@ -584,28 +586,26 @@ impl SleighDecoder {
     /// (up to 2048 operations, as AVX per-element operations need). For interpreting code: the overflow array is
     /// allocated once per decoder, on the first call.
     pub fn decode_instruction_extended(&mut self, bytes: &[u8], address: u64) -> DecodedInstruction {
-        let mut output = Box::<NativeResult>::new_uninit();
         if self.extra_ops.is_empty() {
             // SAFETY: NativeOp consists only of integers and fixed arrays of integers, so all-zero is a valid value.
             self.extra_ops = vec![unsafe { std::mem::zeroed() }; MAX_EXTRA_OPS];
         }
         let extra = &mut self.extra_ops;
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        // SAFETY: C initializes the complete fixed-size result, writes at most `extra.len()` overflow ops, copies
-        // bounded input, and keeps no Rust pointers.
+        // SAFETY: C writes only the fixed-size result and at most `extra.len()` overflow ops, copies bounded input,
+        // and keeps no Rust pointers.
         unsafe {
             rampage_sleigh_decode_extended(
                 self.handle,
                 address,
                 bytes.as_ptr(),
                 bytes.len(),
-                output.as_mut_ptr(),
+                &mut *self.record,
                 extra.as_mut_ptr(),
                 extra.len(),
             );
         }
-        let output = unsafe { output.assume_init() };
-        let decoded = convert(self.profile.id, address, &output, &self.extra_ops);
+        let decoded = convert(self.profile.id, address, &self.record, &self.extra_ops);
         self.last_valid_decode_site = (decoded.status == DecodeStatus::Valid).then_some(decoded.address);
         self.last_unknown_gate = None;
         decoded
@@ -622,8 +622,10 @@ impl Drop for SleighDecoder {
 
 fn text<const N: usize>(bytes: &[c_char; N]) -> String {
     // `c_char` is `i8` on x86-64 and Apple ARM64 but `u8` on Linux ARM64, so take its byte without a cast.
-    let bytes: Vec<u8> = bytes.iter().take_while(|&&byte| byte != 0).map(|&byte| byte.to_ne_bytes()[0]).collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let length = bytes.iter().position(|&byte| byte == 0).unwrap_or(N);
+    let mut text = Vec::with_capacity(length);
+    text.extend(bytes[..length].iter().map(|byte| byte.to_ne_bytes()[0]));
+    String::from_utf8(text).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 fn node(value: NativeNode, spaces: &[Space]) -> Varnode {
@@ -968,6 +970,37 @@ mod gate_projection_tests {
         assert!(std::ptr::eq(gate.profile.as_ptr(), registered_profile(gate.profile).unwrap().id.as_ptr()));
         assert_eq!(decoder.decode(bytes, 0x1000).flow, Flow::Invalid);
         assert_eq!(decoder.decode_gate(), Some(gate));
+    }
+
+    #[test]
+    fn a_reused_decoder_keeps_nothing_of_earlier_instructions() {
+        // At one address: a short instruction after a long one, one that does not decode, and a delay slot.
+        let mips: [&[u8]; 4] = [
+            &[0x08, 0x00, 0xe0, 0x03, 0x01, 0x00, 0x42, 0x24], // jr ra; addiu v0, v0, 1
+            &[0x08, 0x00, 0xe0, 0x03, 0x02, 0x00, 0x63, 0x24], // jr ra; addiu v1, v1, 2
+            &[0x01, 0x00, 0x42, 0x24, 0x02, 0x00, 0x63, 0x24], // addiu v0, v0, 1; addiu v1, v1, 2
+            &[0xff, 0xff, 0xff, 0xff],
+        ];
+        let x86: [&[u8]; 5] = [
+            &[0xf3, 0x0f, 0x6f, 0x84, 0x24, 0x10, 0x01, 0x00, 0x00], // movdqu xmm0, [rsp+0x110]
+            &[0xc3],
+            &[0x0f],
+            &[0x48, 0x8d, 0x04, 0xb7], // lea rax, [rdi+rsi*4]
+            &[0x48, 0x8d, 0x04, 0x77], // lea rax, [rdi+rsi*2]
+        ];
+        for (arch, windows) in [(Arch::Mips, &mips[..]), (Arch::X86_64, &x86[..])] {
+            let target = Target::new(arch);
+            let mut reused = SleighDecoder::for_emulation(&target).unwrap();
+            for _ in 0..2 {
+                for window in windows {
+                    let fresh = SleighDecoder::for_emulation(&target).unwrap().decode_instruction(window, 0x1000);
+                    let fresh = format!("{fresh:?}");
+                    assert_eq!(format!("{:?}", reused.decode_instruction(window, 0x1000)), fresh);
+                    assert_eq!(format!("{:?}", reused.decode_instruction_extended(window, 0x1000)), fresh);
+                }
+            }
+            assert_eq!(reused.decode_instruction(windows[0], 0x1000).status, DecodeStatus::Valid);
+        }
     }
 
     #[test]

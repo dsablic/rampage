@@ -56,6 +56,7 @@ mod operands;
 mod pat;
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -392,8 +393,32 @@ impl Fingerprint {
     }
 
     /// The masked content hash, or `None` when the body fails the confidence gate.
-    fn finish(self) -> Option<FunctionHash> {
-        self.measure.discriminating().then(|| self.hasher.finalize().into())
+    fn finish(&self) -> Option<FunctionHash> {
+        self.measure.discriminating().then(|| self.hasher.clone().finalize().into())
+    }
+}
+
+/// One function body to look up, whose fingerprints are made once per scheme however many databases ask.
+struct Body<'a> {
+    target: &'a Target,
+    image: &'a MaskContext,
+    bytes: &'a [u8],
+    address: u64,
+    prints: [OnceCell<Option<Fingerprint>>; THUMB_OPERAND_SCHEME as usize],
+}
+
+impl<'a> Body<'a> {
+    fn new(target: &'a Target, image: &'a MaskContext, bytes: &'a [u8], address: u64) -> Self {
+        Self { target, image, bytes, address, prints: Default::default() }
+    }
+
+    fn print(&self, scheme: u32) -> Option<&Fingerprint> {
+        let slot = self.prints.get(usize::try_from(scheme).ok()?.checked_sub(1)?)?;
+        slot.get_or_init(|| fingerprint_scheme(scheme, self.target, self.image, self.bytes, self.address)).as_ref()
+    }
+
+    fn hash(&self, scheme: u32) -> Option<FunctionHash> {
+        self.print(scheme)?.finish()
     }
 }
 
@@ -1522,7 +1547,7 @@ impl SignatureDb {
                     let exact =
                         (self.scheme != LEGACY_SCHEME).then(|| function_hash(&target, bytes, symbol.address)).flatten();
                     self.add(hash, exact, callees, &symbol.name);
-                } else if let Some(exact) = self.short_thumb_hash(&target, &image, bytes, symbol.address) {
+                } else if let Some(exact) = self.short_thumb_hash(&Body::new(&target, &image, bytes, symbol.address)) {
                     self.add_exact(hex(&exact), symbol.name.clone());
                 }
             }
@@ -1532,16 +1557,10 @@ impl SignatureDb {
     /// The scheme 2 hash of a Thumb body too short to tell apart once this database's scheme has masked its literal
     /// pool: with the pool kept, a body of four or five instructions is named as a scheme 2 database names it, where
     /// it holds no address or the same one.
-    fn short_thumb_hash(
-        &self,
-        target: &Target,
-        image: &MaskContext,
-        bytes: &[u8],
-        address: u64,
-    ) -> Option<FunctionHash> {
+    fn short_thumb_hash(&self, body: &Body<'_>) -> Option<FunctionHash> {
         let masks_pools = matches!(self.scheme, LITERAL_POOL_SCHEME | THUMB_OPERAND_SCHEME);
-        (masks_pools && target.arch == Arch::Arm && target.is_thumb(address))
-            .then(|| function_hash_in(target, image, bytes, address))
+        (masks_pools && body.target.arch == Arch::Arm && body.target.is_thumb(body.address))
+            .then(|| body.hash(CURRENT_SCHEME))
             .flatten()
     }
 
@@ -1743,31 +1762,28 @@ impl SignatureDb {
         address: u64,
         callee: impl Fn(u64) -> Option<&'n str>,
     ) -> Option<&str> {
-        match self.lookup(target, image, bytes, address, callee) {
+        match self.lookup(&Body::new(target, image, bytes, address), callee) {
             Lookup::Named(name) => Some(name),
             Lookup::AwaitsCallees | Lookup::Unknown => None,
         }
     }
 
-    fn lookup<'n>(
-        &self,
-        target: &Target,
-        image: &MaskContext,
-        bytes: &[u8],
-        address: u64,
-        callee: impl Fn(u64) -> Option<&'n str>,
-    ) -> Lookup<'_> {
+    fn lookup<'n>(&self, body: &Body<'_>, callee: impl Fn(u64) -> Option<&'n str>) -> Lookup<'_> {
         // The legacy Option-returning byte API cannot supply Ghidra semantics. Admission-sensitive
         // callers must use ensure_byte_matching_supported/identify_in_checked before this path.
         if self.requires_fid_adapter() {
             return Lookup::Unknown;
         }
-        let native = self.lookup_native(target, image, bytes, address, callee);
+        let native = self.lookup_native(body, callee);
         let Some(patterns) = &self.pat else { return native.into_lookup() };
-        if !takes_patterns(self.scheme) || self.arch != target.arch {
+        if !takes_patterns(self.scheme) || self.arch != body.target.arch {
             return Lookup::Unknown;
         }
-        match patterns.match_in(target, image, bytes, address) {
+        // Neither has anything to say, whatever the patterns' own gate thinks of the body.
+        if matches!(native, NativeLookup::Unknown) && !patterns.has_length(body.bytes.len()) {
+            return Lookup::Unknown;
+        }
+        match patterns.match_body(body) {
             PatternMatch::NoMatch => native.into_lookup(),
             PatternMatch::Unique { name: pattern_name, .. } => match native {
                 NativeLookup::Named(name) if name != pattern_name => Lookup::Unknown,
@@ -1788,27 +1804,18 @@ impl SignatureDb {
         }
     }
 
-    fn lookup_native<'n>(
-        &self,
-        target: &Target,
-        image: &MaskContext,
-        bytes: &[u8],
-        address: u64,
-        callee: impl Fn(u64) -> Option<&'n str>,
-    ) -> NativeLookup<'_> {
-        if self.arch != target.arch {
+    fn lookup_native<'n>(&self, body: &Body<'_>, callee: impl Fn(u64) -> Option<&'n str>) -> NativeLookup<'_> {
+        if self.arch != body.target.arch {
             return NativeLookup::Unknown;
         }
-        let Some(print) = fingerprint_scheme(self.scheme, target, image, bytes, address) else {
-            return NativeLookup::Unknown;
-        };
-        let body = address..address.saturating_add(bytes.len() as u64);
+        let Some(print) = body.print(self.scheme) else { return NativeLookup::Unknown };
+        let image = body.image;
+        let extent = body.address..body.address.saturating_add(body.bytes.len() as u64);
         let key = (!self.calls.is_empty() || !self.ambiguous_calls.is_empty())
-            .then(|| print.callee_key(body.clone(), callee))
+            .then(|| print.callee_key(extent.clone(), callee))
             .flatten();
-        let keyable = !self.calls.is_empty() && print.callee_key(body, |_| Some("")).is_some();
         let Some(hash) = print.finish().map(|hash| hex(&hash)) else {
-            return match self.short_thumb_hash(target, image, bytes, address).map(|exact| hex(&exact)) {
+            return match self.short_thumb_hash(body).map(|exact| hex(&exact)) {
                 Some(exact) if self.ambiguous_exact.contains(&exact) => NativeLookup::Ambiguous,
                 Some(exact) => self.exact.get(&exact).map_or(NativeLookup::Unknown, |name| NativeLookup::Named(name)),
                 None => NativeLookup::Unknown,
@@ -1823,7 +1830,7 @@ impl SignatureDb {
             return NativeLookup::Named(name);
         }
         let exact = (!self.exact.is_empty() || !self.ambiguous_exact.is_empty())
-            .then(|| function_hash(target, bytes, address).map(|hash| hex(&hash)))
+            .then(|| body.hash(LEGACY_SCHEME).map(|hash| hex(&hash)))
             .flatten();
         if let Some(name) = exact.as_ref().and_then(|exact| self.exact.get(exact)) {
             return NativeLookup::Named(name);
@@ -1843,7 +1850,10 @@ impl SignatureDb {
                     _ => NativeLookup::Ambiguous,
                 }
             }
-            None if keyable => NativeLookup::AwaitsCallees,
+            // Named callees could give a key, and some database entry could answer it.
+            None if !self.calls.is_empty() && print.callee_key(extent, |_| Some("")).is_some() => {
+                NativeLookup::AwaitsCallees
+            }
             None => NativeLookup::Ambiguous,
         }
     }
@@ -1958,36 +1968,87 @@ pub fn identify_program_sources<'d>(
     functions: &[(u64, &[u8])],
 ) -> BTreeMap<u64, (usize, Cow<'d, str>)> {
     let mut names: BTreeMap<u64, (usize, &'d str)> = BTreeMap::new();
-    let mut pending = functions.to_vec();
+    let (mut found, mut pending) = first_round(databases, target, image, functions);
     // A database below one still waiting on a function's callees does not name it, until no round finds more.
     let mut defer = true;
     for _ in 0..MAX_CALLEE_ROUNDS + 2 {
-        let found: Vec<(u64, (usize, &str))> = pending
-            .iter()
-            .filter_map(|&(address, bytes)| {
-                let callee = |at: u64| names.get(&at).map(|&(_, name)| name);
-                for (index, database) in databases.iter().enumerate() {
-                    match database.lookup(target, image, bytes, address, callee) {
-                        Lookup::Named(name) => return Some((address, (index, name))),
-                        Lookup::AwaitsCallees if defer => return None,
-                        Lookup::AwaitsCallees | Lookup::Unknown => {}
-                    }
-                }
-                None
-            })
-            .collect();
         if found.is_empty() {
             if !defer {
                 break;
             }
             defer = false;
-            continue;
         }
         names.extend(found);
-        pending.retain(|(address, _)| !names.contains_key(address));
+        found = settle(databases, &mut pending, &names, defer);
     }
     // Callee keys were built over the databases' own spellings, so names are canonicalized only on the way out.
     names.into_iter().map(|(address, (index, name))| (address, (index, canonical_name(name)))).collect()
+}
+
+type Found<'d> = Vec<(u64, (usize, &'d str))>;
+
+/// Bodies a thread of [`first_round`] takes at least; fewer are not worth starting one for.
+const BODIES_PER_THREAD: usize = 1024;
+
+/// What `databases` say of every function before any is named, and the bodies one of them waits for callees of.
+fn first_round<'d, 'a>(
+    databases: &[&'d SignatureDb],
+    target: &'a Target,
+    image: &'a MaskContext,
+    functions: &[(u64, &'a [u8])],
+) -> (Found<'d>, Vec<Body<'a>>) {
+    let judge = |functions: &[(u64, &'a [u8])]| {
+        let (mut found, mut waiting) = (Vec::new(), Vec::new());
+        for &(address, bytes) in functions {
+            let mut body = vec![Body::new(target, image, bytes, address)];
+            found.extend(settle(databases, &mut body, &BTreeMap::new(), true));
+            waiting.append(&mut body);
+        }
+        (found, waiting)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(functions.len() / BODIES_PER_THREAD);
+    if threads < 2 {
+        return judge(functions);
+    }
+    std::thread::scope(|scope| {
+        let parts: Vec<_> =
+            functions.chunks(functions.len().div_ceil(threads)).map(|part| scope.spawn(move || judge(part))).collect();
+        let (mut found, mut waiting) = (Vec::new(), Vec::new());
+        for part in parts {
+            let (more, wait) = part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            found.extend(more);
+            waiting.extend(wait);
+        }
+        (found, waiting)
+    })
+}
+
+/// Takes the bodies out of `pending` that a database names, or that none waits for: only the names of its callees
+/// can change what a database says of a body.
+fn settle<'d>(
+    databases: &[&'d SignatureDb],
+    pending: &mut Vec<Body<'_>>,
+    names: &BTreeMap<u64, (usize, &'d str)>,
+    defer: bool,
+) -> Found<'d> {
+    let mut found = Vec::new();
+    pending.retain(|body| {
+        let callee = |at: u64| names.get(&at).map(|&(_, name)| name);
+        let mut waits = false;
+        for (index, database) in databases.iter().enumerate() {
+            match database.lookup(body, callee) {
+                Lookup::Named(name) => {
+                    found.push((body.address, (index, name)));
+                    return false;
+                }
+                Lookup::AwaitsCallees if defer => return true,
+                Lookup::AwaitsCallees => waits = true,
+                Lookup::Unknown => {}
+            }
+        }
+        waits
+    });
+    found
 }
 
 /// The kinds of Zig's generated declaration names, which end in a build-local counter (`ldexp__func_40`,
@@ -3257,6 +3318,43 @@ mod tests {
         let named = explain_checked(&legacy, &x64, &sample(), 0x1000, &names);
         assert_eq!(named.via, MatchVia::Masked);
         assert_eq!(named.body_hash, named.scheme1_fallback_hash);
+    }
+
+    #[test]
+    fn many_functions_are_identified_as_a_few_are() {
+        // Pairs of a leaf and a caller of it whose body two names share, enough for several threads.
+        let x64 = target(Arch::X86_64, false);
+        let leaf = [0x05, 0x78, 0x56, 0, 0, 0x89, 0xc1, 0x83, 0xc1, 0x07, 0xc3];
+        let caller = |from: u64, to: u64| {
+            let mut bytes = vec![0xe8];
+            bytes.extend(((to as i64 - from as i64 - 5) as i32).to_le_bytes());
+            bytes.extend([0x05, 0x34, 0x12, 0, 0, 0x89, 0xc1, 0xc3]);
+            bytes
+        };
+        let bytes = caller(0x1010, 0x1000);
+        let print = fingerprint(&x64, &bytes, 0x1010, Some(&image())).unwrap();
+        let key = print.callee_key(0x1010..0x101d, |_| Some("leaf")).unwrap();
+        let mut db = SignatureDb::empty(Arch::X86_64, CURRENT_SCHEME);
+        db.add(function_hash_in(&x64, &image(), &leaf, 0x1000).unwrap(), None, None, "leaf");
+        db.add(print.finish().unwrap(), None, Some(key), "caller");
+        db.add(print.finish().unwrap(), None, None, "other");
+
+        let pairs = 2 * BODIES_PER_THREAD as u64;
+        // Every caller but the last calls a leaf; that one calls code nobody names.
+        let callers: Vec<(u64, Vec<u8>)> = (0..pairs)
+            .map(|pair| (0x1010 + 0x20 * pair, if pair + 1 == pairs { 0x9_0000 } else { 0x1000 + 0x20 * pair }))
+            .map(|(from, to)| (from, caller(from, to)))
+            .collect();
+        let functions: Vec<(u64, &[u8])> =
+            callers.iter().flat_map(|(at, bytes)| [(at - 0x10, &leaf[..]), (*at, &bytes[..])]).collect();
+        let named = identify_program(&[&db], &x64, &image(), &functions);
+        assert_eq!(named.len() as u64, 2 * pairs - 1);
+        for (address, name) in &named {
+            assert_eq!(*name, if address % 0x20 == 0 { "leaf" } else { "caller" }, "{address:#x}");
+        }
+        assert!(!named.contains_key(&(0x1010 + 0x20 * (pairs - 1))));
+        let few = identify_program(&[&db], &x64, &image(), &functions[..2]);
+        assert_eq!(few.into_iter().collect::<Vec<_>>(), named.into_iter().take(2).collect::<Vec<_>>());
     }
 
     #[test]

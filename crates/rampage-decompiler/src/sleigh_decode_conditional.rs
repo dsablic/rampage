@@ -216,21 +216,21 @@ fn actual_cr16_oracle_recovers_flow_but_context_helper_and_delay_gates_still_win
     assert_eq!(decoded.length as u64, row["length_bytes"].as_u64().unwrap());
     assert_eq!(decoded.pcode.len(), row["raw_pcode"].as_array().unwrap().len());
     assert!(decoded.unknown_gate.is_none());
-    let mut record = Box::<NativeResult>::new_uninit();
+    // SAFETY: the record consists only of integers and fixed arrays of integers.
+    let mut record = unsafe { Box::<NativeResult>::new_zeroed().assume_init() };
     {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        // SAFETY: live owning handle under FFI_LOCK; C initializes the entire fixed-size native record.
+        // SAFETY: live owning handle under FFI_LOCK; C writes only the fixed-size native record.
         unsafe {
             rampage_sleigh_decode(
                 decoder.handle,
                 address,
                 bytes[offset..].as_ptr(),
                 bytes.len() - offset,
-                record.as_mut_ptr(),
+                &mut *record,
             );
         }
     }
-    let mut record = unsafe { record.assume_init() };
     for (context, helper, extent, reason) in [
         (1, 0, decoded.length, UnknownFlow::ContextMediatedFlow),
         (0, 1, decoded.length, UnknownFlow::ProcessorHelperRequired),

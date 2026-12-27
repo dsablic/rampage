@@ -193,7 +193,7 @@ impl SignatureDb {
             }
         }
         let instruction_cap_reached = print.as_ref().is_some_and(Fingerprint::full);
-        let body_hash = print.and_then(Fingerprint::finish).map(|hash| hex(&hash));
+        let body_hash = print.as_ref().and_then(Fingerprint::finish).map(|hash| hex(&hash));
         let scheme1_fallback_hash = function_hash(target, bytes, address).map(|hash| hex(&hash));
         let fingerprint_status = if !scheme_supported {
             FingerprintStatus::UnsupportedScheme
@@ -209,25 +209,26 @@ impl SignatureDb {
         let masked_key = key_state(body_hash.as_ref(), &self.entries, &self.ambiguous);
         let exact_key = key_state(scheme1_fallback_hash.as_ref(), &self.exact, &self.ambiguous_exact);
         let callee_key_state = key_state(callee_key.as_ref(), &self.calls, &self.ambiguous_calls);
-        let (named_result, lookup_state, via) = match self.lookup(target, image, bytes, address, name) {
-            Lookup::Named(name) => {
-                let agrees = |key: Option<&String>, entries: &BTreeMap<String, String>| {
-                    key.and_then(|key| entries.get(key)).is_some_and(|found| found == name)
-                };
-                let via = if agrees(body_hash.as_ref(), &self.entries) {
-                    MatchVia::Masked
-                } else if agrees(scheme1_fallback_hash.as_ref(), &self.exact) {
-                    MatchVia::Exact
-                } else if agrees(callee_key.as_ref(), &self.calls) {
-                    MatchVia::Callees
-                } else {
-                    MatchVia::Unknown
-                };
-                (Some(name.to_owned()), LookupState::Named, via)
-            }
-            Lookup::AwaitsCallees => (None, LookupState::AwaitsCallees, MatchVia::Unknown),
-            Lookup::Unknown => (None, LookupState::Unknown, MatchVia::Unknown),
-        };
+        let (named_result, lookup_state, via) =
+            match self.lookup(&crate::Body::new(target, image, bytes, address), name) {
+                Lookup::Named(name) => {
+                    let agrees = |key: Option<&String>, entries: &BTreeMap<String, String>| {
+                        key.and_then(|key| entries.get(key)).is_some_and(|found| found == name)
+                    };
+                    let via = if agrees(body_hash.as_ref(), &self.entries) {
+                        MatchVia::Masked
+                    } else if agrees(scheme1_fallback_hash.as_ref(), &self.exact) {
+                        MatchVia::Exact
+                    } else if agrees(callee_key.as_ref(), &self.calls) {
+                        MatchVia::Callees
+                    } else {
+                        MatchVia::Unknown
+                    };
+                    (Some(name.to_owned()), LookupState::Named, via)
+                }
+                Lookup::AwaitsCallees => (None, LookupState::AwaitsCallees, MatchVia::Unknown),
+                Lookup::Unknown => (None, LookupState::Unknown, MatchVia::Unknown),
+            };
         MatchDiagnostics {
             target: target.arch,
             instruction_big_endian: target.big_endian,

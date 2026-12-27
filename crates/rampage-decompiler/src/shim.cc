@@ -1514,7 +1514,7 @@ public:
         if (index >= decodeMaxOps + extraCapacity || count < 0 || size_t(count) > decodeMaxInputs)
             throw DecodeLimit();
         DecodeOp &op = index < decodeMaxOps ? result.ops[index] : extra[index - decodeMaxOps];
-        if (index >= decodeMaxOps) op = DecodeOp{};
+        op = DecodeOp{};
         result.opCount++;
         op.opcode = uint32_t(opcode);
         decodeText(op.name, get_opname(opcode));
@@ -3958,7 +3958,8 @@ static void decodeInto(void *pointer, uint64_t base, const uint8_t *bytes, size_
                        DecodeOp *extra, size_t extraCapacity) noexcept {
     if (result == nullptr) return;
     if (extra == nullptr) extraCapacity = 0;
-    memset(result, 0, sizeof(*result));
+    // The ops, most of the record, are cleared one at a time as they are filled.
+    memset(result, 0, offsetof(DecodeResult, ops));
     result->status = 6;
     DecodeHandle *handle = static_cast<DecodeHandle *>(pointer);
     if (handle == nullptr || handle->error[0] != 0 || !handle->sleigh) {

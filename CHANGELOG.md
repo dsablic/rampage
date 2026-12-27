@@ -1125,6 +1125,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Decompiling a function whose callers or callees have a signature no longer waits for a very large neighbour, which
   could take the whole time limit and fail the request, and is several times faster after a type import.
 - `type import-debug` (`import_debug_signatures`) reads compressed DWARF sections and files with type units.
+- `identify_functions`, `triage_report` and `lock_mechanisms` answer three to six times faster on large programs, with
+  the same results: on a 110 MB Mach-O 0.7 s in place of 4.4 s, 1.9 s in place of 5.6 s and 3.3 s in place of 15.7 s.
+  They use several cores, and Sleigh instruction decoding, which `evaluate_function` and the register access scan use
+  too, no longer rebuilds its caches for every instruction.
 
 ## 1.22.1 (2026-12-05)
 

@@ -26,14 +26,15 @@
 //! the import request because PAT text has no architecture header. API file admission (regular file,
 //! bounded read) remains the caller's responsibility; parsing itself is bounded and filesystem-free.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::OnceLock;
 
 use rampage_arch::{Arch, Target};
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{MIN_CONTENT_BYTES, MaskContext, function_hash_in};
+use crate::{Body, CURRENT_SCHEME, MIN_CONTENT_BYTES, MaskContext};
 
 /// Maximum UTF-8 PAT input, including comments, whitespace and the terminator.
 pub const MAX_PAT_BYTES: usize = 16 * 1024 * 1024;
@@ -238,6 +239,9 @@ pub struct PatternDb {
     records: Vec<PatternRecord>,
     input_bytes: usize,
     input_lines: usize,
+    /// The positions of the records per module length, which must equal the body's: made on the first lookup and
+    /// dropped when the records change.
+    by_length: OnceLock<HashMap<usize, Vec<u32>>>,
 }
 
 impl PatternDb {
@@ -279,7 +283,7 @@ impl PatternDb {
         if !terminated {
             return Err(error(input_lines.max(1), PatErrorKind::MissingTerminator));
         }
-        let mut db = Self { arch, records, input_bytes: input.len(), input_lines };
+        let mut db = Self { arch, records, input_bytes: input.len(), input_lines, by_length: OnceLock::new() };
         db.normalize();
         Ok(db)
     }
@@ -293,6 +297,7 @@ impl PatternDb {
     }
 
     fn normalize(&mut self) {
+        self.by_length = OnceLock::new();
         self.records.sort();
         self.records.dedup_by(|later, earlier| {
             if later.same_constraints(earlier) {
@@ -343,17 +348,39 @@ impl PatternDb {
     /// an image suffix; this enforces module size and never infers nonzero public-name boundaries.
     /// `image` is used by the existing hash confidence gate, not to normalize PAT literal bytes.
     pub fn match_in<'a>(&'a self, target: &Target, image: &MaskContext, body: &[u8], address: u64) -> PatternMatch<'a> {
-        if target.arch != self.arch || address.checked_add(body.len() as u64).is_none() {
+        self.match_body(&Body::new(target, image, body, address))
+    }
+
+    /// The records for modules of `length` bytes, in order.
+    fn of_length(&self, length: usize) -> &[u32] {
+        let index = self.by_length.get_or_init(|| {
+            let mut index: HashMap<usize, Vec<u32>> = HashMap::new();
+            for (at, record) in (0u32..).zip(&self.records) {
+                index.entry(record.module_len).or_default().push(at);
+            }
+            index
+        });
+        index.get(&length).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether any record could match a body of `length` bytes.
+    pub(crate) fn has_length(&self, length: usize) -> bool {
+        !self.of_length(length).is_empty()
+    }
+
+    pub(crate) fn match_body(&self, function: &Body<'_>) -> PatternMatch<'_> {
+        let body = function.bytes;
+        if function.target.arch != self.arch || function.address.checked_add(body.len() as u64).is_none() {
             return PatternMatch::NoMatch;
         }
-        if function_hash_in(target, image, body, address).is_none() {
+        if function.hash(CURRENT_SCHEME).is_none() {
             return PatternMatch::RejectedByGate;
         }
         let mut candidates = BTreeSet::new();
         let mut matching_records = 0;
         let mut unnamed = false;
         let mut rejected_by_gate = false;
-        for record in &self.records {
+        for record in self.of_length(body.len()).iter().map(|&at| &self.records[at as usize]) {
             if !record.matches(body) {
                 continue;
             }
@@ -733,6 +760,7 @@ fn flirt_crc16(bytes: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::function_hash_in;
 
     // Owned hand-authored x86-64 body: push rbp; mov rbp,rsp; mov eax,42; add eax,7; pop rbp; ret.
     const LEAF: &[u8] = &[0x55, 0x48, 0x89, 0xe5, 0xb8, 42, 0, 0, 0, 0x83, 0xc0, 7, 0x5d, 0xc3];
@@ -829,6 +857,8 @@ mod tests {
         }
         let mut db = parse(&leaf_record(":0000 alpha"));
         let beta = parse(&leaf_record(":0000 beta"));
+        // Looked up before it grows: the second record still counts.
+        assert_eq!(identify(&db, LEAF), Some("alpha"));
         db.merge(&beta).unwrap();
         db.merge(&parse(&leaf_record(":0000 alpha"))).unwrap();
         assert_eq!(identify(&db, LEAF), None);

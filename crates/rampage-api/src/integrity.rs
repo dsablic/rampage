@@ -642,15 +642,23 @@ fn word_at(bytes: &[u8], big_endian: bool) -> u32 {
 
 /// Aligned words in the blocks equal to `value`: literal-pool slots holding a constant.
 fn slots_holding(blocks: &[Block], value: u32, big_endian: bool, cap: usize) -> Vec<u64> {
+    const PAGE: usize = 4096;
     let mut slots = Vec::new();
     for block in blocks {
-        let skew = (4 - block.start % 4) % 4;
-        let mut at = skew as usize;
-        while at + 4 <= block.bytes.len() && slots.len() < cap {
-            if word_at(&block.bytes[at..], big_endian) == value {
-                slots.push(block.start + at as u64);
+        let skew = ((4 - block.start % 4) % 4) as usize;
+        let Some(aligned) = block.bytes.get(skew..) else { continue };
+        let is_value = |word: &[u8; 4]| word_at(word, big_endian) == value;
+        // Few pages hold the value, and asking a page whether it does takes no branch per word.
+        for (page, bytes) in (0u64..).zip(aligned.chunks(PAGE)) {
+            if slots.len() >= cap {
+                return slots;
             }
-            at += 4;
+            let (words, _) = bytes.as_chunks::<4>();
+            if words.iter().fold(false, |found, word| found | is_value(word)) {
+                let start = block.start + skew as u64 + page * PAGE as u64;
+                let words = (0u64..).zip(words).filter(|(_, word)| is_value(word));
+                slots.extend(words.map(|(index, _)| start + 4 * index).take(cap - slots.len()));
+            }
         }
     }
     slots

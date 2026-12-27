@@ -2130,7 +2130,9 @@ Design and measurements in `docs/plans/2026-11-20-incremental-analysis.md`. Rule
 real workload needs it.
 - [ ] Per-function invalidation after a rename or prototype edit, from what the engine actually looked up.
 - [ ] Stored results for `triage_report`, `identify_functions`, `integrity_checks`, `lock_mechanisms`, each with an
-      audited key.
+      audited key. (2026-12-27) The reports were made faster first: on a 110 MB Mach-O they take 1.9, 0.7, 1.3 and
+      3.3 s from a warm store (they took 5.6, 4.4, 1.5 and 15.7 s). Store them only if that is still too slow for
+      someone: a key has to cover the packs, the annotations and the arguments.
 - [ ] Persist the Go and DWARF type indexes (about 6 s per process on a 26 MB Go binary).
 - [ ] Cheaper per-call validation after patch authority (150 ms remains on 26 MB).
 - [ ] Load effective views with the same symbol recovery as a normal open, so an unpatched view shares entries.

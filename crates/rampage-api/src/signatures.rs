@@ -1,9 +1,9 @@
 //! Library-function identification: build a signature database from a binary whose functions are named, and
 //! apply one to name the matching functions of another binary (see `rampage-signatures`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use rampage_analysis::discover::Program;
+use rampage_analysis::discover::{DiscoveredFunction, Program};
 use rampage_loaders::Binary;
 use rampage_signatures::{CallGraph, MaskContext, SignatureDb, identify_program_sources};
 use serde::Serialize;
@@ -317,11 +317,35 @@ pub fn call_graph_names_excluding(
 /// Each discovered function's direct call and unconditional tail-jump targets that start another discovered function,
 /// in call-site order: the call sequences call-graph propagation compares with training.
 pub fn call_sequences(binary: &Binary, program: &Program) -> BTreeMap<u64, Vec<u64>> {
-    let starts: std::collections::BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
+    let starts: HashSet<u64> = program.functions.iter().map(|function| function.address).collect();
+    // Every function is decoded whole, and on its own: a thread for each few hundred of them.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(program.functions.len() / 256).max(1);
+    let part = program.functions.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let mut parts = program.functions.chunks(part);
+        let first = parts.next().unwrap_or_default();
+        let (program, starts) = (program, &starts);
+        let others: Vec<_> =
+            parts.map(|part| scope.spawn(move || sequences_of(binary, program, part, starts))).collect();
+        let mut calls = sequences_of(binary, program, first, starts);
+        for other in others {
+            calls.append(&mut other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        calls
+    })
+}
+
+/// [`call_sequences`] of some of the program's functions.
+fn sequences_of(
+    binary: &Binary,
+    program: &Program,
+    functions: &[DiscoveredFunction],
+    starts: &HashSet<u64>,
+) -> BTreeMap<u64, Vec<u64>> {
     let mut calls = BTreeMap::new();
     let Ok(mut decoder) = binary.decoder() else { return calls };
     decoder.set_code_modes(&program.code_modes);
-    for function in &program.functions {
+    for function in functions {
         let mut targets = Vec::new();
         for block in &function.blocks {
             let Some(bytes) = block.end.checked_sub(block.start).and_then(|size| binary.read(block.start, size)) else {

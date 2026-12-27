@@ -12,7 +12,8 @@
 //! Recorded per function: every conditional branch whose condition is tainted (a gate), returns with their
 //! value's taint, stores to constant addresses, call sites with their argument values, and indirect transfers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use rampage_analysis::discover::DiscoveredFunction;
 use rampage_decompiler::sleigh_decode::{DecodeStatus, PcodeOp, SleighDecoder, Varnode};
@@ -140,54 +141,124 @@ enum Loc {
     Abs(u64),
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// A map kept as a sorted list: a state holds a few dozen entries that are scanned on every write and copied for
+/// every block, which a list does in a fraction of the time a tree or a hash table takes.
+#[derive(Debug, Clone)]
+struct Sorted<K, V>(Vec<(K, V)>);
+
+impl<K, V> Default for Sorted<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: Ord + Copy, V: Copy + PartialEq> Sorted<K, V> {
+    fn find(&self, key: &K) -> Result<usize, usize> {
+        self.0.binary_search_by_key(key, |&(known, _)| known)
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.find(key).ok().map(|index| &self.0[index].1)
+    }
+
+    /// The value of `key`, which is `value` when it had none.
+    fn entry(&mut self, key: K, value: V) -> &mut V {
+        let index = self.find(&key).unwrap_or_else(|index| {
+            self.0.insert(index, (key, value));
+            index
+        });
+        &mut self.0[index].1
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        *self.entry(key, value) = value;
+    }
+
+    fn remove(&mut self, key: &K) {
+        if let Ok(index) = self.find(key) {
+            self.0.remove(index);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|(key, _)| keep(key));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(K, V)> {
+        self.0.iter()
+    }
+
+    /// The entries whose keys lie in `from..to`.
+    fn range(&self, from: K, to: K) -> impl Iterator<Item = &(K, V)> {
+        let first = self.0.partition_point(|&(key, _)| key < from);
+        self.0[first..].iter().take_while(move |&&(key, _)| key < to)
+    }
+
+    /// Drops every entry `other` does not have with the same value; whether there was one.
+    fn intersect(&mut self, other: &Self) -> bool {
+        let before = self.0.len();
+        let mut rest = other.0.iter().peekable();
+        self.0.retain(|(key, value)| {
+            while rest.next_if(|(known, _)| known < key).is_some() {}
+            rest.peek().is_some_and(|(known, theirs)| known == key && theirs == value)
+        });
+        self.0.len() != before
+    }
+
+    /// Adds the entries of `other`, joining the values of keys both have; whether anything changed.
+    fn absorb(&mut self, other: &Self, join: impl Fn(V, V) -> V) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        let mut added = Vec::new();
+        for &(key, value) in &other.0 {
+            while self.0.get(index).is_some_and(|&(known, _)| known < key) {
+                index += 1;
+            }
+            match self.0.get_mut(index) {
+                Some((known, mine)) if *known == key => {
+                    let joined = join(*mine, value);
+                    changed |= joined != *mine;
+                    *mine = joined;
+                }
+                _ => added.push((key, value)),
+            }
+        }
+        if !added.is_empty() {
+            changed = true;
+            self.0.extend(added);
+            self.0.sort_by_key(|&(key, _)| key);
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct State {
-    values: HashMap<Key, Val>,
-    taint: HashMap<Key, Taint>,
-    stack_values: HashMap<i64, Val>,
-    memory: BTreeMap<Loc, Taint>,
+    values: Sorted<Key, Val>,
+    taint: Sorted<Key, Taint>,
+    stack_values: Sorted<i64, Val>,
+    memory: Sorted<Loc, Taint>,
     /// Values written by conditionally executed instructions, by the condition's signature: an instruction under the
     /// same condition (the rest of an ARM IT block) sees them.
-    conditional_values: HashMap<Key, (u64, Val)>,
+    conditional_values: Sorted<Key, (u64, Val)>,
     /// The condition signature of the instruction being stepped, once its condition is known.
     condition: Option<u64>,
     /// Registers whose known value was read from memory (a literal pool, read-only data), not formed from
     /// instruction immediates: such values are never reported.
-    loaded: BTreeSet<Key>,
+    loaded: Sorted<Key, ()>,
 }
 
 impl State {
-    fn merge(&self, other: &State) -> State {
-        let conditional_values = self
-            .conditional_values
-            .iter()
-            .filter(|(key, value)| other.conditional_values.get(key) == Some(value))
-            .map(|(k, v)| (*k, *v))
-            .collect();
-        let values = self
-            .values
-            .iter()
-            .filter(|(key, value)| other.values.get(key) == Some(value))
-            .map(|(k, v)| (*k, *v))
-            .collect();
-        let stack_values = self
-            .stack_values
-            .iter()
-            .filter(|(key, value)| other.stack_values.get(key) == Some(value))
-            .map(|(k, v)| (*k, *v))
-            .collect();
-        let mut taint = self.taint.clone();
-        for (key, value) in &other.taint {
-            let entry = taint.entry(*key).or_default();
-            *entry = entry.union(*value);
-        }
-        let mut memory = self.memory.clone();
-        for (key, value) in &other.memory {
-            let entry = memory.entry(*key).or_default();
-            *entry = entry.union(*value);
-        }
-        let loaded = self.loaded.union(&other.loaded).copied().collect();
-        State { values, taint, stack_values, memory, conditional_values, condition: None, loaded }
+    /// Joins `other`, which reaches the same point, into this state: values both know, and the taint of either.
+    /// Whether this state changed.
+    fn merge(&mut self, other: &State) -> bool {
+        let mut changed = self.conditional_values.intersect(&other.conditional_values);
+        changed |= self.values.intersect(&other.values);
+        changed |= self.stack_values.intersect(&other.stack_values);
+        changed |= self.taint.absorb(&other.taint, Taint::union);
+        changed |= self.memory.absorb(&other.memory, Taint::union);
+        changed |= self.loaded.absorb(&other.loaded, |(), ()| ());
+        changed
     }
 
     fn memory_range(&self, from: Loc, span: i64) -> Taint {
@@ -195,7 +266,7 @@ impl State {
             Loc::Stack(offset) => Loc::Stack(offset.saturating_add(span)),
             Loc::Abs(address) => Loc::Abs(address.saturating_add(span as u64)),
         };
-        self.memory.range(from..to).fold(Taint::default(), |acc, (_, taint)| acc.union(*taint))
+        self.memory.range(from, to).fold(Taint::default(), |acc, (_, taint)| acc.union(*taint))
     }
 
     fn taint_memory_range(&mut self, from: Loc, span: i64, taint: Taint) {
@@ -205,7 +276,7 @@ impl State {
         };
         let base = align(from);
         for delta in (0..span).step_by(4) {
-            let entry = self.memory.entry(step(base, delta)).or_default();
+            let entry = self.memory.entry(step(base, delta), Taint::default());
             *entry = entry.union(taint);
         }
     }
@@ -334,12 +405,42 @@ impl FunctionFlow {
     }
 }
 
-/// What the analysis of one function consults: the function, every function start (for tail calls) and the
-/// arguments each analyzed callee's result derives from.
-pub(super) struct Scope<'s> {
-    pub function: &'s DiscoveredFunction,
-    pub starts: &'s [u64],
-    pub summaries: &'s HashMap<u64, u64>,
+/// The arguments (as bits) each analyzed function's result derives from. Functions are analyzed in one order, on
+/// several threads; each sees the results of exactly those before it, waiting for one still being analyzed. The
+/// earliest unfinished function never waits, so some thread always goes on.
+pub(super) struct Summaries {
+    positions: HashMap<u64, usize>,
+    results: Vec<OnceLock<u64>>,
+}
+
+impl Summaries {
+    /// What `target`'s result derives from, when it comes before the function at `position`.
+    fn before(&self, position: usize, target: u64) -> Option<u64> {
+        let at = *self.positions.get(&target)?;
+        (at < position).then(|| *self.results[at].wait())
+    }
+}
+
+/// Publishes one function's summary, with nothing in it if its analysis panics: the threads waiting for it would
+/// otherwise keep the panic from reaching the caller.
+struct Publish<'s>(&'s OnceLock<u64>, u64);
+
+impl Drop for Publish<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set(self.1);
+    }
+}
+
+/// Functions a thread of [`Tracer::analyze_all`] is started for at least.
+const FUNCTIONS_PER_THREAD: usize = 16;
+
+/// What the analysis of one function consults: the function and its place in the order, every function start (for
+/// tail calls) and what the results of the functions before it derive from.
+struct Scope<'s> {
+    function: &'s DiscoveredFunction,
+    position: usize,
+    starts: &'s [u64],
+    summaries: &'s Summaries,
 }
 
 /// The calling convention registers of an architecture.
@@ -353,14 +454,19 @@ pub(super) struct Convention {
     pub word: i64,
 }
 
-/// Lifts and analyzes functions of one binary.
-pub(super) struct Lifter<'a> {
+/// Traces the lifted functions of one binary.
+pub(super) struct Tracer<'a> {
     binary: &'a Binary,
-    decoder: SleighDecoder,
     constant: u32,
     register: u32,
     ram: u32,
     convention: Convention,
+}
+
+/// Lifts functions of one binary.
+pub(super) struct Lifter<'a> {
+    pub tracer: Tracer<'a>,
+    decoder: SleighDecoder,
     arm: bool,
     current_mode: Option<bool>,
     pub instructions: usize,
@@ -422,12 +528,8 @@ impl<'a> Lifter<'a> {
             decoder.keep_context_commits(true);
         }
         Ok(Self {
-            binary,
+            tracer: Tracer { binary, constant, register, ram: metadata.code_space, convention },
             decoder,
-            constant,
-            register,
-            ram: metadata.code_space,
-            convention,
             arm,
             current_mode: None,
             instructions: 0,
@@ -443,13 +545,14 @@ impl<'a> Lifter<'a> {
         noreturn: &[u64],
         budget: usize,
     ) -> Option<Vec<DecodedBlock>> {
-        let target = self.binary.target();
+        let target = self.tracer.binary.target();
         let mut blocks = Vec::with_capacity(function.blocks.len());
         for block in &function.blocks {
             let thumb = self.arm
-                && modes
-                    .binary_search_by_key(&block.start, |&(address, _)| address)
-                    .map_or_else(|_| self.binary.m_profile() || target.is_thumb(block.start), |index| modes[index].1);
+                && modes.binary_search_by_key(&block.start, |&(address, _)| address).map_or_else(
+                    |_| self.tracer.binary.m_profile() || target.is_thumb(block.start),
+                    |index| modes[index].1,
+                );
             if self.arm && self.current_mode != Some(thumb) {
                 self.decoder.set_context_variable("TMode", u32::from(thumb));
                 self.current_mode = Some(thumb);
@@ -462,7 +565,7 @@ impl<'a> Lifter<'a> {
                 if self.instructions > budget {
                     return None;
                 }
-                let Some(bytes) = self.binary.read_to_segment_end(address) else { break };
+                let Some(bytes) = self.tracer.binary.read_to_segment_end(address) else { break };
                 let instruction = self.decoder.decode_instruction(&bytes[..bytes.len().min(16)], address);
                 if instruction.status != DecodeStatus::Valid || instruction.length == 0 {
                     break;
@@ -472,7 +575,7 @@ impl<'a> Lifter<'a> {
                 for op in &instruction.pcode {
                     match op.name.as_str() {
                         "BRANCH" | "CBRANCH" => {
-                            if let Some(target) = op.inputs.first().filter(|node| node.space == self.ram)
+                            if let Some(target) = op.inputs.first().filter(|node| node.space == self.tracer.ram)
                                 && let Some(offset) = target.offset
                                 && offset != next
                             {
@@ -513,9 +616,66 @@ impl<'a> Lifter<'a> {
     fn conditional_before(&self, ops: &[PcodeOp], op: &PcodeOp) -> bool {
         ops.iter().take_while(|other| !std::ptr::eq(*other, op)).any(|other| other.name == "CBRANCH")
     }
+}
+
+impl Tracer<'_> {
+    /// Analyzes `functions`, lifted and in an order that puts callees first, so each call knows which arguments the
+    /// callee's result derives from. The result is that of analyzing them one after the other.
+    pub fn analyze_all(
+        &self,
+        functions: Vec<(&DiscoveredFunction, Vec<DecodedBlock>)>,
+        starts: &[u64],
+    ) -> (Vec<FunctionFlow>, Summaries) {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let threads = threads.min(functions.len() / FUNCTIONS_PER_THREAD).max(1);
+        self.analyze_on(threads, functions, starts)
+    }
+
+    fn analyze_on(
+        &self,
+        threads: usize,
+        functions: Vec<(&DiscoveredFunction, Vec<DecodedBlock>)>,
+        starts: &[u64],
+    ) -> (Vec<FunctionFlow>, Summaries) {
+        let positions = functions.iter().enumerate().map(|(at, (function, _))| (function.address, at)).collect();
+        let summaries = Summaries { positions, results: functions.iter().map(|_| OnceLock::new()).collect() };
+        let queue = Mutex::new(functions.into_iter().enumerate());
+        let work = || {
+            let mut flows = Vec::new();
+            loop {
+                let next = queue.lock().unwrap_or_else(|poison| poison.into_inner()).next();
+                let Some((position, (function, blocks))) = next else { break flows };
+                let mut summary = Publish(&summaries.results[position], 0);
+                let flow = self.analyze(&Scope { function, position, starts, summaries: &summaries }, blocks);
+                summary.1 = flow.parameters;
+                flows.push((position, flow));
+            }
+        };
+        let mut flows = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let mut flows = work();
+            for other in others {
+                flows.extend(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            flows
+        });
+        flows.sort_by_key(|&(position, _)| position);
+        (flows.into_iter().map(|(_, flow)| flow).collect(), summaries)
+    }
+
+    /// Analyzes one more function, after all that `summaries` holds.
+    pub fn analyze_after(
+        &self,
+        summaries: &Summaries,
+        function: &DiscoveredFunction,
+        starts: &[u64],
+        blocks: Vec<DecodedBlock>,
+    ) -> FunctionFlow {
+        self.analyze(&Scope { function, position: usize::MAX, starts, summaries }, blocks)
+    }
 
     /// Analyzes `function` (lifted into `blocks`): a forward fixpoint, then one recording pass.
-    pub fn analyze(&self, scope: &Scope, blocks: Vec<DecodedBlock>) -> FunctionFlow {
+    fn analyze(&self, scope: &Scope, blocks: Vec<DecodedBlock>) -> FunctionFlow {
         let function = scope.function;
         let index_of = |address: u64| blocks.binary_search_by_key(&address, |block| block.start).ok();
         let mut sources: Vec<Source> = Vec::new();
@@ -552,12 +712,14 @@ impl<'a> Lifter<'a> {
             }
             for &successor in &blocks[index].successors {
                 let Some(next) = index_of(successor) else { continue };
-                let merged = match &entry[next] {
-                    None => state.clone(),
+                let changed = match &mut entry[next] {
+                    None => {
+                        entry[next] = Some(state.clone());
+                        true
+                    }
                     Some(known) => known.merge(&state),
                 };
-                if entry[next].as_ref() != Some(&merged) {
-                    entry[next] = Some(merged);
+                if changed {
                     work.insert(next);
                 }
             }
@@ -634,8 +796,8 @@ impl<'a> Lifter<'a> {
             return Some(*value);
         }
         // A narrower read of a wider known register (w0 of x0, EAX of RAX), little endian.
-        state.values.iter().find_map(|(&(space, start, size), value)| match value {
-            Val::Const(constant) if space == node.space && start == offset && size > node.size => {
+        state.values.iter().find_map(|((space, start, size), value)| match value {
+            Val::Const(constant) if *space == node.space && *start == offset && *size > node.size => {
                 Some(Val::Const(mask(*constant, node.size)))
             }
             _ => None,
@@ -654,7 +816,7 @@ impl<'a> Lifter<'a> {
         state
             .taint
             .iter()
-            .filter(|&(&(space, start, size), _)| {
+            .filter(|&&((space, start, size), _)| {
                 space == node.space && start < end && offset < start.saturating_add(u64::from(size))
             })
             .fold(Taint::default(), |acc, (_, taint)| acc.union(*taint))
@@ -669,13 +831,13 @@ impl<'a> Lifter<'a> {
         let overlaps = |&(space, start, size): &Key| {
             space == node.space && start < end && offset < start.saturating_add(u64::from(size))
         };
-        state.values.retain(|key, _| !overlaps(key));
-        state.taint.retain(|key, _| !overlaps(key));
-        state.conditional_values.retain(|key, _| !overlaps(key));
+        state.values.retain(|key| !overlaps(key));
+        state.taint.retain(|key| !overlaps(key));
+        state.conditional_values.retain(|key| !overlaps(key));
         state.loaded.retain(|key| !overlaps(key));
         let key = (node.space, offset, node.size);
         if loaded {
-            state.loaded.insert(key);
+            state.loaded.insert(key, ());
         }
         if let Some(value) = value {
             state.values.insert(key, value);
@@ -709,7 +871,7 @@ impl<'a> Lifter<'a> {
             return true;
         }
         let end = offset.saturating_add(u64::from(node.size));
-        state.loaded.iter().any(|&(space, start, size)| {
+        state.loaded.iter().any(|&((space, start, size), ())| {
             space == node.space && start < end && offset < start.saturating_add(u64::from(size))
         })
     }
@@ -775,7 +937,7 @@ impl<'a> Lifter<'a> {
                 let Some(at) = node.offset else { continue };
                 if self.writable_or_unmapped(at) {
                     let source = self.source(sources, Source::Load(at));
-                    state.memory.entry(Loc::Abs(at & !3)).or_insert(source);
+                    state.memory.entry(Loc::Abs(at & !3), source);
                 } else if record {
                     self.wide_pad(at, node.size, recorder);
                 }
@@ -1212,9 +1374,9 @@ impl<'a> Lifter<'a> {
             }
         }
         // Temporaries do not outlive the instruction.
-        state.values.retain(|&(space, _, _), _| space == self.register);
-        state.taint.retain(|&(space, _, _), _| space == self.register);
-        state.conditional_values.retain(|&(space, _, _), _| space == self.register);
+        state.values.retain(|&(space, _, _)| space == self.register);
+        state.taint.retain(|&(space, _, _)| space == self.register);
+        state.conditional_values.retain(|&(space, _, _)| space == self.register);
         state.loaded.retain(|&(space, _, _)| space == self.register);
         state.condition = None;
     }
@@ -1271,7 +1433,7 @@ impl<'a> Lifter<'a> {
         let arguments: Vec<Option<Val>> =
             self.convention.arguments.iter().map(|&key| self.value(&self.node(key), state)).collect();
         // An analyzed callee's result derives from the arguments it uses; an unknown callee's from all of them.
-        let used = target.and_then(|target| scope.summaries.get(&target).copied()).unwrap_or(u64::MAX);
+        let used = target.and_then(|target| scope.summaries.before(scope.position, target)).unwrap_or(u64::MAX);
         let mut passed = Taint::default();
         let mut buffers = Taint::default();
         for (index, (&key, value)) in self.convention.arguments.iter().zip(&arguments).enumerate() {
@@ -1327,7 +1489,7 @@ impl<'a> Lifter<'a> {
                     let span = length.unwrap_or(BUFFER_SPAN);
                     state.taint_memory_range(Loc::Stack(*offset), span, written);
                     let end = offset.saturating_add(span);
-                    state.stack_values.retain(|key, _| !(*offset..end).contains(key));
+                    state.stack_values.retain(|key| !(*offset..end).contains(key));
                 }
                 Some(Val::Const(address) | Val::AbsFrom(address))
                     if *address >= 0x1000 && self.writable_or_unmapped(*address) =>
@@ -1351,8 +1513,8 @@ impl<'a> Lifter<'a> {
         }
         let stack = self.convention.stack_pointer;
         let keep = |key: &Key| *key == stack || self.convention.preserved.contains(key);
-        state.values.retain(|key, _| key.0 != self.register || keep(key));
-        state.taint.retain(|key, _| key.0 != self.register || keep(key));
+        state.values.retain(|key| key.0 != self.register || keep(key));
+        state.taint.retain(|key| key.0 != self.register || keep(key));
         state.loaded.retain(|key| key.0 != self.register || keep(key));
         state.taint.insert(self.convention.result, result);
         if record {
@@ -1427,5 +1589,77 @@ impl FunctionFlow {
     /// Whether the function XORs with both HMAC pad bytes (0x36 and 0x5c).
     pub fn hmac_pads(&self) -> bool {
         self.pads.contains(&0x36) && (self.pads.contains(&0x5c) || self.pads.contains(&0x6a))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn sorted_lists_join_as_maps_do() {
+        let list = |entries: &[(u32, u32)]| {
+            let mut list = Sorted::default();
+            entries.iter().for_each(|&(key, value)| list.insert(key, value));
+            list
+        };
+        let map = |list: &Sorted<u32, u32>| list.iter().copied().collect::<BTreeMap<_, _>>();
+        let cases: [&[(u32, u32)]; 6] =
+            [&[], &[(5, 1)], &[(9, 4), (1, 2), (5, 1)], &[(5, 3), (6, 1)], &[(1, 2), (2, 2), (9, 0)], &[(10, 7)]];
+        for (ours, theirs) in cases.iter().flat_map(|ours| cases.iter().map(move |theirs| (ours, theirs))) {
+            let (a, b) = (list(ours), list(theirs));
+            assert!(a.iter().is_sorted_by(|x, y| x.0 < y.0));
+
+            let mut joined = a.clone();
+            let changed = joined.absorb(&b, |x, y| x | y);
+            let mut expected = map(&a);
+            for (key, value) in map(&b) {
+                *expected.entry(key).or_default() |= value;
+            }
+            assert_eq!(map(&joined), expected);
+            assert!(joined.iter().is_sorted_by(|x, y| x.0 < y.0));
+            assert_eq!(changed, expected != map(&a));
+
+            let mut common = a.clone();
+            let changed = common.intersect(&b);
+            let mut expected = map(&a);
+            expected.retain(|key, value| map(&b).get(key) == Some(value));
+            assert_eq!(map(&common), expected);
+            assert_eq!(changed, expected != map(&a));
+        }
+        let mut list = list(cases[4]);
+        assert_eq!(list.range(2, 9).copied().collect::<Vec<_>>(), [(2, 2)]);
+        list.remove(&2);
+        list.remove(&3);
+        assert_eq!((list.get(&1), list.get(&2)), (Some(&2), None));
+    }
+
+    #[test]
+    fn functions_traced_on_several_threads_give_what_one_thread_gives() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/eval-ref-x86_64.elf");
+        let binary = Binary::open(std::path::Path::new(path)).unwrap();
+        let project = crate::Project::new(binary);
+        let program = &project.analysis().unwrap().program;
+        let starts: Vec<u64> = program.functions.iter().map(|function| function.address).collect();
+        let trace = |threads: usize| -> Vec<String> {
+            let mut lifter = Lifter::new(&project.binary).unwrap();
+            // Address order, so many callees come after their callers and count as unknown.
+            let lifted = program.functions.iter();
+            let lifted: Vec<_> =
+                lifted.map(|f| (f, lifter.lift(f, &program.code_modes, &[], usize::MAX).unwrap())).collect();
+            let (flows, _) = lifter.tracer.analyze_on(threads, lifted, &starts);
+            flows
+                .iter()
+                .map(|flow| {
+                    let recorded = (&flow.sources, &flow.gates, &flow.calls, &flow.stores, &flow.returns);
+                    format!("{recorded:?} {:?} {:?} {:?}", flow.returned, flow.parameters, flow.constants)
+                })
+                .collect()
+        };
+        let one = trace(1);
+        assert!(one.len() > 64 && one.iter().any(|flow| flow.contains("Param")));
+        assert_eq!(trace(8), one);
     }
 }
