@@ -307,3 +307,42 @@ fn a_batch_returns_each_functions_structure_or_its_own_error_in_order() {
     assert!(batch[0].structure.is_some() && batch[0].error.is_none(), "{batch:?}");
     assert!(batch[1].structure.is_none() && batch[1].error.is_some(), "{batch:?}");
 }
+
+/// A worker whose supervisor is killed by a signal, which leaves it no time to stop anything, ends with it. It went on
+/// up to its own limits, here for ever: its request never ends.
+#[test]
+fn a_worker_ends_when_its_supervisor_is_gone() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let (mut supervisor, control) = UnixStream::pair().unwrap();
+    supervisor.write_all(b"RAMPAGE-CONTROL/1/HOST\0").unwrap();
+    // The shell hands the socket on as descriptor 3, which is where the variable says it is.
+    let mut worker = Command::new("/bin/sh")
+        .args(["-c", "exec \"$0\" 3>&1 >/dev/null", env!("CARGO_BIN_EXE_rampage-worker")])
+        .env("RAMPAGE_SUPERVISOR_CONTROL", "1:3")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(control)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // More than the pipe holds, so the worker reads its request by the time this returns.
+    let mut request = worker.stdin.take().unwrap();
+    let written = request.write_all(&[b' '; 1 << 20]);
+    let early = worker.try_wait().unwrap();
+    drop(supervisor);
+    let started = Instant::now();
+    let mut status = None;
+    while status.is_none() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+        status = worker.try_wait().unwrap();
+    }
+    let _ = worker.kill();
+    worker.wait().unwrap();
+    let mut errors = String::new();
+    worker.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
+    assert_eq!((written.is_ok(), early, &*errors), (true, None, ""));
+    assert!(status.is_some(), "the worker went on without its supervisor");
+}

@@ -983,6 +983,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   hint for opening it names the application too. It named the loader alone, and `file_layout` and `diff_firmware` took
   the application for the bootloader; `diff_firmware` now has `esp:bootloader` and `esp:app`.
 
+- A decompiler or plugin worker ends when the process that started it is killed by a signal. It went on for as long as
+  its function took.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

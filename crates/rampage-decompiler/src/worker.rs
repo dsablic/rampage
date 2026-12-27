@@ -2113,6 +2113,41 @@ mod unix {
         Ok(socket)
     }
 
+    /// Whether the handler has returned, after which the worker itself waits for the supervisor.
+    static HANDLED: AtomicBool = AtomicBool::new(false);
+
+    /// Ends the process when the supervisor's end of `control` closes while the handler runs: a supervisor killed by a
+    /// signal stops nothing itself. Without the thread the worker goes on, up to its own limits.
+    fn end_with_supervisor(control: RawFd) {
+        // It allocates nothing: for a thread's first allocation glibc reserves 64 MiB or more of the address space that
+        // the worker's memory limit counts, which rules out `std::thread`.
+        extern "C" fn watch(control: *mut libc::c_void) -> *mut libc::c_void {
+            let mut byte = 0u8;
+            loop {
+                // SAFETY: the peek takes nothing from the socket and writes at most the one byte.
+                let count = unsafe { libc::recv(control as RawFd, (&raw mut byte).cast(), 1, libc::MSG_PEEK) };
+                match count {
+                    0 if !HANDLED.load(Ordering::Acquire) => unsafe { libc::_exit(1) },
+                    count if count < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                    // A command, which is an error that the worker's own read reports, or a socket already closed.
+                    _ => return std::ptr::null_mut(),
+                }
+            }
+        }
+        // SAFETY: the attributes are initialised before use, and the thread gets a plain number.
+        unsafe {
+            let mut attributes: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_attr_init(&mut attributes) != 0 {
+                return;
+            }
+            libc::pthread_attr_setstacksize(&mut attributes, 128 * 1024);
+            libc::pthread_attr_setdetachstate(&mut attributes, libc::PTHREAD_CREATE_DETACHED);
+            let mut thread: libc::pthread_t = std::mem::zeroed();
+            libc::pthread_create(&mut thread, &attributes, watch, control as *mut libc::c_void);
+            libc::pthread_attr_destroy(&mut attributes);
+        }
+    }
+
     pub(super) fn serve_binary_stdio(handler: impl FnOnce() -> Result<(), WorkerError>) -> Result<(), WorkerError> {
         let Some(value) = std::env::var_os(CONTROL_ENV) else {
             return handler();
@@ -2120,7 +2155,10 @@ mod unix {
         let value =
             value.to_str().ok_or_else(|| WorkerError::Protocol("invalid private control version".to_owned()))?;
         let mut control = claim_worker_control(value)?;
-        handler()?;
+        end_with_supervisor(control.as_raw_fd());
+        let handled = handler();
+        HANDLED.store(true, Ordering::Release);
+        handled?;
         release_binary_stdio()?;
         control.write_all(CONTROL_DONE).map_err(|error| io_error("write control completion", error))?;
         let mut byte = [0];
