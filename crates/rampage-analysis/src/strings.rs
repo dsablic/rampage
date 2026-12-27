@@ -26,26 +26,24 @@ pub fn scan(binary: &Binary, min_len: usize) -> Vec<FoundString> {
     // Callers drop the NUL-terminated runs found in code that overlap discovered instructions.
     let raw = binary.code_holds_data();
     let mut found = Vec::new();
-    for segment in &binary.segments {
-        if let Some(bytes) = binary.segment_bytes(segment) {
-            // A line ending may come before the NUL (`"booting\r\n"`).
-            let terminated = |string: &FoundString| {
-                let unit = if string.encoding == Encoding::Utf16Le { 2 } else { 1 };
-                let mut end = (string.address - segment.address) as usize + string.text.chars().count() * unit;
-                for _ in 0..2 {
-                    match bytes.get(end..end + unit) {
-                        Some([b'\r' | b'\n', rest @ ..]) if rest.iter().all(|&byte| byte == 0) => end += unit,
-                        _ => break,
-                    }
+    for (segment, bytes) in binary.segment_runs() {
+        // A line ending may come before the NUL (`"booting\r\n"`).
+        let terminated = |string: &FoundString| {
+            let unit = if string.encoding == Encoding::Utf16Le { 2 } else { 1 };
+            let mut end = (string.address - segment.address) as usize + string.text.chars().count() * unit;
+            for _ in 0..2 {
+                match bytes.get(end..end + unit) {
+                    Some([b'\r' | b'\n', rest @ ..]) if rest.iter().all(|&byte| byte == 0) => end += unit,
+                    _ => break,
                 }
-                bytes.get(end..end + unit).is_some_and(|terminator| terminator.iter().all(|&byte| byte == 0))
-            };
-            found.extend(
-                scan_bytes(bytes, segment.address, min_len)
-                    .into_iter()
-                    .filter(|string| !binary.is_code(string.address) || (raw && terminated(string))),
-            );
-        }
+            }
+            bytes.get(end..end + unit).is_some_and(|terminator| terminator.iter().all(|&byte| byte == 0))
+        };
+        found.extend(
+            scan_bytes(bytes, segment.address, min_len)
+                .into_iter()
+                .filter(|string| !binary.is_code(string.address) || (raw && terminated(string))),
+        );
     }
     found
 }

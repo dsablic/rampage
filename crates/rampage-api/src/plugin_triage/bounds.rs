@@ -138,8 +138,7 @@ pub(super) fn preflight_analysis(
 /// classify strings or remove code runs early: the existing primitive allocates those before filtering them.
 pub(super) fn preflight_strings(project: &Project, control: &ProjectWorkspaceTaskControl<'_>) -> Result<(), ApiError> {
     let mut budget = FactBudget::default();
-    for segment in &project.binary.segments {
-        let Some(bytes) = project.binary.segment_bytes(segment) else { continue };
+    for (_, bytes) in project.binary.segment_runs() {
         for wide in [false, true] {
             let mut offset = 0;
             while offset < bytes.len() {

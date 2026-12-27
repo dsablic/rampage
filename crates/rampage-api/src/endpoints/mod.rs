@@ -395,9 +395,7 @@ fn scan_project_strings(
             .insert(format!("Code references are unavailable for {component} ({error}); its findings are not traced."));
     }
     let mut certificate_ranges = Vec::new();
-    for segment in binary.segments.iter().filter(|segment| segment.file_size > 0) {
-        let Some(bytes) = binary.segment_bytes(segment) else { continue };
-        let bytes = &bytes[..bytes.len().min(usize::try_from(segment.file_size).unwrap_or(usize::MAX))];
+    for (segment, bytes) in binary.segment_runs() {
         for certificate in certificate::certificates(bytes) {
             let address = segment.address + certificate.offset as u64;
             let end = address + certificate.length as u64;

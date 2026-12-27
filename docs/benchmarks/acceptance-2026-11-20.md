@@ -366,6 +366,8 @@ the truth, and one false function start.
 **X6.** 3,399 functions listed, 3,021 of them at one of the truth's 4,731 addresses (64%, was 61%). That truth was wrong:
 1,560 of the addresses are data that the build places in the code section. Of the 3,168 addresses the ELF file marks as
 functions, 2,938 are found (93%): 183 of 192 in IRAM and 2,755 of 2,976 in IROM. 83 starts are at data. **Recorded.**
+`derive_truth.py` reads the symbols' type since 2026-12-27: 3,181 symbols for this image, and 8,685 and 8,686 for the
+two ESP32 images (8,676 and 8,677 before: 26 labels that are no functions went, 35 weak functions came).
 
 **Task 6** (`claude-haiku-5-5`, one repetition, set up as before; Claude Code 2.1.358): 0x4013a174, which is
 `ledc_find_suitable_duty_resolution`, one of the two right answers, in 7 calls for $0.0058. The agent called

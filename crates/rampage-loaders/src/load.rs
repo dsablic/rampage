@@ -298,6 +298,15 @@ fn note_native_parse_entry() {
     NATIVE_PARSE_ENTRIES.with(|count| count.set(count.get() + 1));
 }
 
+/// Whether `next` goes on where `segment` ends, in memory and in the image's bytes, with the same permissions.
+fn adjoins(segment: &Segment, next: &Segment) -> bool {
+    next.file_size > 0
+        && Some(next.address) == segment.address.checked_add(segment.size)
+        && segment.file_size == segment.size
+        && next.file_offset == segment.file_offset + segment.file_size
+        && next.perms == segment.perms
+}
+
 impl Binary {
     /// Owns one explicitly interpreted code image. No header parsing, entry inference or filesystem access.
     /// All addresses are internal byte offsets; this is not a C data-space or capture mapping.
@@ -1684,16 +1693,26 @@ impl Binary {
     fn adjoining_end(&self, address: u64) -> Option<u64> {
         let first = self.segment_containing(address)?;
         let mut last = first;
-        while let Some(next) = self.segments.iter().find(|next| {
-            next.file_size > 0
-                && Some(next.address) == last.address.checked_add(last.size)
-                && last.file_size == last.size
-                && next.file_offset == last.file_offset + last.file_size
-                && next.perms == first.perms
-        }) {
+        while let Some(next) = self.segments.iter().find(|next| adjoins(last, next)) {
             last = next;
         }
         (last != first).then(|| last.address + last.file_size)
+    }
+
+    /// Every segment with its file-backed bytes, for walks over the whole image. In a Raw image, regions that adjoin
+    /// (see [`Binary::read`]) come once, as the first of them with the bytes of all, so that what lies across a
+    /// border is found whole.
+    pub fn segment_runs(&self) -> impl Iterator<Item = (&Segment, &[u8])> {
+        let continues =
+            |segment: &Segment| self.raw.is_some() && self.segments.iter().any(|before| adjoins(before, segment));
+        self.segments.iter().filter(move |segment| !continues(segment)).filter_map(|segment| {
+            let end = if self.raw.is_some() { self.adjoining_end(segment.address) } else { None };
+            let bytes = match end {
+                Some(end) => self.read(segment.address, end - segment.address),
+                None => self.segment_bytes(segment),
+            };
+            Some((segment, bytes?))
+        })
     }
 
     /// Returns `len` file-backed bytes at `address`, or `None` when any part of the range is unmapped or
@@ -1766,7 +1785,7 @@ impl Binary {
 
     /// Returns the file-backed bytes from `address` to the end of its segment's file data, and in a Raw image of the
     /// regions that adjoin it (see [`Binary::read`]). Truncated files are cut short at the end of the file instead of
-    /// failing. To walk every segment once, use [`Binary::segment_bytes`].
+    /// failing. To walk the image once, use [`Binary::segment_runs`].
     pub fn read_to_segment_end(&self, address: u64) -> Option<&[u8]> {
         if self.raw.is_some()
             && let Some(end) = self.adjoining_end(address)

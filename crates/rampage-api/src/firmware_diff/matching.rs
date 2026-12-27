@@ -104,8 +104,7 @@ fn sizes(project: &Project) -> Result<HashMap<u64, u64>, String> {
 pub(crate) fn strings(project: &Project, minimum: usize) -> BTreeMap<u64, String> {
     let binary = &project.binary;
     let mut found = BTreeMap::new();
-    for segment in &binary.segments {
-        let Some(bytes) = binary.segment_bytes(segment) else { continue };
+    for (segment, bytes) in binary.segment_runs() {
         for string in rampage_analysis::strings::scan_bytes(bytes, segment.address, minimum) {
             if string.encoding != rampage_analysis::strings::Encoding::Ascii && binary.is_code(string.address) {
                 continue;

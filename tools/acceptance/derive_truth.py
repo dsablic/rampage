@@ -42,11 +42,14 @@ def run(*command: str) -> str:
 
 
 def function_symbols(elf: Path) -> dict[str, dict[str, int]]:
+    """The defined symbols of type FUNC, weak ones too. nm's letters tell the section, not what is there: the ESP8266
+    keeps constants in its code sections. Absolute symbols name functions of the chip's ROM, not of the image."""
     out: dict[str, dict[str, int]] = {}
-    for line in run(tool("llvm-nm"), "--defined-only", "--print-size", str(elf)).splitlines():
+    for line in run(tool("llvm-readelf"), "--symbols", "--wide", str(elf)).splitlines():
+        # Num: Value Size Type Bind Vis Ndx Name; target flags can stand in brackets between Vis and Ndx.
         parts = line.split()
-        if len(parts) == 4 and parts[2] in "tT":
-            out[parts[3]] = {"address": int(parts[0], 16), "size": int(parts[1], 16)}
+        if len(parts) >= 8 and parts[3] == "FUNC" and parts[-2] not in ("UND", "ABS"):
+            out[parts[-1]] = {"address": int(parts[1], 16), "size": int(parts[2], 0)}
     return out
 
 

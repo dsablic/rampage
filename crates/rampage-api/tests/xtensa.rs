@@ -156,6 +156,37 @@ fn code_split_between_two_segments_reads_as_one() {
     }
 }
 
+/// Data split so reads as one too: a string or a table of constants across the border is found whole.
+#[test]
+fn data_split_between_two_segments_reads_as_one() {
+    let segments = esp32_segments();
+    let whole: Vec<(u32, &[u8])> = segments.iter().map(|(address, bytes)| (*address, &bytes[..])).collect();
+    let database = rampage_constants::ConstantDb::bundled_with(&[]);
+    let found = |project: &Project| {
+        let strings = rampage_analysis::strings::scan(&project.binary, 5);
+        (strings, serde_json::to_value(rampage_constants::scan_binary(&project.binary, &database)).unwrap())
+    };
+    let project = esp32_image(&whole, "data");
+    let text = "https://telemetry.example.com/v1/report";
+    let url = string(&project, text);
+    let expected = found(&project);
+    assert!(expected.0.iter().any(|string| string.address == url && string.text == text));
+    let table = expected.1[0]["address"].as_str().and_then(|address| address.strip_prefix("0x"));
+    let table = u64::from_str_radix(table.unwrap(), 16).unwrap();
+    for at in [url + 1, url + 8, url + 20, url + text.len() as u64, table + 1, table + 8] {
+        let index = whole
+            .iter()
+            .position(|&(base, bytes)| (u64::from(base)..u64::from(base) + bytes.len() as u64).contains(&at))
+            .unwrap();
+        let (base, bytes) = whole[index];
+        let (first, second) = bytes.split_at((at - u64::from(base)) as usize);
+        let mut others = whole.clone();
+        others.remove(index);
+        let project = esp32_image(&[&[(base, first)], &others[..], &[(at as u32, second)]].concat(), "data");
+        assert_eq!(found(&project), expected, "split at {at:#x}");
+    }
+}
+
 /// Strings are reached through `l32r` literals: each is referenced from the function that loads it.
 #[test]
 fn strings_are_referenced_through_literals() {

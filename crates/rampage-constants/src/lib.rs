@@ -379,10 +379,8 @@ pub fn scan_binary_report(binary: &Binary, db: &ConstantDb) -> ScanReport {
         }
         return cap(hits, truncated);
     }
-    for segment in binary.segments.iter().filter(|segment| segment.perms.read && segment.file_size > 0) {
-        if let Some(bytes) = binary.segment_bytes(segment) {
-            hits.extend(add(scan_report(bytes, segment.address, db)));
-        }
+    for (segment, bytes) in binary.segment_runs().filter(|(segment, _)| segment.perms.read) {
+        hits.extend(add(scan_report(bytes, segment.address, db)));
     }
     finish(hits, truncated)
 }
