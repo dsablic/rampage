@@ -2096,8 +2096,12 @@ mod tests {
         }
     }
 
+    /// Whether the switch has its cases by a comparison: without one, where the table ends is another matter.
     fn resolved(program: &Program) -> bool {
         let function = program.function_at(0).unwrap();
+        if function.switches.iter().any(|switch| switch.layout.open_ended) {
+            return false;
+        }
         let reached = CASES.iter().filter(|&&case| function.contains(case)).count();
         assert!(reached == 0 || reached == CASES.len(), "{function:?}");
         reached == CASES.len()

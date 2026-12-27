@@ -1,5 +1,5 @@
 {
-  "version": 40,
+  "version": 41,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "eb143b3244958cc4023ccd033d7d4682898626e2dd0c9ca1321b6479acba26ab",
@@ -149,6 +149,8 @@
     "bin/thumb1-switches-gcc-symbols.elf": "3c2cf7563a1189a3fa04f3521e0429cdd6630412b7fe86c9a08eef5d9de3712e",
     "bin/thumb1-switches-gcc.elf": "3c2cf7563a1189a3fa04f3521e0429cdd6630412b7fe86c9a08eef5d9de3712e",
     "bin/tls-x64.exe": "2b36c490b479a0ec29171e570bff105f2e0b86097b1a6165850f9bdb572013c2",
+    "bin/unbounded-switches-arm64.dylib": "7544f27318ce6d23ceb94aa04bbdb041bababd0dbcaa079c2d2b37811a67ac12",
+    "bin/unbounded-switches-arm64.so": "c87b5455cff784867d47896b735573b0ec86b8d8c1c8f9223212092b18920a19",
     "bin/unbounded-switches-x64.so": "fc341df92b5f18fcef1061b19eccb3a1d0e64a22510577e4a0f9c41458a2ccdf",
     "bin/unsure-args-arm.elf": "abf544f224e47d2dc90568e2be7e797cbe4296035801e4e10af9d71ec3f1a863",
     "bin/unsure-args-arm64.elf": "5755c4684261f4bc5a0f411819bf85262edee2a4be16043899418d3b8e2e5909",

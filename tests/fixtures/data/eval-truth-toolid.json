@@ -630,6 +630,8 @@
     "../bin/thumb1-switches-gcc-symbols.elf": "thumb1-switches-gcc.elf with its symbol table, the truth its tests compare with, built with GCC and linked with its libgcc from src/thumb1-switches.c",
     "../bin/thumb1-switches-gcc.elf": "stripped Cortex-M0 firmware whose switches dispatch through libgcc's __gnu_thumb1_case helpers, built with GCC and linked with its libgcc from src/thumb1-switches.c",
     "../bin/unsure-args-arm.elf": "a hard-float A32 C executable for the arguments a callee only seems to read, built with clang and lld without a libc (build-unsure-args.sh)",
+    "../bin/unbounded-switches-arm64.dylib": "an AArch64 Mach-O library for switches without a comparison before the jump (build-unbounded-switches.sh)",
+    "../bin/unbounded-switches-arm64.so": "an AArch64 ELF library for switches without a comparison before the jump (build-unbounded-switches.sh)",
     "../bin/unbounded-switches-x64.so": "a stripped x86-64 C library whose switches have no comparison before the table jump, built with clang and ld.lld without a libc (build-unbounded-switches.sh)",
     "../bin/unsure-args-arm64.elf": "an AArch64 C executable for the arguments a callee only seems to read, built with clang and lld without a libc (build-unsure-args.sh)",
     "../bin/unsure-args-mips.elf": "a big-endian MIPS32 C executable for the arguments a callee only seems to read, built with clang and lld without a libc (build-unsure-args.sh)",

@@ -357,6 +357,10 @@ impl<M: Memory> Memory for ExcludingMemory<'_, M> {
     fn read_sealed_pointer(&self, address: u64, size: u8) -> Option<u64> {
         self.inner.read_sealed_pointer(address, size)
     }
+
+    fn section_end(&self, address: u64) -> Option<u64> {
+        self.inner.section_end(address)
+    }
 }
 
 #[cfg(test)]

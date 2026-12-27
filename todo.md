@@ -2045,7 +2045,10 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       add; jmp`). Discovery ends the table before the next referenced address or the first entry that leaves the
       function; the decompiler gets those cases (`giveSwitchCases`, Ghidra's own jump table override) where it finds no
       table or one with other targets, also for comparisons too far from the jump. `rpds` and `orjson`: all 16 right.
-- [ ] The same on AArch64 (`ldrb`/`ldrh` from the table, `add`, `br`): not looked at yet.
+- [x] (2026-12-27) The same on AArch64 (`ldrb`/`ldrh` from the table, `add`, `br`), a quarter of the table jumps in
+      Rust programs. Of 82 generated functions 4 had the right cases, and all have now, as ELF and as Mach-O.
+- [ ] Of 7,061 functions in an AArch64 `rustup`, 31 do not decompile: the worker takes more than 1 GiB (small ones too,
+      such as `<pulldown_cmark::parse::ItemBody as Debug>::fmt`). Not looked at yet.
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
       `{time_t}` of its prototype.
 - [x] (2026-12-27) `<&str as Pattern>::is_contained_in` (Rust) did not decompile: `Unable to find unique hash for

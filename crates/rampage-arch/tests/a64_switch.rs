@@ -484,3 +484,19 @@ fn compiled_dispatch_shapes_keep_the_table_and_target_base() {
         assert_eq!(decoder.resolved_flow(), Some(Flow::IndirectJump));
     }
 }
+
+/// A load of an offset says that there is a table. One of whole addresses may be any array.
+#[test]
+fn offsets_are_a_table_without_a_comparison() {
+    // adr x9, 0x2000; `load`; add x10, x10, x11, lsl #2 with x10 from adr x10, 0x1010; br
+    let table = |load: u32, jump: u32| {
+        let mut decoder = decoder_for(Arch::Aarch64).unwrap();
+        for (index, word) in [0x1000_8009, 0x1000_006a, load, 0x8b0b_094a, jump].into_iter().enumerate() {
+            decode(decoder.as_mut(), word, 0x1000 + 4 * index as u64);
+        }
+        decoder.jump_table().map(|table| (table.guard, table.entries, table.entry_size, table.open_ended))
+    };
+    assert_eq!(table(0x3860_692b, 0xd61f_0140), Some((0x1008, 4096, 1, true))); // ldrb w11, [x9, x0]
+    assert_eq!(table(0x7860_792b, 0xd61f_0140), Some((0x1008, 4096, 2, true))); // ldrh w11, [x9, x0, lsl #1]
+    assert_eq!(table(0xf860_792b, 0xd61f_0160), None); // ldr x11, [x9, x0, lsl #3]; br x11
+}

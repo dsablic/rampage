@@ -106,9 +106,9 @@ struct Nearby<'a> {
 const MAX_SWEEP: u64 = 1 << 20;
 
 /// The part of `table`, offsets whose index nothing bounds, that belongs to the function at `start`. Another table
-/// often follows, and its offsets lead somewhere as well, so this one ends before the first entry that something refers
-/// to or that does not select an instruction of the function. The function is decoded from its start to the next
-/// one's for that: a case that no known path reaches yet may hold the reference to the next table.
+/// often follows, and its offsets lead somewhere as well, so this one ends with its section, or before the first entry
+/// that something refers to or that does not select an instruction of the function. The function is decoded from its
+/// start to the next one's for that: a case that no known path reaches yet may hold the reference to the next table.
 /// Values the source rules out lead to a block without code, often at the function's very end.
 fn cut(
     memory: &impl Memory,
@@ -118,7 +118,8 @@ fn cut(
     nearby: &Nearby,
 ) -> Option<JumpTable> {
     let end = start.checked_add(1).and_then(nearby.function).unwrap_or(u64::MAX).min(start.saturating_add(MAX_SWEEP));
-    let mut limit = table.table.checked_add(1).and_then(nearby.reference).unwrap_or(u64::MAX);
+    let limits = [table.table.checked_add(1).and_then(nearby.reference), memory.section_end(table.table)];
+    let mut limit = limits.into_iter().flatten().min().unwrap_or(u64::MAX);
     let mut instructions = BTreeSet::new();
     let mut at = start;
     decoder.reset();

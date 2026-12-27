@@ -67,8 +67,14 @@ impl Fixture {
     }
 
     fn resolved(&self) -> bool {
-        run(&self.image).function_at(0).unwrap().switch_cases(self.jump).is_some()
+        bounded_cases(&run(&self.image), self.jump).is_some()
     }
+}
+
+/// The cases of the switch at `jump` if a comparison bounds them. Without one the table's end is looked for elsewhere.
+fn bounded_cases(program: &Program, jump: u64) -> Option<Vec<u64>> {
+    let switch = program.function_at(0).unwrap().switches.iter().find(|switch| switch.jump == jump)?;
+    (!switch.layout.open_ended).then(|| switch.table.clone())
 }
 
 #[test]
@@ -200,7 +206,7 @@ fn a64_pending_comparisons_cross_blocks_only_when_identical_on_every_path() {
     assert_eq!(switch.table, cases);
     for other in [0x3100_0442, 0x7100_081f, 0x1100_0400, 0x9100_0400] {
         // Flag write, conflicting comparison, or W/X index write on only one of the incoming paths.
-        assert!(run_other(other).function_at(0).unwrap().switches.is_empty(), "{other:#x}");
+        assert_eq!(bounded_cases(&run_other(other), 0x30), None, "{other:#x}");
     }
 }
 
@@ -229,7 +235,7 @@ fn a64_inverse_bounds_and_bases_must_survive_all_dispatch_paths() {
     };
     assert_eq!(run_other(NOP).function_at(0).unwrap().switch_cases(0x24), Some(&cases[..]));
     for other in [adr(9, 0x14, RODATA + 16), 0x1100_0400, 0x9100_0400] {
-        assert_eq!(run_other(other).function_at(0).unwrap().switch_cases(0x24), None, "{other:#x}");
+        assert_eq!(bounded_cases(&run_other(other), 0x24), None, "{other:#x}");
     }
 }
 
@@ -258,7 +264,7 @@ fn a64_inverse_bounds_are_rechecked_after_case_backedges_are_discovered() {
     };
     assert_eq!(run_case(NOP).function_at(0).unwrap().switch_cases(0x1c), Some(&cases[..]));
     for write in [0x1100_0400, 0x9100_0400] {
-        assert_eq!(run_case(write).function_at(0).unwrap().switch_cases(0x1c), None, "{write:#x}");
+        assert_eq!(bounded_cases(&run_case(write), 0x1c), None, "{write:#x}");
     }
 }
 
@@ -303,4 +309,33 @@ fn a64_inverse_bounds_enforce_the_entry_budget_without_unsigned_underflow() {
         fixture.image.rodata = vec![0; MAX_JUMP_TABLE_ENTRIES as usize + 1];
         assert_eq!(fixture.resolved(), resolves, "{compare:#x} condition {condition}");
     }
+}
+
+/// Without a comparison, a table of offsets goes up to what something else refers to, or as far as its offsets lead to
+/// instructions of the function.
+#[test]
+fn a64_offsets_that_no_comparison_bounds_end_before_the_next_table() {
+    // Two dispatches on w0 and then w1, the second in the first one's last case; ldrb w11, [x9, wN, uxtw].
+    let words = [
+        adr(9, 0, RODATA),
+        adr(10, 4, 0x14),
+        0x3860_492b,
+        0x8b0b_094a,
+        0xd61f_0140,
+        RET,
+        RET,
+        adr(9, 0x1c, RODATA + 5),
+        adr(10, 0x20, 0x30),
+        0x3861_492b,
+        0x8b0b_094a,
+        0xd61f_0140,
+        RET,
+        RET,
+    ];
+    let rodata = vec![0, 1, 2, 1, 0, 1, 0, 1, 0xff, 0];
+    let program = run(&Image { code: code(&words), rodata, data: vec![] });
+    let switches = &program.function_at(0).unwrap().switches;
+    let tables: Vec<_> = switches.iter().map(|switch| (switch.jump, &switch.table[..])).collect();
+    assert_eq!(tables, [(0x10, &[0x14, 0x18, 0x1c, 0x18, 0x14][..]), (0x2c, &[0x34, 0x30, 0x34][..])]);
+    assert!(switches.iter().all(|switch| switch.layout.open_ended));
 }

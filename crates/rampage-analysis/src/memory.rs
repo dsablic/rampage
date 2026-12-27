@@ -50,6 +50,10 @@ pub trait Memory: Sync {
     fn read_sealed_pointer(&self, _address: u64, _size: u8) -> Option<u64> {
         None
     }
+    /// The end of the section that `_address` is in, past which no table that starts there goes on.
+    fn section_end(&self, _address: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// The Cortex-M address ranges that hold data rather than code: SRAM (from 0x10000000, where several parts keep
@@ -76,6 +80,11 @@ impl Memory for Binary {
 
     fn read_sealed_pointer(&self, address: u64, size: u8) -> Option<u64> {
         Binary::read_sealed_pointer(self, address, size)
+    }
+
+    fn section_end(&self, address: u64) -> Option<u64> {
+        let ends = self.sections.iter().map(|section| (section.address, section.address.saturating_add(section.size)));
+        ends.filter(|&(start, end)| (start..end).contains(&address)).map(|(_, end)| end).min()
     }
 
     fn code_from(&self, address: u64) -> Option<&[u8]> {

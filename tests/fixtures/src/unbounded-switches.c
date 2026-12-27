@@ -45,6 +45,8 @@ EXPORT int rate(const unsigned char *kind, int x) {
   }
 }
 
+// Left out of the Mach-O image, whose last table is so the one of `rate`: another section follows.
+#ifndef __APPLE__
 __attribute__((noinline)) static int step(int x) {
   sink = x;
   return sink * 3;
@@ -68,3 +70,4 @@ EXPORT int settle(unsigned kind, int x) {
   ONLY;
   }
 }
+#endif

@@ -491,6 +491,11 @@ fn assert_mutation_baseline(image: &MutatedImage<'_>, original: &DiscoveredFunct
 fn assert_mutation_rejects_switch(image: &MutatedImage<'_>, original: &DiscoveredFunction) {
     let program = discover::discover(image, || image.binary.decoder().unwrap(), &[original.address]);
     let function = program.function_at(original.address).unwrap();
+    if function.switches.iter().all(|switch| switch.layout.open_ended) && !function.switches.is_empty() {
+        // The jump is one through a table all the same; the comparison is not what says where it ends.
+        assert!(function.switches.iter().all(|switch| switch.guard != original.switches[0].guard), "{function:?}");
+        return;
+    }
     assert!(function.switches.is_empty(), "mutated compiler input retained stale switch: {function:?}");
     assert!(function.blocks.len() <= 12 && function.instruction_count <= 100);
     let switch = &original.switches[0];

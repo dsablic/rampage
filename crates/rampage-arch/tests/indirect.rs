@@ -85,7 +85,7 @@ fn block_resets_do_not_restore_memory_trust_but_new_runs_do() {
 }
 
 /// Decodes `words` from 0x1000 in one run, resetting before the word at `reset`, and returns the switch table the
-/// last one dispatches through.
+/// last one dispatches through, if a comparison bounds it.
 fn jump_table(words: &[u32], reset: Option<usize>) -> Option<rampage_arch::JumpTable> {
     let mut decoder = decoder(&Target::new(Arch::Aarch64)).unwrap();
     for (index, word) in words.iter().enumerate() {
@@ -94,7 +94,7 @@ fn jump_table(words: &[u32], reset: Option<usize>) -> Option<rampage_arch::JumpT
         }
         decoder.decode(&word.to_le_bytes(), 0x1000 + index as u64 * 4);
     }
-    decoder.jump_table()
+    decoder.jump_table().filter(|table| !table.open_ended)
 }
 
 #[test]

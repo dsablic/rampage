@@ -531,15 +531,19 @@ fn extended_sign(load: Extension, entry_size: u8, extend: Option<(u64, bool)>) -
 
 /// The register a switch-dispatch instruction writes and what it then holds: an entry a register-offset load read
 /// from a known table with an index a comparison bounded, or a target formed by adding such an entry, extended
-/// and shifted, to a known address.
-fn switch_entry(decoded: &Decoded, addresses: &Addresses) -> Option<(u64, Entry)> {
+/// and shifted, to a known address. Without a comparison, only offsets count as a table ([`JumpTable::open_ended`]).
+fn switch_entry(decoded: &Decoded, address: u64, addresses: &Addresses) -> Option<(u64, Entry)> {
     let name = decoded.encoding.name;
     let field = |name: &str| decoded.field(name);
     if let Some(load) = table_load(name) {
         let size_log2 = field("size")?;
         let size = 1u64 << size_log2;
         let table = addresses.full(field("Rn")?)?;
-        let bound = addresses.bound(field("Rm")?)?;
+        // Rust leaves out the comparison where an enum has no other values: a table of offsets it is all the same.
+        let any = Bound { max: MAX_JUMP_TABLE_ENTRIES - 1, wide: true, guard: address };
+        let bound = addresses.bound(field("Rm")?);
+        let open_ended = bound.is_none() && size < 8;
+        let bound = bound.or(open_ended.then_some(any))?;
         let index_wide = match field("option")? {
             0b011 | 0b111 => true,
             0b010 | 0b110 => false,
@@ -560,7 +564,7 @@ fn switch_entry(decoded: &Decoded, addresses: &Addresses) -> Option<(u64, Entry)
             alignment: 4,
             target_width: crate::TargetWidth::Bits64,
             isa_bit: false,
-            open_ended: false,
+            open_ended,
         };
         return Some((field("Rt")?, Entry { table, load }));
     }
@@ -646,7 +650,7 @@ pub fn analyze(
         .flatten()
         .filter(|entry| entry.table.base.is_some() || entry.table.entry_size == 8)
         .map(|entry| entry.table);
-    let switch = switch_entry(decoded, addresses);
+    let switch = switch_entry(decoded, address, addresses);
     let moved = register_move(decoded).filter(|&(destination, source, _)| destination < 31 && source < 31);
     let moved_bound = moved.and_then(|(destination, source, wide)| {
         addresses.bound(source).map(|bound| (destination, Bound { wide: !wide || bound.wide, ..bound }))

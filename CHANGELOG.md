@@ -990,6 +990,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   string headers in its data. Those pointers are 0 in the file, and the addresses in the relocation records were not
   used.
 
+- The same holds for AArch64: switches without a comparison before the table jump have their cases. The C had cases of
+  the tables behind it, or "Treating indirect jump as call" in place of the switch. `<ErrorKind as Display>::fmt` of
+  `regex_syntax` has its 34 cases and 228 lines, up from none and 11, and `fillAMDGCNFeatureMap` of `clang-format` 1,160
+  lines, up from 30. On x86-64 and AArch64 such a table ends with its section as well.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes
