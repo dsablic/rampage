@@ -1041,6 +1041,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   and the discovery of the function across the border stopped there, at an instruction reported as `(bad)`. Raw regions
   given in the order of their addresses, without gaps between them, read so too.
 
+- What a function decompiles to no longer depends on what was decompiled before it in the same process, on every
+  architecture as on Cortex-M: a global another function had read as 8 bytes showed as `xRam3000._4_4_` instead of
+  `xRam3004`, and variables held in two registers could swap their numbers. Of 1,255 functions in `zsh`, 6 changed.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

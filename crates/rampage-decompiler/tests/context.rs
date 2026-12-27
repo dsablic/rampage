@@ -37,6 +37,48 @@ fn mixed_arm_thumb_functions_do_not_depend_on_query_order() {
     }
 }
 
+/// What one function finds stays out of the next: the globals it reads, typed as it reads them, and the place of a pair
+/// of registers in the order of the variables. So each function reads as it does on an engine of its own.
+#[test]
+fn a_function_reads_the_same_whatever_was_decompiled_before() {
+    #[rustfmt::skip]
+    let code: &[(u64, &[u8])] = &[
+        // push rbx; mov rbx, rdi; call 0x1040; mov [rbx], rax; mov [rbx + 8], edx;
+        // call 0x1050; mov [rbx + 16], rax; mov [rbx + 24], rdx; pop rbx; ret
+        (0x1000, &[0x53, 0x48, 0x89, 0xfb, 0xe8, 0x37, 0, 0, 0, 0x48, 0x89, 0x03, 0x89, 0x53, 8,
+                   0xe8, 0x3c, 0, 0, 0, 0x48, 0x89, 0x43, 0x10, 0x48, 0x89, 0x53, 0x18, 0x5b, 0xc3]),
+        // The same with the second call alone.
+        (0x1020, &[0x53, 0x48, 0x89, 0xfb, 0xe8, 0x27, 0, 0, 0,
+                   0x48, 0x89, 0x43, 0x10, 0x48, 0x89, 0x53, 0x18, 0x5b, 0xc3]),
+        (0x1040, &[0xff, 0x25, 0, 0, 0x10, 0]), // jmp [rip + 0x100000]
+        (0x1050, &[0xff, 0x25, 0, 0, 0x10, 0]),
+        (0x1060, &[0x48, 0xc7, 0xc0, 0, 0x30, 0, 0, 0x48, 0x8b, 0, 0xc3]), // mov rax, 0x3000; mov rax, [rax]; ret
+        (0x1070, &[0x48, 0xc7, 0xc0, 4, 0x30, 0, 0, 0x8b, 0, 0xc3]), // mov rax, 0x3004; mov eax, [rax]; ret
+        // sub rsp, 8; call 0x1040; cmp edx, 1; jne 1f; cvtsi2sd xmm0, rax; movq rax, xmm0;
+        // 1: mov edx, edx; add rsp, 8; ret
+        (0x1080, &[0x48, 0x83, 0xec, 8, 0xe8, 0xb7, 0xff, 0xff, 0xff, 0x83, 0xfa, 1, 0x75, 0x0a, 0xf2, 0x48, 0x0f, 0x2a,
+                   0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x89, 0xd2, 0x48, 0x83, 0xc4, 8, 0xc3]),
+    ];
+    let mut text = vec![0xcc; 0xa0];
+    for (address, bytes) in code {
+        text[(address - 0x1000) as usize..][..bytes.len()].copy_from_slice(bytes);
+    }
+    let segments = [
+        Segment { base: 0x1000, bytes: &text, writable: false },
+        Segment { base: 0x3000, bytes: &[0; 8], writable: true },
+    ];
+    let open = || Decompiler::open(Arch::X86_64, false, &segments).unwrap();
+    let functions = [0x1000, 0x1020, 0x1060, 0x1070, 0x1080];
+    let alone = functions.map(|address| open().decompile(address, "fixture", false).unwrap());
+    for first in 0..functions.len() {
+        let mut engine = open();
+        for at in [first, 0, 1, 2, 3, 4, 0] {
+            let code = engine.decompile(functions[at], "fixture", false).unwrap();
+            assert_eq!(code, alone[at], "{:#x} after {:#x}", functions[at], functions[first]);
+        }
+    }
+}
+
 #[test]
 fn same_language_handles_keep_their_own_images_and_context() {
     let one = [0xb8, 1, 0, 0, 0, 0xc3];

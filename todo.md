@@ -1288,7 +1288,8 @@ found) and the appliance update again. Every fourth-run fix held but one (below)
   the primary region only, so the table in the next run is not found (the start-address record still gives the
   entry). Searching every code region within 64 KiB of the base would cover it.
 - [x] **Cortex-M profile on Cortex-A Thumb-2 code** decodes without complaint; a `mrc p15` in the reset path should
-  say "this is A-profile". Done: `binary_info` warns when the straight-line reset path holds A/R-profile instructions (MRC/MCR p15,
+  say "this is A-profile". Done: `binary_info` warns when the straight-line reset path holds A/R-profile instructions
+  (MRC/MCR p15,
   CPS with a mode, SRS/RFE, banked MRS/MSR, ...). The A-profile Thumb-2 profile is done
   (`ARM:LE:32:v8T`, which the warning now names).
 - [ ] Peripheral blocks are unnamed without an SVD: bundle the common families' maps. Not bundled yet because licences
@@ -2285,12 +2286,10 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
   instead of `&ram_200009cc`); a program-wide global pass would name them deterministically. The same two leaks
   remain on every other architecture (kept so their output is unchanged). MCP requests run in a fresh worker each,
   so they gain the cheaper cold path but not the cache, unless a worker is kept per project.
-- [ ] The same two history leaks exist on every other architecture: a function analysed before (as a top-level
-  decompilation or a context) keeps Ghidra's `typerecovery_exceeded`, so it loses the "not settling" warning and
-  skips propagation passes the next time, and globals an earlier analysis discovered stay typed for the next one.
-  Fixable for all handles by masking the flag in `Funcdata::clear` (vendored) and dropping discovered globals
-  before each analysis as Cortex-M handles do, at the cost of output changes wherever a session decompiled
-  something before.
+- [x] (2026-12-27) The same two history leaks existed on every other architecture: Ghidra's `typerecovery_exceeded` and
+  the globals an earlier analysis discovered. A third one too: pairs of registers take their place in the join space, and
+  variables their order, when an analysis first needs them (`registerJoins`). In 14 fixtures and 9 other programs, some
+  10,000 functions compared in two orders, only the third showed (6 functions in `zsh`).
 - [ ] Return-type contexts can refuse a decompilation: on `embedded-libs-m0`, giving `0x8000058` the signature
   `int4 sub_8000058(xunknown4 param_1)` makes its decompilation fail with "unlocked result type was not retained"
   (its last call's context, `0x800150e`), on main too.

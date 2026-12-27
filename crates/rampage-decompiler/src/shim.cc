@@ -1565,11 +1565,9 @@ bool keepsInference(const Handle *handle) {
 
 // A decompilation adds the globals it discovers to the global scope, typed as it used them, and the next one reads
 // them back: what one function decompiles to would then depend on which were decompiled before it, and on which
-// callees were derived in the same request. Where callee inference is kept, every analysis (a top-level one, a
-// callee derivation) starts without them, as Ghidra's own decompiler starts each function from the program's
-// symbols. Clears the kept analyses that could refer to them first; `record` says whether to record the next ones.
+// callees were derived in the same request. So every analysis (a top-level one, a callee derivation) starts without
+// them, as Ghidra's own decompiler starts each function from the program's symbols. Clears the kept analyses that could refer to them first; `record` says whether to record the next ones.
 void forgetDiscovered(Handle *handle, bool record) {
-    if (!keepsInference(handle)) return;
     Architecture *arch = handle->arch;
     Scope *global = arch->symboltab->getGlobalScope();
     for (uintb entry : handle->analysed) {
@@ -1601,8 +1599,7 @@ void dropTemporaryFunctions(Handle *handle) {
     }
 }
 
-// Readies `function` for an analysis that starts as on a fresh engine where callee inference is kept: no discovered
-// globals, and no memory of a previous analysis reaching Ghidra's type propagation limit (Funcdata::clear keeps it,
+// Readies `function` for an analysis that starts as on a fresh engine: no discovered globals, and no memory of a previous analysis reaching Ghidra's type propagation limit (Funcdata::clear keeps it,
 // and a second analysis would then skip the propagation passes the first ran). Nor of one it was restarted in, to remove dead
 // code later: analysed only once, it would miss the globals the first turn finds (`&uRam20000000`).
 void freshAnalysis(Handle *handle, Funcdata *function) {
@@ -1614,9 +1611,46 @@ void freshAnalysis(Handle *handle, Funcdata *function) {
             function->setDeadCodeDelay(space, space->getDeadcodeDelay());
     }
     rampage::clearDeadcodeDelays(function->getOverride());
-    if (!keepsInference(handle)) return;
     forgetDiscovered(handle, true);
     rampage::clearTypeRecoveryExceeded(*function);
+}
+
+// Registers the pairs of registers the calling conventions pass or return a value in, whole or with a shorter upper
+// part, in a fixed order. Ghidra gives each pair its place in the join space when an analysis first needs it and
+// orders variables by it, so which of two is `axVar4` would depend on what was decompiled before.
+void registerJoins(Architecture *arch) {
+    TypeFactory *types = arch->types;
+    int4 width = types->getSizeOfPointer();
+    auto pairs = [&](const std::vector<ParameterPieces> &places) {
+        for (const ParameterPieces &place : places) {
+            if (place.addr.isInvalid() || place.addr.getSpace()->getType() != IPTR_JOIN) continue;
+            const JoinRecord *join = arch->findJoin(place.addr.getOffset());
+            if (join->numPieces() != 2) continue;
+            const VarnodeData &whole = join->getPiece(0), &lower = join->getPiece(1);
+            for (int4 size = 1; size <= int4(whole.size); size *= 2) {
+                Address upper = whole.getAddr();
+                if (upper.isBigEndian()) upper = upper + (int4(whole.size) - size);
+                arch->constructJoinAddress(arch->translate, upper, size, lower.getAddr(), int4(lower.size));
+            }
+        }
+    };
+    for (const auto &[name, model] : arch->protoModels) {
+        for (int4 before = 0; before < 8; ++before) {
+            PrototypePieces pieces;
+            pieces.model = model;
+            pieces.outtype = types->getBase(2 * width, TYPE_INT);
+            pieces.firstVarArgSlot = -1;
+            pieces.intypes.assign(before, types->getBase(width, TYPE_INT));
+            pieces.intypes.push_back(types->getBase(2 * width, TYPE_INT));
+            std::vector<ParameterPieces> places;
+            try {
+                model->assignParameterStorage(pieces, places, true);
+            } catch (const LowlevelError &) {
+                continue;
+            }
+            pairs(places);
+        }
+    }
 }
 
 // Callee register effects. Ghidra assumes every call clobbers what the calling convention says it may (r0-r3 and
@@ -4251,6 +4285,7 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
             return passesOnStack(owner, call, trial);
         };
         arch->derivedPrototype = [owner](uintb entry) { return owner->derivedPieces.count(entry) != 0; };
+        registerJoins(arch.get());
         handle->arch = arch.release();
     } catch (const LowlevelError &error) {
         if (handle) setError(handle.get(), error.explain.c_str(), true);
@@ -4944,6 +4979,13 @@ const char *rampage_decomp_test_hint_input_identity(void *h, uint64_t function) 
         nativeMutation = true;
         Funcdata *fd = handle->arch->symboltab->getGlobalScope()->queryFunction(
             Address(handle->arch->getDefaultCodeSpace(), function));
+        if (fd != nullptr) {
+            // mutate() cleared the analysis.
+            AddrSpace *code = handle->arch->getDefaultCodeSpace();
+            rampage::followFlow(*fd, Address(code, 0), Address(code, code->getHighest()));
+            handle->arch->allacts.getCurrent()->reset(*fd);
+            handle->arch->allacts.getCurrent()->perform(*fd);
+        }
         if (fd == nullptr || !fd->isProcComplete() || fd->getFuncProto().numParams() == 0)
             throw LowlevelError("Native hint identity regression requires a recovered input");
         const auto *parameter = fd->getFuncProto().getParam(0);
@@ -5216,7 +5258,7 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
             hintContext.callees = &handle->calleeTypeShapes;
         }
         freshAnalysis(handle, fd);
-        if (keepsInference(handle)) handle->analysed.insert(addr);
+        handle->analysed.insert(addr);
         OwnEffectsLifted ownEffects(handle, fd);
         arch->allacts.getCurrent()->reset(*fd);
         arch->resultEntry = addr;
