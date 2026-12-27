@@ -2475,13 +2475,9 @@ pub fn evaluate(out: &mut impl Write, args: &crate::args::EvaluateArgs, options:
             input[key] = value;
         }
     }
-    let (text, failed) = rampage_api::tools::call(&rampage_api::tools::tools(), &project, "evaluate_function", input);
-    let result: serde_json::Value = serde_json::from_str(&text)?;
-    if failed {
-        anyhow::bail!("{}", result["error"].as_str().unwrap_or(&text));
-    }
+    let result = tool_result(&project, "evaluate_function", input)?;
     if options.json {
-        out.write_all(text.as_bytes())?;
+        write!(out, "{result}")?;
         writeln!(out)?;
         return Ok(());
     }
@@ -2544,6 +2540,15 @@ pub fn evaluate(out: &mut impl Write, args: &crate::args::EvaluateArgs, options:
     Ok(())
 }
 
+/// The whole result of a tool that only reads, however long.
+fn tool_result(project: &Project, tool: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+    rampage_api::tools::call_whole(&rampage_api::tools::tools(), project, tool, input).map_err(|error| {
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&error).ok();
+        let message = parsed.as_ref().and_then(|value| value["error"].as_str()).unwrap_or(&error);
+        anyhow::anyhow!("{message}")
+    })
+}
+
 pub fn objc_sends(out: &mut impl Write, args: &crate::args::ObjcSendsArgs, options: &Options) -> Result<()> {
     let project = open(&args.file, options)?;
     let mut input = serde_json::json!({ "offset": args.offset, "limit": args.limit });
@@ -2553,13 +2558,9 @@ pub fn objc_sends(out: &mut impl Write, args: &crate::args::ObjcSendsArgs, optio
     if let Some(selector) = &args.selector {
         input["selector"] = selector.clone().into();
     }
-    let (text, failed) = rampage_api::tools::call(&rampage_api::tools::tools(), &project, "objc_sends", input);
-    let result: serde_json::Value = serde_json::from_str(&text)?;
-    if failed {
-        anyhow::bail!("{}", result["error"].as_str().unwrap_or(&text));
-    }
+    let result = tool_result(&project, "objc_sends", input)?;
     if options.json {
-        out.write_all(text.as_bytes())?;
+        write!(out, "{result}")?;
         writeln!(out)?;
         return Ok(());
     }
@@ -2616,13 +2617,9 @@ pub fn type_layout(out: &mut impl Write, args: &crate::args::TypeLayoutArgs, opt
     if let Some(limit) = args.limit {
         input["limit"] = limit.into();
     }
-    let (text, failed) = rampage_api::tools::call(&rampage_api::tools::tools(), &project, "get_type", input);
-    let result: serde_json::Value = serde_json::from_str(&text)?;
-    if failed {
-        anyhow::bail!("{}", result["error"].as_str().unwrap_or(&text));
-    }
+    let result = tool_result(&project, "get_type", input)?;
     if options.json {
-        out.write_all(text.as_bytes())?;
+        write!(out, "{result}")?;
         return Ok(());
     }
     if result["ambiguous"] == true {

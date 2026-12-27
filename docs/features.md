@@ -213,9 +213,10 @@ types, fields, protocol conformances and protocols (see [Swift metadata](file-fo
 `language_metadata`; both are core tools, listed without enabling a group. See
 [MSVC C++ metadata](file-formats.md#msvc-c-metadata). Objective-C message sends (`objc_msgSend` and its variants,
 arm64 selector stubs, `objc_alloc_init`) are resolved to their selector and, where the receiver class is evident
-(class references, `self`, `super`, `+alloc` results), to the method implementations they reach, with an explicit
-confidence; `objc_sends` lists them and they become call edges in `xrefs`, `function_summary` and decompiled-C
-comments (see [Objective-C message sends](objc-dispatch.md)).
+(class references, `self`, `super`, `+alloc` results, ivars, properties, framework and local methods' results, block
+captures), to the method implementations they reach, with an explicit confidence; `objc_sends` lists them and they
+become call edges in `xrefs`, `function_summary` and decompiled-C comments (see
+[Objective-C message sends](objc-dispatch.md)).
 
 `evaluate_function` (core, experimental) runs a function on integer, float and buffer arguments and returns its
 result: a p-code interpreter over the bundled Sleigh specifications follows calls inside the image, places

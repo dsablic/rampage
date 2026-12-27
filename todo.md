@@ -2309,8 +2309,11 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
 ## Objective-C dispatch (2026-11-13)
 
 - [x] `objc_msgSend` resolution (selectors, receiver classes, method lookup, `objc_sends`, xref rows, comments).
-- [ ] Receiver classes from ivar and property types (only ~40% of sends in installed apps get one today).
-- [ ] Follow selectors and receivers through stack slots (most x86-64 and `-O0` unknowns).
+- [x] (2026-12-27) Receiver classes from ivar and property types, framework methods' results, local functions' results
+  and block captures: about two thirds of the sends in installed apps get one, up from 40%.
+- [x] (2026-12-27) Follow selectors and receivers through stack slots (most x86-64 and `-O0` unknowns).
+- [ ] The receivers left are parameters (a delegate method's first argument has a class its protocol declares),
+  elements of collections and objects in Swift code.
 - [ ] Rewrite decompiled sends as `[obj sel]` instead of a comment; Swift metadata.
 
 ## Protected and packed code (2026-11-13)

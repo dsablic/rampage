@@ -99,6 +99,9 @@ pub struct ObjcIvar {
     /// The ivar's byte offset in an instance, read from its offset variable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Where the offset variable is, which code loads to reach the ivar.
+    #[serde(skip)]
+    pub offset_variable: Option<u64>,
     pub size: u32,
 }
 
@@ -542,13 +545,14 @@ impl<'a> Parser<'a> {
                 self.warn(format!("ivar {index} of {owner} at {entry:#x} has no readable name"));
                 continue;
             };
-            let offset = match self.pointer(entry) {
-                Some(Pointer::Local(variable)) => self.u32(variable),
+            let offset_variable = match self.pointer(entry) {
+                Some(Pointer::Local(variable)) => Some(variable),
                 _ => None,
             };
+            let offset = offset_variable.and_then(|variable| self.u32(variable));
             let type_encoding = self.string_at_pointer(self.field(entry, 2));
             let size = self.u32(self.field(entry, 3).wrapping_add(4)).unwrap_or(0);
-            ivars.push(ObjcIvar { name, type_encoding, offset, size });
+            ivars.push(ObjcIvar { name, type_encoding, offset, offset_variable, size });
         }
         ivars
     }

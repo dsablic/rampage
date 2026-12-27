@@ -282,3 +282,16 @@ fn near_limit_comment_commit_and_failed_refresh_return_complete_explicitly_compa
     );
     assert!(project.effective_snapshot().is_err(), "source modification must keep the old mapping invalid");
 }
+
+#[test]
+fn a_whole_result_is_not_cut() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    let handler = || Handler::Borrowed(Box::new(|_, _| Ok(Value::String("x".repeat(2 * MAX_RESULT_CHARS)))));
+    let long = || Tool { effect: Effect::None, ..test_tool(handler()) };
+    let whole = call_whole(&[long()], &project, "commit_then_source_race", serde_json::json!({})).unwrap();
+    assert_eq!(whole.as_str().map(str::len), Some(2 * MAX_RESULT_CHARS));
+    let (cut, failed) = call(&[long()], &project, "commit_then_source_race", serde_json::json!({}));
+    assert!(!failed && cut.len() < RESULT_LIMIT_CHARS && serde_json::from_str::<Value>(&cut).is_err());
+    assert!(call_whole(&[], &project, "commit_then_source_race", serde_json::json!({})).is_err());
+}

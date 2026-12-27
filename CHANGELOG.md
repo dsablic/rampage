@@ -1099,6 +1099,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Objective-C methods of Swift classes read with the Swift name of the class: `-[Calculator.AppDelegate init]` for
   `-[_TtC10Calculator11AppDelegate init]`, in function lists, `xrefs`, `objc_sends` and decompiled-C comments. Either
   name finds the function. `language_metadata` gives classes a `swift_name`, `objc_sends` a `receiver_swift_class`.
+- Objective-C sends know the class of many more receivers: instance variables, properties, constant objects, what
+  well-known framework methods and the binary's own functions return, variables captured by blocks, and values kept in
+  stack slots. In eight macOS applications about two thirds of the sends now have one, up from 40%. `objc_sends` names
+  the new sources `ivar`, `property`, `declared`, `returned`, `capture` and `constant`.
+- A send to a framework class is no longer called `framework` when a category in the binary on one of its superclasses
+  has the method (`+[NSWindow(Extras) …]` sent to `NSPanel`).
+- `rampage language objc-sends`, `data types get` and `function evaluate` print results over 60,000 characters whole;
+  they failed with "EOF while parsing a string".
 
 ## 1.22.1 (2026-12-05)
 

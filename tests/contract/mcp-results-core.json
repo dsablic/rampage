@@ -1642,6 +1642,7 @@
     "items[].access",
     "items[].args",
     "items[].args[].float",
+    "items[].args[].from",
     "items[].args[].register",
     "items[].args[].set_by",
     "items[].args[].string",

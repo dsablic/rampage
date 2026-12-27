@@ -32,21 +32,40 @@ stub's. The receiver register (x0, rdi; rsi for `_stret`) has a known class when
 | `alloc` | the result of `+alloc` / `objc_alloc` on a known class | as the class was |
 | `alloc` | the result of an initialiser (`-init…` in the ARC `init` family, `objc_alloc_init`, `+new`, `objc_opt_new`) on such an instance | no: an initialiser may return another object (a class cluster's subclass) |
 | `class_of` | `-class` / `objc_opt_class` of a known instance | as the instance was |
+| `ivar` | an instance variable, by the class in its type encoding (`@"NSString"`), reached through its offset variable or at a fixed offset of a known object | no: declared |
+| `property` | the getter of a property of a class in the binary, by the class in the property's attributes | no: declared |
+| `declared` | what a well-known framework method returns (`+[NSBundle mainBundle]`, `-[NSView window]`, `+[NSMutableArray array]`), and `NSApp` | no: declared |
+| `returned` | what a function or method of the binary returns, when every path (and every implementation the send may reach) returns one class | as returned |
+| `capture` | a variable a block captured, strongly or weakly, when all the block's literals agree on its class | as captured |
+| `constant` | a constant `@"…"`, `@1`, `@[…]`, `@{…}` or date | no: a private subclass |
 
-Registers are followed by a forward dataflow over each function's blocks: moves between registers, loads of the
-reference slots, and calls (which keep callee-saved registers). Values stored to memory, kept in ivars or returned by
-other methods are not followed.
+A variable declared `id`, or known only by its protocols (`id<P>`, `NSObject<P>`), has no known class.
+
+Registers and the function's own eight-byte stack slots are followed by a forward dataflow over each function's
+blocks: moves, address arithmetic, loads, stores and calls (which keep callee-saved registers). Where paths join, a
+value is kept if they agree on its class; `nil` agrees with any object, since a send to it does nothing. A slot is
+forgotten once something else may have written it: a call given its address or a lower one in the frame (it may write
+the rest of a structure or array), or any later call or store through an unknown address once the slot's address is
+kept elsewhere, as a `__block` variable's is. Three things a call is given are known to be smaller: a block literal,
+which is only read, the state and buffer of a `for … in` loop, and an `NSError **`.
+
+What functions return and blocks capture takes further rounds over the functions that use it, six at most.
+
+The well-known methods are a table of 330 Foundation, AppKit, UIKit, Core Animation and Core Data classes with their
+superclasses and what 1,400 of their methods return
+(`crates/rampage-analysis/src/objc_dispatch/known.txt`), written from the public interfaces.
 
 ## Resolution
 
 The receiver's class is looked up as the runtime does: instance or class methods (by receiver kind), categories
-before the class's own methods, then up the superclass chain within the binary. `confidence` says what came of it:
+before the class's own methods, then up the superclass chain in the binary and the table above. `confidence` says what came of it:
 
 | `confidence` | Meaning | Targets |
 | --- | --- | --- |
 | `resolved` | known class, exactly one implementation reachable | that implementation |
 | `ambiguous` | known class, but a local subclass overrides the selector (receiver not exact), several categories define it, or the only implementation is a local category's method on a class outside the binary, which the class's framework subclasses may override (instance receivers) | the looked-up one first, then the overrides |
 | `framework` | known class, no implementation in the binary: inherited from a class outside it | none |
+| `candidates` | known class, but one whose own superclasses are not known, while a local category or subclass of another framework class has an implementation it may reach | those implementations |
 | `candidates` | unknown class: every implementation of the selector in the binary, when there are at most 8 (`candidates` counts them all) | the implementations |
 | `unknown_receiver` | unknown class, no implementation of the selector in the binary | none |
 | `unknown_selector` | the selector register's value is not evident | none |
@@ -78,8 +97,8 @@ blocks has no sends resolved at all, rather than sends resolved from values some
 Images that are not Mach-O, or carry no selector references, skip all of this; their output is unchanged. In an
 Objective-C image, sends are resolved for the whole binary at once, the first time a query can involve one: an
 `xrefs` query to a method implementation, or an `xrefs`/listing/`decompile` of a function that references a send
-entry point (other queries skip it). That first query pays roughly a tenth of discovery's time (5 s of iTerm2's 49 s
-in a debug build); later ones reuse the result.
+entry point (other queries skip it). That first query pays up to half of discovery's time (0.6 s for the 113,310 sends
+of Xcode's IDEKit, whose discovery takes 1.4 s); later ones reuse the result.
 
 ## Measurements
 
@@ -92,33 +111,34 @@ implementations it reaches at run time (from the source) in `crates/rampage-anal
 
 | Fixture | Sends | Selector | Truth in binary | Resolved exactly | Ambiguous, truth included | Candidates, truth included | False resolutions |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| arm64, stripped and unstripped | 42 | 42 (100%) | 30 | 21 (70%) | 5 | 4 | 0 |
-| x86-64, stripped and unstripped | 42 | 42 (100%) | 30 | 20 (67%) | 4 | 6 | 0 |
+| arm64 and x86-64, stripped and unstripped | 42 | 42 (100%) | 30 | 22 (73%) | 7 | 1 | 0 |
 
-Every send whose implementation is in the binary has it among its targets. x86-64 keeps two of main's objects in
-stack slots, so two of its sends have unknown receivers.
+Every send whose implementation is in the binary has it among its targets. The one unknown receiver is a function's
+parameter. A second program (`receivers.m`, arm64e and x86-64) has a receiver of each further kind, and beside it one
+that only seems to have a known class.
 
-Installed applications (measured locally, not committed; sampled `resolved` sends checked by hand against the
-disassembly, none wrong):
+Installed applications (measured locally, not committed):
 
 | Binary | Sends | Selector | Receiver class | Resolved | Ambiguous | Framework | Candidates |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| TextEdit (macOS 27, arm64e) | 2551 | 99.9% | 41.0% | 359 | 1 | 686 | 234 |
-| Stickies (macOS 27, arm64e) | 2082 | 100.0% | 45.3% | 454 | 0 | 489 | 293 |
-| Chess (macOS 27, arm64e) | 4328 | 100.0% | 37.4% | 671 | 7 | 942 | 1177 |
-| Bluetooth MIDI Connect (arm64) | 221 | 100.0% | 39.4% | 30 | 0 | 57 | 17 |
-| Bluetooth MIDI Connect (x86-64) | 216 | 94.9% | 39.8% | 28 | 0 | 56 | 14 |
-| iTerm2 3.6 (x86-64, 114k functions) | 218295 | 94.6% | 38.0% | 36674 | 342 | 43458 | 97234 |
+| TextEdit (macOS 27, arm64e) | 2538 | 99.9% | 63.1% | 367 | 11 | 1224 | 179 |
+| TextEdit (macOS 27, x86-64) | 2519 | 98.4% | 64.5% | 339 | 11 | 1259 | 193 |
+| Stickies (macOS 27, arm64e) | 2002 | 100.0% | 77.9% | 543 | 11 | 1005 | 166 |
+| Chess (macOS 27, arm64e) | 4346 | 100.0% | 66.3% | 1048 | 9 | 1812 | 635 |
+| Mail (macOS 27, x86-64) | 66678 | 95.8% | 66.1% | 15932 | 1032 | 25464 | 10919 |
+| IDEKit (Xcode 27, arm64, 88k functions) | 113310 | 100.0% | 56.8% | 24037 | 1479 | 35187 | 28618 |
 
-x86-64 code keeps selectors in stack slots more often than arm64 (`mov rsi, [rbp-0x30]` before the call), which is
-where its unknown selectors come from. Resolution takes a fraction of discovery's time (5 s against 49 s for
-iTerm2 in a debug build).
+Two checks on eight of these applications, about 150,000 sends: compiled for arm64e and for x86-64, the same methods'
+sends never get different classes; and asked at run time, the reported framework class answers the selector in 99% of
+the sends. The rest are casts to a subclass in the source, properties Core Data adds, and class clusters such as
+`NSAttributedString`, whose initialisers belong to a private class.
 
 ## Limits
 
 - arm64 (including arm64e) and x86-64 only; 32-bit and legacy-runtime (`objc_msgSend` with fragile ivars) images
   are not resolved.
-- No memory tracking: `-O0` code that spills `self` to the stack, ivar-held objects, block captures and method
-  results other than the allocation/initialiser family leave the receiver unknown.
+- Method parameters, elements of collections, `__block` variables and other memory leave the receiver unknown; so do
+  most receivers in Swift code, where few objects are declared in Objective-C terms.
+- A declared class is believed: where the source cast an object to an unrelated class, the sends follow the cast.
 - Swift classes' Objective-C methods are found only when they are in the Objective-C class list; dynamically added
   methods, `forwardingTargetForSelector:` and method swizzling are not seen.

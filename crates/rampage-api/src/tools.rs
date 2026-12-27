@@ -5007,6 +5007,15 @@ pub fn call(tools: &[Tool], project: &Project, name: &str, input: Value) -> (Str
     })
 }
 
+/// The whole result of a tool that only reads `project`, for a caller without a limit on a result's length:
+/// [`call`] cuts a longer one in the middle.
+pub fn call_whole(tools: &[Tool], project: &Project, name: &str, input: Value) -> Result<Value, String> {
+    match tools.iter().find(|tool| tool.name == name).map(|tool| &tool.handler) {
+        Some(Handler::Borrowed(handler)) => handler(project, input),
+        _ => Err(format!("no tool {name} that only reads")),
+    }
+}
+
 /// Runs against the current immutable effective snapshot and replaces it after annotation edits.
 /// A snapshot acquisition failure is an error, never permission to read the old bytes.
 pub fn call_shared(tools: &[Tool], project: &mut Arc<Project>, name: &str, input: Value) -> (String, bool) {

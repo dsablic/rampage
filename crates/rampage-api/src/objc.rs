@@ -61,10 +61,10 @@ pub struct ObjcTarget {
 }
 
 const LIMITATIONS: [&str; 3] = [
-    "Registers are followed through each function's blocks; a receiver or selector kept in memory (a stack \
-     spill, an ivar, a block capture) or returned by a method other than +alloc/+new/-init.../-class is unknown.",
-    "A receiver known only by static type (self, super's class methods) may be a subclass instance: overrides in \
-     local subclasses make the send ambiguous. Unknown receivers list the selector's implementations in this \
+    "Registers and stack slots are followed through each function's blocks; a receiver that is a parameter, an \
+     element of a collection or an `id` whose maker is not known has no class.",
+    "A receiver known only by static type (self, an ivar, a property, what a method returns) may be a subclass \
+     instance: overrides in local subclasses make the send ambiguous. Unknown receivers list the selector's implementations in this \
      binary as candidates (up to 8), never one guessed target.",
     "Implementations outside the binary (frameworks, dynamically added methods, forwarding) are reported as \
      framework, without a target.",

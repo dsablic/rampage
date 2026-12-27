@@ -10,6 +10,7 @@ pub mod ir;
 mod mips;
 mod mips16;
 mod mips_switch;
+pub mod moves;
 mod mrs;
 mod operand;
 pub mod registers;

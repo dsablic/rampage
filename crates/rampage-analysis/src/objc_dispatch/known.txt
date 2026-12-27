@@ -1,0 +1,984 @@
+# Well-known Foundation, AppKit, UIKit and Core Animation classes: which class of object some of their methods return.
+# A class starts a line, followed by its superclass (none for a root class). Indented lines below it start with the
+# class of the result, `=` for that of the receiver, followed by class (+) and instance (-) methods.
+
+NSObject
+  = -copy
+  NSString -description -debugDescription +description
+  NSMethodSignature -methodSignatureForSelector:
+NSProxy
+
+NSString NSObject
+  = +string +stringWithString: +stringWithFormat: +localizedStringWithFormat: +stringWithUTF8String: +stringWithCharacters:length: +stringWithCString:encoding: +stringWithContentsOfFile:encoding:error: +stringWithContentsOfURL:encoding:error: +stringWithContentsOfFile:usedEncoding:error: +stringWithContentsOfURL:usedEncoding:error:
+  NSString -copy -stringByAppendingString: -stringByAppendingFormat: -stringByAppendingPathComponent: -stringByAppendingPathExtension: -stringByDeletingLastPathComponent -stringByDeletingPathExtension -lastPathComponent -pathExtension -substringFromIndex: -substringToIndex: -substringWithRange: -lowercaseString -uppercaseString -capitalizedString -localizedLowercaseString -localizedUppercaseString -localizedCapitalizedString -stringByTrimmingCharactersInSet: -stringByReplacingOccurrencesOfString:withString: -stringByReplacingOccurrencesOfString:withString:options:range: -stringByReplacingCharactersInRange:withString: -stringByExpandingTildeInPath -stringByAbbreviatingWithTildeInPath -stringByStandardizingPath -stringByResolvingSymlinksInPath -stringByAddingPercentEncodingWithAllowedCharacters: -stringByRemovingPercentEncoding -stringByPaddingToLength:withString:startingAtIndex: -stringByFoldingWithOptions:locale: -decomposedStringWithCanonicalMapping -precomposedStringWithCanonicalMapping -decomposedStringWithCompatibilityMapping -precomposedStringWithCompatibilityMapping -commonPrefixWithString:options: +localizedNameOfStringEncoding: +pathWithComponents:
+  NSMutableString -mutableCopy
+  NSArray -componentsSeparatedByString: -componentsSeparatedByCharactersInSet: -pathComponents
+  NSData -dataUsingEncoding: -dataUsingEncoding:allowLossyConversion:
+NSMutableString NSString
+  NSMutableString +stringWithCapacity:
+NSAttributedString NSObject
+  NSAttributedString -copy -attributedSubstringFromRange: +attributedStringWithAttachment:
+  NSMutableAttributedString -mutableCopy
+  NSString -string
+  NSDictionary -attributesAtIndex:effectiveRange: -attributesAtIndex:longestEffectiveRange:inRange:
+NSMutableAttributedString NSAttributedString
+  NSMutableString -mutableString
+NSCharacterSet NSObject
+  NSCharacterSet -copy +controlCharacterSet +whitespaceCharacterSet +whitespaceAndNewlineCharacterSet +decimalDigitCharacterSet +letterCharacterSet +lowercaseLetterCharacterSet +uppercaseLetterCharacterSet +alphanumericCharacterSet +punctuationCharacterSet +symbolCharacterSet +newlineCharacterSet +characterSetWithRange: +characterSetWithCharactersInString: +URLQueryAllowedCharacterSet +URLPathAllowedCharacterSet +URLHostAllowedCharacterSet +URLFragmentAllowedCharacterSet +URLUserAllowedCharacterSet +URLPasswordAllowedCharacterSet -invertedSet
+  NSMutableCharacterSet -mutableCopy
+NSMutableCharacterSet NSCharacterSet
+  NSMutableCharacterSet +controlCharacterSet +whitespaceCharacterSet +whitespaceAndNewlineCharacterSet +decimalDigitCharacterSet +letterCharacterSet +lowercaseLetterCharacterSet +uppercaseLetterCharacterSet +alphanumericCharacterSet +punctuationCharacterSet +symbolCharacterSet +newlineCharacterSet +characterSetWithRange: +characterSetWithCharactersInString:
+
+NSArray NSObject
+  = +array +arrayWithObject: +arrayWithObjects: +arrayWithObjects:count: +arrayWithArray:
+  NSArray -copy -arrayByAddingObject: -arrayByAddingObjectsFromArray: -subarrayWithRange: -sortedArrayUsingSelector: -sortedArrayUsingComparator: -sortedArrayUsingDescriptors: -sortedArrayUsingFunction:context: -sortedArrayWithOptions:usingComparator: -filteredArrayUsingPredicate: -objectsAtIndexes: +arrayWithContentsOfFile: +arrayWithContentsOfURL: +arrayWithContentsOfURL:error:
+  NSMutableArray -mutableCopy
+  NSString -componentsJoinedByString:
+  NSEnumerator -objectEnumerator -reverseObjectEnumerator
+  NSIndexSet -indexesOfObjectsPassingTest: -indexesOfObjectsWithOptions:passingTest:
+NSMutableArray NSArray
+  = +arrayWithCapacity:
+NSDictionary NSObject
+  = +dictionary +dictionaryWithObject:forKey: +dictionaryWithObjects:forKeys: +dictionaryWithObjects:forKeys:count: +dictionaryWithObjectsAndKeys: +dictionaryWithDictionary:
+  NSDictionary -copy +dictionaryWithContentsOfFile: +dictionaryWithContentsOfURL: +dictionaryWithContentsOfURL:error:
+  NSMutableDictionary -mutableCopy
+  NSArray -allKeys -allValues -allKeysForObject: -keysSortedByValueUsingSelector: -keysSortedByValueUsingComparator: -objectsForKeys:notFoundMarker:
+  NSEnumerator -keyEnumerator -objectEnumerator
+  NSSet -keysOfEntriesPassingTest:
+NSMutableDictionary NSDictionary
+  = +dictionaryWithCapacity:
+NSSet NSObject
+  = +set +setWithObject: +setWithObjects: +setWithObjects:count: +setWithArray: +setWithSet:
+  NSSet -copy -setByAddingObject: -setByAddingObjectsFromSet: -setByAddingObjectsFromArray: -filteredSetUsingPredicate: -objectsPassingTest:
+  NSMutableSet -mutableCopy
+  NSArray -allObjects -sortedArrayUsingDescriptors:
+  NSEnumerator -objectEnumerator
+NSMutableSet NSSet
+  = +setWithCapacity:
+NSCountedSet NSMutableSet
+NSOrderedSet NSObject
+  = +orderedSet +orderedSetWithObject: +orderedSetWithObjects: +orderedSetWithObjects:count: +orderedSetWithArray: +orderedSetWithSet: +orderedSetWithOrderedSet:
+  NSOrderedSet -copy
+  NSMutableOrderedSet -mutableCopy
+  NSArray -array
+  NSSet -set
+NSMutableOrderedSet NSOrderedSet
+  = +orderedSetWithCapacity:
+NSIndexSet NSObject
+  = +indexSet +indexSetWithIndex: +indexSetWithIndexesInRange:
+  NSIndexSet -copy
+  NSMutableIndexSet -mutableCopy
+NSMutableIndexSet NSIndexSet
+NSIndexPath NSObject
+  NSIndexPath +indexPathForItem:inSection: -indexPathByAddingIndex: -indexPathByRemovingLastIndex
+NSEnumerator NSObject
+  NSArray -allObjects
+NSDirectoryEnumerator NSEnumerator
+NSHashTable NSObject
+  NSHashTable +weakObjectsHashTable +hashTableWithOptions:
+  NSArray -allObjects
+  NSEnumerator -objectEnumerator
+  NSSet -setRepresentation
+NSMapTable NSObject
+  NSMapTable +strongToStrongObjectsMapTable +weakToStrongObjectsMapTable +strongToWeakObjectsMapTable +weakToWeakObjectsMapTable +mapTableWithKeyOptions:valueOptions:
+  NSEnumerator -keyEnumerator -objectEnumerator
+  NSDictionary -dictionaryRepresentation
+NSCache NSObject
+NSSortDescriptor NSObject
+  = +sortDescriptorWithKey:ascending: +sortDescriptorWithKey:ascending:selector: +sortDescriptorWithKey:ascending:comparator:
+NSPredicate NSObject
+  NSPredicate +predicateWithFormat: +predicateWithFormat:argumentArray: +predicateWithBlock: +predicateWithValue: -predicateWithSubstitutionVariables:
+  NSString -predicateFormat
+NSCompoundPredicate NSPredicate
+  NSCompoundPredicate +andPredicateWithSubpredicates: +orPredicateWithSubpredicates: +notPredicateWithSubpredicate:
+NSComparisonPredicate NSPredicate
+NSExpression NSObject
+  NSExpression +expressionForConstantValue: +expressionForKeyPath: +expressionForVariable: +expressionWithFormat:
+
+NSValue NSObject
+  NSValue +valueWithBytes:objCType: +valueWithPointer: +valueWithNonretainedObject: +valueWithRange:
+NSNumber NSValue
+  NSNumber +numberWithBool: +numberWithInt: +numberWithUnsignedInt: +numberWithInteger: +numberWithUnsignedInteger: +numberWithLong: +numberWithUnsignedLong: +numberWithLongLong: +numberWithUnsignedLongLong: +numberWithFloat: +numberWithDouble: +numberWithChar: +numberWithUnsignedChar: +numberWithShort: +numberWithUnsignedShort:
+  NSString -stringValue -descriptionWithLocale:
+NSDecimalNumber NSNumber
+  NSDecimalNumber +decimalNumberWithString: +decimalNumberWithDecimal: +zero +one +notANumber -decimalNumberByAdding: -decimalNumberBySubtracting: -decimalNumberByMultiplyingBy: -decimalNumberByDividingBy:
+NSNull NSObject
+  NSNull +null
+NSData NSObject
+  = +data +dataWithBytes:length: +dataWithBytesNoCopy:length: +dataWithBytesNoCopy:length:freeWhenDone: +dataWithContentsOfFile: +dataWithContentsOfURL: +dataWithContentsOfFile:options:error: +dataWithContentsOfURL:options:error: +dataWithData:
+  NSData -copy -subdataWithRange: -base64EncodedDataWithOptions:
+  NSMutableData -mutableCopy
+  NSString -base64EncodedStringWithOptions:
+NSMutableData NSData
+  = +dataWithCapacity: +dataWithLength:
+NSDate NSObject
+  = +date +dateWithTimeIntervalSinceNow: +dateWithTimeIntervalSince1970: +dateWithTimeIntervalSinceReferenceDate: +dateWithTimeInterval:sinceDate: -dateByAddingTimeInterval:
+  NSDate +distantPast +distantFuture +now -earlierDate: -laterDate:
+NSDateComponents NSObject
+  NSDate -date
+NSCalendar NSObject
+  NSCalendar +currentCalendar +autoupdatingCurrentCalendar +calendarWithIdentifier:
+  NSDate -dateFromComponents: -dateByAddingComponents:toDate:options: -dateByAddingUnit:value:toDate:options: -startOfDayForDate: -dateBySettingHour:minute:second:ofDate:options: -nextDateAfterDate:matchingComponents:options:
+  NSDateComponents -components:fromDate: -components:fromDate:toDate:options: -componentsInTimeZone:fromDate:
+  NSLocale -locale
+  NSTimeZone -timeZone
+NSTimeZone NSObject
+  = +timeZoneWithName: +timeZoneForSecondsFromGMT: +timeZoneWithAbbreviation:
+  NSTimeZone +localTimeZone +systemTimeZone +defaultTimeZone
+  NSString -name -abbreviation
+  NSArray +knownTimeZoneNames
+NSLocale NSObject
+  = +localeWithLocaleIdentifier:
+  NSLocale +currentLocale +autoupdatingCurrentLocale +systemLocale
+  NSString -localeIdentifier -languageCode -countryCode -displayNameForKey:value: -localizedStringForLanguageCode: -localizedStringForCountryCode: -currencyCode -currencySymbol -decimalSeparator +canonicalLanguageIdentifierFromString:
+  NSArray +preferredLanguages +availableLocaleIdentifiers
+NSFormatter NSObject
+  NSString -stringForObjectValue:
+NSDateFormatter NSFormatter
+  NSString -stringFromDate: -dateFormat +localizedStringFromDate:dateStyle:timeStyle: +dateFormatFromTemplate:options:locale:
+  NSDate -dateFromString:
+  NSLocale -locale
+  NSTimeZone -timeZone
+  NSCalendar -calendar
+NSNumberFormatter NSFormatter
+  NSString -stringFromNumber: +localizedStringFromNumber:numberStyle: -positiveFormat -negativeFormat -decimalSeparator -currencyCode
+  NSNumber -numberFromString: -minimum -maximum
+  NSLocale -locale
+NSByteCountFormatter NSFormatter
+  NSString -stringFromByteCount: +stringFromByteCount:countStyle:
+NSDateComponentsFormatter NSFormatter
+  NSString -stringFromTimeInterval: -stringFromDateComponents: -stringFromDate:toDate:
+NSISO8601DateFormatter NSFormatter
+  NSString -stringFromDate:
+  NSDate -dateFromString:
+NSRegularExpression NSObject
+  NSRegularExpression +regularExpressionWithPattern:options:error:
+  NSArray -matchesInString:options:range:
+  NSTextCheckingResult -firstMatchInString:options:range:
+  NSString -stringByReplacingMatchesInString:options:range:withTemplate: +escapedPatternForString: -pattern
+NSDataDetector NSRegularExpression
+  NSDataDetector +dataDetectorWithTypes:error:
+NSTextCheckingResult NSObject
+NSScanner NSObject
+  NSString -string
+NSUUID NSObject
+  = +UUID
+  NSString -UUIDString
+
+NSURL NSObject
+  = +URLWithString: +URLWithString:relativeToURL:
+  NSURL +fileURLWithPath: +fileURLWithPath:isDirectory: +fileURLWithPath:isDirectory:relativeToURL: +fileURLWithPath:relativeToURL: +fileURLWithPathComponents: -absoluteURL -baseURL -standardizedURL -URLByAppendingPathComponent: -URLByAppendingPathComponent:isDirectory: -URLByAppendingPathExtension: -URLByDeletingLastPathComponent -URLByDeletingPathExtension -URLByStandardizingPath -URLByResolvingSymlinksInPath -filePathURL -fileReferenceURL
+  NSString -absoluteString -relativeString -scheme -host -path -query -fragment -user -password -relativePath -lastPathComponent -pathExtension -resourceSpecifier
+  NSArray -pathComponents
+  NSNumber -port
+  NSData -bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:
+  NSDictionary -resourceValuesForKeys:error:
+NSURLComponents NSObject
+  = +componentsWithString: +componentsWithURL:resolvingAgainstBaseURL:
+  NSURL -URL
+  NSString -string -scheme -host -path -query -fragment
+  NSArray -queryItems
+NSURLQueryItem NSObject
+  = +queryItemWithName:value:
+  NSString -name -value
+NSURLRequest NSObject
+  = +requestWithURL: +requestWithURL:cachePolicy:timeoutInterval:
+  NSURLRequest -copy
+  NSMutableURLRequest -mutableCopy
+  NSURL -URL -mainDocumentURL
+  NSString -HTTPMethod -valueForHTTPHeaderField:
+  NSDictionary -allHTTPHeaderFields
+  NSData -HTTPBody
+NSMutableURLRequest NSURLRequest
+NSURLResponse NSObject
+  NSURL -URL
+  NSString -MIMEType -textEncodingName -suggestedFilename
+NSHTTPURLResponse NSURLResponse
+  NSDictionary -allHeaderFields
+  NSString +localizedStringForStatusCode: -valueForHTTPHeaderField:
+NSURLSession NSObject
+  NSURLSession +sharedSession +sessionWithConfiguration: +sessionWithConfiguration:delegate:delegateQueue:
+  NSURLSessionConfiguration -configuration
+  NSOperationQueue -delegateQueue
+  NSURLSessionDataTask -dataTaskWithRequest: -dataTaskWithURL: -dataTaskWithRequest:completionHandler: -dataTaskWithURL:completionHandler:
+  NSURLSessionDownloadTask -downloadTaskWithRequest: -downloadTaskWithURL: -downloadTaskWithResumeData: -downloadTaskWithRequest:completionHandler: -downloadTaskWithURL:completionHandler:
+  NSURLSessionUploadTask -uploadTaskWithRequest:fromFile: -uploadTaskWithRequest:fromData: -uploadTaskWithRequest:fromData:completionHandler: -uploadTaskWithRequest:fromFile:completionHandler:
+NSURLSessionConfiguration NSObject
+  NSURLSessionConfiguration +defaultSessionConfiguration +ephemeralSessionConfiguration +backgroundSessionConfigurationWithIdentifier:
+NSURLSessionTask NSObject
+  NSURLRequest -originalRequest -currentRequest
+  NSURLResponse -response
+  NSError -error
+  NSString -taskDescription
+NSURLSessionDataTask NSURLSessionTask
+NSURLSessionUploadTask NSURLSessionDataTask
+NSURLSessionDownloadTask NSURLSessionTask
+NSURLCache NSObject
+  NSURLCache +sharedURLCache
+NSURLCredential NSObject
+  NSURLCredential +credentialWithUser:password:persistence: +credentialForTrust: +credentialWithIdentity:certificates:persistence:
+NSHTTPCookieStorage NSObject
+  NSHTTPCookieStorage +sharedHTTPCookieStorage
+  NSArray -cookies -cookiesForURL:
+NSHTTPCookie NSObject
+  NSHTTPCookie +cookieWithProperties:
+  NSString -name -value -domain -path
+
+NSBundle NSObject
+  = +bundleWithPath: +bundleWithURL:
+  NSBundle +mainBundle +bundleForClass: +bundleWithIdentifier:
+  NSArray +allBundles +allFrameworks -localizations -preferredLocalizations -pathsForResourcesOfType:inDirectory: -URLsForResourcesWithExtension:subdirectory:
+  NSString -bundlePath -resourcePath -executablePath -bundleIdentifier -privateFrameworksPath -sharedSupportPath -builtInPlugInsPath -pathForResource:ofType: -pathForResource:ofType:inDirectory: -pathForAuxiliaryExecutable: -localizedStringForKey:value:table:
+  NSURL -bundleURL -resourceURL -executableURL -builtInPlugInsURL -sharedSupportURL -appStoreReceiptURL -URLForResource:withExtension: -URLForResource:withExtension:subdirectory: -URLForAuxiliaryExecutable:
+  NSDictionary -infoDictionary -localizedInfoDictionary
+NSUserDefaults NSObject
+  NSUserDefaults +standardUserDefaults
+  NSString -stringForKey:
+  NSArray -arrayForKey: -stringArrayForKey:
+  NSDictionary -dictionaryForKey: -dictionaryRepresentation -persistentDomainForName: -volatileDomainForName:
+  NSData -dataForKey:
+  NSURL -URLForKey:
+NSNotificationCenter NSObject
+  NSNotificationCenter +defaultCenter
+NSDistributedNotificationCenter NSNotificationCenter
+  NSDistributedNotificationCenter +defaultCenter +notificationCenterForType:
+NSNotificationQueue NSObject
+  NSNotificationQueue +defaultQueue
+NSNotification NSObject
+  = +notificationWithName:object: +notificationWithName:object:userInfo:
+  NSString -name
+  NSDictionary -userInfo
+NSFileManager NSObject
+  NSFileManager +defaultManager
+  NSString -currentDirectoryPath -displayNameAtPath: -destinationOfSymbolicLinkAtPath:error:
+  NSArray -contentsOfDirectoryAtPath:error: -contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error: -subpathsOfDirectoryAtPath:error: -subpathsAtPath: -URLsForDirectory:inDomains: -mountedVolumeURLsIncludingResourceValuesForKeys:options: -componentsToDisplayForPath:
+  NSURL -URLForDirectory:inDomain:appropriateForURL:create:error: -temporaryDirectory -homeDirectoryForCurrentUser -containerURLForSecurityApplicationGroupIdentifier: -URLForUbiquityContainerIdentifier:
+  NSDictionary -attributesOfItemAtPath:error: -attributesOfFileSystemForPath:error:
+  NSData -contentsAtPath:
+  NSDirectoryEnumerator -enumeratorAtPath: -enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:
+NSFileHandle NSObject
+  NSFileHandle +fileHandleWithStandardInput +fileHandleWithStandardOutput +fileHandleWithStandardError +fileHandleWithNullDevice
+  = +fileHandleForReadingAtPath: +fileHandleForWritingAtPath: +fileHandleForUpdatingAtPath: +fileHandleForReadingFromURL:error: +fileHandleForWritingToURL:error: +fileHandleForUpdatingURL:error:
+  NSData -availableData -readDataToEndOfFile -readDataOfLength: -readDataToEndOfFileAndReturnError: -readDataUpToLength:error:
+NSPipe NSObject
+  NSPipe +pipe
+  NSFileHandle -fileHandleForReading -fileHandleForWriting
+NSTask NSObject
+  NSTask +launchedTaskWithLaunchPath:arguments:
+  NSString -launchPath -currentDirectoryPath
+  NSArray -arguments
+  NSDictionary -environment
+NSProcessInfo NSObject
+  NSProcessInfo +processInfo
+  NSString -processName -hostName -operatingSystemVersionString -globallyUniqueString -userName -fullUserName
+  NSArray -arguments
+  NSDictionary -environment
+NSError NSObject
+  = +errorWithDomain:code:userInfo:
+  NSString -domain -localizedDescription -localizedFailureReason -localizedRecoverySuggestion -helpAnchor
+  NSDictionary -userInfo
+  NSArray -localizedRecoveryOptions -underlyingErrors
+NSException NSObject
+  NSException +exceptionWithName:reason:userInfo:
+  NSString -name -reason
+  NSDictionary -userInfo
+  NSArray -callStackSymbols -callStackReturnAddresses
+NSAssertionHandler NSObject
+  NSAssertionHandler +currentHandler
+NSThread NSObject
+  NSThread +currentThread +mainThread
+  NSArray +callStackSymbols +callStackReturnAddresses
+  NSMutableDictionary -threadDictionary
+  NSString -name
+NSRunLoop NSObject
+  NSRunLoop +currentRunLoop +mainRunLoop
+  NSString -currentMode
+NSTimer NSObject
+  NSTimer +scheduledTimerWithTimeInterval:target:selector:userInfo:repeats: +timerWithTimeInterval:target:selector:userInfo:repeats: +scheduledTimerWithTimeInterval:repeats:block: +timerWithTimeInterval:repeats:block: +scheduledTimerWithTimeInterval:invocation:repeats: +timerWithTimeInterval:invocation:repeats:
+  NSDate -fireDate
+NSOperation NSObject
+  NSArray -dependencies
+  NSString -name
+NSBlockOperation NSOperation
+  = +blockOperationWithBlock:
+NSInvocationOperation NSOperation
+NSOperationQueue NSObject
+  NSOperationQueue +mainQueue +currentQueue
+  NSArray -operations
+  NSString -name
+NSLock NSObject
+NSRecursiveLock NSObject
+NSCondition NSObject
+NSConditionLock NSObject
+NSInvocation NSObject
+  NSInvocation +invocationWithMethodSignature:
+  NSMethodSignature -methodSignature
+NSMethodSignature NSObject
+  NSMethodSignature +signatureWithObjCTypes:
+NSUndoManager NSObject
+  NSString -undoActionName -redoActionName -undoMenuItemTitle -redoMenuItemTitle
+NSProgress NSObject
+  NSProgress +progressWithTotalUnitCount: +currentProgress +discreteProgressWithTotalUnitCount: +progressWithTotalUnitCount:parent:pendingUnitCount:
+  NSString -localizedDescription -localizedAdditionalDescription
+NSJSONSerialization NSObject
+  NSData +dataWithJSONObject:options:error:
+NSPropertyListSerialization NSObject
+  NSData +dataWithPropertyList:format:options:error:
+NSCoder NSObject
+NSKeyedArchiver NSCoder
+  NSData +archivedDataWithRootObject: +archivedDataWithRootObject:requiringSecureCoding:error: -encodedData
+NSKeyedUnarchiver NSCoder
+NSXPCConnection NSObject
+  NSXPCConnection +currentConnection
+  NSXPCInterface -remoteObjectInterface -exportedInterface
+  NSString -serviceName
+NSXPCInterface NSObject
+  NSXPCInterface +interfaceWithProtocol:
+NSXPCListener NSObject
+  NSXPCListener +serviceListener +anonymousListener
+  NSXPCListenerEndpoint -endpoint
+NSXPCListenerEndpoint NSObject
+NSStream NSObject
+NSInputStream NSStream
+  = +inputStreamWithData: +inputStreamWithFileAtPath: +inputStreamWithURL:
+NSOutputStream NSStream
+  = +outputStreamToMemory +outputStreamToFileAtPath:append: +outputStreamWithURL:append:
+NSAppleScript NSObject
+  NSAppleEventDescriptor -executeAndReturnError: -executeAppleEvent:error:
+NSAppleEventDescriptor NSObject
+  NSAppleEventDescriptor +nullDescriptor +listDescriptor +recordDescriptor +descriptorWithString: +descriptorWithInt32: +descriptorWithBoolean: -paramDescriptorForKeyword: -descriptorForKeyword: -descriptorAtIndex:
+  NSString -stringValue
+  NSData -data
+NSAppleEventManager NSObject
+  NSAppleEventManager +sharedAppleEventManager
+NSScriptCommand NSObject
+  NSScriptCommand +currentCommand
+  NSDictionary -arguments -evaluatedArguments
+NSAffineTransform NSObject
+  NSAffineTransform +transform
+
+NSResponder NSObject
+  NSResponder -nextResponder
+  NSMenu -menu
+  NSUndoManager -undoManager
+NSApplication NSResponder
+  NSApplication +sharedApplication
+  NSWindow -keyWindow -mainWindow -modalWindow -windowWithWindowNumber:
+  NSArray -windows -orderedWindows
+  NSMenu -mainMenu -windowsMenu -servicesMenu
+  NSEvent -currentEvent -nextEventMatchingMask:untilDate:inMode:dequeue:
+  NSImage -applicationIconImage
+  NSDockTile -dockTile
+  NSAppearance -appearance -effectiveAppearance
+NSWindow NSResponder
+  = +windowWithContentViewController:
+  NSView -contentView
+  NSViewController -contentViewController
+  NSString -title -representedFilename -frameAutosaveName -subtitle
+  NSResponder -firstResponder
+  NSScreen -screen
+  NSToolbar -toolbar
+  NSWindow -sheetParent -parentWindow -attachedSheet
+  NSArray -childWindows -sheets
+  NSColor -backgroundColor
+  NSButton -standardWindowButton:
+  NSText -fieldEditor:forObject:
+  NSURL -representedURL
+  NSGraphicsContext -graphicsContext
+  NSEvent -currentEvent
+  NSButtonCell -defaultButtonCell
+  NSAppearance -effectiveAppearance
+NSPanel NSWindow
+NSSavePanel NSPanel
+  NSSavePanel +savePanel
+  NSURL -URL -directoryURL
+  NSView -accessoryView
+  NSString -nameFieldStringValue -prompt -message
+  NSArray -allowedFileTypes
+NSOpenPanel NSSavePanel
+  NSOpenPanel +openPanel
+  NSArray -URLs
+NSColorPanel NSPanel
+  NSColorPanel +sharedColorPanel
+  NSColor -color
+NSFontPanel NSPanel
+  NSFontPanel +sharedFontPanel
+NSWindowController NSResponder
+  NSWindow -window
+  NSViewController -contentViewController
+  NSString -windowNibName -windowNibPath
+NSViewController NSResponder
+  NSView -view
+  NSViewController -parentViewController -presentingViewController
+  NSArray -childViewControllers -presentedViewControllers
+  NSString -title -nibName
+  NSStoryboard -storyboard
+  NSExtensionContext -extensionContext
+NSExtensionContext NSObject
+  NSArray -inputItems
+NSSplitViewController NSViewController
+  NSSplitView -splitView
+  NSArray -splitViewItems
+  NSSplitViewItem -splitViewItemForViewController:
+NSSplitViewItem NSObject
+  = +splitViewItemWithViewController: +sidebarWithViewController: +contentListWithViewController:
+  NSViewController -viewController
+NSTabViewController NSViewController
+  NSTabView -tabView
+  NSArray -tabViewItems
+NSStoryboard NSObject
+  NSStoryboard +storyboardWithName:bundle:
+NSNib NSObject
+NSView NSResponder
+  NSWindow -window
+  NSView -superview -hitTest: -viewWithTag: -nextKeyView -opaqueAncestor -previousKeyView
+  NSArray -subviews -constraints -trackingAreas -gestureRecognizers
+  CALayer -layer
+  NSScrollView -enclosingScrollView
+  NSLayoutXAxisAnchor -leadingAnchor -trailingAnchor -leftAnchor -rightAnchor -centerXAnchor
+  NSLayoutYAxisAnchor -topAnchor -bottomAnchor -centerYAnchor -firstBaselineAnchor -lastBaselineAnchor
+  NSLayoutDimension -widthAnchor -heightAnchor
+  NSLayoutGuide -safeAreaLayoutGuide -layoutMarginsGuide
+  NSBitmapImageRep -bitmapImageRepForCachingDisplayInRect:
+  NSString -toolTip
+  NSAppearance -appearance -effectiveAppearance
+NSControl NSView
+  NSString -stringValue
+  NSAttributedString -attributedStringValue
+  NSFont -font
+  NSText -currentEditor
+NSButton NSControl
+  = +buttonWithTitle:target:action: +buttonWithImage:target:action: +buttonWithTitle:image:target:action: +checkboxWithTitle:target:action: +radioButtonWithTitle:target:action:
+  NSString -title -alternateTitle -keyEquivalent
+  NSImage -image -alternateImage
+  NSAttributedString -attributedTitle
+NSPopUpButton NSButton
+  NSMenu -menu
+  NSMenuItem -selectedItem -itemAtIndex: -itemWithTitle: -lastItem
+  NSArray -itemArray -itemTitles
+  NSString -titleOfSelectedItem -itemTitleAtIndex:
+NSTextField NSControl
+  = +labelWithString: +wrappingLabelWithString: +labelWithAttributedString: +textFieldWithString:
+  NSColor -textColor -backgroundColor
+  NSString -placeholderString
+NSSecureTextField NSTextField
+NSSearchField NSTextField
+  NSArray -recentSearches
+NSComboBox NSTextField
+NSTokenField NSTextField
+NSImageView NSControl
+  = +imageViewWithImage:
+  NSImage -image
+NSSlider NSControl
+  = +sliderWithTarget:action: +sliderWithValue:minValue:maxValue:target:action:
+NSStepper NSControl
+NSSwitch NSControl
+NSLevelIndicator NSControl
+NSColorWell NSControl
+  NSColor -color
+NSDatePicker NSControl
+  NSDate -dateValue -minDate -maxDate
+NSSegmentedControl NSControl
+  = +segmentedControlWithLabels:trackingMode:target:action: +segmentedControlWithImages:trackingMode:target:action:
+  NSString -labelForSegment:
+  NSImage -imageForSegment:
+  NSMenu -menuForSegment:
+NSPathControl NSControl
+  NSURL -URL
+NSTableView NSControl
+  NSArray -tableColumns -sortDescriptors
+  NSIndexSet -selectedRowIndexes -selectedColumnIndexes -hiddenRowIndexes
+  NSTableColumn -tableColumnWithIdentifier: -highlightedTableColumn
+  NSTableHeaderView -headerView
+  NSView -cornerView
+  NSTableRowView -rowViewAtRow:makeIfNecessary:
+NSOutlineView NSTableView
+  NSTableColumn -outlineTableColumn
+NSTableColumn NSObject
+  NSString -title -identifier
+  NSTableView -tableView
+  NSSortDescriptor -sortDescriptorPrototype
+NSTableHeaderView NSView
+  NSTableView -tableView
+NSTableCellView NSView
+  NSTextField -textField
+  NSImageView -imageView
+NSTableRowView NSView
+  NSColor -backgroundColor
+NSText NSView
+  NSString -string
+  NSFont -font
+  NSColor -textColor -backgroundColor
+NSTextView NSText
+  NSTextStorage -textStorage
+  NSLayoutManager -layoutManager
+  NSTextContainer -textContainer
+  NSDictionary -typingAttributes -selectedTextAttributes -linkTextAttributes
+  NSArray -selectedRanges
+  NSParagraphStyle -defaultParagraphStyle
+  NSColor -insertionPointColor
+NSTextStorage NSMutableAttributedString
+  NSArray -layoutManagers
+NSLayoutManager NSObject
+  NSTextStorage -textStorage
+  NSArray -textContainers
+  NSTextContainer -textContainerForGlyphAtIndex:effectiveRange:
+  NSTextView -firstTextView
+NSTextContainer NSObject
+  NSLayoutManager -layoutManager
+NSTextAttachment NSObject
+  NSFileWrapper -fileWrapper
+NSFileWrapper NSObject
+  NSData -regularFileContents -serializedRepresentation
+  NSDictionary -fileWrappers
+  NSString -filename -preferredFilename
+NSScrollView NSView
+  NSClipView -contentView
+  NSScroller -verticalScroller -horizontalScroller
+  NSColor -backgroundColor
+NSClipView NSView
+  NSColor -backgroundColor
+NSScroller NSControl
+NSSplitView NSView
+  NSArray -arrangedSubviews
+  NSColor -dividerColor
+NSStackView NSView
+  = +stackViewWithViews:
+  NSArray -arrangedSubviews -views
+NSGridView NSView
+  = +gridViewWithViews: +gridViewWithNumberOfColumns:rows:
+NSTabView NSView
+  NSTabViewItem -selectedTabViewItem -tabViewItemAtIndex: -tabViewItemAtPoint:
+  NSArray -tabViewItems
+NSTabViewItem NSObject
+  = +tabViewItemWithViewController:
+  NSString -label
+  NSView -view
+  NSTabView -tabView
+  NSViewController -viewController
+NSBox NSView
+  NSString -title
+NSProgressIndicator NSView
+NSVisualEffectView NSView
+NSCollectionView NSView
+  NSArray -visibleItems
+  NSSet -selectionIndexPaths -indexPathsForVisibleItems
+  NSIndexSet -selectionIndexes
+  NSCollectionViewItem -itemAtIndex: -itemAtIndexPath: -makeItemWithIdentifier:forIndexPath:
+  NSIndexPath -indexPathForItem: -indexPathForItemAtPoint:
+NSCollectionViewItem NSViewController
+  NSCollectionView -collectionView
+  NSTextField -textField
+  NSImageView -imageView
+NSCell NSObject
+  NSString -stringValue -title
+  NSAttributedString -attributedStringValue
+  NSImage -image
+  NSFont -font
+  NSView -controlView
+NSActionCell NSCell
+NSButtonCell NSActionCell
+  NSAttributedString -attributedTitle
+NSTextFieldCell NSActionCell
+  NSColor -textColor -backgroundColor
+NSImageCell NSCell
+NSMenu NSObject
+  NSMenuItem -itemAtIndex: -itemWithTag: -itemWithTitle: -addItemWithTitle:action:keyEquivalent: -insertItemWithTitle:action:keyEquivalent:atIndex: -highlightedItem
+  NSArray -itemArray
+  NSMenu -supermenu
+  NSString -title
+NSMenuItem NSObject
+  NSMenuItem +separatorItem -parentItem
+  NSMenu -submenu -menu
+  NSString -title -keyEquivalent -toolTip
+  NSAttributedString -attributedTitle
+  NSImage -image
+  NSView -view
+NSStatusBar NSObject
+  NSStatusBar +systemStatusBar
+  NSStatusItem -statusItemWithLength:
+NSStatusItem NSObject
+  NSStatusBarButton -button
+  NSMenu -menu
+  NSStatusBar -statusBar
+NSStatusBarButton NSButton
+NSToolbar NSObject
+  NSArray -items -visibleItems
+  NSString -identifier
+NSToolbarItem NSObject
+  NSString -itemIdentifier -label -paletteLabel -toolTip
+  NSView -view
+  NSImage -image
+  NSToolbar -toolbar
+NSToolbarItemGroup NSToolbarItem
+  NSArray -subitems
+NSPopover NSResponder
+  NSViewController -contentViewController
+NSAlert NSObject
+  NSAlert +alertWithError:
+  NSButton -addButtonWithTitle: -suppressionButton
+  NSArray -buttons
+  NSString -messageText -informativeText
+  NSWindow -window
+  NSView -accessoryView
+  NSImage -icon
+NSEvent NSObject
+  NSString -characters -charactersIgnoringModifiers
+  NSWindow -window
+  NSEvent +mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure: +keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode: +otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:
+NSScreen NSObject
+  NSScreen +mainScreen +deepestScreen
+  NSArray +screens
+  NSDictionary -deviceDescription
+  NSString -localizedName
+NSCursor NSObject
+  NSCursor +currentCursor +arrowCursor +IBeamCursor +pointingHandCursor +closedHandCursor +openHandCursor +resizeLeftRightCursor +resizeUpDownCursor +crosshairCursor +operationNotAllowedCursor +dragCopyCursor +contextualMenuCursor
+  NSImage -image
+NSTrackingArea NSObject
+NSImage NSObject
+  NSImage +imageNamed: +imageWithSystemSymbolName:accessibilityDescription: +imageWithSize:flipped:drawingHandler: -imageWithSymbolConfiguration:
+  NSArray -representations
+  NSData -TIFFRepresentation -TIFFRepresentationUsingCompression:factor:
+  NSString -name -accessibilityDescription
+NSImageRep NSObject
+NSBitmapImageRep NSImageRep
+  = +imageRepWithData:
+  NSData -representationUsingType:properties: -TIFFRepresentation
+  NSColor -colorAtX:y:
+NSImageSymbolConfiguration NSObject
+  = +configurationWithPointSize:weight: +configurationWithPointSize:weight:scale: +configurationWithTextStyle:
+NSColor NSObject
+  NSColor +blackColor +darkGrayColor +lightGrayColor +whiteColor +grayColor +redColor +greenColor +blueColor +cyanColor +yellowColor +magentaColor +orangeColor +purpleColor +brownColor +clearColor +labelColor +secondaryLabelColor +tertiaryLabelColor +quaternaryLabelColor +textColor +textBackgroundColor +selectedTextColor +selectedTextBackgroundColor +controlColor +controlBackgroundColor +controlTextColor +disabledControlTextColor +selectedControlColor +selectedControlTextColor +alternateSelectedControlTextColor +selectedContentBackgroundColor +unemphasizedSelectedContentBackgroundColor +controlAccentColor +windowBackgroundColor +underPageBackgroundColor +windowFrameTextColor +gridColor +headerTextColor +separatorColor +linkColor +placeholderTextColor +systemRedColor +systemGreenColor +systemBlueColor +systemOrangeColor +systemYellowColor +systemBrownColor +systemPinkColor +systemPurpleColor +systemGrayColor +keyboardFocusIndicatorColor +colorWithSRGBRed:green:blue:alpha: +colorWithCalibratedRed:green:blue:alpha: +colorWithDeviceRed:green:blue:alpha: +colorWithRed:green:blue:alpha: +colorWithCalibratedWhite:alpha: +colorWithDeviceWhite:alpha: +colorWithWhite:alpha: +colorWithCalibratedHue:saturation:brightness:alpha: +colorWithHue:saturation:brightness:alpha: +colorNamed: +colorNamed:bundle: +colorWithPatternImage: +colorWithCGColor: +colorWithName:dynamicProvider: -colorWithAlphaComponent: -colorUsingColorSpace: -blendedColorWithFraction:ofColor: -highlightWithLevel: -shadowWithLevel:
+  NSColorSpace -colorSpace
+NSColorSpace NSObject
+  NSColorSpace +sRGBColorSpace +genericRGBColorSpace +deviceRGBColorSpace +genericGrayColorSpace +deviceGrayColorSpace +extendedSRGBColorSpace +displayP3ColorSpace
+NSFont NSObject
+  NSFont +systemFontOfSize: +systemFontOfSize:weight: +boldSystemFontOfSize: +fontWithName:size: +fontWithDescriptor:size: +userFontOfSize: +userFixedPitchFontOfSize: +labelFontOfSize: +menuFontOfSize: +messageFontOfSize: +toolTipsFontOfSize: +titleBarFontOfSize: +controlContentFontOfSize: +monospacedDigitSystemFontOfSize:weight: +monospacedSystemFontOfSize:weight: +preferredFontForTextStyle:options: -fontWithSize:
+  NSString -fontName -familyName -displayName
+  NSFontDescriptor -fontDescriptor
+NSFontDescriptor NSObject
+  NSFontDescriptor -fontDescriptorWithSymbolicTraits: -fontDescriptorByAddingAttributes: -fontDescriptorWithSize: -fontDescriptorWithFamily: +fontDescriptorWithName:size: +fontDescriptorWithFontAttributes:
+NSFontManager NSObject
+  NSFontManager +sharedFontManager
+  NSFont -convertFont: -convertFont:toHaveTrait: -convertFont:toNotHaveTrait: -convertFont:toSize: -convertFont:toFamily: -selectedFont -fontWithFamily:traits:weight:size:
+  NSArray -availableFonts -availableFontFamilies -availableMembersOfFontFamily:
+NSParagraphStyle NSObject
+  NSParagraphStyle +defaultParagraphStyle -copy
+  NSMutableParagraphStyle -mutableCopy
+NSMutableParagraphStyle NSParagraphStyle
+NSShadow NSObject
+NSBezierPath NSObject
+  NSBezierPath +bezierPath +bezierPathWithRect: +bezierPathWithOvalInRect: +bezierPathWithRoundedRect:xRadius:yRadius: -bezierPathByFlatteningPath -bezierPathByReversingPath
+NSGradient NSObject
+NSGraphicsContext NSObject
+  NSGraphicsContext +currentContext +graphicsContextWithBitmapImageRep: +graphicsContextWithCGContext:flipped:
+NSAppearance NSObject
+  NSAppearance +appearanceNamed: +currentDrawingAppearance
+  NSString -name -bestMatchFromAppearancesWithNames:
+NSPasteboard NSObject
+  NSPasteboard +generalPasteboard +pasteboardWithName: +pasteboardWithUniqueName
+  NSString -stringForType: -name -availableTypeFromArray:
+  NSData -dataForType:
+  NSArray -types -pasteboardItems -readObjectsForClasses:options:
+NSPasteboardItem NSObject
+  NSString -stringForType:
+  NSData -dataForType:
+  NSArray -types
+NSWorkspace NSObject
+  NSWorkspace +sharedWorkspace
+  NSNotificationCenter -notificationCenter
+  NSRunningApplication -frontmostApplication -menuBarOwningApplication
+  NSArray -runningApplications
+  NSImage -iconForFile: -iconForFiles: -iconForContentType: -iconForFileType:
+  NSURL -URLForApplicationToOpenURL: -URLForApplicationWithBundleIdentifier: -desktopImageURLForScreen:
+NSRunningApplication NSObject
+  NSRunningApplication +currentApplication +runningApplicationWithProcessIdentifier:
+  NSArray +runningApplicationsWithBundleIdentifier:
+  NSString -bundleIdentifier -localizedName
+  NSURL -bundleURL -executableURL
+  NSImage -icon
+NSDockTile NSObject
+  NSView -contentView
+  NSString -badgeLabel
+NSDocument NSObject
+  NSURL -fileURL -autosavedContentsFileURL
+  NSString -fileType -displayName -defaultDraftName
+  NSArray -windowControllers
+  NSUndoManager -undoManager
+  NSWindow -windowForSheet
+  NSPrintInfo -printInfo
+  NSDate -fileModificationDate
+NSDocumentController NSObject
+  NSDocumentController +sharedDocumentController
+  NSDocument -currentDocument -documentForURL: -documentForWindow:
+  NSArray -documents -recentDocumentURLs
+NSPrintInfo NSObject
+  NSPrintInfo +sharedPrintInfo
+  NSMutableDictionary -dictionary
+NSPrintOperation NSObject
+  NSPrintOperation +printOperationWithView: +printOperationWithView:printInfo: +currentOperation
+  NSPrintPanel -printPanel
+  NSPrintInfo -printInfo
+NSPrintPanel NSObject
+  NSPrintPanel +printPanel
+NSAnimationContext NSObject
+  NSAnimationContext +currentContext
+NSController NSObject
+NSUserDefaultsController NSController
+  NSUserDefaultsController +sharedUserDefaultsController
+NSObjectController NSController
+  NSArray -selectedObjects
+NSArrayController NSObjectController
+  NSIndexSet -selectionIndexes
+  NSArray -sortDescriptors
+  NSPredicate -filterPredicate
+NSTreeController NSObjectController
+  NSArray -selectedNodes -selectionIndexPaths
+NSTreeNode NSObject
+  NSTreeNode +treeNodeWithRepresentedObject: -parentNode
+  NSArray -childNodes
+  NSMutableArray -mutableChildNodes
+  NSIndexPath -indexPath
+NSGestureRecognizer NSObject
+  NSView -view
+NSClickGestureRecognizer NSGestureRecognizer
+NSPanGestureRecognizer NSGestureRecognizer
+NSSharingService NSObject
+  NSSharingService +sharingServiceNamed:
+NSSound NSObject
+  NSSound +soundNamed:
+NSSpellChecker NSObject
+  NSSpellChecker +sharedSpellChecker
+NSHelpManager NSObject
+  NSHelpManager +sharedHelpManager
+
+NSLayoutConstraint NSObject
+  = +constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:
+  NSArray +constraintsWithVisualFormat:options:metrics:views:
+NSLayoutAnchor NSObject
+  NSLayoutConstraint -constraintEqualToAnchor: -constraintEqualToAnchor:constant: -constraintGreaterThanOrEqualToAnchor: -constraintGreaterThanOrEqualToAnchor:constant: -constraintLessThanOrEqualToAnchor: -constraintLessThanOrEqualToAnchor:constant:
+NSLayoutXAxisAnchor NSLayoutAnchor
+NSLayoutYAxisAnchor NSLayoutAnchor
+NSLayoutDimension NSLayoutAnchor
+  NSLayoutConstraint -constraintEqualToConstant: -constraintGreaterThanOrEqualToConstant: -constraintLessThanOrEqualToConstant: -constraintEqualToAnchor:multiplier: -constraintEqualToAnchor:multiplier:constant:
+NSLayoutGuide NSObject
+  NSLayoutXAxisAnchor -leadingAnchor -trailingAnchor -leftAnchor -rightAnchor -centerXAnchor
+  NSLayoutYAxisAnchor -topAnchor -bottomAnchor -centerYAnchor
+  NSLayoutDimension -widthAnchor -heightAnchor
+
+CALayer NSObject
+  = +layer
+  CALayer -superlayer -presentationLayer -modelLayer -mask -hitTest:
+  NSArray -sublayers -animationKeys -filters
+  CAAnimation -animationForKey:
+  NSString -name
+CAShapeLayer CALayer
+CATextLayer CALayer
+CAGradientLayer CALayer
+  NSArray -colors -locations
+CAAnimation NSObject
+  = +animation
+  CAMediaTimingFunction -timingFunction
+CAPropertyAnimation CAAnimation
+  = +animationWithKeyPath:
+  NSString -keyPath
+CABasicAnimation CAPropertyAnimation
+CAKeyframeAnimation CAPropertyAnimation
+CASpringAnimation CABasicAnimation
+CAAnimationGroup CAAnimation
+CATransition CAAnimation
+CAMediaTimingFunction NSObject
+  = +functionWithName: +functionWithControlPoints::::
+CATransaction NSObject
+CADisplayLink NSObject
+
+NSManagedObject NSObject
+  NSManagedObjectContext -managedObjectContext
+  NSEntityDescription -entity
+  NSManagedObjectID -objectID
+NSManagedObjectID NSObject
+NSManagedObjectContext NSObject
+  NSPersistentStoreCoordinator -persistentStoreCoordinator
+  NSArray -executeFetchRequest:error:
+  NSManagedObject -objectWithID: -existingObjectWithID:error: -objectRegisteredForID:
+  NSSet -insertedObjects -updatedObjects -deletedObjects -registeredObjects
+NSPersistentStoreCoordinator NSObject
+  NSManagedObjectModel -managedObjectModel
+  NSArray -persistentStores
+NSManagedObjectModel NSObject
+  NSDictionary -entitiesByName
+  NSArray -entities
+NSEntityDescription NSObject
+  NSEntityDescription +entityForName:inManagedObjectContext:
+  NSManagedObject +insertNewObjectForEntityForName:inManagedObjectContext:
+NSPersistentStoreRequest NSObject
+NSFetchRequest NSPersistentStoreRequest
+  = +fetchRequestWithEntityName:
+
+UIResponder NSObject
+  UIResponder -nextResponder
+  NSUndoManager -undoManager
+UIApplication UIResponder
+  UIApplication +sharedApplication
+  UIWindow -keyWindow
+  NSArray -windows
+  NSSet -connectedScenes
+UIView UIResponder
+  UIWindow -window
+  UIView -superview -hitTest:withEvent: -viewWithTag: -snapshotViewAfterScreenUpdates:
+  NSArray -subviews -constraints -gestureRecognizers
+  CALayer -layer
+  UIColor -backgroundColor -tintColor
+  NSLayoutXAxisAnchor -leadingAnchor -trailingAnchor -leftAnchor -rightAnchor -centerXAnchor
+  NSLayoutYAxisAnchor -topAnchor -bottomAnchor -centerYAnchor -firstBaselineAnchor -lastBaselineAnchor
+  NSLayoutDimension -widthAnchor -heightAnchor
+  UILayoutGuide -safeAreaLayoutGuide -layoutMarginsGuide
+  UITraitCollection -traitCollection
+UIWindow UIView
+  UIViewController -rootViewController
+  UIScreen -screen
+UIViewController UIResponder
+  UIView -view
+  UINavigationController -navigationController
+  UITabBarController -tabBarController
+  UINavigationItem -navigationItem
+  UIViewController -parentViewController -presentedViewController -presentingViewController
+  NSArray -childViewControllers -toolbarItems
+  NSString -title
+  UIStoryboard -storyboard
+  UITraitCollection -traitCollection
+UINavigationController UIViewController
+  UIViewController -topViewController -visibleViewController -popViewControllerAnimated:
+  NSArray -viewControllers -popToRootViewControllerAnimated:
+  UINavigationBar -navigationBar
+UITabBarController UIViewController
+  UIViewController -selectedViewController
+  NSArray -viewControllers
+  UITabBar -tabBar
+UITableViewController UIViewController
+  UITableView -tableView
+UICollectionViewController UIViewController
+  UICollectionView -collectionView
+UIAlertController UIViewController
+  = +alertControllerWithTitle:message:preferredStyle:
+  NSArray -textFields -actions
+UIAlertAction NSObject
+  = +actionWithTitle:style:handler:
+UIActivityViewController UIViewController
+UINavigationBar UIView
+UITabBar UIView
+UINavigationItem NSObject
+  UIBarButtonItem -leftBarButtonItem -rightBarButtonItem -backBarButtonItem
+  UIView -titleView
+  NSString -title
+UIBarItem NSObject
+UIBarButtonItem UIBarItem
+UITabBarItem UIBarItem
+UIControl UIView
+UIButton UIControl
+  = +buttonWithType:
+  UILabel -titleLabel
+  UIImageView -imageView
+  NSString -currentTitle -titleForState:
+  UIImage -currentImage -imageForState:
+UILabel UIView
+  NSString -text
+  UIFont -font
+  UIColor -textColor
+  NSAttributedString -attributedText
+UITextField UIControl
+  NSString -text -placeholder
+  UIFont -font
+  UIColor -textColor
+UISwitch UIControl
+UISlider UIControl
+UISegmentedControl UIControl
+UIPageControl UIControl
+UIImageView UIView
+  UIImage -image
+UIScrollView UIView
+  UIPanGestureRecognizer -panGestureRecognizer
+UITextView UIScrollView
+  NSString -text
+  UIFont -font
+  NSTextStorage -textStorage
+UITableView UIScrollView
+  UITableViewCell -cellForRowAtIndexPath: -dequeueReusableCellWithIdentifier: -dequeueReusableCellWithIdentifier:forIndexPath:
+  NSIndexPath -indexPathForSelectedRow -indexPathForCell: -indexPathForRowAtPoint:
+  NSArray -visibleCells -indexPathsForVisibleRows -indexPathsForSelectedRows
+  UIView -tableHeaderView -tableFooterView
+UITableViewCell UIView
+  UIView -contentView -accessoryView
+  UILabel -textLabel -detailTextLabel
+  UIImageView -imageView
+  NSString -reuseIdentifier
+UICollectionView UIScrollView
+  UICollectionViewCell -cellForItemAtIndexPath:
+  NSIndexPath -indexPathForCell: -indexPathForItemAtPoint:
+  NSArray -visibleCells -indexPathsForVisibleItems -indexPathsForSelectedItems
+  UICollectionViewLayout -collectionViewLayout
+UICollectionReusableView UIView
+UICollectionViewCell UICollectionReusableView
+  UIView -contentView
+UICollectionViewLayout NSObject
+  UICollectionView -collectionView
+UICollectionViewFlowLayout UICollectionViewLayout
+UIStackView UIView
+  NSArray -arrangedSubviews
+UIActivityIndicatorView UIView
+UIProgressView UIView
+UIVisualEffectView UIView
+  UIView -contentView
+UIToolbar UIView
+UILayoutGuide NSObject
+  NSLayoutXAxisAnchor -leadingAnchor -trailingAnchor -centerXAnchor
+  NSLayoutYAxisAnchor -topAnchor -bottomAnchor -centerYAnchor
+  NSLayoutDimension -widthAnchor -heightAnchor
+UIGestureRecognizer NSObject
+  UIView -view
+UITapGestureRecognizer UIGestureRecognizer
+UIPanGestureRecognizer UIGestureRecognizer
+UILongPressGestureRecognizer UIGestureRecognizer
+UISwipeGestureRecognizer UIGestureRecognizer
+UIPinchGestureRecognizer UIGestureRecognizer
+UIColor NSObject
+  UIColor +blackColor +whiteColor +clearColor +redColor +greenColor +blueColor +grayColor +lightGrayColor +darkGrayColor +yellowColor +orangeColor +purpleColor +labelColor +secondaryLabelColor +systemBackgroundColor +secondarySystemBackgroundColor +systemRedColor +systemBlueColor +systemGreenColor +systemGrayColor +separatorColor +colorWithRed:green:blue:alpha: +colorWithWhite:alpha: +colorWithHue:saturation:brightness:alpha: +colorNamed: +colorWithCGColor: +colorWithDynamicProvider: +colorWithPatternImage: -colorWithAlphaComponent:
+UIFont NSObject
+  UIFont +systemFontOfSize: +systemFontOfSize:weight: +boldSystemFontOfSize: +italicSystemFontOfSize: +fontWithName:size: +fontWithDescriptor:size: +preferredFontForTextStyle: +monospacedDigitSystemFontOfSize:weight: -fontWithSize:
+  NSString -fontName -familyName
+UIImage NSObject
+  UIImage +imageNamed: +imageWithData: +imageWithData:scale: +imageWithContentsOfFile: +imageWithCGImage: +imageWithCGImage:scale:orientation: +systemImageNamed: +systemImageNamed:withConfiguration: +imageNamed:inBundle:compatibleWithTraitCollection: -imageWithRenderingMode: -resizableImageWithCapInsets: -imageWithTintColor:
+UIDevice NSObject
+  UIDevice +currentDevice
+  NSString -name -model -systemName -systemVersion -localizedModel
+  NSUUID -identifierForVendor
+UIScreen NSObject
+  UIScreen +mainScreen
+  NSArray +screens
+  UITraitCollection -traitCollection
+UITraitCollection NSObject
+UIPasteboard NSObject
+  UIPasteboard +generalPasteboard
+  NSString -string
+  UIImage -image
+  NSURL -URL
+UIBezierPath NSObject
+  = +bezierPath +bezierPathWithRect: +bezierPathWithOvalInRect: +bezierPathWithRoundedRect:cornerRadius: +bezierPathWithRoundedRect:byRoundingCorners:cornerRadii: +bezierPathWithArcCenter:radius:startAngle:endAngle:clockwise:
+UIStoryboard NSObject
+  UIStoryboard +storyboardWithName:bundle:
+UINib NSObject
+  UINib +nibWithNibName:bundle:
+UIScene UIResponder
+UIWindowScene UIScene
+  NSArray -windows
+  UIScreen -screen
+UIEvent NSObject
+  NSSet -allTouches -touchesForView:
+UITouch NSObject
+  UIView -view
+  UIWindow -window
+UIBlurEffect UIVisualEffect
+  UIBlurEffect +effectWithStyle:
+UIVisualEffect NSObject
+UIImpactFeedbackGenerator UIFeedbackGenerator
+UIFeedbackGenerator NSObject

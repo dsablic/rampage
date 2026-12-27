@@ -135,25 +135,111 @@ fn score(name: &str, symbols: &str) -> Score {
 
 #[test]
 fn every_fixture_send_resolves_with_no_false_resolutions() {
-    let arm64 = Score {
+    // The receiver of the one send left is a parameter.
+    let expected = Score {
         sends: 42,
         with_selector: 42,
         in_binary: 30,
-        resolved: 21,
-        ambiguous: 5,
+        resolved: 22,
+        ambiguous: 7,
         covered: 30,
         false_resolutions: 0,
     };
-    // x86-64 keeps `label` and `circle` in stack slots by the time main sends -initials and -area, so those two
-    // receivers are unknown there (candidates, truth included).
-    let x64 = Score { resolved: 20, ambiguous: 4, ..arm64 };
-    for (name, symbols, expected) in [
-        ("objc-dispatch-arm64.macho", "objc-dispatch-arm64.macho", &arm64),
-        ("objc-dispatch-arm64-stripped.macho", "objc-dispatch-arm64.macho", &arm64),
-        ("objc-dispatch-x64.macho", "objc-dispatch-x64.macho", &x64),
-        ("objc-dispatch-x64-stripped.macho", "objc-dispatch-x64.macho", &x64),
+    for (name, symbols) in [
+        ("objc-dispatch-arm64.macho", "objc-dispatch-arm64.macho"),
+        ("objc-dispatch-arm64-stripped.macho", "objc-dispatch-arm64.macho"),
+        ("objc-dispatch-x64.macho", "objc-dispatch-x64.macho"),
+        ("objc-dispatch-x64-stripped.macho", "objc-dispatch-x64.macho"),
     ] {
-        assert_eq!(&score(name, symbols), expected, "{name}");
+        assert_eq!(score(name, symbols), expected, "{name}");
+    }
+}
+
+/// The sends of receivers.m with a receiver that is not simply a class reference or `self`: how each receiver's class
+/// is known, or a dash where it must not be, and the implementations reached (`|` between those of an ambiguous one).
+const RECEIVERS: &[&str] = &[
+    "-[Car drive] ignite: Engine from ivar -> -[Engine ignite]",
+    "-[Car drive] power: Engine from ivar -> -[Engine power] | -[Turbo power]",
+    // An `id` and one known only by its protocol.
+    "-[Car guess] ignite: -",
+    "-[Car guess] ignite: -",
+    "-[Car note] addObject:: NSMutableArray from ivar",
+    // `radio`, `isSpare` (the getter of `spare`) and `extra`, an `id<Ignitable>`.
+    "-[Car listen] ignite: Radio from property -> -[Radio ignite]",
+    "-[Car listen] ignite: Engine from property -> -[Engine ignite]",
+    "-[Car listen] ignite: -",
+    // -takeEngine returns an ivar; -either: one of two of different classes.
+    "-[Car takes] ignite: Engine from returned -> -[Engine ignite]",
+    "-[Car takes] ignite: -",
+    // The variable a block shares may have been replaced by it.
+    "-[Car later] ignite: -",
+    "___12-[Car later]_block_invoke ignite: Engine from capture -> -[Engine ignite]",
+    "___12-[Car later]_block_invoke radio: Car from capture -> -[Car radio]",
+    "___12-[Car later]_block_invoke ignite: Radio from property -> -[Radio ignite]",
+    "-[Truck drive] ignite: Engine from ivar -> -[Engine ignite]",
+    "_make_part new: -",
+    "_made ignite: Engine from returned -> -[Engine ignite]",
+    "_made ignite: -",
+    "_made ignite: Engine from alloc -> -[Engine ignite]",
+    "_framework loud: NSMutableString from declared -> -[NSString(Loud) loud]",
+    "_framework loud: NSString from constant -> -[NSString(Loud) loud]",
+    "_framework tagged: NSNumber from constant -> -[NSObject(Tagged) tagged]",
+    "_framework bundlePath: NSBundle from declared",
+    "_framework loud: NSString from declared -> -[NSString(Loud) loud]",
+    // Nothing says what the superclasses of this class are, so the category's method is a candidate.
+    "_framework tagged: NSPersonNameComponents from alloc ? -[NSObject(Tagged) tagged]",
+    "_framework contentsOfDirectoryAtPath:error:: NSFileManager from declared",
+    "_framework countByEnumeratingWithState:objects:count:: NSArray from declared",
+    "_framework countByEnumeratingWithState:objects:count:: NSArray from declared",
+    "_framework length: -",
+    "_framework length: NSMutableString from declared",
+];
+
+#[test]
+fn receivers_are_known_through_declarations_and_memory() {
+    for name in ["objc-receivers-arm64e.macho", "objc-receivers-x64.macho"] {
+        let (binary, dispatch) = dispatch(name);
+        let names = Names::new(&binary);
+        let mut found: Vec<String> = Vec::new();
+        for send in &dispatch.sends {
+            let function = names.function_name(send.function);
+            let source = send.receiver.as_ref().map(|receiver| receiver.source);
+            if matches!(source, Some("class_ref" | "self")) || matches!(function.as_str(), "_main" | "_spilled") {
+                continue;
+            }
+            let receiver =
+                send.receiver.as_ref().map(|receiver| format!("{} from {}", receiver.class, receiver.source));
+            let targets: Vec<String> = send.targets.iter().map(|&target| names.function_name(target)).collect();
+            let reached = match send.confidence {
+                Confidence::Resolved | Confidence::Ambiguous => format!(" -> {}", targets.join(" | ")),
+                Confidence::Candidates if receiver.is_some() => format!(" ? {}", targets.join(" | ")),
+                _ => String::new(),
+            };
+            let selector = send.selector.as_deref().unwrap_or("?");
+            found.push(format!("{function} {selector}: {}{reached}", receiver.as_deref().unwrap_or("-")));
+        }
+        let mut expected = RECEIVERS.to_vec();
+        expected.sort_unstable();
+        found.sort_unstable();
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+#[test]
+fn a_call_given_the_address_of_a_variable_may_replace_it() {
+    // `spilled` keeps everything on the stack. After `exchange(&replaced)` the variable holds an object of another
+    // class, and so might any variable above it, as far as the binary tells.
+    for name in ["objc-receivers-arm64e.macho", "objc-receivers-x64.macho"] {
+        let (binary, dispatch) = dispatch(name);
+        let names = Names::new(&binary);
+        let sends = dispatch.sends.iter().filter(|send| names.function_name(send.function) == "_spilled");
+        let ignitions: Vec<_> = sends.filter(|send| send.selector.as_deref() == Some("ignite")).collect();
+        let class = |index: usize| ignitions[index].receiver.as_ref().map(|receiver| receiver.class.as_str());
+        assert_eq!(ignitions.len(), 4, "{name}");
+        assert_eq!((class(0), class(1)), (Some("Engine"), None), "{name}");
+        for (index, truth) in [(2, "Engine"), (3, "Radio")] {
+            assert!(class(index).is_none_or(|class| class == truth), "{name}: {:?}", ignitions[index]);
+        }
     }
 }
 

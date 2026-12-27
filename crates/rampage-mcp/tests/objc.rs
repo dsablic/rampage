@@ -70,7 +70,8 @@ async fn objc_sends_resolve_to_methods_across_tools() {
     assert!(from.contains(&"-[Circle describe]") && from.contains(&"-[Shape dump]"), "{callers}");
     // describe_any's [thing describe] has an unknown receiver: objc_sends lists its candidates, xrefs draws no call.
     assert!(edges.iter().all(|row| row["objc"]["confidence"] != "candidates"), "{callers}");
-    assert_eq!(edges.len(), 2, "{callers}");
+    // main's [shape describe] is one too: +[Shape unitShape] returns a Shape.
+    assert_eq!(edges.len(), 3, "{callers}");
     let super_edge = edges.iter().find(|row| row["from_function"] == "-[Circle describe]").unwrap();
     assert_eq!(super_edge["kind"], "call");
     assert_eq!(super_edge["objc"]["confidence"], "resolved");
