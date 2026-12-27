@@ -18,6 +18,7 @@ pub enum Tab {
     Xrefs,
     Assistant,
     Assessment,
+    Findings,
 }
 
 pub struct Viewer<'a> {
@@ -53,6 +54,10 @@ impl egui_dock::TabViewer for Viewer<'_> {
             Tab::Xrefs => "Xrefs".to_owned(),
             Tab::Assistant => "Assistant".to_owned(),
             Tab::Assessment => "Assessment".to_owned(),
+            Tab::Findings => {
+                let total = workspace.findings.counts().map_or(0, |counts| counts.iter().sum());
+                format!("Findings{}", if total == 0 { String::new() } else { count(total) })
+            }
         };
         title.into()
     }
@@ -86,6 +91,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 }
             }
             Tab::Assessment => crate::assessment::show(ui, self.workspace),
+            Tab::Findings => crate::findings::show(ui, self.workspace),
         }
     }
 
@@ -234,7 +240,7 @@ fn filter_box(ui: &mut Ui, filter: &mut Filter, hint: &str) {
     ui.add_space(2.0);
 }
 
-fn status(ui: &mut Ui, message: &str) {
+pub(crate) fn status(ui: &mut Ui, message: &str) {
     ui.centered_and_justified(|ui| ui.label(RichText::new(message).color(theme::DIM)));
 }
 

@@ -309,6 +309,57 @@ fn comment(workspace: &mut rampage_ui::Workspace, address: u64, text: &str) {
 }
 
 #[test]
+fn findings_show_what_an_agent_recorded() {
+    let (directory, path) = scratch_copy("findings", "hello-arm64.macho");
+    let agent = rampage_api::Session::default().open(&path, None).unwrap();
+    let record = |request: serde_json::Value| {
+        agent.record_finding(&serde_json::from_value(request).unwrap()).unwrap();
+    };
+    record(serde_json::json!({
+        "kind": "finding", "text": "main prints one line and returns the sum of its two arguments",
+        "function": "_main", "confidence": "high", "evidence": [
+            {"tool": "decompile", "detail": "_main calls _add at 0x100000474 and _puts"},
+            {"tool": "list_strings", "detail": "the line is at 0x100000494; sub_0x10 is not an address"},
+        ],
+    }));
+    record(serde_json::json!({
+        "kind": "finding", "text": "it reads a file", "status": "rejected", "resolution": "no import opens one",
+    }));
+    record(serde_json::json!({
+        "kind": "unknown", "text": "who calls _add with other arguments", "address": "0x100000460",
+    }));
+    record(serde_json::json!({"kind": "question", "text": "is there an ARMv7 build?", "status": "resolved",
+        "resolution": "no: the file has one slice"}));
+
+    let mut harness = harness(App::blocking());
+    harness.run();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open(&ctx, path, None);
+    harness.run();
+    harness.get_by_label("Already recorded: 1 established, 1 unknown, 1 questions (see Findings)");
+    harness.state_mut().focus_tab(rampage_ui::Tab::Findings);
+    harness.run();
+    harness.snapshot("findings");
+
+    // An address in the evidence leads to the code.
+    harness.get_by_label("0x100000474").click();
+    harness.run();
+    assert_eq!(harness.state_mut().workspace_mut().unwrap().cursor, 0x1_0000_0474);
+    harness.state_mut().focus_tab(rampage_ui::Tab::Findings);
+    harness.run();
+    harness.get_by_label("Unknown 1").click();
+    harness.run();
+    harness.get_by_label("who calls _add with other arguments");
+    assert!(harness.query_by_label("it reads a file").is_none());
+    harness.get_by_label("All 4").click();
+    harness.run();
+    harness.get_by_label("Resolved and rejected").click();
+    harness.run();
+    assert!(harness.query_by_label("it reads a file").is_none());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn an_undo_another_client_blocks_offers_to_discard_the_step() {
     let (directory, path) = scratch_copy("undo-blocked", "hello-arm64.macho");
     let mut harness = harness(App::blocking());

@@ -187,6 +187,7 @@ pub struct Workspace {
     pub strings: Job<Vec<FoundString>>,
     pub triage: Job<Triage>,
     pub(crate) assessment: crate::assessment::Assessment,
+    pub(crate) findings: crate::findings::Findings,
     pub pseudocode: Job<rampage_api::Decompilation>,
     pseudocode_address: Option<u64>,
     pseudocode_cancellation: Arc<std::sync::atomic::AtomicBool>,
@@ -300,6 +301,7 @@ impl Workspace {
             strings: Job::Idle,
             triage: Job::Idle,
             assessment: crate::assessment::Assessment::default(),
+            findings: crate::findings::Findings::default(),
             pseudocode: Job::Idle,
             pseudocode_address: None,
             pseudocode_cancellation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -469,6 +471,7 @@ impl Workspace {
         self.strings.poll();
         self.triage.poll();
         self.assessment.poll();
+        self.findings.poll();
         self.pseudocode.poll();
         if analyzed {
             self.refresh_cursor_views();

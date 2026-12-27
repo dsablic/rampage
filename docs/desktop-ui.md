@@ -4,9 +4,8 @@ The desktop client is an egui app over the same API as the CLI and MCP server. I
 keys and local files may change in any release (see the [stability policy](stability.md)).
 
 Its role is to let a person inspect and assess a binary and follow what an agent has done; rampage's analysis
-work is done through MCP. Planned additions are a view of the findings ledger and views of files that are not
-executables ([plan](plans/2026-11-20-ui-inspection.md)); a type editor and execution control in the UI are not
-planned.
+work is done through MCP. Views of files that are not executables are planned
+([plan](plans/2026-11-20-ui-inspection.md)); a type editor and execution control in the UI are not.
 
 ```sh
 cargo run --release -p rampage-ui -- sample.elf
@@ -40,6 +39,14 @@ keeps the names it was computed with: **Refresh** computes it again after rename
 **Save assessment...** writes the triage report (as `workflow run triage-report` gives it), the `main` report and the
 guided reports on the page to a new file: Markdown, or a JSON array of the reports for a name ending in `.json`. It
 never overwrites a file. The page and the file hold text from the binary, so treat them like the binary itself.
+
+## Findings
+
+The **Findings** tab shows the ledger that agents fill with `record_finding`: what is established, what is unknown and
+which questions are open, each with its confidence, function and address, the tool calls behind it and how it was
+settled. Addresses lead to the listing, also those written in the evidence. The tab filters by kind and text, can leave
+out resolved and rejected entries, and follows what an agent records while the file is open. It does not edit entries;
+undo and redo cover them as they cover names and comments.
 
 ## Views and controls
 

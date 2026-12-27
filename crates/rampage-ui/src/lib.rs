@@ -9,6 +9,7 @@ mod carve;
 mod debug_layout;
 mod debugger;
 mod entry_ui;
+mod findings;
 mod graph;
 mod listing;
 mod module_references_ui;
@@ -59,7 +60,7 @@ pub struct App {
 }
 
 fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Assessment, Tab::Disassembly, Tab::Graph, Tab::Pseudocode]);
+    let mut dock = DockState::new(vec![Tab::Assessment, Tab::Findings, Tab::Disassembly, Tab::Graph, Tab::Pseudocode]);
     let surface = dock.main_surface_mut();
     let [center, _] =
         surface.split_left(NodeIndex::root(), 0.20, vec![Tab::Functions, Tab::Strings, Tab::Imports, Tab::Exports]);

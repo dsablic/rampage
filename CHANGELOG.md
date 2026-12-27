@@ -1133,6 +1133,7 @@ see the [stability policy](docs/stability.md) for what the version promises.
   signatures, packed code, where to start, likely capabilities, library matches, hashes and sections, with the network,
   persistence, privacy, cryptography and lock reports on request. The page can be saved as Markdown or JSON
   (see [desktop UI](docs/desktop-ui.md#assessment)).
+- A Findings tab in the desktop UI shows what agents recorded with `record_finding`, with the evidence of each entry.
 - ELF files packed with UPX are reported as such; only packed PE files were.
 
 ## 1.22.1 (2026-12-05)

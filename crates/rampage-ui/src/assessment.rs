@@ -143,6 +143,8 @@ impl Assessment {
 pub(crate) fn show(ui: &mut Ui, workspace: &mut Workspace) {
     let mut page = std::mem::take(&mut workspace.assessment);
     page.want(&workspace.project, workspace.blocking(), ui.ctx());
+    let blocking = workspace.blocking();
+    workspace.findings.want(&workspace.project, &workspace.annotations_epoch, blocking, ui.ctx());
     let mut target = None;
     export_form(ui, workspace, &mut page);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -330,6 +332,13 @@ fn hidden_code(ui: &mut Ui, workspace: &Workspace, page: &Assessment, target: &m
 
 fn start_here(ui: &mut Ui, workspace: &Workspace, page: &Assessment, target: &mut Option<u64>) {
     heading(ui, "Start here");
+    if let Some([established, unknown, questions]) = workspace.findings.counts()
+        && established + unknown + questions > 0
+    {
+        ui.label(format!(
+            "Already recorded: {established} established, {unknown} unknown, {questions} questions (see Findings)"
+        ));
+    }
     if let Some(report) = when_ready(ui, &page.main, "Looking for the program's own entry") {
         let candidates = report.sections.iter().filter(|section| section.title == "Candidates");
         let candidates: Vec<&Finding> = candidates.flat_map(|section| &section.findings).collect();
