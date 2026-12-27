@@ -304,6 +304,9 @@ public:
 // Most bytes between a setjmp and the call behind it; discovery stops well before.
 constexpr uintb maximumResumeDistance = 0x10000;
 
+// Most entries of a switch table discovery reads (rampage_arch::MAX_JUMP_TABLE_ENTRIES).
+constexpr size_t maximumSwitchCases = 4096;
+
 // The translator, with calls that are jumps in truth emitted as the jump, and what a FlowWalk finds. The decompiler's
 // own code then needs to know nothing of them.
 class JumpSleigh : public Sleigh {
@@ -4379,6 +4382,31 @@ const char *rampage_decomp_resumes(void *h, const uint64_t *sites, size_t count)
         nativeMutation = true;
         handle->arch->jumpSleigh().unplaced = std::move(resumes);
         handle->arch->jumpSleigh().edges.clear();
+    });
+}
+
+// Gives the cases of switches that no comparison bounds, or one Ghidra may not see: for each the function's entry, the
+// indirect jump, the number of table entries and their targets in table order, `count` words in all. An entry that is
+// no case has the jump's own address. They hold where Ghidra finds no table or other targets (giveSwitchCases).
+// Replaces those given before, but a function decompiled with them keeps them.
+const char *rampage_decomp_switch_cases(void *h, const uint64_t *words, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        const uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
+        std::map<uintb, std::vector<rampage::ExtendedArchitecture::SwitchCases>> switches;
+        for (size_t at = 0; at < count;) {
+            if (count - at < 3 || words[at + 2] > count - at - 3) throw LowlevelError("Incomplete switch cases");
+            const uint64_t *targets = words + at + 3;
+            const size_t length = words[at + 2];
+            if (length == 0 || length > maximumSwitchCases) throw LowlevelError("Unusable number of switch cases");
+            if (words[at] > highest || words[at + 1] > highest
+                || std::any_of(targets, targets + length, [&](uint64_t target) { return target > highest; }))
+                throw LowlevelError("Switch case exceeds the code space");
+            switches[words[at]].push_back({words[at + 1], {targets, targets + length}});
+            at += 3 + length;
+        }
+        nativeMutation = true;
+        handle->arch->switchCases = std::move(switches);
     });
 }
 

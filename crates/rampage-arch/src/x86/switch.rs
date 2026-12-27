@@ -353,7 +353,8 @@ impl Registers {
             (Mnemonic::Add, Some(to), Some(from)) if size(to) == bitness && size(from) == bitness => {
                 if let (Some(to), Some(from)) = (gpr(to), gpr(from)) {
                     let relative = |entry: Option<JumpTable>, base: Option<u64>| {
-                        let table = entry.filter(|table| table.base.is_none() && !Self::any_byte(table))?;
+                        let table =
+                            entry.filter(|table| table.base.is_none() && (bitness == 64 || !Self::any_byte(table)))?;
                         Some(JumpTable { base: Some(base?), signed: table.signed || bitness == 32, ..table })
                     };
                     entry = relative(self.entries[to], self.known[from])
@@ -684,7 +685,8 @@ impl Registers {
         }
     }
 
-    /// Whether nothing is known of the index but that it is a byte. Offsets do not show where such a table ends.
+    /// Whether nothing is known of the index but that it is a byte. 32-bit offsets do not show where such a table ends,
+    /// as there are too many bases they can be from.
     fn any_byte(table: &JumpTable) -> bool {
         table.open_ended && table.entries == 1 << 8
     }
@@ -706,7 +708,11 @@ impl Registers {
             return None;
         }
         let index = gpr(index)?;
-        let bound = self.bounds[index].filter(|&bound| self.covers(bound, index, pointer * 8))?;
+        // Rust leaves out the comparison where an enum has no other values: a table of offsets it is all the same.
+        let any = || Bound { max: MAX_JUMP_TABLE_ENTRIES - 1, bits: 64, guard: instruction.ip(), open_ended: true };
+        let bound = self.bounds[index]
+            .filter(|&bound| self.covers(bound, index, pointer * 8))
+            .or_else(|| (signed && pointer == 8).then(any))?;
         let base = match instruction.memory_base() {
             Register::None => 0,
             base => self.known[gpr(base)?]?,

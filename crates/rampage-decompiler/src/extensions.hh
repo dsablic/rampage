@@ -165,6 +165,14 @@ public:
 
     // Where the indirect jumps of a function being decompiled go, by its entry and theirs (ResolveCalls).
     std::map<ghidra::Address, std::map<ghidra::Address, ghidra::Address>> resolvedJumps;
+
+    // The cases of the switches of each function that Ghidra may not find the end of (rampage_decomp_switch_cases).
+    // An entry equal to the jump's own address is no case.
+    struct SwitchCases {
+        ghidra::uintb jump;
+        std::vector<ghidra::uintb> targets;
+    };
+    std::map<ghidra::uintb, std::vector<SwitchCases>> switchCases;
     const ghidra::Address *resolvedJump(const ghidra::Address &caller, const ghidra::Address &site) const override {
         const auto jumps = resolvedJumps.find(caller);
         if (jumps == resolvedJumps.end()) return nullptr;
@@ -206,22 +214,69 @@ inline ghidra::Datatype *inferenceHint(const ghidra::Funcdata &function, const g
     return extended(function.getArch()).inferenceHint(function, value);
 }
 
+// Gives Ghidra the cases of those switches whose table it finds no end of: of a jump it has no table for, or one with a
+// target that is not among the known ones. Returns whether there are any; the flow must then be followed again, from
+// the start. Ghidra keeps what it is given when the analysis starts over. `given` has the jumps already done here, so
+// that a table Ghidra has no use for is not given again.
+inline bool giveSwitchCases(ghidra::Funcdata &data, const ExtendedArchitecture &arch,
+                            std::set<ghidra::Address> &given) {
+    using namespace ghidra;
+    const auto switches = arch.switchCases.find(data.getAddress().getOffset());
+    // To recover one switch, Ghidra works on a copy of the flow so far.
+    if (switches == arch.switchCases.end() || data.isJumptableRecoveryOn()) return false;
+    AddrSpace *code = data.getAddress().getSpace();
+    std::map<Address, std::vector<Address>> wanted;
+    for (const ExtendedArchitecture::SwitchCases &cases : switches->second) {
+        const Address jump(code, cases.jump);
+        if (given.count(jump) != 0) continue;
+        if (data.beginOp(jump) == data.endOp(jump)) continue;  // Not reached, perhaps for lack of another one's cases
+        std::vector<Address> targets;
+        for (const uintb target : cases.targets)
+            targets.push_back(target == cases.jump ? Address() : Address(code, target));
+        const std::set<Address> known(targets.begin(), targets.end());
+        bool agrees = false;
+        for (int4 i = 0; i < data.numJumpTables(); ++i) {
+            const JumpTable *table = data.getJumpTable(i);
+            if (table->getOpAddress() != jump) continue;
+            agrees = table->isOverride() || table->numEntries() != 0;
+            for (int4 entry = 0; agrees && !table->isOverride() && entry < table->numEntries(); ++entry)
+                agrees = known.count(table->getAddressByIndex(entry)) != 0;
+        }
+        if (!agrees) wanted.emplace(jump, std::move(targets));
+    }
+    if (wanted.empty()) return false;
+    data.getArch()->clearAnalysis(&data);
+    for (const auto &cases : wanted) {
+        data.installJumpTable(cases.first)->setOverride(cases.second, Address(), 0, 0);
+        given.insert(cases.first);
+    }
+    return true;
+}
+
 // Runs `follow`, which has Ghidra follow the flow of `data`, with a FlowWalk for it. Ghidra may do so for another
 // function meanwhile.
 template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) {
     const ExtendedArchitecture &arch = extended(data.getArch());
-    FlowWalk walk(data, arch, arch);
     struct Scope {
         FlowWalk *&current;
         FlowWalk *outer;
         Scope(FlowWalk *&current, FlowWalk *walk) : current(current), outer(current) { current = walk; }
         ~Scope() { current = outer; }
     };
-    {
-        Scope scope(arch.flowWalk(), &walk);
-        follow();
+    std::set<ghidra::Address> given;
+    while (true) {
+        FlowWalk walk(data, arch, arch);
+        try {
+            Scope scope(arch.flowWalk(), &walk);
+            follow();
+        } catch (const ghidra::LowlevelError &) {  // Such as cases outside the code
+            if (giveSwitchCases(data, arch, given)) continue;
+            throw;
+        }
+        if (giveSwitchCases(data, arch, given)) continue;
+        walk.markHalts();
+        return;
     }
-    walk.markHalts();
 }
 
 inline void followFlow(ghidra::Funcdata &data, const ghidra::Address &low, const ghidra::Address &high) {

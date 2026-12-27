@@ -223,6 +223,11 @@ fn memory_add_does_not_enable_64_bit_or_address_overridden_dispatches() {
 
 /// The table a `movsxd rax, [rdx + rax*4]; add rax, rdx; jmp rax` behind `code` dispatches through, with `rdx` 0x2000.
 fn x64_index(code: &[&[u8]]) -> Option<JumpTable> {
+    x64_offsets(code).filter(|table| !(table.open_ended && table.entries >= 1 << 8))
+}
+
+/// Also with an index of which nothing is known but at most that it is a byte.
+fn x64_offsets(code: &[&[u8]]) -> Option<JumpTable> {
     let mut decoder = decoder_for(Arch::X86_64).unwrap();
     let mut address = 0x1000;
     step(decoder.as_mut(), &[0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0], &mut address); // lea rdx, [rip + 0xff9]
@@ -311,7 +316,8 @@ fn a_taken_jbe_bounds_the_index() {
         step(decoder.as_mut(), &dispatch, &mut address);
         decoder.jump_table().map(|table| table.entries)
     };
-    assert_eq!((run(&taken), run(&not_taken)), (Some(8), None));
+    // Any byte
+    assert_eq!((run(&taken), run(&not_taken)), (Some(8), Some(256)));
 }
 
 /// `mov edx, [ebx + eax*4 - 0x2000]; add edx, ebx; jmp edx` behind `code`, with 0x4000 in `ebx` before it.
@@ -384,6 +390,10 @@ fn a_bound_no_comparison_gives_is_open_ended() {
     assert_eq!(dispatch(&[&byte, &[0x83, 0xe0, 0x7f]]), Some((128, true))); // and eax, 0x7f
     assert_eq!(dispatch(&[&byte, &CMP_AL, &JA]), Some((8, false)));
     assert_eq!(dispatch(&[&[0x8b, 0x07]]), None); // mov eax, [rdi]
-    // Nothing shows where a table of offsets ends.
-    assert_eq!(x64_index(&[&byte]), None);
+    // Nothing shows where a table of offsets ends, but in 64-bit code the jump is enough to know it for one.
+    let offsets = |code: &[&[u8]]| x64_offsets(code).map(|table| (table.entries, table.open_ended));
+    assert_eq!(offsets(&[&byte]), Some((256, true)));
+    assert_eq!(offsets(&[&[0x8b, 0x07]]), Some((MAX_JUMP_TABLE_ENTRIES, true)));
+    // movzx edx, byte ptr [edi]
+    assert_eq!(self::dispatch(&PC_BASE, &[0x0f, 0xb6, 0x17], &[], &ADD_MEMORY, &[]), None);
 }

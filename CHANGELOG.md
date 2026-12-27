@@ -966,6 +966,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   memory limit. In a small function the C had a buffer of 124,852 elements instead. In a Rust Python extension, 6 of
   1,346 functions were lost to this, and decompiling all took about 5 minutes; it takes 8 seconds.
 
+- x86-64 switches without a comparison before the table jump, which Rust and Clang leave out where an enum has no other
+  values, have their cases in discovery and in the C. The table ends before the next one the program refers to or where
+  its entries leave the function. The C had cases of the tables behind it, up to 167 in place of 6, or no switch ("Too
+  many branches"), or the function failed with `Unavailable instruction`. The same goes for a switch whose comparison is
+  too far from the jump for Ghidra. In two Rust Python extensions 27 functions have more of their code (one 4,105 bytes
+  in place of 508), and 4 that failed decompile.
+
 - Programs for macOS and iOS that call `time` decompile. The prototype given for `_time` did not parse, and every
   function failed with ``Expected a type at `{` ``: all of `bash` and `ssh`, for example.
 

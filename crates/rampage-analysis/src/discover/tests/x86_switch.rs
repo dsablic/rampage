@@ -374,3 +374,34 @@ fn an_i386_word_register_jump_cannot_emit_native_width_case_edges() {
         assert!(!program.xrefs.iter().any(|xref| xref.to == target && xref.kind == XrefKind::Jump));
     }
 }
+
+/// Rust and Clang leave out the comparison where the source says that there are no other values.
+#[test]
+fn an_x64_table_of_offsets_with_no_bound_ends_where_its_entries_leave_the_function() {
+    let unbounded = || Switch { compare: NOPS, branch: [0x90; 2], ..Switch::new(relative(&ADD_JMP)) };
+    let offset = |target: u64| (target.wrapping_sub(RODATA) as u32).to_le_bytes().to_vec();
+    // Behind the table: an address that is no code, the last byte of `lea`, or the first case again.
+    for (next, entries) in [(RODATA, 4), (DISPATCH + 6, 4), (CASES[0], 5)] {
+        let table = [relative_entries(), offset(next), offset(RODATA)].concat();
+        let program = unbounded().discover(table, vec![]);
+        assert!(resolved(&program), "{next:#x}");
+        assert_eq!(program.function_at(0).unwrap().switches[0].table.len(), entries, "{next:#x}");
+    }
+    // One entry is no table.
+    let single = [offset(CASES[0]), offset(RODATA), offset(RODATA)].concat();
+    assert!(!resolved(&unbounded().discover(single, vec![])));
+}
+
+#[test]
+fn an_x64_table_of_offsets_with_no_bound_ends_before_the_next_reference() {
+    let mut dispatch = relative(&ADD_JMP);
+    // lea rdx, [rip + table + 16], behind the jump: a reference to the next table that no known path reaches yet.
+    let end = DISPATCH + dispatch.len() as u64 + 7;
+    dispatch.extend([0x48, 0x8d, 0x15]);
+    dispatch.extend(((RODATA + 16).wrapping_sub(end) as u32).to_le_bytes());
+    dispatch.push(0xc3);
+    let unbounded = Switch { compare: NOPS, branch: [0x90; 2], ..Switch::new(dispatch) };
+    let program = unbounded.discover([relative_entries(), relative_entries()].concat(), vec![]);
+    assert!(resolved(&program));
+    assert_eq!(program.function_at(0).unwrap().switches[0].table.len(), 4);
+}

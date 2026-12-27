@@ -187,3 +187,91 @@ fn an_i386_switch_whose_table_a_get_pc_thunk_locates_reads_as_a_switch() {
     let code = decompile(other.to_vec().leak());
     assert!(!code.contains("switch("), "{code}");
 }
+
+/// `switch (*p)` with two cases, `[first, second, first]` in the table at 0x2000, and no comparison. An address of
+/// another function follows the table.
+fn unbounded_switch() -> Decompiler {
+    const CODE: [u8; 0x46] = {
+        let mut code = [0xcc; 0x46];
+        // movzx eax, byte ptr [rdi]; jmp qword ptr [8*rax + 0x2000]
+        let dispatch = [0x0f, 0xb6, 0x07, 0xff, 0x24, 0xc5, 0, 0x20, 0, 0];
+        let mut at = 0;
+        while at < dispatch.len() {
+            code[at] = dispatch[at];
+            at += 1;
+        }
+        // mov eax, 11h; ret, then with 22h and 33h
+        let mut block = 0;
+        while block < 3 {
+            let start = 0x20 + block * 0x10;
+            let bytes = [0xb8, 0x11 * (block as u8 + 1), 0, 0, 0, 0xc3];
+            let mut at = 0;
+            while at < bytes.len() {
+                code[start + at] = bytes[at];
+                at += 1;
+            }
+            block += 1;
+        }
+        code
+    };
+    const TABLE: [u8; 256 * 8] = {
+        let mut table = [0; 256 * 8];
+        let mut entry = 0;
+        while entry < 4 {
+            table[entry * 8] = [0x20, 0x30, 0x20, 0x40][entry];
+            table[entry * 8 + 1] = 0x10;
+            entry += 1;
+        }
+        table
+    };
+    Decompiler::open_regions(Arch::X86_64, false, &[region(0x1000, &CODE, true), region(0x2000, &TABLE, false)])
+        .unwrap()
+}
+
+/// Ghidra stops at the last target it has not seen before, one entry short here, unless it is told how many there are.
+#[test]
+fn the_cases_given_for_a_switch_are_the_whole_table() {
+    let targets = |decompiler: &mut Decompiler| {
+        decompiler.decompile(0x1000, "fixture", false).unwrap();
+        decompiler
+            .structured_result()
+            .unwrap()
+            .jump_tables
+            .iter()
+            .map(|table| table.targets.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut decompiler = unbounded_switch();
+    assert_ne!(targets(&mut decompiler), [[0x1020, 0x1030, 0x1020]]);
+    decompiler.set_switch_cases(&[(0x1000, 0x1003, vec![0x1020, 0x1030, 0x1020])]).unwrap();
+    assert_eq!(targets(&mut decompiler), [[0x1020, 0x1030, 0x1020]]);
+    let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    assert!(code.contains("0x22") && !code.contains("0x33"), "{code}");
+    // The jump's own address: a value the source rules out.
+    let mut decompiler = unbounded_switch();
+    decompiler.set_switch_cases(&[(0x1000, 0x1003, vec![0x1020, 0x1003, 0x1020, 0x1040])]).unwrap();
+    assert_eq!(targets(&mut decompiler), [[0x1020, 0x1020, 0x1040]]);
+    let table = &decompiler.structured_result().unwrap().jump_tables[0];
+    assert_eq!(table.case_values, [Some(0), Some(2), Some(3)]);
+}
+
+/// What Ghidra finds itself stays where it has no other targets, and a jump that is not there does no harm.
+#[test]
+fn cases_given_for_a_switch_ghidra_finds_change_nothing() {
+    let mut decompiler = unbounded_switch();
+    let own = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    let all = vec![0x1020, 0x1030, 0x1020, 0x1040];
+    decompiler.set_switch_cases(&[(0x1000, 0x1003, all), (0x1000, 0x1020, vec![0x1030])]).unwrap();
+    let given = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    assert!(own.contains("0x33"), "{own}");
+    assert_eq!(own, given);
+}
+
+#[test]
+fn unusable_switch_cases_are_refused() {
+    let mut decompiler = unbounded_switch();
+    for cases in [(0x1000, 0x1003, vec![]), (0x1000, 0x1003, vec![0x1020; 4097])] {
+        assert!(decompiler.set_switch_cases(&[cases]).is_err());
+    }
+    assert!(decompiler.decompile(0x1000, "fixture", false).is_ok());
+}

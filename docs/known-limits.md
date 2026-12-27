@@ -317,10 +317,14 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   default handler is a shared `b .` loop, else a handler with 4 or more slots or a quarter of them, so distinct stubs
   that all call one crash routine name none.
 - An x86 switch is not followed where a call lies between the load of its table's address into a register that calls
-  may change and the jump: GCC does that when it knows that the callee leaves the register alone. Nor is a
-  switch over a whole byte without a comparison whose table holds offsets, or a computed `goto` whose index nothing
-  bounds, as the 32-bit operation codes of Python's regular expressions. The C of a function with hundreds of jumps
-  through one table (Python's `_PyEval_EvalFrameDefault`) shows them as calls, though discovery follows them.
+  may change and the jump: GCC does that when it knows that the callee leaves the register alone. Nor is, in 32-bit
+  code, a switch over a whole byte without a comparison whose table holds offsets, or a computed `goto` whose index
+  nothing bounds, as the 32-bit operation codes of Python's regular expressions. In 64-bit code such a table of offsets
+  (Rust and Clang leave out the comparison where an enum has no other values) ends before the next address the program
+  refers to or the first entry that leads out of the function: data behind it that nothing refers to and that looks like
+  an offset into the function counts as a case. The C says so ("No bound of this switch is known here"). The C of a
+  function with hundreds of jumps through one table (Python's `_PyEval_EvalFrameDefault`) shows them as calls, though
+  discovery follows them.
 - 32-bit ARM switches are followed in the forms GCC and Clang write, where a comparison bounds the index: `tbb`/`tbh
   [pc, Rm]`, A32 `ldrls`/`ldrlo pc, [pc, Rm, lsl #2]` right after the comparison, and a table of words whose entry is
   loaded into `pc`, or added to the table's address and jumped to. So is a jump into a row of branches, one per case

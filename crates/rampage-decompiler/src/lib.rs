@@ -565,6 +565,7 @@ unsafe extern "C" {
         site_count: usize,
     ) -> *const c_char;
     fn rampage_decomp_resumes(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
+    fn rampage_decomp_switch_cases(handle: *mut Opaque, words: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
@@ -1006,6 +1007,21 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: as in `set_call_targets`, with three words for each.
         ffi_result(unsafe { rampage_decomp_resumes(self.handle, words.as_ptr(), sites.len()) })
+    }
+
+    /// Gives the cases of switches that no comparison bounds, or one that Ghidra may not see: the function's entry, the
+    /// indirect jump and the target of each table entry in table order, or the jump's own address for an entry that is
+    /// no case. They hold where Ghidra finds no table for the jump, or one with other targets. Replaces those given
+    /// before, but not in functions decompiled with them.
+    pub fn set_switch_cases(&mut self, switches: &[(u64, u64, Vec<u64>)]) -> Result<(), Error> {
+        let mut words = Vec::new();
+        for (function, jump, targets) in switches {
+            words.extend([*function, *jump, targets.len() as u64]);
+            words.extend(targets);
+        }
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: the handle is live and `words` outlives the call, which copies it.
+        ffi_result(unsafe { rampage_decomp_switch_cases(self.handle, words.as_ptr(), words.len()) })
     }
 
     /// Says that the function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as

@@ -2041,11 +2041,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [ ] Rerun agent task 6 to confirm the `diff_builds` hint leads to `diff_firmware`.
 - [x] (2026-12-27) Sorting functions of Rust's standard library ended at the time or memory limit: a step back in the
       index of a stack buffer moved the buffer lower in every round (`AliasChecker::gatherOffset`).
-- [ ] Table jumps with no bounds check (Rust leaves it out for an enum: `movzx eax, byte [..]; lea; movsxd; add; jmp`).
-      Nothing in the code gives the table's size, so the decompiler reads on into the next table: 60 to 167 cases in
-      place of 6 in three `__richcmp__` of the `rpds` wheel, `Unavailable instruction at N` for four functions, no
-      switch at all for others ("Too many branches"). All 16 in `rpds` and `orjson` are affected, and discovery leaves
-      them unresolved. The function's extent and the next table's start bound them.
+- [x] (2026-12-27) Table jumps with no bounds check (Rust leaves it out for an enum: `movzx eax, byte [..]; lea; movsxd;
+      add; jmp`). Discovery ends the table before the next referenced address or the first entry that leaves the
+      function; the decompiler gets those cases (`giveSwitchCases`, Ghidra's own jump table override) where it finds no
+      table or one with other targets, also for comparisons too far from the jump. `rpds` and `orjson`: all 16 right.
+- [ ] The same on AArch64 (`ldrb`/`ldrh` from the table, `add`, `br`): not looked at yet.
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
       `{time_t}` of its prototype.
 - [ ] `<&str as Pattern>::is_contained_in` (Rust) does not decompile: `Unable to find unique hash for varnode`.

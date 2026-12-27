@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use rampage_analysis::discover::{DiscoveredFunction, Switch};
 use rampage_analysis::functions::{stub_names, thunk_names};
 use rampage_decompiler::Decompiler;
 use rampage_decompiler::worker::WorkerOperation;
@@ -82,6 +83,36 @@ pub(crate) fn posix_context(
 
 fn failure(address: u64, operation: &str, error: impl std::fmt::Display) -> ApiError {
     ApiError::Unavailable(format!("{operation} at {address:#x}: {error}"))
+}
+
+/// Whether Ghidra may not see what ends a switch's table: no comparison does, or one further back than the block before
+/// the jump's.
+fn bound_is_hidden(function: &DiscoveredFunction, switch: &Switch) -> bool {
+    let block_of = |address: u64| function.blocks.iter().find(|block| (block.start..block.end).contains(&address));
+    let (guard, jump) = (block_of(switch.guard), block_of(switch.jump));
+    let near = guard.zip(jump).is_some_and(|(guard, jump)| guard.start == jump.start || guard.end == jump.start);
+    switch.layout.open_ended || !near
+}
+
+/// Whether nothing but nops lies between `at` and the next function: where the compiler sends the values of a switch
+/// that the source rules out.
+fn only_padding(
+    binary: &rampage_loaders::Binary,
+    decoder: &mut dyn rampage_arch::Disassembler,
+    mut at: u64,
+    next: Option<u64>,
+) -> bool {
+    let Some(next) = next.filter(|next| (at..at.saturating_add(16)).contains(next)) else { return false };
+    while at < next {
+        let Some(bytes) = binary.code_from(at) else { return false };
+        let instruction = decoder.decode(bytes, at);
+        let text = bytes.get(..instruction.len.into()).map(|bytes| decoder.format(bytes, at)).unwrap_or_default();
+        if !text.starts_with("nop") && !text.starts_with("xchg ax, ax") {
+            return false;
+        }
+        at += u64::from(instruction.len);
+    }
+    at == next
 }
 
 pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<WorkerOperation>, ApiError> {
@@ -172,6 +203,26 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     let sites: std::collections::BTreeSet<_> = resumes.map(|resume| (resume.save, resume.site, resume.to)).collect();
     if !sites.is_empty() {
         operations.push(WorkerOperation::Resumes { sites: sites.into_iter().collect() });
+    }
+    let hidden = analysis.program.functions.iter().flat_map(|function| {
+        let switches = function.switches.iter().filter(|switch| bound_is_hidden(function, switch));
+        switches.map(move |switch| (function.address, switch.jump, switch.table.clone()))
+    });
+    let mut switches: Vec<_> = hidden.collect();
+    if !switches.is_empty() {
+        let mut decoder = binary.decoder()?;
+        for (function, jump, targets) in &mut switches {
+            let functions = &analysis.program.functions;
+            let next = functions.get(functions.partition_point(|other| other.address <= *function));
+            let next = next.map(|next| next.address);
+            targets
+                .iter_mut()
+                .filter(|target| only_padding(binary, decoder.as_mut(), **target, next))
+                .for_each(|target| *target = *jump);
+        }
+    }
+    if !switches.is_empty() {
+        operations.push(WorkerOperation::SwitchCases { switches });
     }
     let handlers = super::handlers::vector_handlers(binary, &analysis.program);
     for (&address, identity) in &identities {
@@ -1264,6 +1315,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             }
             WorkerOperation::Resumes { sites } => {
                 engine.set_resumes(&sites).map_err(|error| failure(0, "set where functions resume", error))?
+            }
+            WorkerOperation::SwitchCases { switches } => {
+                engine.set_switch_cases(&switches).map_err(|error| failure(0, "set switch cases", error))?
             }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?

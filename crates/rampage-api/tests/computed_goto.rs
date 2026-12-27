@@ -36,14 +36,16 @@ fn a_table_ends_where_no_label_follows() {
     }
 }
 
-/// A jump through a table of functions calls one of them.
+/// A jump through a table of functions calls one of them. Clang makes a switch of it, whose cases jump to them.
 #[test]
 fn a_table_of_functions_holds_no_labels() {
     for arch in ["x64", "i386"] {
         let binary = open(arch);
         let program = rampage_analysis::functions::analyze(&binary).unwrap();
         let dispatch = export(&binary, "dispatch");
-        assert!(program.function_at(dispatch).unwrap().switches.is_empty(), "{arch}");
+        let [switch] = &program.function_at(dispatch).unwrap().switches[..] else { panic!("{arch}") };
+        assert_eq!(switch.table.len(), 5, "{arch}");
+        assert!(switch.cases.iter().all(|&case| program.function_at(case).is_none()), "{arch}");
         let behind = program.functions.iter().filter(|function| function.address > dispatch).count();
         assert_eq!(behind, 5, "{arch}");
     }

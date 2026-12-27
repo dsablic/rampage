@@ -51,7 +51,8 @@ pub(crate) fn encode(key: &str, program: &Program) -> Vec<u8> {
             let flags = u8::from(layout.signed)
                 | u8::from(layout.isa_bit) << 1
                 | u8::from(wide) << 2
-                | u8::from(layout.base.is_some()) << 3;
+                | u8::from(layout.base.is_some()) << 3
+                | u8::from(layout.open_ended) << 4;
             out.0.push(flags);
             if let Some(table_base) = layout.base {
                 out.delta(layout.table, table_base);
@@ -169,7 +170,7 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
             let entries = input.uint()?;
             let alignment = input.uint()?;
             let (entry_size, shift, flags) = (input.byte()?, input.byte()?, input.byte()?);
-            if flags > 15 {
+            if flags > 31 {
                 return Err(Malformed("switch table flags"));
             }
             let base = if flags & 8 != 0 { Some(input.delta(table_address)?) } else { None };
@@ -184,7 +185,7 @@ pub(crate) fn decode(key: &str, bytes: &[u8]) -> Result<Program, Malformed> {
                 alignment,
                 target_width: if flags & 4 != 0 { TargetWidth::Bits64 } else { TargetWidth::Bits32 },
                 isa_bit: flags & 2 != 0,
-                open_ended: false,
+                open_ended: flags & 16 != 0,
             };
             if function.switches.last().is_some_and(|last: &Switch| last.jump >= jump) {
                 return Err(Malformed("switches out of order"));
@@ -517,7 +518,7 @@ mod tests {
                             alignment: 2,
                             target_width: TargetWidth::Bits32,
                             isa_bit: true,
-                            open_ended: false,
+                            open_ended: true,
                         },
                     }],
                     resumes: vec![Resume { save: 0x1002, site: 0x1006, to: 0x0ff4 }],

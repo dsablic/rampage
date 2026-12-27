@@ -26,7 +26,10 @@ Switch values: `jumptable.cc` (`findSmallestNormal`) keeps a value a guard bound
 from, though that has fewer values: the guard may turn some of what is loaded away. A table found in part, as when a
 loop enters its switch with a value it knows, is recovered again once the rest of the loop is there, whatever the size
 of that part (`matchModel`, `checkForMultistage`; Ghidra does so for one entry only, and mislabels the cases of others).
-Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherIndexed`, `gatherStep`) take a step back from a pointer for
+Given switch cases: `jumptable.cc`/`jumptable.hh` (`JumpBasicOverride`) take the addresses of an override for a whole
+table, with repeated entries and entries that are no case, and keep it when the analysis asks for another stage;
+`funcdata_block.cc` (`switchOverJumpTables`) drops an override whose jump the flow does not reach.
+Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherOffset`, `gatherStep`) take a step back from a pointer for
 one below a stack array only as far as its index has not added it; the array's start moved lower in each round of the
 analysis otherwise, without end.
 Parameter order: `fspec.cc`/`fspec.hh` order two registers for the same parameter (`xmm0` and `rcx` on Windows) by
@@ -47,6 +50,10 @@ the PLT stubs of functions the same image exports and MIPS calls through `$t9` t
 imports. `MemArchitecture` names functions `sub_<address>`
 (`nameFunction`) and answers what the classes below ask. It names `lr` as the return address of 32-bit ARM, so that
 Ghidra turns a jump to it into a return, and its comment database leaves out the warning about that.
+
+`giveSwitchCases` (`src/extensions.hh`) compares the switches Ghidra found after each walk through the flow with those
+discovery resolved (`switch_cases`). Where Ghidra has no table or one with other targets, it follows the flow again with
+discovery's cases as an override.
 
 `src/flow_walk.hh` decides which jumps are calls and which calls do not return, for which `FlowInfo` has no virtual
 method. The translator hands it each instruction's p-code before Ghidra gets it (`rampage::followFlow` and

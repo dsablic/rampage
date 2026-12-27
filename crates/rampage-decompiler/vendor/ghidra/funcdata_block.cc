@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 // Modified for rampage: jump tables of a function without a symbol are recovered only while it is small.
+// A table without entries is dropped once the flow is known (switchOverJumpTables): an override whose jump was not
+// reached.
 #include "funcdata.hh"
 #include "flow.hh"
 
@@ -688,6 +690,15 @@ void Funcdata::switchOverJumpTables(const FlowInfo &flow)
 {
   vector<JumpTable *>::iterator iter;
 
+  // rampage: a table without entries is an override whose jump the flow did not reach or that could not be recovered
+  vector<JumpTable *> filled;
+  for(iter=jumpvec.begin();iter!=jumpvec.end();++iter) {
+    if ((*iter)->numEntries() == 0)
+      delete *iter;
+    else
+      filled.push_back(*iter);
+  }
+  jumpvec = filled;
   for(iter=jumpvec.begin();iter!=jumpvec.end();++iter)
     (*iter)->switchOver(flow);
 }

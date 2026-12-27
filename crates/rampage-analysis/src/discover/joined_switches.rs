@@ -10,6 +10,9 @@
 //! function again assuming it and keeps it only if the facts still prove the same table over the larger graph
 //! (see [`resolve`]). Like the straight-line rule, this trusts that no unresolved indirect jump lands on those
 //! paths, and that calls keep the registers every calling convention preserves.
+//!
+//! A table of offsets whose index nothing bounds ([`JumpTable::open_ended`]) is resolved here too: where it ends shows
+//! only in what the rest of the program refers to ([`cut`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +20,7 @@ use rampage_arch::{Disassembler, Flow, JumpTable};
 use rayon::prelude::*;
 
 use super::register_flow::{Joins, walk};
-use super::{Explored, labels_of, switch_targets};
+use super::{Explored, XrefKind, labels_of, switch_entry, switch_targets};
 use crate::memory::Memory;
 
 /// Switch tables proven across joins, by function entry and jump address.
@@ -56,6 +59,17 @@ where
     let modes = std::sync::Arc::new(modes.clone());
     let joins =
         Joins::new(results.values().map(|result| &result.function), results.values().flat_map(|result| &result.xrefs));
+    let references = std::sync::OnceLock::new();
+    let next_reference = |at: u64| {
+        let references: &Vec<u64> = references.get_or_init(|| {
+            let xrefs = results.values().flat_map(|result| &result.xrefs);
+            let mut data: Vec<u64> = xrefs.filter(|xref| xref.kind == XrefKind::Data).map(|xref| xref.to).collect();
+            // Not in parallel: a thread that waits for a part may take on a function that waits for this list.
+            data.sort_unstable();
+            data
+        });
+        references.get(references.partition_point(|&reference| reference < at)).copied()
+    };
     let tables: Result<Vec<Vec<_>>, E> = pending
         .par_iter()
         .map_init(
@@ -67,7 +81,8 @@ where
                 };
                 decoder.set_shared_code_modes(&modes);
                 let next_function = |at: u64| results.range(at..).next().map(|(&start, _)| start);
-                let tables = function_tables(memory, decoder.as_mut(), result, jumps, &joins, next_function)
+                let nearby = Nearby { function: &next_function, reference: &next_reference };
+                let tables = function_tables(memory, decoder.as_mut(), result, jumps, &joins, nearby)
                     .into_iter()
                     .map(|(jump, table)| ((result.function.address, jump), table))
                     .collect();
@@ -79,15 +94,64 @@ where
     Ok(tables?.into_iter().flatten().collect())
 }
 
-/// The tables of `jumps` in `result`'s function that hold with facts carried across its blocks. `next_function`
-/// gives the first known function at or after an address.
+/// What the program has at or after an address.
+struct Nearby<'a> {
+    /// The first known function's start.
+    function: &'a dyn Fn(u64) -> Option<u64>,
+    /// The first address an instruction refers to as data.
+    reference: &'a dyn Fn(u64) -> Option<u64>,
+}
+
+/// The most bytes of a function to decode for the end of its tables.
+const MAX_SWEEP: u64 = 1 << 20;
+
+/// The part of `table`, offsets whose index nothing bounds, that belongs to the function at `start`. Another table
+/// often follows, and its offsets lead somewhere as well, so this one ends before the first entry that something refers
+/// to or that does not select an instruction of the function. The function is decoded from its start to the next
+/// one's for that: a case that no known path reaches yet may hold the reference to the next table.
+/// Values the source rules out lead to a block without code, often at the function's very end.
+fn cut(
+    memory: &impl Memory,
+    decoder: &mut dyn Disassembler,
+    start: u64,
+    table: JumpTable,
+    nearby: &Nearby,
+) -> Option<JumpTable> {
+    let end = start.checked_add(1).and_then(nearby.function).unwrap_or(u64::MAX).min(start.saturating_add(MAX_SWEEP));
+    let mut limit = table.table.checked_add(1).and_then(nearby.reference).unwrap_or(u64::MAX);
+    let mut instructions = BTreeSet::new();
+    let mut at = start;
+    decoder.reset();
+    while at < end {
+        let Some(bytes) = memory.code_from(at) else { break };
+        let insn = decoder.decode(bytes, at);
+        if insn.flow == Flow::Invalid || insn.len == 0 {
+            at += 1;
+            continue;
+        }
+        instructions.insert(at);
+        if let Some(reference) = insn.data_ref.filter(|&reference| reference > table.table) {
+            limit = limit.min(reference);
+        }
+        at = at.saturating_add(u64::from(insn.len));
+    }
+    let belongs = |&index: &u64| {
+        table.slot(index).is_some_and(|slot| slot.saturating_add(table.entry_size.into()) <= limit)
+            && switch_entry(memory, &table, index)
+                .is_some_and(|(target, _)| instructions.contains(&target) || target == end)
+    };
+    let entries = (0..table.entries).take_while(belongs).count() as u64;
+    (entries > 1).then_some(JumpTable { entries, ..table })
+}
+
+/// The tables of `jumps` in `result`'s function that hold with facts carried across its blocks.
 fn function_tables(
     memory: &impl Memory,
     decoder: &mut dyn Disassembler,
     result: &Explored,
     jumps: &[u64],
     joins: &Joins,
-    next_function: impl Fn(u64) -> Option<u64>,
+    nearby: Nearby,
 ) -> Vec<(u64, JumpTable)> {
     let function = &result.function;
     let wanted: BTreeSet<u64> = jumps.iter().copied().collect();
@@ -108,10 +172,13 @@ fn function_tables(
     tables
         .into_iter()
         .filter_map(|(jump, table)| {
-            let table = table?;
+            let mut table = table?;
+            if table.open_ended && table.base.is_some() {
+                table = cut(memory, decoder, function.address, table, &nearby)?;
+            }
             let own = result.instruction_modes.iter().find(|&&(at, _)| at == jump).map(|&(_, mode)| mode);
             let (table, _) = switch_targets(memory, decoder, &table, own, |targets| {
-                labels_of(function.address, targets, &next_function)
+                labels_of(function.address, targets, nearby.function)
             })?;
             Some((jump, table))
         })

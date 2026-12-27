@@ -102,6 +102,7 @@ mod sleigh_surface;
 mod slow_functions;
 mod tail_calls;
 mod test_targets;
+mod unbounded_switches;
 mod wasm_pyinstaller;
 mod workflows;
 mod xtensa;

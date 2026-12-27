@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: JumpBasic::isGuarded.
+// Modified for rampage: JumpBasic::isGuarded, JumpBasicOverride::entries.
 /// \file jumptable.hh
 /// \brief Classes to support jump-tables and their recovery
 
@@ -462,6 +462,7 @@ public:
 /// But it will revert to the trivial model if it can't find a suitable switch variable.
 class JumpBasicOverride : public JumpBasic {
   set<Address> adset;		///< Absolute address table (manually specified)
+  uint4 entries;		///< Number of table entries specified: repeated and invalid addresses count
   vector<uintb> values;		///< Normalized switch variable values associated with addresses
   vector<Address> addrtable;	///< Address associated with each value
   uintb startingvalue;		///< Possible start for guessing values that match addresses

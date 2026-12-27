@@ -16,6 +16,9 @@
 // Modified for rampage: findSmallestNormal takes no index of a table the guarded switch value was loaded from, and a
 // table of which any part was recovered at first, not only one entry, gets another stage (matchModel).
 // sanityCheck ends a table before the first address that is not code, however near (loadInstruction).
+// JumpBasicOverride goes on to the last of the given table entries, of which an invalid address is no case, not only
+// until it has seen each address once, and the warning about an override (matchModel) says why rampage makes one. An
+// override gets no further stage (checkForMultistage), which would drop it.
 #include "jumptable.hh"
 #include "emulate.hh"
 #include "flow.hh"
@@ -1806,6 +1809,7 @@ void JumpBasic2::clear(void)
 JumpBasicOverride::JumpBasicOverride(JumpTable *jt)
   : JumpBasic(jt)
 {
+  entries = 0;
   startingvalue = 0;
   hash = 0;
   istrivial = false;
@@ -1815,8 +1819,9 @@ JumpBasicOverride::JumpBasicOverride(JumpTable *jt)
 void JumpBasicOverride::setAddresses(const vector<Address> &adtable)
 
 {
+  entries = adtable.size();
   for(int4 i=0;i<adtable.size();++i)
-    adset.insert(adtable[i]);
+    if (!adtable[i].isInvalid()) adset.insert(adtable[i]);
 }
 
 /// \brief Return the PcodeOp (within the PathMeld set) that takes the given Varnode as input
@@ -1876,7 +1881,7 @@ int4 JumpBasicOverride::trialNorm(Funcdata *fd,Varnode *trialvn,uint4 tolerance)
   uint4 total = 0;
   uint4 miss = 0;
   set<Address> alreadyseen;
-  while(total < adset.size()) {
+  while(total < adset.size() || val - startingvalue < entries) {
     try {
       addr = emul.emulatePath(val,pathMeld,startop,trialvn);
     } catch(LowlevelError &err) { // Something went wrong with emulation
@@ -1892,12 +1897,12 @@ int4 JumpBasicOverride::trialNorm(Funcdata *fd,Varnode *trialvn,uint4 tolerance)
       addrtable.push_back(newaddr);
       // We may be seeing the same (valid) address over and over, without seeing others in -adset-
       // Terminate if things get too large
-      if (values.size() > adset.size() + 100) break;
+      if (values.size() > adset.size() + 100 && val - startingvalue >= entries) break;
       miss = 0;
     }
     else {
       miss += 1;
-      if (miss >= tolerance) break;
+      if (miss >= tolerance && val - startingvalue >= entries) break;
     }
     val += 1;
   }
@@ -2045,6 +2050,7 @@ JumpModel *JumpBasicOverride::clone(JumpTable *jt) const
 {
   JumpBasicOverride *res = new JumpBasicOverride(jt);
   res->adset = adset;
+  res->entries = entries;
   res->values = values;
   res->addrtable = addrtable;
   res->startingvalue = startingvalue;
@@ -2724,7 +2730,7 @@ void JumpTable::matchModel(Funcdata *fd)
       saveModel();
     else {
       clearSavedModel();
-      fd->warning("Switch is manually overridden",opaddress);
+      fd->warning("No bound of this switch is known here: its cases are those discovery found in the table",opaddress);
     }
   }
   recoverModel(fd);		// Create a current instance of the model
@@ -2888,6 +2894,7 @@ bool JumpTable::checkForMultistage(Funcdata *fd)
   if (partialTable) return false;
   if (indirect == (PcodeOp *)0) return false;
   if (recoverCount > 1) return false;
+  if (isOverride()) return false;	// rampage: another stage would drop the override
 
   if (fd->getOverride().queryMultistageJumptable(indirect->getAddr())) {
     partialTable = true;		// Mark that we need additional recovery

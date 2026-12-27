@@ -728,7 +728,12 @@ where
         targets.dedup();
         let explored = known.len();
         let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
-        rejected.extend(assumed.iter().filter(|&(jump, table)| proven.get(jump) != Some(table)).map(|(&jump, _)| jump));
+        // Code found since may refer to what follows a table with no bound of its own, which then ends there.
+        let shorter = |proven: &JumpTable, table: &JumpTable| {
+            table.open_ended && *proven == JumpTable { entries: proven.entries.min(table.entries), ..*table }
+        };
+        let holds = |jump, table| proven.get(jump).is_some_and(|proven| shorter(proven, table) || proven == table);
+        rejected.extend(assumed.iter().filter(|&(jump, table)| !holds(jump, table)).map(|(&jump, _)| jump));
         proven.retain(|jump, _| !rejected.contains(jump));
         // A start inside a table a switch reads (an earlier phase took an address there for a code pointer) is data;
         // a table assumed and then rejected is not one.
@@ -1358,7 +1363,10 @@ fn explore(
             // `ldrls pc, [pc, rN, lsl #2]`), whose table the decoder read.
             let dispatches = insn.flow == Flow::IndirectJump || (insn.flow == Flow::Next && insn.conditional);
             let switch = if dispatches {
+                // Where a table of offsets with no bound ends takes the references of the whole program
+                // (`joined_switches`).
                 let straight = jump_table
+                    .filter(|table| !(table.open_ended && table.base.is_some()))
                     .filter(|table| all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins)));
                 let by_assumption = straight.is_none();
                 straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
@@ -1831,7 +1839,7 @@ fn switch_targets(
             decoder.learn_code_mode(target, mode);
         }
     }
-    let resolved = JumpTable { entries: entries.len() as u64, open_ended: false, ..*table };
+    let resolved = JumpTable { entries: entries.len() as u64, ..*table };
     Some((resolved, entries.into_iter().map(|(target, _)| target).collect()))
 }
 
