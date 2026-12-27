@@ -1140,6 +1140,7 @@ mod reach_tests {
     const STAGE_SHAPE: u64 = 0x20474;
     const STAGE_RUN: u64 = 0x20480;
     const SMOOTH_SHAPE: u64 = 0x204b8;
+    const ROUND_UP: u64 = 0x20320;
 
     fn vcall_project() -> Project {
         let path =
@@ -1197,7 +1198,7 @@ mod reach_tests {
         let smooth = index.table_addresses(&index.own_tables(SMOOTH_SHAPE));
         let [smooth] = smooth[..] else { panic!("{smooth:x?}") };
         let other = project.function_reach_with(STAGE_RUN, options(ReachVirtual::Vtable(smooth), 0, 100)).unwrap();
-        assert_eq!(addresses(&other), [SMOOTH_SHAPE], "{other:#?}");
+        assert_eq!(addresses(&other), [SMOOTH_SHAPE, ROUND_UP], "{other:#?}");
         assert_eq!(other.virtual_tables, [smooth]);
         let none = project.function_reach_with(STAGE_RUN, options(ReachVirtual::None, 0, 100)).unwrap();
         assert_eq!(none.virtual_calls, 0);

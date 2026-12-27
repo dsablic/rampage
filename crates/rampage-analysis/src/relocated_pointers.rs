@@ -56,7 +56,7 @@ pub(crate) struct RelocatedPass {
 
 /// What the code a word points at shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(crate) enum Verdict {
     /// It does what only an entry does ([`EntryFrame::proven`]).
     Proven,
     /// It opens a stack frame.
@@ -189,10 +189,12 @@ impl RelocatedPass {
     }
 }
 
-struct Judge<'a> {
-    binary: &'a Binary,
-    decoder: &'a mut dyn Disassembler,
-    known: &'a BTreeSet<u64>,
+/// Tells the entries of functions from code inside one.
+pub(crate) struct Judge<'a> {
+    pub(crate) binary: &'a Binary,
+    pub(crate) decoder: &'a mut dyn Disassembler,
+    /// The functions found so far.
+    pub(crate) known: &'a BTreeSet<u64>,
 }
 
 /// `jr $t9`, which C code uses only to call.
@@ -203,7 +205,7 @@ fn opening(frame: &EntryFrame) -> Option<Verdict> {
 }
 
 impl Judge<'_> {
-    fn verdict(&mut self, target: u64, thumb: bool) -> Verdict {
+    pub(crate) fn verdict(&mut self, target: u64, thumb: bool) -> Verdict {
         let mips = self.binary.arch == Arch::Mips;
         if self.binary.arch == Arch::X86 {
             return self.x86_verdict(target);
@@ -221,8 +223,10 @@ impl Judge<'_> {
             if flow == Flow::Invalid || len == 0 || !self.step(&mut frame, at, thumb, len) {
                 return Verdict::Inside;
             }
+            // ARM code that has called with the return address unsaved is no entry's, whatever it runs on into (the
+            // next function, past a call that never returns). MIPS code finds its own address by such a call.
             if let Some(verdict) = opening(&frame) {
-                return verdict;
+                return if unsure && !mips { Verdict::Unsure } else { verdict };
             }
             at += len;
             unsure |= matches!(flow, Flow::Call(_) | Flow::IndirectCall) && !frame.may_call();
@@ -268,7 +272,7 @@ impl Judge<'_> {
                 .all(|&from| matches!(self.decode(from, false), Some((Flow::Jump(target), false, _)) if target == to))
         });
         for block in program.functions.iter().flat_map(|function| &function.blocks) {
-            if jumps.contains_key(&block.end) && self.runs_on(program, block) {
+            if jumps.contains_key(&block.end) && self.runs_on(program, block, false) {
                 jumps.remove(&block.end);
             }
         }
@@ -276,9 +280,9 @@ impl Judge<'_> {
     }
 
     /// Whether the code of `block` goes on behind it.
-    fn runs_on(&mut self, program: &Program, block: &Block) -> bool {
+    pub(crate) fn runs_on(&mut self, program: &Program, block: &Block, thumb: bool) -> bool {
         let mut at = block.start;
-        while let Some((flow, conditional, len)) = self.decode(at, false).filter(|&(.., len)| len != 0) {
+        while let Some((flow, conditional, len)) = self.decode(at, thumb).filter(|&(.., len)| len != 0) {
             if at + len >= block.end {
                 return !ends_flow(flow, conditional) && program.noreturn_calls.binary_search(&at).is_err();
             }
@@ -325,13 +329,35 @@ impl Judge<'_> {
         Verdict::Unsure
     }
 
-    fn decode(&mut self, at: u64, thumb: bool) -> Option<(Flow, bool, u64)> {
+    pub(crate) fn decode(&mut self, at: u64, thumb: bool) -> Option<(Flow, bool, u64)> {
         let bytes = self.binary.code_from(at)?;
         let bytes = &bytes[..bytes.len().min(16)];
         self.decoder.set_code_modes(&[(at, thumb)]);
         self.decoder.begin_run();
         let insn = self.decoder.decode(bytes, at);
         Some((insn.flow, insn.conditional, u64::from(insn.len)))
+    }
+
+    /// The address the instruction at `at` reads or computes from its own.
+    pub(crate) fn data_ref(&mut self, at: u64, thumb: bool) -> Option<u64> {
+        let bytes = self.binary.code_from(at)?;
+        self.decoder.set_code_modes(&[(at, thumb)]);
+        self.decoder.begin_run();
+        self.decoder.decode(&bytes[..bytes.len().min(16)], at).data_ref
+    }
+
+    /// Whether a call and then padding come just before `at`: code a call that never returns ends, and the filler up to
+    /// the next function.
+    pub(crate) fn padded_after_call(&mut self, at: u64, thumb: bool) -> bool {
+        let unit = if thumb { 2 } else { 4 };
+        let mut end = at;
+        while let Some(previous) = end.checked_sub(unit).filter(|&previous| self.is_padding(previous, thumb)) {
+            end = previous;
+        }
+        end != at
+            && end.checked_sub(4).is_some_and(|call| {
+                matches!(self.decode(call, thumb), Some((Flow::Call(_) | Flow::IndirectCall, false, 4)))
+            })
     }
 
     fn step(&self, frame: &mut EntryFrame, at: u64, thumb: bool, len: u64) -> bool {
@@ -345,6 +371,19 @@ impl Judge<'_> {
             return frame.step(u32::from(first), if len == 4 { half(at + 2) } else { None });
         }
         self.word(at).is_some_and(|word| frame.step(word, None))
+    }
+
+    /// Whether the halfword (Thumb) or word at `at` is zero or a `nop`, as between functions.
+    pub(crate) fn is_padding(&self, at: u64, thumb: bool) -> bool {
+        if !thumb {
+            return self.word(at).is_some_and(|word| matches!(word, 0 | 0xE320_F000 | 0xE1A0_0000));
+        }
+        let halfword = self.binary.code_from(at).and_then(|bytes| bytes.get(..2)?.try_into().ok());
+        halfword.is_some_and(|bytes| {
+            let big_endian = self.binary.target().big_endian;
+            let halfword = if big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) };
+            matches!(halfword, 0 | 0xBF00 | 0x46C0)
+        })
     }
 
     fn word(&self, at: u64) -> Option<u32> {

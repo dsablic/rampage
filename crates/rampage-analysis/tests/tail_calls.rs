@@ -63,6 +63,20 @@ fn functions_first_reached_by_a_tail_call_are_not_split_at_their_joins() {
     assert_eq!(stripped, truth, "{}", report("stripped ELF", &stripped, &truth));
 }
 
+/// Functions one tail call reaches, and nothing else (`tests/fixtures/build-lone-tail-calls.sh`): a leaf and a function
+/// with a frame past others, one that ends in the same way, and the next one past the caller's literals. The default
+/// case of a `switch`, which opens a frame of its own behind a jump, stays in its function.
+#[test]
+fn functions_only_one_tail_call_reaches_are_found() {
+    let fixture = |name: &str| fixture("../bin").join(name);
+    for mode in ["arm", "thumb"] {
+        let truth = truth(&fixture(&format!("lone-tail-calls-{mode}.elf")));
+        assert_eq!(truth.len(), 16, "{truth:x?}");
+        let found = starts(&Binary::open(fixture(&format!("lone-tail-calls-{mode}-stripped.elf"))).unwrap());
+        assert_eq!(found, truth, "{}", report(mode, &found, &truth));
+    }
+}
+
 /// Measures a larger generated image: `RAMPAGE_TAIL_CALLS=<image.bin>:<image.elf>`, the ELF built with symbols and
 /// its stripped copy beside it as `<image>-stripped.elf`.
 #[test]

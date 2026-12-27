@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::code_integrity;
 use crate::discover::{Program, try_discover_extensible, try_discover_with_noreturn, try_extend};
 use crate::noreturn::return_facts_with_stub_names;
-use crate::{record_pointers, relocated_pointers, table_pointers};
+use crate::{record_pointers, relocated_pointers, table_pointers, tail_starts};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Function {
@@ -276,6 +276,28 @@ where
                 }
             }
             program = extend_or_discover(&seeds, &added, &facts)?;
+        }
+    }
+    // 32-bit ARM: functions others only tail-call, a few rounds while each finds more.
+    if tail_starts::applies(binary) {
+        let mut decoder = new_decoder()?;
+        let bounds: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
+        for _ in 0..tail_starts::MAX_ROUNDS {
+            let mut found = tail_starts::round(binary, &program, &bounds, decoder.as_mut());
+            found.retain(|(start, _)| excluded.iter().all(|range| !range.contains(start)));
+            if found.is_empty() {
+                break;
+            }
+            for (start, thumb) in found {
+                seeds.push(start);
+                added.push(start);
+                if thumb && !target.is_thumb(start) {
+                    facts.seed_modes.insert(start, true);
+                }
+            }
+            let record_seeds = std::mem::take(&mut program.record_seeds);
+            program = extend_or_discover(&seeds, &added, &facts)?;
+            program.record_seeds = record_seeds;
         }
     }
     program.vtable_writer_pools_truncated = pools_truncated;

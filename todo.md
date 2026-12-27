@@ -2490,7 +2490,10 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
   M4F (92 before), 133 of 215 on M0 (118), none wrong and none lost.
 - [ ] Of those programs' shared functions, 69 (M4F) and 50 (M0) are not discovered in the stripped ELF at all
   (`__aeabi_f2d`, `__gedf2`, `__assert`, `__libc_fini_array`, `__fp_lock_all`), so no signature can name them: find
-  why, starting from the calls that reach them.
+  why, starting from the calls that reach them. Found (2026-12-27, a program of the same shape: 87 of 280 missed on
+  M4F, 72 of 298 on M0): a third on M4F were reached by one tail call only, fixed (62 left; over 129 stripped
+  Debian ARM libraries 831 functions gained, 3 wrong, none lost). Of the rest nearly all are referenced by nothing
+  or only by such functions (`fseek`, `strtof_l`): only a search of the gaps between functions can find them.
 - [ ] No hash scheme masks the address a `movw`/`movt` pair builds on 32-bit ARM (clang writes one for every global on
   ARMv7, GCC for ARMv7-A and with `-mslow-flash-data`), so such a function matches only at the same data addresses.
 - [x] ELF discovery does not seed Cortex-M vector-table handlers (Raw projects do), so `xPortPendSVHandler` and
@@ -2534,7 +2537,8 @@ Verify first which of these the existing raw-window and decoder-provider slices 
   call is seen splits at internal join points: 1,773 of 6,030 starts on a generated 1 MiB Cortex-M image, the same
   on its stripped ELF. Discovery should drop the caller's stale exploration once `f` becomes a function. Done: callers are re-explored
   once a later start appears, before shared tails are counted (generated 6,000-function image: 8,234 → 6,002
-  starts, exact; other binaries unchanged). Still open: a function reached only by one tail call stays in its caller.
+  starts, exact; other binaries unchanged). Still open: a function reached only by one tail call stays in its
+  caller, except on 32-bit ARM (2026-12-27).
 - [x] **Multi-stage images.** Load a decoded bootloader payload as a second region at its RAM base, linked to the
   source range. Overlaps the dump-as-linked-target idea in the malware-analysis track.
   Done as `raw.regions` (file-range, decoded or unbacked code/data/ram regions) plus `format` `ihex`/`srec`.

@@ -65,8 +65,7 @@ struct Pointer {
 pub(crate) struct TablePass {
     pointers: Vec<Pointer>,
     data_big_endian: bool,
-    /// The extents of sized function symbols, sorted.
-    symbols: Vec<Range<u64>>,
+    symbols: SymbolExtents,
 }
 
 /// Sections that hold tables of the toolchain's own, whose words are offsets and codes.
@@ -83,6 +82,28 @@ fn declares_functions(name: &str) -> bool {
 fn word(binary: &Binary, address: u64, big_endian: bool) -> Option<u32> {
     let bytes: [u8; 4] = binary.read(address, 4)?.try_into().ok()?;
     Some(if big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+}
+
+/// The extents of an ARM image's sized function symbols, sorted.
+pub(crate) struct SymbolExtents(Vec<Range<u64>>);
+
+impl SymbolExtents {
+    pub(crate) fn of(binary: &Binary) -> Self {
+        let mut symbols: Vec<Range<u64>> = binary
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == SymbolKind::Function && symbol.size > 0)
+            .map(|symbol| (symbol.address & !1)..(symbol.address & !1).saturating_add(symbol.size))
+            .collect();
+        symbols.sort_unstable_by_key(|range| (range.start, range.end));
+        Self(symbols)
+    }
+
+    /// Whether `address` lies past the start of a sized function symbol, within its extent.
+    pub(crate) fn inside(&self, address: u64) -> bool {
+        let index = self.0.partition_point(|range| range.start < address);
+        index > 0 && address < self.0[index - 1].end
+    }
 }
 
 impl TablePass {
@@ -121,20 +142,7 @@ impl TablePass {
                 }
             }
         }
-        let mut symbols: Vec<Range<u64>> = binary
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.kind == SymbolKind::Function && symbol.size > 0)
-            .map(|symbol| (symbol.address & !1)..(symbol.address & !1).saturating_add(symbol.size))
-            .collect();
-        symbols.sort_unstable_by_key(|range| (range.start, range.end));
-        Self { pointers: pointers.into_values().collect(), data_big_endian, symbols }
-    }
-
-    /// Whether `address` lies past the start of a sized function symbol, within its extent.
-    fn inside_symbol(&self, address: u64) -> bool {
-        let index = self.symbols.partition_point(|range| range.start < address);
-        index > 0 && address < self.symbols[index - 1].end
+        Self { pointers: pointers.into_values().collect(), data_big_endian, symbols: SymbolExtents::of(binary) }
     }
 
     /// The starts the pointers give that `program` has not found, sorted; empty when there is nothing to add.
@@ -145,7 +153,7 @@ impl TablePass {
             !judge.known.contains(&pointer.target)
                 && !judge.finder.covered.contains(pointer.target)
                 && !judge.finder.covered.contains(pointer.slot)
-                && !self.inside_symbol(pointer.target)
+                && !self.symbols.inside(pointer.target)
         };
         let mut found = BTreeSet::new();
         for pointer in &self.pointers {

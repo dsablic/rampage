@@ -69,6 +69,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   aligned) the target's code is shown instead. A conditional jump that is not the last operation of its instruction is
   not turned into a call. Where discovery splits one large function into pieces (see Thumb-1 `bl` below), the jumps
   between the pieces can show as calls.
+- **A function others only tail-call** is discovered in stripped 32-bit ARM images when every way there is an
+  unconditional jump, its code starts as a function's can, and it saves the return address, lies past the start of
+  another function, or follows a short function with only literals and padding between. On other processors it is
+  discovered where two functions jump to it, else its code stays part of the one that does. The target of a jump in
+  an A32 `switch` whose cases are branches is taken for a function only when it saves the return address.
 - **`pop {pc}` in Thumb always shows as a return**, even where the popped word is one the function pushed to jump to.
 - **Shared class types need `recover_classes` with `apply`, and come from direct calls and RTTI vtables.** It
   groups parameters passed unchanged to a direct callee and the `this` of methods one class's vtable lists; without

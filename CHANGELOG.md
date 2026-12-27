@@ -1143,6 +1143,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - `carve` lists compressed components that only a header describes (`container_records`: the length beside a checksum
   or the decoded size, verified), and they and `file_layout`'s candidates carry the `decode_file_range` arguments that
   were tried and reproduce the stated size.
+- Stripped 32-bit ARM images: functions that others only ever tail-call (`b.w strtod` at the end of `atof`) are found
+  as functions of their own, with the functions only they call, instead of being shown as part of their callers.
 
 ## 1.22.1 (2026-12-05)
 
