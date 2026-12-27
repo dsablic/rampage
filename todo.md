@@ -2488,12 +2488,13 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
   literal-pool addresses in its hashes; build scheme 3 for Thumb there (an additive output change). Done for all
   32-bit ARM, patterns included. Two programs sharing zlib and newlib (GCC 8.5): 106 of 210 shared functions named on
   M4F (92 before), 133 of 215 on M0 (118), none wrong and none lost.
-- [ ] Of those programs' shared functions, 69 (M4F) and 50 (M0) are not discovered in the stripped ELF at all
+- [x] (2026-12-27) Of those programs' shared functions, 69 (M4F) and 50 (M0) are not discovered in the stripped ELF
   (`__aeabi_f2d`, `__gedf2`, `__assert`, `__libc_fini_array`, `__fp_lock_all`), so no signature can name them: find
   why, starting from the calls that reach them. Found (2026-12-27, a program of the same shape: 87 of 280 missed on
   M4F, 72 of 298 on M0): a third on M4F were reached by one tail call only, fixed (62 left; over 129 stripped
   Debian ARM libraries 831 functions gained, 3 wrong, none lost). Of the rest nearly all are referenced by nothing
-  or only by such functions (`fseek`, `strtof_l`): only a search of the gaps between functions can find them.
+  or only by such functions (`fseek`, `strtof_l`): a search of the gaps between functions finds them (6 and 1 left;
+  2,254 more in the libraries, about 5 wrong, none lost; no start in nine kinds of data appended to an image).
 - [ ] No hash scheme masks the address a `movw`/`movt` pair builds on 32-bit ARM (clang writes one for every global on
   ARMv7, GCC for ARMv7-A and with `-mslow-flash-data`), so such a function matches only at the same data addresses.
 - [x] ELF discovery does not seed Cortex-M vector-table handlers (Raw projects do), so `xPortPendSVHandler` and

@@ -1340,7 +1340,8 @@ Once discovery has run, a Cortex-M `binary_info` lists `raw.starting_points` (at
 view, computed once per project; before discovery its `next` says how to run it): `address`, `name` and `reasons`, for the reset handler, the function holding scatter-load's jump target and
 the target of a trampoline there, `find_main`'s candidate with its confidence and observation, the three largest
 routines of the init table the startup function walks (the longest run of at least two Thumb code pointers at an
-address that function loads, or one word of a record there points at), and the CRC routines in `inferred_seeds`.
+address that function loads, or one word of a record there points at), the CRC routines in `inferred_seeds`, and those
+discovery found that no other code reaches.
 
 On Cortex-M, discovery also follows code pointers held in data: after it runs, the 16 words from each address the
 code references (a record such as an RTOS thread definition passed by address) are read, and an odd word that

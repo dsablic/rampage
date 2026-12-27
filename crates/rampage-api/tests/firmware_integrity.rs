@@ -590,7 +590,7 @@ fn a_container_record_sum_is_a_check_and_next_opens_the_decoded_image() {
 fn an_undiscovered_raw_crc_routine_is_found_from_its_literal_load() {
     let mut image: Vec<u8> = vec![
         0x70, 0x47, // 0x00 bx lr: the entry
-        0x00, 0xbf, // 0x02 nop
+        0x10, 0xbc, // 0x02 pop {r4}, which starts no function
         0x10, 0xb5, // 0x04 push {r4, lr}
         0x01, 0x49, // 0x06 ldr r1, [pc, #4]: the literal at 0x0c
         0x48, 0x40, // 0x08 eors r0, r1
@@ -618,7 +618,7 @@ fn an_undiscovered_raw_crc_routine_is_found_from_its_literal_load() {
     // A literal before its `ldr.w rt, [pc, #-imm]`, and an early return between the prologue and the load.
     let mut image: Vec<u8> = vec![
         0x70, 0x47, // 0x00 bx lr: the entry
-        0x00, 0xbf, // 0x02 nop
+        0x10, 0xbc, // 0x02 pop {r4}, which starts no function
         0x20, 0x83, 0xb8, 0xed, // 0x04 0xedb88320
         0x10, 0xb5, // 0x08 push {r4, lr}
         0x10, 0xbd, // 0x0a pop {r4, pc}: an early return

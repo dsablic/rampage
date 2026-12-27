@@ -8,6 +8,7 @@ pub mod discover;
 pub mod entry_audit;
 mod entry_frame;
 pub mod functions;
+mod gap_starts;
 pub mod language;
 pub mod memory;
 pub mod noreturn;

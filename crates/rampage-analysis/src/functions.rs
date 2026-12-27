@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::code_integrity;
 use crate::discover::{Program, try_discover_extensible, try_discover_with_noreturn, try_extend};
 use crate::noreturn::return_facts_with_stub_names;
-use crate::{record_pointers, relocated_pointers, table_pointers, tail_starts};
+use crate::{gap_starts, record_pointers, relocated_pointers, table_pointers, tail_starts};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Function {
@@ -278,12 +278,15 @@ where
             program = extend_or_discover(&seeds, &added, &facts)?;
         }
     }
-    // 32-bit ARM: functions others only tail-call, a few rounds while each finds more.
+    // 32-bit ARM: functions others only tail-call, then those nothing refers to, a few rounds while each finds more.
     if tail_starts::applies(binary) {
         let mut decoder = new_decoder()?;
         let bounds: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
         for _ in 0..tail_starts::MAX_ROUNDS {
             let mut found = tail_starts::round(binary, &program, &bounds, decoder.as_mut());
+            if found.is_empty() {
+                found = gap_starts::round(binary, &program, decoder.as_mut());
+            }
             found.retain(|(start, _)| excluded.iter().all(|range| !range.contains(start)));
             if found.is_empty() {
                 break;
@@ -852,7 +855,8 @@ mod exidx_tests {
     fn own_unwind_ranges_start_functions_and_refuse_interior_constants() {
         let mut binary = image();
         binary.function_starts = vec![0x10008];
-        assert_eq!(starts(&binary), [0x10008, 0x10010]);
+        // The one before it is found in the gap at the start of the code.
+        assert_eq!(starts(&binary), [0x10000, 0x10008, 0x10010]);
         binary.function_starts.clear();
         let range = |start, own_entry| rampage_loaders::ExidxRange { start, own_entry, thumb: false };
         binary.arm_exidx_ranges = vec![range(0x10000, true), range(0x10008, true), range(0x1001c, false)];

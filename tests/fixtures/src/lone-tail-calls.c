@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Functions that one other function reaches, by a tail call, and code a jump reaches that is no function
-// (build-lone-tail-calls.sh). -fno-toplevel-reorder keeps the functions in this order.
+// Functions that one other function reaches, by a tail call, functions nothing reaches, and code a jump reaches that is
+// no function (build-lone-tail-calls.sh). -fno-toplevel-reorder keeps the functions in this order.
 
 typedef unsigned int u32;
 
@@ -82,6 +82,13 @@ NOINLINE u32 chain_first(u32 x) {
     state[3] = x;
     return chain_last(x - 1);
 }
+// Nothing refers to these three; only the last one calls unused_step.
+NOINLINE u32 unused_step(u32 x) {
+    for (u32 i = 0; i < x; i++) state[i & 7] ^= x;
+    return x + 2;
+}
+NOINLINE u32 unused_leaf(u32 x) { return state[x & 1] + far_away[2]; }
+NOINLINE u32 unused_framed(u32 x) { return unused_step(x) + step(x + 4); }
 NOINLINE u32 between(u32 x) { return step(x) ^ 5; }
 NOINLINE u32 chain_last(u32 x) { return x ? state[x & 3] : 9; }
 

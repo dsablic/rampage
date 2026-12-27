@@ -214,7 +214,7 @@ fn scatter_load_false_reports_the_copies_without_mapping_them() {
 fn a_small_discovery_in_a_large_image_suggests_pointer_tables_and_mapping_the_copies() {
     let directory = std::env::temp_dir().join(format!("rampage-raw-scatter-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    // The GCC-style image padded with erased flash to 1 MiB: three functions before the copies are mapped, seven after.
+    // The GCC-style image padded with erased flash to 1 MiB: five functions before the copies are mapped.
     let mut bytes = std::fs::read(fixture("raw-cortex-m-scatter-gcc.bin")).unwrap();
     bytes.resize(1024 * 1024, 0xff);
     let path = directory.join("padded.bin");
@@ -237,9 +237,9 @@ fn a_small_discovery_in_a_large_image_suggests_pointer_tables_and_mapping_the_co
         assert_eq!(summary["next"], page["next"]);
         summary["next"].as_str().map(str::to_owned)
     };
-    let hint = next(&open_padded(json!({ "scatter_load": false, "pointer_tables": false })))
-        .expect("three functions in 1 MiB");
-    assert!(hint.starts_with("Discovery from the entry and seeds found 3 functions covering 1 of 1024 KiB"), "{hint}");
+    let hint =
+        next(&open_padded(json!({ "scatter_load": false, "pointer_tables": false }))).expect("five functions in 1 MiB");
+    assert!(hint.starts_with("Discovery from the entry and seeds found 5 functions covering 1 of 1024 KiB"), "{hint}");
     assert!(hint.contains("\"pointer_tables\": true") && hint.contains("3 startup copies"), "{hint}");
     // Mapped copies alone leave the pointer-table suggestion; with pointer tables too, nothing is suggested.
     let hint = next(&open_padded(json!({ "pointer_tables": false }))).unwrap();
@@ -254,7 +254,8 @@ fn a_small_discovery_in_a_large_image_suggests_pointer_tables_and_mapping_the_co
 /// further functions (`push {r4, lr}; pop {r4, pc}`) reached only through tables of four code pointers each,
 /// separated by a word that is no pointer, in at least 64 KiB.
 fn table_image(functions: usize) -> Vec<u8> {
-    let mut image = vec![0x70, 0x47];
+    // `pop {r4}`, which starts no function, keeps discovery from reading on behind the entry.
+    let mut image = vec![0x70, 0x47, 0x10, 0xbc];
     image.resize(0x10, 0);
     for _ in 0..functions {
         image.extend([0x10, 0xb5, 0x10, 0xbd]);

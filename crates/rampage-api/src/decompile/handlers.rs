@@ -36,15 +36,16 @@ mod tests {
 
     #[test]
     fn a_handler_that_code_calls_is_left_out() {
-        // The vector table: SP, Reset 0x41, NMI 0x51, HardFault 0x61; then `bx lr` throughout.
+        // The vector table: SP, Reset 0x41, NMI 0x51, HardFault 0x61; then `udf` throughout.
         let mut image = vec![0u8; 0x40];
         for (slot, word) in [0x2000_1000u32, 0x41, 0x51, 0x61].into_iter().enumerate() {
             image[4 * slot..][..4].copy_from_slice(&word.to_le_bytes());
         }
-        let mut code = [0x4770u16; 0x18];
-        // 0x40: push {r4, lr}; bl 0x60; pop {r4, pc}. 0x50: b 0x50.
+        let mut code = [0xDE00u16; 0x18];
+        // 0x40: push {r4, lr}; bl 0x60; pop {r4, pc}. 0x50: b 0x50. 0x60: bx lr.
         code[..4].copy_from_slice(&[0xB510, 0xF000, 0xF80D, 0xBD10]);
         code[8] = 0xE7FE;
+        code[16] = 0x4770;
         image.extend(code.iter().flat_map(|half| half.to_le_bytes()));
         let options = RawCodeOptions {
             profile: RawProfile::CortexM,

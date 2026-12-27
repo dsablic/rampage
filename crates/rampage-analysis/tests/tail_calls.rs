@@ -28,7 +28,7 @@ fn starts(binary: &Binary) -> BTreeSet<u64> {
     functions::analyze(binary).unwrap().functions.iter().map(|function| function.address).collect()
 }
 
-fn raw_starts(image: &Path) -> BTreeSet<u64> {
+fn raw(image: Vec<u8>) -> Binary {
     let options = RawCodeOptions {
         profile: RawProfile::CortexM,
         base: BASE,
@@ -38,7 +38,11 @@ fn raw_starts(image: &Path) -> BTreeSet<u64> {
         pointer_tables: false,
         vector_table_search: false,
     };
-    starts(&Binary::from_raw_code(std::fs::read(image).unwrap(), options).unwrap())
+    Binary::from_raw_code(image, options).unwrap()
+}
+
+fn raw_starts(image: &Path) -> BTreeSet<u64> {
+    starts(&raw(std::fs::read(image).unwrap()))
 }
 
 fn report(what: &str, found: &BTreeSet<u64>, truth: &BTreeSet<u64>) -> String {
@@ -64,16 +68,38 @@ fn functions_first_reached_by_a_tail_call_are_not_split_at_their_joins() {
 }
 
 /// Functions one tail call reaches, and nothing else (`tests/fixtures/build-lone-tail-calls.sh`): a leaf and a function
-/// with a frame past others, one that ends in the same way, and the next one past the caller's literals. The default
-/// case of a `switch`, which opens a frame of its own behind a jump, stays in its function.
+/// with a frame past others, one that ends in the same way, and the next one past the caller's literals; and three
+/// functions nothing refers to. The default case of a `switch`, which opens a frame of its own behind a jump, stays in
+/// its function.
 #[test]
-fn functions_only_one_tail_call_reaches_are_found() {
+fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
     let fixture = |name: &str| fixture("../bin").join(name);
     for mode in ["arm", "thumb"] {
         let truth = truth(&fixture(&format!("lone-tail-calls-{mode}.elf")));
-        assert_eq!(truth.len(), 16, "{truth:x?}");
+        assert_eq!(truth.len(), 19, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("lone-tail-calls-{mode}-stripped.elf"))).unwrap());
         assert_eq!(found, truth, "{}", report(mode, &found, &truth));
+    }
+}
+
+/// Data behind the code gives no functions.
+#[test]
+fn data_after_the_code_gives_no_functions() {
+    let image = std::fs::read(fixture("tail-calls.bin")).unwrap();
+    let plain = raw_starts(&fixture("tail-calls.bin"));
+    let mut state = 7u32;
+    let mut noise = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 16
+    };
+    let random: Vec<u8> = (0..20_000).flat_map(|_| (noise() as u16).to_le_bytes()).collect();
+    let small: Vec<u8> = (0..20_000).flat_map(|_| ((noise() % 300) as u16).to_le_bytes()).collect();
+    let text = b"assertion failed: %s:%d in function ".repeat(1_000);
+    for data in [random, small, text] {
+        let mut bytes = image.clone();
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        bytes.extend(data);
+        assert_eq!(starts(&raw(bytes)), plain);
     }
 }
 

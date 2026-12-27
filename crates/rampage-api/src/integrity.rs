@@ -1847,6 +1847,55 @@ pub(crate) fn inferred_crc_starts(project: &Project) -> Vec<crate::rows::Inferre
 /// Rounds of callers of inferred CRC routines seeded after the routines themselves.
 const CALLER_ROUNDS: usize = 3;
 
+/// Discovered functions of a Raw Cortex-M image that load a CRC polynomial and that nothing refers to, or only their
+/// callers do, which nothing refers to in turn; and those callers. The check of an image is often reached this way
+/// (through a table, from another stage), and is worth reading first.
+pub(crate) fn unreferenced_crc_code(project: &Project) -> Vec<(u64, crate::rows::InferredSeedKind)> {
+    use crate::rows::InferredSeedKind::{CrcCaller, CrcRoutine};
+    let binary = &project.binary;
+    if binary.raw_code_image().is_none() || !binary.m_profile() || project.analysis().is_err() {
+        return Vec::new();
+    }
+    let callers = |function: u64| -> BTreeSet<u64> {
+        let rows = project.xrefs(XrefQuery::To(function), None, None).map(|page| page.items).unwrap_or_default();
+        // An xref from outside every function (a pointer in data) stands for a caller of its own.
+        let caller = |from: u64| project.function_containing(from).ok().flatten().unwrap_or(from);
+        rows.iter().map(|row| caller(row.from)).filter(|&caller| caller != function).collect()
+    };
+    let (blocks, _) = blocks(binary);
+    let scan = rampage_constants::scan_binary_report(binary, rampage_constants::ConstantDb::bundled());
+    let tables = crc_table_ranges(&scan.hits);
+    let mut found: Vec<(u64, crate::rows::InferredSeedKind)> = Vec::new();
+    for (value, _) in POLYNOMIALS {
+        for slot in slots_holding(&blocks, value, binary.target().data_big_endian, 8) {
+            if tables.iter().any(|table| table.contains(&slot)) {
+                continue;
+            }
+            for routine in callers(slot) {
+                // Each way up from the routine must end in a function nothing refers to, a few calls away.
+                let mut above = BTreeSet::new();
+                let mut frontier = BTreeSet::from([routine]);
+                for _ in 0..=CALLER_ROUNDS {
+                    frontier = frontier.iter().flat_map(|&function| callers(function)).collect();
+                    frontier.retain(|&caller| caller != routine && above.insert(caller));
+                }
+                let known = |address: &u64| matches!(project.function_containing(*address), Ok(Some(_)));
+                let reached = above.iter().any(|&caller| Some(caller) == binary.entry || !known(&caller));
+                if !frontier.is_empty() || reached || !known(&routine) || Some(routine) == binary.entry {
+                    continue;
+                }
+                let code = [(routine, CrcRoutine)].into_iter().chain(above.into_iter().map(|at| (at, CrcCaller)));
+                for (address, kind) in code {
+                    if found.len() < MAX_INFERRED_SEEDS && found.iter().all(|&(seen, _)| seen != address) {
+                        found.push((address, kind));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Every Thumb `bl` at a halfword boundary of a block whose target is one of `targets`, by site; at most 64.
 fn thumb_calls_into(blocks: &[Block], targets: &BTreeSet<u64>) -> Vec<(u64, u64)> {
     let mut calls = Vec::new();

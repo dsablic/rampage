@@ -74,6 +74,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   another function, or follows a short function with only literals and padding between. On other processors it is
   discovered where two functions jump to it, else its code stays part of the one that does. The target of a jump in
   an A32 `switch` whose cases are branches is taken for a function only when it saves the return address.
+- **A function nothing refers to** is discovered in 32-bit ARM images in the gaps between the others: from the end of
+  known code on, past literals and padding, as long as what follows reads whole as a function that does nothing one's
+  entry may not. The search of a gap ends at the first code or data that does not, so functions behind it stay missed,
+  as do one that only jumps to another nobody has found, one with an unresolved `switch` that does not save the return
+  address, and a lone `bx lr` that is not 4-byte aligned. Assembly's shared tails and dead code can show as functions.
+  On other processors only Xtensa firmware is searched for unreferenced functions, by their prologues.
 - **`pop {pc}` in Thumb always shows as a return**, even where the popped word is one the function pushed to jump to.
 - **Shared class types need `recover_classes` with `apply`, and come from direct calls and RTTI vtables.** It
   groups parameters passed unchanged to a direct callee and the `this` of methods one class's vtable lists; without

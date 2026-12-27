@@ -1145,6 +1145,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   were tried and reproduce the stated size.
 - Stripped 32-bit ARM images: functions that others only ever tail-call (`b.w strtod` at the end of `atof`) are found
   as functions of their own, with the functions only they call, instead of being shown as part of their callers.
+- Stripped 32-bit ARM images: functions nothing refers to are found in the gaps between the others, where all the code
+  there reads as one function's (the parts of a C library that come along with the ones a program calls). In two test
+  programs with newlib and zlib, 6 of 280 and 1 of 298 functions are missed now; 87 and 72 were.
+- `binary_info` lists CRC routines no other code reaches, and their callers, in a Cortex-M image's `raw.starting_points`
+  however discovery found them.
 
 ## 1.22.1 (2026-12-05)
 

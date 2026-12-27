@@ -157,7 +157,7 @@ const CTOR_CLASSES_SYMBOLS: [u64; 49] = [
 /// Ninth field run: a stripped ARM C++ application's constructor sat in an undiscovered gap, reached only
 /// indirectly, so its vtable's xrefs found the destructors alone. This fixture's six constructors are reached only
 /// through a factory table and load their vtables from literal pools; the addresses are the ones
-/// `build-ctor-classes.sh` prints. Every start found is a symbol's, and which symbols stay unfound is pinned.
+/// `build-ctor-classes.sh` prints. The starts found are exactly the symbols'.
 #[test]
 fn constructors_reached_only_indirectly_are_found_through_their_vtable_loads() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/ctor-classes-arm.elf");
@@ -170,9 +170,5 @@ fn constructors_reached_only_indirectly_are_found_through_their_vtable_loads() {
     let extra: Vec<u64> = starts.iter().copied().filter(|start| !CTOR_CLASSES_SYMBOLS.contains(start)).collect();
     assert_eq!(extra, [0u64; 0], "starts that are no symbol");
     let missing: Vec<u64> = CTOR_CLASSES_SYMBOLS.iter().copied().filter(|start| !starts.contains(start)).collect();
-    // Abort, the operator new/delete stubs no class code calls, two destructor thunks, the factories (reached
-    // through a table of code pointers in data) and one `this`-adjusting method thunk stay undiscovered.
-    let undiscovered =
-        [0x20420, 0x20428, 0x2042c, 0x20430, 0x20494, 0x2049c, 0x204a0, 0x204cc, 0x204f4, 0x20520, 0x20548, 0x206a4];
-    assert_eq!(missing, undiscovered, "symbols not found");
+    assert_eq!(missing, [0u64; 0], "symbols not found");
 }

@@ -1,5 +1,5 @@
 {
-  "version": 46,
+  "version": 47,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "eb143b3244958cc4023ccd033d7d4682898626e2dd0c9ca1321b6479acba26ab",
@@ -24,7 +24,7 @@
     "bin/constant-structures-mips.elf": "84cf159426045219fff900e07ec2c366cd6f6b769b81cff37c4e493b7a303251",
     "bin/constant-structures-thumb.elf": "ed33358b1ec9e0247df166d56e7055e896f30f37433e1a076c971a8377e3d179",
     "bin/constant-structures-x64.elf": "0da9bbe67f796f09f5708b46b5d634c068bd709a39930d40c6440d6be42f69f3",
-    "bin/ctor-classes-arm.elf": "beb2c71d4135c47968f6e088799d3c4875db5eaf2c8ba7353c044ba4f797c074",
+    "bin/ctor-classes-arm.elf": "8590b4326a52ea20953c23c923e13bcdb9cc5e5ef3fb48c570efc35d2ab04f6f",
     "bin/debug-x64.elf": "746a50b9b3b65ab16286df082d5e08d0a8dd3e1c205a7157a933440e36bae812",
     "bin/debug-x64.macho": "20931084f969d2fb150b806a9482de97b686ac8c663bffe6d28959ee72e05537",
     "bin/double-args-arm.elf": "9775aacfe1787e6b1058990fe36241cbc885a045683ced59ca13e0c309ebe027",
@@ -88,10 +88,10 @@
     "bin/hello-x64.o": "be58e3b092c97ae94f389d7bd1b0b7e45441dc1d64d1549b6159f22333eae2c2",
     "bin/libhelper-x64.so": "bf3eb6283a55774b6acc903952b93c145abaa3ccc0e40ce9f3e568cc053ea11e",
     "bin/libhelper-x86.so": "9237a129a3238d470e62860faf00cb0c2f8c63c1b2f8f2ac4ddbe709fb0f66ac",
-    "bin/lone-tail-calls-arm-stripped.elf": "bd54ca479bb5ab2789dc1f5c662987244c325ca870962939b5dc67ec91a479a7",
-    "bin/lone-tail-calls-arm.elf": "bd54ca479bb5ab2789dc1f5c662987244c325ca870962939b5dc67ec91a479a7",
-    "bin/lone-tail-calls-thumb-stripped.elf": "46779360c7335f9393ab89989f22381d88197aff9a3af0e915d71410a4028a17",
-    "bin/lone-tail-calls-thumb.elf": "46779360c7335f9393ab89989f22381d88197aff9a3af0e915d71410a4028a17",
+    "bin/lone-tail-calls-arm-stripped.elf": "792ee8b55f792d0f176dc365eea8415405000bd9982e686ee93c25ae70a12e38",
+    "bin/lone-tail-calls-arm.elf": "792ee8b55f792d0f176dc365eea8415405000bd9982e686ee93c25ae70a12e38",
+    "bin/lone-tail-calls-thumb-stripped.elf": "0581775b52f8d9d406aa45ac7580f79e061a40abde0b6cc1b652a8ede224db4d",
+    "bin/lone-tail-calls-thumb.elf": "0581775b52f8d9d406aa45ac7580f79e061a40abde0b6cc1b652a8ede224db4d",
     "bin/math-args-arm-soft.elf": "3a639e2463a3435b378c94e4b8c4903cfef60ea1878626b4fa487845236bd40d",
     "bin/math-args-arm.elf": "5665e0820df57e5635a2cd52e787a477272c5d66c9659feed0927f2961e47e4e",
     "bin/math-args-arm64.elf": "b30de1b80f4e5d29b92e39f9d8f45b8e4ed1b408f843de55b6212b9c47b7c84a",
@@ -166,7 +166,7 @@
     "bin/unsure-args-mips.elf": "2622763f71caaa1c4ac0d8c6ba4ad3164132a0c074af616a1c923f92f6d9b4c2",
     "bin/unsure-args-x64.elf": "4150ef542a0872f6c7cb1db759b27197b72e71afa3223abc28d4bf706f4e77fd",
     "bin/vcall-classes-arm-symbols.elf": "48efc7bd1eee10392e69e70059c3cb191fe4b5736fd9cb7ca1e2e942f563d6e7",
-    "bin/vcall-classes-arm.elf": "611cbee24fbeac3726719bfc26a8a358416fc5fb4da407b5ff02ef5d335ddc59",
+    "bin/vcall-classes-arm.elf": "8da634885cc6ab638583e3359d0ef91cf84d29df27fa24b3dcd3cbef85251afc",
     "bin/vcall-classes-arm64.elf": "504351fac2cc69f4692e0323f11444b494ecff2e56ab3a601b558ac2e0b39bcd",
     "bin/vcall-classes-x64.elf": "38c87ac524a8e42125aaf6e195693d147d2f46b47ad5789d0618e8cf4acc037f",
     "bin/vector-lanes-x64.elf": "a49839da37994c8c8b6954c7532dc0d931765c5b3bd73c037e4f49c160b42635",
@@ -175,8 +175,8 @@
     "firmware/elf-cortex-m-crc16.elf": "ceb66208d52e312eb62ce09368757c95ca394bfb89c1fdd1a1cc723d50970667",
     "firmware/elf-cortex-m-crc32.elf": "2b5bf08a86e6dfb4fd80b9e63d2e1ab92896f572256b9bf3ef1554fbeacf339a",
     "firmware/elf-cortex-m-flashcrc.elf": "563bd9e5b7a7039d4f7656e1825f77105237bf5e70846ce83d06d99dd2dd8486",
-    "firmware/embedded-libs-m0.elf": "c0ddffd2f1a30402e3afa8877029d009ae9e2c3f487e612fdf868995d470a2b4",
-    "firmware/embedded-libs-m4f.elf": "632f62d1a725900b1f9132f036a88ab24b68f7831303db984a5441b9ce6cd2bb",
+    "firmware/embedded-libs-m0.elf": "3b60df4cfdab48a1f93e33eff4caec74da445f4d3f0fb314d96b657995670649",
+    "firmware/embedded-libs-m4f.elf": "5d79c62fa6e76e1670b3b3de6dd583a8b7dd9396d0ab1e322927afae927cdbf9",
     "firmware/locks-negative-x64-sym.elf": "de3c373b5ed6317c18784102531915cc66031094a8599d455f9647ae792be21c",
     "firmware/locks-negative-x64.elf": "4b0d30abde8cce38c95ac6fc48a7f40dd9cc76c60423ebd3e7a2afd04199b3e1",
     "firmware/locks-x64-O0-sym.elf": "5485507a6d56aa40ab9a2b7194b168f89c4396c5bf899158367e0096e41cf41e",
@@ -210,8 +210,8 @@
     "raw:6502": "d0c855152552e8c102f683fa72eb5122fea5c7a74f1a43e64ce2670b36a81dd7",
     "raw:msp430": "6d13a02cbff31f2261e07aa05ae1f274cc09fbd203d4d63a301fdadf2e965fee",
     "raw:raw-cortex-m": "0bee9b2f10fd5373a89d8d6f7216ae1bfc3ea3f3960bd97f94a3e76088365de7",
-    "raw:raw-cortex-m-records": "26c31c06cb38e5fd7de62b441763d044323ae57b06e5d6eca470a36d1a251ed3",
-    "raw:raw-cortex-m-stages-srec": "f7480d521433beffcb46a26da1afe5b57a66e267160393afb7da44d5e31233eb",
-    "raw:raw-cortex-m-tables": "a671e664658229d4ca57c4e1a18bc64b4167c4424ae8a1b0781ac985f4d99eb7"
+    "raw:raw-cortex-m-records": "5408481a1f019336a4b8912a0f227e368bab8af9bf641594adc7212905945200",
+    "raw:raw-cortex-m-stages-srec": "f14d541f19dbfe4a7ad07a51e93715d6233279a799bdd554997978058a74f510",
+    "raw:raw-cortex-m-tables": "a7851043a819693f18cba1900f45e20bfbcc2d41b46bbdf1e25fa56a4f89307e"
   }
 }

@@ -1158,6 +1158,16 @@ impl Project {
             };
             crate::workflows::add_starting_point(self, &mut points, seed.address, reason.to_owned());
         }
+        for (address, kind) in crate::integrity::unreferenced_crc_code(self) {
+            if points.iter().any(|point| point.address == address) {
+                continue;
+            }
+            let reason = match kind {
+                crate::rows::InferredSeedKind::CrcCaller => "calls a CRC routine; no other code reaches it",
+                crate::rows::InferredSeedKind::CrcRoutine => "loads a CRC polynomial; no other code reaches it",
+            };
+            crate::workflows::add_starting_point(self, &mut points, address, reason.to_owned());
+        }
         points
     }
 

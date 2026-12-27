@@ -15,20 +15,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_arch::{Arch, Disassembler, Flow};
-use rampage_loaders::Binary;
+use rampage_loaders::{Binary, exidx_allows};
 
 use crate::discover::{Program, XrefKind};
 use crate::relocated_pointers::{Judge, Verdict};
 use crate::table_pointers::SymbolExtents;
 
-/// Rounds of discovery the pass may add starts to: a function whose code ends in a jump to another found by it is
-/// judged once that one is known.
-pub(crate) const MAX_ROUNDS: usize = 6;
+/// Rounds of discovery this pass and [`gap_starts`](crate::gap_starts) may add starts to: a function whose code ends
+/// in a jump to another found by it is judged once that one is known.
+pub(crate) const MAX_ROUNDS: usize = 8;
 /// Bytes from a function's start within which a jump over its literals is no jump over a literal pool placed in the
 /// middle of a long function: a 16-bit load reaches 1 KiB.
 const SHORT: u64 = 512;
 
-/// Whether the pass reads `binary`.
+/// Whether the passes read `binary`.
 pub(crate) fn applies(binary: &Binary) -> bool {
     binary.arch == Arch::Arm && !binary.is_sleigh_raw()
 }
@@ -51,7 +51,7 @@ pub(crate) fn round(
         .collect();
     let mut jumps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let symbols = SymbolExtents::of(binary);
-    let wanted = |to: u64| !known.contains(&to) && !symbols.inside(to);
+    let wanted = |to: u64| !known.contains(&to) && !symbols.inside(to) && exidx_allows(&binary.arm_exidx_ranges, to);
     for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to)) {
         jumps.entry(xref.to).or_default().push(xref.from);
     }
@@ -60,6 +60,9 @@ pub(crate) fn round(
     let thumb = |at: u64| modes.get(&at).copied().unwrap_or_else(|| binary.m_profile() || target.is_thumb(at));
     let mut judge = Judge { binary, decoder, known: &known };
     jumps.retain(|&to, sources| {
+        if judge.is_stub(to) {
+            return false;
+        }
         let verdict = judge.verdict(to, thumb(to));
         let crosses = |from: u64| from != to && bounds.range(from.min(to) + 1..=from.max(to)).next().is_some();
         let leads = |judge: &mut Judge, from: u64| match verdict {
@@ -118,8 +121,8 @@ fn skips_no_code(judge: &mut Judge, program: &Program, known: &BTreeSet<u64>, fr
         let loaded = |at: u64| program.xrefs_to(at).iter().any(|xref| xref.kind == XrefKind::Data);
         if at.is_multiple_of(4) && loaded(at) {
             at += 4;
-        } else if judge.is_padding(at, thumb) {
-            at += if thumb { 2 } else { 4 };
+        } else if let Some(len) = judge.padding(at, thumb) {
+            at += len;
         } else {
             return false;
         }

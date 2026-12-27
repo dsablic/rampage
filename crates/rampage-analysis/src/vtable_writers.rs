@@ -42,7 +42,7 @@ pub struct GapSeeds {
 pub(crate) struct Covered(Vec<(u64, u64)>);
 
 impl Covered {
-    fn of(program: &Program) -> Self {
+    pub(crate) fn of(program: &Program) -> Self {
         let mut blocks: Vec<(u64, u64)> = program
             .functions
             .iter()

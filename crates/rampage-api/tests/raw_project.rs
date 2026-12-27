@@ -883,16 +883,12 @@ fn cortex_m_pointer_tables_recover_table_only_functions() {
     let (again, _, _) = discover(true);
     assert!(Arc::ptr_eq(&project, &again));
     assert_eq!(rampage_loaders::raw_pointers::scans_run(), scans + 1);
-    // Without tables: Reset, the two other vector-table handlers and classify, which Reset calls, and every table
-    // handler, from the records Reset addresses (each handler opens with push {..., lr}); the switch's case labels
-    // and MAGIC's odd constants, which do not, are left out: precision 17/17, recall 17/18.
-    assert_eq!((without_found, without_hits), (17, 17));
-    // With them: precision 17/17, recall 17/18. The miss is run_command, which clang inlined into reset_handler and
-    // nothing references; no seed can reach dead code.
-    assert_eq!((found, hits), (17, 17));
-    let elf_run_command = elf.symbol_by_name("run_command").unwrap().address & !1;
-    let listed = project.functions(&rampage_api::FunctionsQuery::default()).unwrap();
-    assert!(listed.items.iter().all(|function| function.address != elf_run_command));
+    // Without tables: Reset, the two other vector-table handlers and classify, which Reset calls, every table
+    // handler, from the records Reset addresses (each handler opens with push {..., lr}), and run_command, which
+    // clang inlined into reset_handler and nothing references, between two others; the switch's case labels and
+    // MAGIC's odd constants are left out.
+    assert_eq!((without_found, without_hits), (18, 18));
+    assert_eq!((found, hits), (18, 18));
     let summary = serde_json::to_value(project.summary()).unwrap();
     let tables = &summary["raw"]["pointer_tables"];
     assert_eq!(tables["accepted_tables"], 2, "{tables:#}");
@@ -967,6 +963,15 @@ fn project_path(name: &str) -> PathBuf {
 }
 
 const CORTEX_M_RECORDS: &[u8] = include_bytes!("../../../tests/fixtures/firmware/raw-cortex-m-records.bin");
+
+/// [`CORTEX_M_RECORDS`] with `pop {r4}` for the padding before the CRC routine's gap: no function starts so, and
+/// discovery does not read on to the routine and its caller.
+fn records_with_a_hidden_crc() -> Vec<u8> {
+    let mut image = CORTEX_M_RECORDS.to_vec();
+    assert_eq!(image[0x1aa..0x1ac], [0x00, 0xbf]);
+    image[0x1aa..0x1ac].copy_from_slice(&[0x10, 0xbc]);
+    image
+}
 const CORTEX_M_RECORDS_ELF: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/raw-cortex-m-records.elf");
 
@@ -1112,7 +1117,7 @@ fn cortex_m_find_main_claims_nothing_without_startup_evidence() {
 #[test]
 fn cortex_m_exact_entry_decompiles_an_asserted_thumb_start() {
     let owned = OwnedDirectory::new();
-    let path = owned.file("records.bin", CORTEX_M_RECORDS);
+    let path = owned.file("records.bin", &records_with_a_hidden_crc());
     // pointer_tables false: discovery stays lazy and no inferred CRC seed is added, so nothing seeds the routine.
     let request = request(json!({
         "profile": "cortex-m4", "offset": 0, "length": CORTEX_M_RECORDS.len(), "base_address": "0x8000000",
@@ -1149,7 +1154,7 @@ fn cortex_m_exact_entry_decompiles_an_asserted_thumb_start() {
 #[test]
 fn cortex_m_inferred_crc_routines_are_seeded_into_discovery() {
     let owned = OwnedDirectory::new();
-    let path = owned.file("records.bin", CORTEX_M_RECORDS);
+    let path = owned.file("records.bin", &records_with_a_hidden_crc());
     let session = Session::default();
     let mut project = session.open_raw(&path, &records_request()).unwrap();
     let crc = elf_symbol(CORTEX_M_RECORDS_ELF, "crc32_update");
@@ -1358,7 +1363,7 @@ fn starting_points(project: &rampage_api::Project) -> Vec<(u64, String)> {
 
 /// Run-to-run variance in the Haiku runs came from where each run started reading. binary_info now names the first
 /// functions worth reading: the reset handler, find_main's candidate, the init routines the startup calls through
-/// its table, and the CRC routine integrity_checks infers.
+/// its table, and the CRC routine nothing calls, with its caller.
 #[test]
 fn cortex_m_binary_info_names_the_starting_points() {
     let owned = OwnedDirectory::new();
@@ -1374,7 +1379,8 @@ fn cortex_m_binary_info_names_the_starting_points() {
     for init in ["init_uart", "init_timer"] {
         assert!(reason(init).unwrap().contains("init routines the startup calls through the table"), "{points:?}");
     }
-    assert!(reason("crc32_update").unwrap().contains("raw.inferred_seeds"), "{points:?}");
+    assert!(reason("crc32_update").unwrap().contains("loads a CRC polynomial"), "{points:?}");
+    assert!(reason("verify_image").unwrap().contains("calls a CRC routine"), "{points:?}");
     assert!(points.len() <= 8);
 }
 

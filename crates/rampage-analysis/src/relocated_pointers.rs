@@ -351,7 +351,7 @@ impl Judge<'_> {
     pub(crate) fn padded_after_call(&mut self, at: u64, thumb: bool) -> bool {
         let unit = if thumb { 2 } else { 4 };
         let mut end = at;
-        while let Some(previous) = end.checked_sub(unit).filter(|&previous| self.is_padding(previous, thumb)) {
+        while let Some(previous) = end.checked_sub(unit).filter(|&at| self.padding(at, thumb) == Some(unit)) {
             end = previous;
         }
         end != at
@@ -361,29 +361,36 @@ impl Judge<'_> {
     }
 
     fn step(&self, frame: &mut EntryFrame, at: u64, thumb: bool, len: u64) -> bool {
-        let big_endian = self.binary.target().big_endian;
-        let half = |at: u64| -> Option<u16> {
-            let bytes: [u8; 2] = self.binary.code_from(at)?.get(..2)?.try_into().ok()?;
-            Some(if big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
-        };
         if thumb {
-            let Some(first) = half(at) else { return false };
-            return frame.step(u32::from(first), if len == 4 { half(at + 2) } else { None });
+            let Some(first) = self.halfword(at) else { return false };
+            return frame.step(u32::from(first), if len == 4 { self.halfword(at + 2) } else { None });
         }
         self.word(at).is_some_and(|word| frame.step(word, None))
     }
 
-    /// Whether the halfword (Thumb) or word at `at` is zero or a `nop`, as between functions.
-    pub(crate) fn is_padding(&self, at: u64, thumb: bool) -> bool {
+    /// The bytes of the zero or `nop` at `at`, as between functions; `None` where there is something else.
+    pub(crate) fn padding(&self, at: u64, thumb: bool) -> Option<u64> {
         if !thumb {
-            return self.word(at).is_some_and(|word| matches!(word, 0 | 0xE320_F000 | 0xE1A0_0000));
+            return self.word(at).filter(|word| matches!(word, 0 | 0xE320_F000 | 0xE1A0_0000)).map(|_| 4);
         }
-        let halfword = self.binary.code_from(at).and_then(|bytes| bytes.get(..2)?.try_into().ok());
-        halfword.is_some_and(|bytes| {
-            let big_endian = self.binary.target().big_endian;
-            let halfword = if big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) };
-            matches!(halfword, 0 | 0xBF00 | 0x46C0)
-        })
+        match self.halfword(at)? {
+            0 | 0xBF00 | 0x46C0 => Some(2),
+            0xF3AF if self.halfword(at + 2) == Some(0x8000) => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Whether the instruction at `at` is `bx` with a register.
+    pub(crate) fn exchanges(&self, at: u64, thumb: bool) -> bool {
+        if thumb {
+            return self.halfword(at).is_some_and(|half| half & 0xFF87 == 0x4700);
+        }
+        self.word(at).is_some_and(|word| word & 0x0FFF_FFF0 == 0x012F_FF10)
+    }
+
+    fn halfword(&self, at: u64) -> Option<u16> {
+        let bytes: [u8; 2] = self.binary.code_from(at)?.get(..2)?.try_into().ok()?;
+        Some(if self.binary.target().big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
     }
 
     fn word(&self, at: u64) -> Option<u32> {
@@ -392,7 +399,7 @@ impl Judge<'_> {
     }
 
     /// Whether `address` lies in a section of import stubs.
-    fn is_stub(&self, address: u64) -> bool {
+    pub(crate) fn is_stub(&self, address: u64) -> bool {
         self.binary.sections.iter().any(|section| {
             section.name.starts_with(".plt")
                 && address.checked_sub(section.address).is_some_and(|offset| offset < section.size)

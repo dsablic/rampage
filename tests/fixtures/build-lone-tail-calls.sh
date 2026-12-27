@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild bin/lone-tail-calls-{arm,thumb}.elf, functions one tail call reaches, and their stripped copies. Needs
+# Rebuild bin/lone-tail-calls-{arm,thumb}.elf, functions one tail call or nothing reaches, and stripped copies. Needs
 # arm-none-eabi-gcc (GCC 8 or later) and binutils.
 set -euo pipefail
 cd "$(dirname "$0")"

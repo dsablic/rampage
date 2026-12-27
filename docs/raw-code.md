@@ -479,7 +479,8 @@ vector-table section or at the start of the image whose Reset is the entry.
 Once discovery has run (a Cortex-M request with `pointer_tables` unset runs it at open), `binary_info` lists
 `raw.starting_points`: at most eight functions worth reading first, each with its reasons. They are the reset
 handler, the function scatter-load's jump lands in and a trampoline's target, `find_main`'s candidate, the
-largest init routines the startup calls through its table, and the CRC routines in `raw.inferred_seeds`. The
+largest init routines the startup calls through its table, the CRC routines in `raw.inferred_seeds`, and those discovery
+found that no other code reaches. The
 summary view keeps the whole list.
 
 ## Find main

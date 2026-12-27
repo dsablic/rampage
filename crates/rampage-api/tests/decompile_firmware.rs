@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_api::{FunctionsQuery, Project, XrefQuery};
-use rampage_loaders::{Binary, RawCodeOptions, RawProfile};
+use rampage_loaders::{Binary, RawCodeOptions, RawProfile, SymbolKind};
 
 const IMAGE: &[u8] = include_bytes!("../../../tests/fixtures/firmware/raw-cortex-m-decompile.bin");
 const ELF: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/raw-cortex-m-decompile.elf");
@@ -350,6 +350,25 @@ fn cortex_m_elf_decompilation_does_not_depend_on_history() {
 /// function reads the same before and after it.
 #[test]
 fn an_address_outside_every_function_decompiles_the_same_each_time() {
+    // `pop {r4}` instead of all but the chain, checksum and depth_probe: no function starts so, and nothing leads
+    // discovery to depth_probe.
+    let mut image = IMAGE.to_vec();
+    let elf = Binary::open(ELF).unwrap();
+    let mut starts: Vec<(u64, &str)> = elf
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind == SymbolKind::Function)
+        .map(|symbol| (symbol.address & !1, symbol.name.as_str()))
+        .collect();
+    starts.sort_unstable();
+    for pair in starts.windows(2) {
+        let [(start, name), (end, _)] = pair else { unreachable!() };
+        if !name.starts_with("chain") && !["checksum", "depth_probe"].contains(name) {
+            for half in image[(start - 0x0800_0000) as usize..(end - 0x0800_0000) as usize].as_chunks_mut::<2>().0 {
+                *half = [0x10, 0xbc];
+            }
+        }
+    }
     let open = || {
         let options = RawCodeOptions {
             profile: RawProfile::CortexM,
@@ -360,7 +379,7 @@ fn an_address_outside_every_function_decompiles_the_same_each_time() {
             pointer_tables: false,
             vector_table_search: false,
         };
-        Project::new(Binary::from_raw_code(IMAGE.to_vec(), options).unwrap())
+        Project::new(Binary::from_raw_code(image.clone(), options).unwrap())
     };
     let probe = truth("depth_probe");
     let query = FunctionsQuery { limit: Some(100_000), ..Default::default() };
