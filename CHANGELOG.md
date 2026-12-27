@@ -1133,6 +1133,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   signatures, packed code, where to start, likely capabilities, library matches, hashes and sections, with the network,
   persistence, privacy, cryptography and lock reports on request. The page can be saved as Markdown or JSON
   (see [desktop UI](docs/desktop-ui.md#assessment)).
+- The desktop UI shows what a file that is no executable holds: the files of filesystem images and archives as a tree
+  whose executables open with a click, the manifest and native libraries of an Android package, embedded executables, a
+  map of the bytes, and one-click opening of firmware whose processor and address the file tells
+  (see [desktop UI](docs/desktop-ui.md#files-that-are-not-executables)).
 - A Findings tab in the desktop UI shows what agents recorded with `record_finding`, with the evidence of each entry.
 - ELF files packed with UPX are reported as such; only packed PE files were.
 

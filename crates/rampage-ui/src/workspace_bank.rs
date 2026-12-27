@@ -256,6 +256,8 @@ impl App {
         self.workspace_jobs.bank_changed();
         self.workspace_bank.generation = Arc::new(());
         self.workspace_bank.review = None;
+        // What was just opened or chosen must not stay hidden behind the page of a file.
+        self.contents_shown = false;
     }
 
     /// Captures source identities and navigation only on an explicit action, never while rendering.

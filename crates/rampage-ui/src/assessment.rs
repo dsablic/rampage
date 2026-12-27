@@ -262,17 +262,14 @@ fn identity(ui: &mut Ui, workspace: &Workspace, page: &Assessment) {
         Format::Elf => "ELF".to_owned(),
         Format::Pe => "PE".to_owned(),
         Format::MachO => "Mach-O".to_owned(),
+        Format::Raw => "Raw firmware".to_owned(),
         other => format!("{other:?}"),
     };
     ui.label(RichText::new(format!("{format} for {}", binary.arch)).strong().size(17.0));
-    if let Some(triage) = workspace.triage.ready() {
-        grid(ui, "assessment-identity", |ui| {
-            for (name, value) in facts(&triage.details) {
-                if IDENTITY.contains(&name) {
-                    field(ui, name, &value);
-                }
-            }
-        });
+    let facts = workspace.triage.ready().map(|triage| facts(&triage.details)).unwrap_or_default();
+    let facts: Vec<_> = facts.into_iter().filter(|(name, _)| IDENTITY.contains(name)).collect();
+    if !facts.is_empty() {
+        grid(ui, "assessment-identity", |ui| facts.iter().for_each(|(name, value)| field(ui, name, value)));
     }
     heading(ui, "Built with");
     let Some(found) = when_ready(ui, &page.detections, "Matching toolchain signatures") else { return };

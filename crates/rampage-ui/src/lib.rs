@@ -6,6 +6,7 @@ pub mod assistant;
 mod band;
 mod cached_inventory_ui;
 mod carve;
+mod contents;
 mod debug_layout;
 mod debugger;
 mod entry_ui;
@@ -47,6 +48,10 @@ pub struct App {
     debug_layout_gate: debug_layout::PreviewGate,
     /// The carving of the file last opened, for opening what it embeds.
     carve: Option<carve::Carve>,
+    /// What the file last opened holds, when it is no executable; kept while a file out of it is open.
+    contents: Option<contents::Contents>,
+    /// Whether that page is shown in place of the workspace.
+    contents_shown: bool,
     error: Option<String>,
     dock: DockState<Tab>,
     /// Run background work inline, for deterministic tests and snapshots.
@@ -81,6 +86,8 @@ impl Default for App {
             entry_gate: entry_ui::EntryGate::default(),
             debug_layout_gate: debug_layout::PreviewGate::default(),
             carve: None,
+            contents: None,
+            contents_shown: false,
             error: None,
             dock: default_layout(),
             blocking: false,
@@ -102,8 +109,8 @@ impl App {
         self.open_at(ctx, path, arch, None);
     }
 
-    /// Opens `path`, or the executable embedded at `image` in it, and carves the file for what else it embeds. When
-    /// the file cannot be opened, the Carve window shows what it embeds instead.
+    /// Opens `path`, or the executable embedded at `image` in it, and carves the file for what else it embeds. A
+    /// file that is no executable gets a page that says what it holds.
     pub fn open_at(&mut self, ctx: &egui::Context, path: PathBuf, arch: Option<Arch>, image: Option<ImageAt>) {
         if let Err(error) = self.ensure_bank_replaceable() {
             self.error = Some(error);
@@ -117,7 +124,13 @@ impl App {
         match opened {
             Ok(()) => {
                 self.error = None;
+                self.contents = None;
+                self.contents_shown = false;
                 self.focus_tab(Tab::Assessment);
+            }
+            Err(error) if image.is_none() && self.carve.as_ref().is_some_and(|carve| carve.path.is_file()) => {
+                self.error = None;
+                self.show_contents_of(ctx, error, None);
             }
             Err(error) => {
                 if let Some(carve) = &mut self.carve {
@@ -127,6 +140,66 @@ impl App {
                 self.error = Some(error);
             }
         }
+    }
+
+    /// Shows what the file just carved holds, which did not open for `reason`; `parent` is the page it came from.
+    fn show_contents_of(&mut self, ctx: &egui::Context, reason: String, parent: Option<contents::Contents>) {
+        let Some(carve) = self.carve.take() else { return };
+        let mut page = contents::Contents::new(carve.path.clone(), reason, carve, ctx, self.blocking);
+        page.parent = parent.map(Box::new);
+        self.contents = Some(page);
+        self.contents_shown = true;
+    }
+
+    /// Shows the page of the file that is no executable, and does what the person chose there.
+    fn contents_page(&mut self, ui: &mut Ui) {
+        let Some(page) = &mut self.contents else { return };
+        let Some(action) = contents::show(ui, page, &self.session, self.blocking) else { return };
+        if let contents::Action::Back = action {
+            if let Some(parent) = page.parent.take() {
+                self.contents = Some(*parent);
+            }
+            return;
+        }
+        if let Err(error) = self.open_from_contents(ui.ctx(), action)
+            && let Some(page) = &mut self.contents
+        {
+            page.error = Some(error);
+        }
+    }
+
+    fn open_from_contents(&mut self, ctx: &egui::Context, action: contents::Action) -> Result<(), String> {
+        self.ensure_bank_replaceable()?;
+        let Some(page) = &self.contents else { return Ok(()) };
+        let path = page.path.clone();
+        let (workspace, carve) = match action {
+            contents::Action::Back => return Ok(()),
+            contents::Action::Image(image) => {
+                (Workspace::open(&self.session, path, None, Some(image), ctx, self.blocking)?, None)
+            }
+            contents::Action::Raw(project) => {
+                (Workspace::from_loaded_project(path, None, project, ctx, self.blocking, false), None)
+            }
+            contents::Action::Member(path) => {
+                let carve = carve::Carve::start(path.clone(), ctx, self.blocking);
+                match Workspace::open(&self.session, path, None, None, ctx, self.blocking) {
+                    Ok(workspace) => (workspace, Some(carve)),
+                    // Not an executable either: its own page, which leads back to this one.
+                    Err(reason) => {
+                        let parent = self.contents.take();
+                        self.carve = Some(carve);
+                        self.show_contents_of(ctx, reason, parent);
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        self.replace_workspace(workspace)?;
+        self.carve = carve;
+        self.error = None;
+        self.contents_shown = false;
+        self.focus_tab(Tab::Assessment);
+        Ok(())
     }
 
     /// Shows the Carve window for the file last opened.
@@ -226,6 +299,10 @@ impl App {
         if let Some(action) = debugger_action {
             self.open_debugger_snapshot(ui.ctx(), action);
         }
+        if self.contents_shown {
+            egui::CentralPanel::default().show(ui, |ui| self.contents_page(ui));
+            return;
+        }
         let Some(workspace) = &mut self.workspace else {
             egui::CentralPanel::default().show(ui, |ui| self.empty(ui));
             self.shortcuts(ui.ctx());
@@ -258,7 +335,8 @@ impl App {
     }
 
     fn carve_window(&mut self, ctx: &egui::Context) {
-        let Some(carve) = &mut self.carve else { return };
+        // The page of a file that is no executable lists its own.
+        let Some(carve) = self.carve.as_mut().filter(|_| !self.contents_shown) else { return };
         carve.job.poll();
         if !carve.shown {
             return;
@@ -502,6 +580,13 @@ impl App {
             if brand.on_hover_text("About rampage").clicked() {
                 self.about = true;
             }
+            if self.contents_shown {
+                if let Some(workspace) = &self.workspace {
+                    let name = workspace.path.file_name().unwrap_or_default().to_string_lossy();
+                    self.contents_shown = !ui.button(format!("Return to {name}")).clicked();
+                }
+                return;
+            }
             self.module_selector(ui);
             let Some(workspace) = &mut self.workspace else { return };
             ui.separator();
@@ -542,6 +627,11 @@ impl App {
             }
             if let Some(error) = &workspace.goto_error {
                 ui.label(RichText::new(error).color(theme::WARNING));
+            }
+            if let Some(page) = &self.contents
+                && ui.button(format!("Contents of {}", page.name)).clicked()
+            {
+                self.contents_shown = true;
             }
             // Offered only when the file embeds something else, so plain binaries keep a plain toolbar.
             let current = workspace.image.map_or(0, ImageAt::offset);

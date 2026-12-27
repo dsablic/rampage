@@ -407,7 +407,7 @@ fn padded_elf(test: &str, prefix: usize) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn carve_window_opens_an_embedded_executable() {
+fn a_file_that_embeds_an_executable_lists_and_opens_it() {
     let (directory, path) = padded_elf("carve", 0x1000);
     let mut harness = harness(App::blocking());
     harness.run();
@@ -416,7 +416,7 @@ fn carve_window_opens_an_embedded_executable() {
     assert!(harness.state_mut().workspace_mut().is_none());
     harness.run();
     assert!(harness.get_all_by_label_contains("cannot parse binary").count() > 0);
-    // The file does not open whole, so the Carve window lists what it embeds.
+    // The file does not open whole, so its page lists what it embeds.
     harness.get_by_label("0x1000");
     harness.snapshot("carve");
 
@@ -427,12 +427,100 @@ fn carve_window_opens_an_embedded_executable() {
     assert_eq!(workspace.project.binary.format, rampage_loaders::Format::Elf);
     assert!(workspace.project.resolve("main").is_ok());
     harness.run();
-    // The open image is marked rather than offered again, and the toolbar names its offset.
+    // The toolbar names its offset and leads back to the page, and the page to the open image.
     harness.get_by_label("@ 0x1000");
-    harness.get_by_label("Carve 0").click();
+    harness.get_by_label("Contents of firmware.bin").click();
     harness.run();
-    assert!(harness.query_by_label("Open").is_none());
+    harness.get_by_label("Open");
+    harness.get_by_label("Return to firmware.bin").click();
+    harness.run();
+    harness.get_by_label("@ 0x1000");
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The page of a fixture that is no executable. The path is relative, so that the page reads the same everywhere.
+fn contents_of(name: &str) -> Harness<'static, App> {
+    let mut harness = harness(App::blocking());
+    harness.run();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open(&ctx, PathBuf::from("../../tests/fixtures").join(name), None);
+    assert!(harness.state_mut().workspace_mut().is_none(), "{name}");
+    harness.run();
+    harness
+}
+
+#[test]
+fn a_filesystem_image_is_a_tree_whose_files_open() {
+    let mut harness = contents_of("fsimages/squashfs-gzip.img");
+    harness.get_by_label("etc/").click();
+    harness.run();
+    harness.get_by_label("usr/").click();
+    harness.run();
+    harness.snapshot("contents-filesystem");
+
+    // A file that is no executable either has a page of its own, which leads back.
+    harness.get_by_label("hostname").click();
+    harness.run();
+    assert!(harness.state_mut().workspace_mut().is_none());
+    harness.get_by_label("Back to squashfs-gzip.img").click();
+    harness.run();
+    harness.get_by_label("bin/").click();
+    harness.run();
+    harness.get_by_label("hello").click();
+    harness.run();
+    let workspace = harness.state_mut().workspace_mut().unwrap();
+    assert_eq!(workspace.project.binary.format, rampage_loaders::Format::Elf);
+    harness.get_by_label("Start here");
+    harness.get_by_label("Contents of squashfs-gzip.img").click();
+    harness.run();
+    harness.get_by_label("Return to hello");
+    // Whatever else opens is shown, not hidden behind the page.
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open_exact_at(&ctx, fixture("hello-x64.elf"), None, None).unwrap();
+    harness.run();
+    assert!(harness.query_by_label("Return to hello").is_none());
+    harness.get_by_label("Contents of squashfs-gzip.img");
+}
+
+#[test]
+fn an_image_inside_an_image_is_listed_in_turn() {
+    let mut harness = contents_of("fsimages/payload.bin");
+    let images: Vec<String> = {
+        let tree = rampage_api::FsTree::read(&fixture("../fsimages/payload.bin"), None, &[]).unwrap().unwrap();
+        let images = tree.entries().iter().filter(|(_, entry)| entry.kind == rampage_api::FsEntryKind::Image);
+        images.map(|(path, _)| path.clone()).collect()
+    };
+    let image = images.iter().find(|path| path.contains("system")).unwrap_or(&images[0]).clone();
+    harness.get_by_label(&image).click();
+    harness.run();
+    harness.get_by_label("Back to payload.bin").click();
+    harness.run();
+    harness.get_by_label(&image);
+}
+
+#[test]
+fn an_android_package_shows_its_manifest_and_opens_its_libraries() {
+    let mut harness = contents_of("android/recorder.apk");
+    harness.get_by_label("com.example.recorder");
+    harness.snapshot("contents-android");
+    harness.get_by_label("Open").click();
+    harness.run();
+    let workspace = harness.state_mut().workspace_mut().unwrap();
+    assert!(workspace.project.resolve("Java_com_example_recorder_Capture_nativeEncode").is_ok());
+}
+
+#[test]
+fn headerless_firmware_opens_at_the_address_its_vectors_fit() {
+    let mut harness = contents_of("firmware/raw-cortex-m-crc.bin");
+    harness.snapshot("contents-firmware");
+    harness.get_by_label("Another processor or address");
+    harness.get_by_label("Cortex-M firmware at 0x8000000").click();
+    harness.run();
+    let workspace = harness.state_mut().workspace_mut().unwrap();
+    assert_eq!(workspace.project.binary.format, rampage_loaders::Format::Raw);
+    assert_eq!(workspace.project.binary.entry, Some(0x0800_01f8));
+    harness.get_by_label("Start here");
+    harness.snapshot("assessment-firmware");
 }
 
 #[test]

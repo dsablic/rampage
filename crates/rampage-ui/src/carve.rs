@@ -30,7 +30,12 @@ impl Carve {
                 rampage_loaders::container::resolve_executable(&target).map_err(|error| error.to_string())?;
             rampage_api::carve(&executable, None).map_err(|error| error.to_string())
         });
-        Self { path, job, shown: false, offset_text: String::new(), length_text: String::new(), error: None }
+        Self { job, ..Self::idle(path) }
+    }
+
+    /// Nothing carved, for an image inside `path` whose bytes are not the file's own.
+    pub fn idle(path: PathBuf) -> Self {
+        Self { path, job: Job::Idle, shown: false, offset_text: String::new(), length_text: String::new(), error: None }
     }
 
     /// Candidates other than the image at `current` (the whole file at 0), worth offering to open.
@@ -68,15 +73,18 @@ pub fn show(ctx: &egui::Context, carve: &mut Carve, current: Option<u64>) -> Opt
         .collapsible(false)
         .default_size(egui::vec2(720.0, 420.0))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0))
-        .show(ctx, |ui| chosen = contents(ui, carve, current));
+        .show(ctx, |ui| {
+            let name = carve.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            ui.label(RichText::new(format!("Executables and containers embedded in {name}")).strong());
+            chosen = contents(ui, carve, current);
+        });
     carve.shown = shown && chosen.is_none();
     chosen
 }
 
-fn contents(ui: &mut Ui, carve: &mut Carve, current: Option<u64>) -> Option<ImageAt> {
+/// The list, wherever it is shown; returns the image to open, if one was chosen.
+pub fn contents(ui: &mut Ui, carve: &mut Carve, current: Option<u64>) -> Option<ImageAt> {
     let mut chosen = None;
-    let name = carve.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    ui.label(RichText::new(format!("Executables and containers embedded in {name}")).strong());
     ui.label(
         RichText::new("Found by magic and checked against their headers; nothing is extracted.")
             .color(theme::DIM)
@@ -120,9 +128,11 @@ fn contents(ui: &mut Ui, carve: &mut Carve, current: Option<u64>) -> Option<Imag
         ui.label(RichText::new(error).color(theme::WARNING));
     }
     let Some(carving) = carve.job.ready() else { return chosen };
-    for limitation in &carving.limitations {
-        ui.label(RichText::new(limitation).color(theme::DIM).small());
-    }
+    egui::CollapsingHeader::new(RichText::new("Limits of this search").color(theme::DIM)).show(ui, |ui| {
+        for limitation in &carving.limitations {
+            ui.label(RichText::new(limitation).color(theme::DIM).small());
+        }
+    });
     if carving.candidates.is_empty() {
         ui.label(RichText::new("No embedded executables or containers were found.").color(theme::DIM));
         return chosen;

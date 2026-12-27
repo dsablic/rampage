@@ -1,7 +1,7 @@
 # Desktop UI: inspect and assess (2026-11-20)
 
-Status: agreed in outline on 2026-11-20, not started. It is queued behind the functionality tracks in
-[todo.md](../../todo.md): analysis features come first, and these slices follow.
+Status: **done 2026-12-27.** All five slices are in the [desktop UI](../desktop-ui.md); the acceptance fixtures have
+snapshot tests. "What is missing" below describes the UI before them.
 
 ## Role
 

@@ -47,20 +47,21 @@ pub fn parse_member(spec: &str) -> Option<Result<MemberPath, String>> {
     let image = Path::new(parts[0]);
     std::fs::metadata(image).ok().filter(std::fs::Metadata::is_file)?;
     let (member, inner) = parts[1..].split_last()?;
-    let safe = |step: &str| -> Result<String, String> {
-        let components =
-            rampage_unpack::safe_components(step).map_err(|reason| format!("`{step}` in a member path: {reason}"))?;
-        if components.is_empty() {
-            return Err(format!("`{spec}` has an empty step; write image{MEMBER_SEPARATOR}member"));
-        }
-        Ok(components.join("/"))
-    };
-    let parsed = inner
-        .iter()
-        .map(|step| safe(step))
-        .collect::<Result<Vec<_>, _>>()
-        .and_then(|inner| Ok(MemberPath { image: image.to_owned(), inner, member: safe(member)? }));
-    Some(parsed)
+    Some(MemberPath::new(image, inner, member))
+}
+
+impl MemberPath {
+    /// `member` in the image file `image`, or in the image the steps `inner` lead to. A step that is empty or leaves
+    /// the image is refused.
+    pub fn new<S: AsRef<str>>(image: &Path, inner: &[S], member: &str) -> Result<Self, String> {
+        let safe = |step: &str| -> Result<String, String> {
+            let components = rampage_unpack::safe_components(step)
+                .map_err(|reason| format!("`{step}` in a member path: {reason}"))?;
+            Ok(components.join("/"))
+        };
+        let inner = inner.iter().map(|step| safe(step.as_ref())).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { image: image.to_owned(), inner, member: safe(member)? })
+    }
 }
 
 /// The member `path` names, staged (or the copy staged before), with what it was staged from.

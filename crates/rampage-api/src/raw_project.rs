@@ -1401,7 +1401,7 @@ pub fn sniff_record_format(path: &Path) -> Option<&'static str> {
 }
 
 /// Whether the file starts with the DEX magic (`dex\n`).
-fn is_dex(path: &Path) -> bool {
+pub(crate) fn is_dex(path: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 4];
     std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok()
@@ -1609,6 +1609,39 @@ fn esp_selector(offset: u64) -> String {
     format!("\"raw\":{{\"profile\":\"xtensa\",\"format\":\"esp\",\"offset\":\"{offset:#x}\"}}")
 }
 
+/// The application partitions of a flash dump that hold an app image, each with its label and its offset in the file:
+/// each header is read where the table puts it.
+fn esp_applications<'a>(path: &Path, layout: &'a rampage_loaders::esp::EspFlashLayout) -> Vec<(&'a str, u64)> {
+    let partitions = layout.partition_table.iter().flat_map(|table| &table.partitions);
+    partitions
+        .filter(|partition| partition.kind == "app")
+        .take(MAX_ESP_GUIDANCE_PROBES)
+        .filter_map(|partition| Some((partition.label.as_str(), layout.file_offset(partition.offset)?)))
+        .filter(|&(_, offset)| {
+            file_range_prefix(path, offset, 64).is_some_and(|head| rampage_loaders::esp::looks_like_app_image(&head, 0))
+        })
+        .collect()
+}
+
+/// The ESP images `path` holds, each with what it is and its file offset: a flash dump's applications (its bootloader
+/// when it has none), or the app image the file is.
+pub(crate) fn esp_images(path: &Path) -> Vec<(String, u64)> {
+    use rampage_loaders::esp;
+    let Some(bytes) = file_prefix(path, ESP_GUIDANCE_PREFIX) else { return Vec::new() };
+    let Some(layout) = esp::flash_layout(&bytes) else {
+        let app = esp::looks_like_app_image(&bytes, 0);
+        return app.then(|| ("ESP application image".to_owned(), 0)).into_iter().collect();
+    };
+    let applications = esp_applications(path, &layout).into_iter();
+    let mut images: Vec<(String, u64)> =
+        applications.map(|(label, offset)| (format!("ESP application in partition {label}"), offset)).collect();
+    images.extend(layout.application.map(|offset| ("ESP application".to_owned(), offset)));
+    if images.is_empty() {
+        images.extend(layout.bootloader.iter().map(|image| ("ESP bootloader".to_owned(), image.offset)));
+    }
+    images
+}
+
 /// How to read an Espressif file: an app image (magic 0xE9 at the start) or a flash dump (a bootloader image at
 /// 0x1000 or 0, and a partition table), with the `raw` selector for each application image it holds.
 pub fn esp_guidance(path: &Path) -> Option<String> {
@@ -1636,18 +1669,9 @@ pub fn esp_guidance(path: &Path) -> Option<String> {
                 layout.flash_base, layout.flash_base
             ));
         }
-        // Each application partition's header is read where the table puts it.
-        let mut apps: Vec<String> = layout
-            .partition_table
-            .iter()
-            .flat_map(|table| &table.partitions)
-            .filter(|partition| partition.kind == "app")
-            .take(MAX_ESP_GUIDANCE_PROBES)
-            .filter_map(|partition| Some((partition, layout.file_offset(partition.offset)?)))
-            .filter(|&(_, offset)| {
-                file_range_prefix(path, offset, 64).is_some_and(|head| esp::looks_like_app_image(&head, 0))
-            })
-            .map(|(partition, offset)| format!("{} with {}", partition.label, esp_selector(offset)))
+        let mut apps: Vec<String> = esp_applications(path, &layout)
+            .into_iter()
+            .map(|(label, offset)| format!("{label} with {}", esp_selector(offset)))
             .collect();
         if let Some(offset) = layout.application {
             parts.push(format!("the application it starts at {offset:#x}"));
@@ -1683,7 +1707,7 @@ pub fn esp_guidance(path: &Path) -> Option<String> {
 /// The load address the evidence in `length` bytes of `path` at `offset` suggests for Cortex-M code, with what it
 /// rests on: the best ranked candidate when a vector table there fits it or its confidence is strong. A suggestion
 /// for an error message, never applied.
-fn cortex_m_base_suggestion(path: &Path, offset: u64, length: u64) -> Option<(u64, &'static str)> {
+pub(crate) fn cortex_m_base_suggestion(path: &Path, offset: u64, length: u64) -> Option<(u64, &'static str)> {
     use rampage_loaders::raw_base::{BaseConfidence, BaseMethod, base_candidates};
     let max = RawProfile::CortexM.max_bytes() as u64;
     let bytes = file_range_prefix(path, offset, length.min(max))?;

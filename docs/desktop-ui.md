@@ -4,8 +4,7 @@ The desktop client is an egui app over the same API as the CLI and MCP server. I
 keys and local files may change in any release (see the [stability policy](stability.md)).
 
 Its role is to let a person inspect and assess a binary and follow what an agent has done; rampage's analysis
-work is done through MCP. Views of files that are not executables are planned
-([plan](plans/2026-11-20-ui-inspection.md)); a type editor and execution control in the UI are not.
+work is done through MCP. A type editor and execution control in the UI are not planned.
 
 ```sh
 cargo run --release -p rampage-ui -- sample.elf
@@ -13,9 +12,10 @@ cargo run --release -p rampage-ui -- module.dylib --arch aarch64
 cargo run --release -p rampage-ui -- container.bin --image-offset 0x1000 --image-length 4096 --pack example-pack
 ```
 
-The file is optional; drop a file on the window to open it. The UI also opens universal slices,
-[runtime snapshots](runtime-snapshots.md) and validated embedded executable views. A sibling worker is selected
-when installed; see the [decompiler reference](../crates/rampage-decompiler/README.md) for native supervision.
+The file is optional; drop a file on the window to open it, an executable or [any
+other](#files-that-are-not-executables). The UI also opens universal slices, [runtime snapshots](runtime-snapshots.md)
+and validated embedded executable views. A sibling worker is selected when installed; see the [decompiler
+reference](../crates/rampage-decompiler/README.md) for native supervision.
 
 ## Assessment
 
@@ -39,6 +39,27 @@ keeps the names it was computed with: **Refresh** computes it again after rename
 **Save assessment...** writes the triage report (as `workflow run triage-report` gives it), the `main` report and the
 guided reports on the page to a new file: Markdown, or a JSON array of the reports for a name ending in `.json`. It
 never overwrites a file. The page and the file hold text from the binary, so treat them like the binary itself.
+
+## Files that are not executables
+
+A file that does not open as an executable gets a page that says what it holds:
+
+- **Android package**: the package, version and SDK levels, permissions with their protection level, components
+  (exported ones and those started at boot are marked) and native libraries, which open from there.
+- **Files**: the entries of a filesystem image or archive as a tree, with a path filter. An image that starts further
+  into the file is found when there is one. Clicking a file opens it: an executable as a project of its own, anything
+  else on a page like this one. Clicking an image inside the image (an OTA partition, a UBI volume) lists it.
+- **Embedded executables and containers**: what `binary carve` finds, with a field to open an image at an offset.
+- **Open as firmware**: boot images, update files, Intel HEX and S-record files, ESP images and Cortex-M code whose
+  vector table tells its address open with one click, with the reason shown; for anything else choose the processor,
+  the address of the first byte and optionally a range, an entry and a vector table. This is an ordinary
+  [Raw project](mcp.md#raw-projects): its names and comments stay in memory.
+- **Bytes**: a map of the first 64 MiB (density, padding, text, compressed or encrypted parts) with the hints and
+  strings of `file_layout`.
+
+**Contents of ...** in the toolbar leads back to the page while something out of the file is open. A file opened out of
+an image is copied to rampage's private cache, as for member paths over MCP, and its annotations belong to that copy;
+when several filesystems in one file hold the same path, the UI cannot tell which one is meant and says so.
 
 ## Findings
 
@@ -87,11 +108,11 @@ checks occur on explicit queries/clicks, not repaint, and results remain histori
 imports and followed forwarders are unsupported. See [module references](module-references.md) for exact raw-byte
 identity rules, process-local source binding and API limits; these declarations do not prove runtime flow or ABI.
 
-When a file embeds executables or containers, Carve lists candidates from the same scan as `binary carve`.
-A validated executable opens as its own project. A file that cannot open whole shows the candidate list
-immediately; an offset and optional length can also be entered explicitly. Carving does not extract/decompress
-containers. Embedded-view annotations remain separate from the outer image and are shared with CLI/MCP clients
-opening that same view; see [annotation persistence](cli-reference.md#persistence-and-shared-edits).
+When an executable embeds others or containers, Carve lists candidates from the same scan as `binary carve`. A
+validated executable opens as its own project; an offset and optional length can also be entered explicitly. Carving
+does not extract/decompress containers. Embedded-view annotations remain separate from the outer image and are shared
+with CLI/MCP clients opening that same view; see [annotation
+persistence](cli-reference.md#persistence-and-shared-edits).
 
 | Key | Action |
 | --- | --- |

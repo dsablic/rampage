@@ -61,6 +61,7 @@ pub use member_path::{
 pub use virtual_calls::ClassScope;
 pub mod evaluate;
 mod fid_signatures;
+mod file_contents;
 pub mod file_layout;
 mod file_strings;
 mod files;
@@ -218,6 +219,9 @@ pub use endpoints::{BlocklistQuery, InventoryQuery, endpoint_blocklist, endpoint
 pub use fid_signatures::{
     FidHostAdapter, FidReader, FidSignatureReport, FidSignatureRow, FidSignatureStatus, MAX_FID_QUERY_ROWS,
     MAX_FID_REPORT_BYTES,
+};
+pub use file_contents::{
+    FirmwareOpening, FsChild, FsEntry, FsEntryKind, FsLayer, FsTree, android_summary, firmware_openings,
 };
 pub use file_layout::{FileLayoutReport, FileLayoutRequest, MAX_LAYOUT_BYTES, file_layout};
 pub use file_strings::{MAX_FILE_STRINGS_BYTES, file_strings, reads_file_bytes};
