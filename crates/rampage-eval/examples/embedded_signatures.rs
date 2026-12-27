@@ -12,8 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::Parser;
+use rampage_eval::override_points::OverridePoints;
 use rampage_loaders::Binary;
-use rampage_signatures::{LITERAL_POOL_SCHEME, MaskContext, SignatureDb, canonical_functions, function_hash_scheme};
+use rampage_signatures::{
+    LITERAL_POOL_SCHEME, MaskContext, SignatureDb, canonical_functions, canonical_name, function_hash_scheme,
+};
 
 #[derive(Parser)]
 struct Arguments {
@@ -58,12 +61,15 @@ fn extent_hashes(
 fn run(arguments: Arguments) -> Result<(), String> {
     let mut database: Option<SignatureDb> = None;
     let (mut symbol_hashes, mut discovered_hashes) = (BTreeSet::new(), BTreeSet::new());
+    let (mut names, mut overrides) = (BTreeSet::new(), OverridePoints::default());
     let scratch = arguments.output.with_extension("stripped.tmp");
     for path in &arguments.references {
         let error = |error: String| format!("{}: {error}", path.display());
         let binary = Binary::open(path).map_err(|e| error(e.to_string()))?;
         let symbolized = rampage_eval::discovered_extents(&binary).map_err(|e| error(e.to_string()))?;
         let image = std::fs::read(path).map_err(|e| error(e.to_string()))?;
+        overrides.add(&binary, &image).map_err(error)?;
+        names.extend(canonical_functions(&binary).values().map(|function| function.name.clone()));
         std::fs::write(&scratch, rampage_eval::strip(&image, false)?).map_err(|e| error(e.to_string()))?;
         let stripped = Binary::open(&scratch).map_err(|e| error(e.to_string()))?;
         let stripped = rampage_eval::discovered_extents(&stripped).map_err(|e| error(e.to_string()))?;
@@ -96,7 +102,11 @@ fn run(arguments: Arguments) -> Result<(), String> {
     let dropped = before - entries.len();
     json.as_object_mut().ok_or("database is not an object")?.remove("ambiguous_exact");
     let text = serde_json::to_string(&json).map_err(|error| error.to_string())?;
-    let database = SignatureDb::from_json(&text).map_err(|error| error.to_string())?;
+    let mut database = SignatureDb::from_json(&text).map_err(|error| error.to_string())?;
+    // A function the application supplies is no library function, whatever default a library has for it.
+    let overrides = overrides.names();
+    names.retain(|name| !overrides.contains(canonical_name(name).as_ref()));
+    database.retain_names(&names);
     std::fs::write(&arguments.output, database.to_json())
         .map_err(|error| format!("{}: {error}", arguments.output.display()))?;
     if let Some(path) = &arguments.gzip {

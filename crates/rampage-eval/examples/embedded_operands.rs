@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clap::{Parser, Subcommand};
 use rampage_api::{Packs, Project, call_graph_names, call_sequences};
+use rampage_eval::override_points::OverridePoints;
 use rampage_loaders::Binary;
 use rampage_signatures::{
     CallGraph, LITERAL_POOL_SCHEME, MaskContext, SignatureDb, THUMB_OPERAND_SCHEME, canonical_functions,
@@ -135,6 +136,7 @@ struct Reference {
     stripped: BTreeMap<u64, u64>,
     /// Every canonical function name at each function address.
     truth: BTreeMap<u64, BTreeSet<String>>,
+    overrides: OverridePoints,
 }
 
 fn toolchain_of(name: &str) -> String {
@@ -159,15 +161,17 @@ fn analyse(path: &Path, scratch: &Path) -> Result<Reference, String> {
     for symbol in rampage_signatures::named_functions(&binary) {
         truth.entry(symbol.address).or_default().insert(canonical_name(&symbol.name).into_owned());
     }
-    Ok(Reference { toolchain: toolchain_of(&name), name, binary, symbolized, stripped, truth })
+    let mut overrides = OverridePoints::default();
+    overrides.add(&binary, &image).map_err(error)?;
+    Ok(Reference { toolchain: toolchain_of(&name), name, binary, symbolized, stripped, truth, overrides })
 }
 
-/// Analyses `paths` on every core, in input order.
+/// Analyses `paths` on half the cores, in input order.
 fn analyse_all(paths: &[PathBuf]) -> Result<Vec<Reference>, String> {
     let scratch = std::env::temp_dir().join(format!("rampage-embedded-operands-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
     let next = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(4, |count| count.get());
+    let workers = std::thread::available_parallelism().map_or(4, |count| count.get().div_ceil(2));
     let mut results: Vec<(usize, Result<Reference, String>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -250,9 +254,14 @@ fn build_database(references: &[&Reference], negatives: &[&Reference], scheme: u
     value.as_object_mut().ok_or("database is not an object")?.remove("ambiguous_exact");
     let text = serde_json::to_string(&value).map_err(|error| error.to_string())?;
     let mut database = SignatureDb::from_json(&text).map_err(|error| error.to_string())?;
-    if !negatives.is_empty() {
-        database.retain_names(&training_names);
+    // Neither a negative's name ships nor that of a function the application supplies.
+    let mut overrides = OverridePoints::default();
+    for reference in references {
+        overrides.merge(&reference.overrides);
     }
+    let overrides = overrides.names();
+    training_names.retain(|name| !overrides.contains(canonical_name(name).as_ref()));
+    database.retain_names(&training_names);
     Ok(database)
 }
 

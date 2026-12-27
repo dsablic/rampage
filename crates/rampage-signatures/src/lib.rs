@@ -20,8 +20,8 @@
 //! [`function_hash_in`]); scheme 1's hashes stay frozen. A [`SignatureDb`] records its scheme and
 //! [`SignatureDb::identify_in`] hashes with it, so databases saved under scheme 1 keep matching exactly as before.
 //! New databases, the bundled corpora included, are scheme 2. Scheme 3 ([`LITERAL_POOL_SCHEME`]) adds Thumb
-//! literal pools, Thumb call targets and a stricter Thumb gate for firmware; the bundled embedded set uses it, and
-//! so do the databases users build from 32-bit ARM code ([`build_scheme`]).
+//! literal pools, `MOVW`/`MOVT` addresses, Thumb call targets and a stricter Thumb gate for firmware; the bundled
+//! embedded set uses it, and so do the databases users build from 32-bit ARM code ([`build_scheme`]).
 //! Scheme 4 ([`THUMB_OPERAND_SCHEME`]) is scheme 3 with Thumb load/store offsets and stack adjustments masked too,
 //! bit by bit: the embedded set's operand tier, which names a library function whose structure offsets or stack
 //! slots changed with a kernel configuration or a compiler release while its code did not.
@@ -112,8 +112,8 @@ pub const LEGACY_SCHEME: u32 = 1;
 /// except for 32-bit ARM ([`build_scheme`]).
 pub const CURRENT_SCHEME: u32 = 2;
 
-/// Hash scheme 3: scheme 2 plus Thumb literal pools and Thumb call targets, for firmware (see
-/// [`function_hash_scheme`]). Every other architecture hashes exactly as under scheme 2. The embedded Thumb
+/// Hash scheme 3: scheme 2 plus Thumb literal pools, `MOVW`/`MOVT` addresses and Thumb call targets, for firmware
+/// (see [`function_hash_scheme`]). Every other architecture hashes exactly as under scheme 2. The embedded Thumb
 /// signature set uses it; scheme 2 databases are unchanged.
 pub const LITERAL_POOL_SCHEME: u32 = 3;
 
@@ -705,6 +705,8 @@ enum ThumbToken {
 ///   code, see [`MaskContext::contains_code`]) is masked. The load itself is PC-relative within the function, so it
 ///   stays. A pool reached before any load names it (a backward load) decodes as instructions, deterministically
 ///   for identical code;
+/// - `MOVW`/`MOVT` pairs: the immediates of a pair that builds a possible address, or a distance the code adds to the
+///   PC, are masked as a pool word is ([`thumb_address_pairs`]);
 /// - `TBB`/`TBH` tables: their entries (offsets within the function) are hashed as data and skipped, so decoding
 ///   resumes at the first case;
 /// - call targets: BL, B.W and 16-bit B targets are recorded, so a body that several functions share is told apart
@@ -739,6 +741,7 @@ fn thumb_pool_fingerprint(
             _ => break,
         }
     }
+    let address_pairs = thumb_address_pairs(&tokens[..end], &read_hw, image);
     let mut fingerprint = Fingerprint::new();
     fingerprint.measure.min_instructions = MIN_POOL_INSTRUCTIONS;
     fingerprint.core.min_instructions = MIN_POOL_INSTRUCTIONS;
@@ -749,8 +752,7 @@ fn thumb_pool_fingerprint(
         match *token {
             ThumbToken::Pool { at } => {
                 let word = read_word(at);
-                let address_like = word < POOL_ADDRESS_LIMIT || image.contains_code(u64::from(word & !1));
-                let kept = if address_like { 0 } else { word };
+                let kept = if may_be_address(word, image) { 0 } else { word };
                 fingerprint.hasher.update(POOL_MARKER);
                 fingerprint.hasher.update(kept.to_le_bytes());
                 fingerprint.stream.extend_from_slice(&[0; 4]);
@@ -766,6 +768,9 @@ fn thumb_pool_fingerprint(
                 if operands {
                     let (keep1, keep2) = thumb32_operand_mask(hw1, hw2);
                     (m1, m2) = (m1 & keep1, m2 & keep2);
+                }
+                if address_pairs.contains(&at) {
+                    (m1, m2) = (m1 & !0x040f, m2 & !0x70ff);
                 }
                 let mut encoding = [0u8; 4];
                 encoding[..2].copy_from_slice(&m1.to_le_bytes());
@@ -785,6 +790,62 @@ fn thumb_pool_fingerprint(
         }
     }
     fingerprint
+}
+
+/// Whether scheme 3 masks a constant a Thumb body loads (see [`POOL_ADDRESS_LIMIT`]).
+fn may_be_address(word: u32, image: &MaskContext) -> bool {
+    word < POOL_ADDRESS_LIMIT || image.contains_code(u64::from(word & !1))
+}
+
+/// The body offsets of the `MOVW`/`MOVT` pairs that build a possible address ([`may_be_address`]) or a distance to one
+/// (the register is then added to the PC). Clang writes such a pair for every global on ARMv7, where GCC loads a
+/// literal. The two halves need not adjoin: a `MOVT` completes the last `MOVW` of its register.
+fn thumb_address_pairs(tokens: &[ThumbToken], read_hw: &impl Fn(usize) -> u16, image: &MaskContext) -> BTreeSet<usize> {
+    let mut lows: [Option<(usize, u32)>; 16] = [None; 16];
+    // The pairs whose value is no address by itself, until the register is added to the PC.
+    let mut open: [Option<[usize; 2]>; 16] = [None; 16];
+    let mut found = BTreeSet::new();
+    for token in tokens {
+        match *token {
+            ThumbToken::Instruction { at, length: 4 } => {
+                let (hw1, hw2) = (read_hw(at), read_hw(at + 2));
+                // MOVW (T3) 11110 i 100100 imm4 and MOVT (T1) 11110 i 101100 imm4, then 0 imm3 Rd imm8.
+                let high = match hw1 & 0xfbf0 {
+                    0xf240 => false,
+                    0xf2c0 => true,
+                    _ => continue,
+                };
+                if hw2 & 0x8000 != 0 {
+                    continue;
+                }
+                let register = usize::from(hw2 >> 8 & 0xf);
+                let half = u32::from(hw1 & 0xf) << 12
+                    | u32::from(hw1 >> 10 & 1) << 11
+                    | u32::from(hw2 >> 12 & 7) << 8
+                    | u32::from(hw2 & 0xff);
+                open[register] = None;
+                if !high {
+                    lows[register] = Some((at, half));
+                } else if let Some((low_at, low)) = lows[register] {
+                    if may_be_address(half << 16 | low, image) {
+                        found.extend([low_at, at]);
+                    } else {
+                        open[register] = Some([low_at, at]);
+                    }
+                }
+            }
+            ThumbToken::Instruction { at, .. } => {
+                let hw = read_hw(at);
+                // ADD Rdn, PC (T2): 01000100 DN 1111 Rdn.
+                if hw & 0xff78 == 0x4478 {
+                    let register = usize::from(hw & 7 | hw >> 4 & 8);
+                    found.extend(open[register].take().into_iter().flatten());
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// The bits scheme 4 ([`THUMB_OPERAND_SCHEME`]) keeps of a 16-bit Thumb instruction: every bit except the
@@ -2522,6 +2583,38 @@ mod tests {
     fn operand_hash(halfwords: &[u16]) -> Option<FunctionHash> {
         let bytes = halfwords_to_bytes(halfwords, false);
         function_hash_scheme(THUMB_OPERAND_SCHEME, &thumb_target(false), &MaskContext::default(), &bytes, 0x100)
+    }
+
+    /// A Thumb function that builds a constant in r3 with `movw`/`movt`, another instruction between them, then uses it
+    /// (`last` is `ldr r1, [r3]` or `add r3, pc`).
+    fn with_pair(value: u32, last: u16) -> Vec<u8> {
+        let half = |movt: u16, half: u32| {
+            let half = half as u16;
+            [0xf240 | movt << 7 | half >> 12 | (half >> 11 & 1) << 10, 0x0300 | (half >> 8 & 7) << 12 | half & 0xff]
+        };
+        let (low, high) = (half(0, value & 0xffff), half(1, value >> 16));
+        [0xb510, low[0], low[1], 0x4604, high[0], high[1], last, 0x4408, 0x3001, 0x60a0, 0xbd10]
+            .iter()
+            .flat_map(|hw: &u16| hw.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn scheme_3_masks_movw_movt_addresses_and_keeps_device_constants() {
+        let load = 0x6819; // ldr r1, [r3]
+        let add_pc = 0x447b; // add r3, pc
+        assert_eq!(with_pair(0x2000_18a4, load)[2..6], [0x41, 0xf6, 0xa4, 0x03]); // movw r3, #0x18a4
+        assert_eq!(with_pair(0x2000_18a4, load)[8..12], [0xc2, 0xf2, 0x00, 0x03]); // movt r3, #0x2000
+        let hash = |value, last| {
+            let bytes = with_pair(value, last);
+            function_hash_scheme(LITERAL_POOL_SCHEME, &thumb_target(false), &MaskContext::default(), &bytes, 0x100)
+        };
+        assert!(hash(0x2000_18a4, load).is_some());
+        assert_eq!(hash(0x2000_18a4, load), hash(0x0801_ff31, load), "addresses move with the layout");
+        assert_ne!(hash(0x4002_3800, load), hash(0x4001_1000, load), "peripherals do not");
+        assert_ne!(hash(0x4002_3800, load), hash(0x2000_18a4, load));
+        assert_eq!(hash(0xffff_f0c4, add_pc), hash(0x0000_1a30, add_pc), "a distance to the PC moves too");
+        assert_ne!(hash(0xffff_f0c4, load), hash(0xffff_e1b2, load));
     }
 
     #[test]

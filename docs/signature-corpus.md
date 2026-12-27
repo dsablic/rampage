@@ -36,14 +36,14 @@ runtime) were rebuilt and scored with `rampage-eval run --family libid` against 
 database before and after the first hashed rows: 4,845 correct names either way, and no wrong or spurious one. The
 14 library cases give the same 4,804 correct names, and no wrong or spurious one, with the current rows.
 
-Thumb also gets the separately built [embedded firmware set](#embedded-firmware-set) for microcontroller
-libraries. Counts describe index keys, not unique recognized functions. An index's `signatures` count is the masked entries
-plus the PAT rows. The PAT rows are the flywheel's deterministic arms, bundled by `rampage-eval bundle --arm` under
-one `flywheel-libid-<arch>` profile each (zlib 1.2.13, LZ4 1.9.4, cJSON 1.7.15, zstd 1.5.4 and Lua 5.4.4 built
-with zig cc, clang and Alpine gcc; [flywheel.md](flywheel.md#bundle-a-promotion)). The ARM profiles are Thumb builds. The x64/AArch64
-indexes include the frozen musl starter inputs; their original source archive identity is unrecorded and
-explicitly unavailable. The other profiles record archive digests, compiler identity, requested optimization,
-license declarations, recipe fingerprints and an aggregate measurement witness.
+Thumb also gets the separately built [embedded firmware set](#embedded-firmware-set) for microcontroller libraries.
+Counts describe index keys, not unique recognized functions. An index's `signatures` count is the masked entries plus
+the PAT rows. The PAT rows are the flywheel's deterministic arms, bundled by `rampage-eval bundle --arm` under one
+`flywheel-libid-<arch>` profile each (zlib 1.2.13, LZ4 1.9.4, cJSON 1.7.15, zstd 1.5.4 and Lua 5.4.4 built with zig
+cc, clang and Alpine gcc; [flywheel.md](flywheel.md#bundle-a-promotion)). The ARM profiles are Thumb builds. The
+x64/AArch64 indexes include the frozen musl starter inputs; their original source archive identity is unrecorded and
+explicitly unavailable. The other profiles record archive digests, compiler identity, requested optimization, license
+declarations, recipe fingerprints and an aggregate measurement witness.
 
 Each architecture has a compressed database and a small provenance index. Metadata listing does not decompress
 databases. Database loading is cached separately per architecture and checks the index's digest, lengths, target,
@@ -77,8 +77,8 @@ are harness labels only; native runtime optimization is not inferred. Zig runtim
 
 ## Embedded firmware set
 
-A second bundled ARM database, `data/embedded-thumb.json.gz` (1.31 MB gzip, 2.44 MB JSON; 22,541 masked entries
-and 4,189 callee keys over 22 recorded profiles in `embedded-thumb.index.json`), names the library code
+A second bundled ARM database, `data/embedded-thumb.json.gz` (2.46 MB gzip, 4.68 MB JSON; 45,349 masked entries
+and 6,292 callee keys over 41 recorded profiles in `embedded-thumb.index.json`), names the library code
 microcontroller firmware links: newlib and newlib-nano (libc and libm), libgcc, LLVM compiler-rt builtins,
 the FreeRTOS kernel and the STM32F4 HAL/LL drivers. Identification consults it after the ARM corpus, with source
 `rampage-builtin embedded`, for firmware only: a [Cortex-M Raw project](sleigh-decoding.md#cortex-m-profile), or
@@ -87,11 +87,12 @@ armhf programs never meet its names (`rampage_signatures::firmware_like`).
 
 | Library | Versions | Built with | Cores and options |
 | --- | --- | --- | --- |
-| newlib, newlib-nano, libm | 4.3.0, 4.4.0, 4.5.0 | prebuilt in Arm GNU Toolchain 12.3.rel1, 13.3.rel1, 15.2.rel1 | Thumb multilibs v6-m, v7-m, v7e-m, v7e-m+fp hard, v7e-m+dp hard |
-| libgcc | GCC 12.3.1, 13.3.1, 15.2.1 | the same toolchains | the same multilibs |
+| newlib, newlib-nano, libm | 4.1.0 to 4.5.0 | prebuilt in Arm GNU Toolchain 10.3-2021.10, 11.3.rel1, 12.3.rel1, 13.3.rel1, 15.2.rel1 | Thumb multilibs v6-m, v7-m, v7e-m, v7e-m+fp hard, v7e-m+dp hard, v8-m.main+fp hard |
+| libgcc | GCC 10.3.1, 11.3.1, 12.3.1, 13.3.1, 15.2.1 | the same toolchains | the same multilibs |
 | compiler-rt builtins | LLVM 22.1.8 | clang 22.1.8 | thumbv6m, thumbv7m, thumbv7em, thumbv7em hard float; -O2, -Os, -O3 |
-| FreeRTOS kernel (with `heap_4`) | 10.6.2, 11.1.0 | GCC 12.3.1, 13.3.1, 15.2.1 | ARM_CM0, ARM_CM3, ARM_CM4F ports; two configurations; -Os, -O2, -O3, -Og, -O0 |
-| STM32F4 HAL/LL, CMSIS core | HAL 1.8.3, cmsis-device-f4 2.6.10, CMSIS 5.9.0 | GCC 12.3.1, 13.3.1, 15.2.1 | Cortex-M4F, STM32F407xx, every module; -Os, -O2, -O3, -Og, -O0 |
+| FreeRTOS kernel (with `heap_4`) | 10.6.2, 11.1.0 | the same GCC releases | ARM_CM0, ARM_CM3, ARM_CM4F, ARM_CM7 and ARM_CM33_NTZ ports; two configurations; -Os, -O2, -O3, -Og, -O0 |
+| FreeRTOS kernel as CubeMX projects carry it, with the CMSIS-RTOS2 wrapper | ST's copy of 10.3.1 | the same | the same ports and levels; CubeMX's default configuration, with and without newlib re-entrancy |
+| STM32F4 HAL/LL, CMSIS core | HAL 1.8.3, cmsis-device-f4 2.6.10, CMSIS 5.9.0 | the same | Cortex-M4F, STM32F407xx, every module; -Os, -O2, -O3, -Og, -O0 |
 
 It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere except Thumb code:
 
@@ -102,6 +103,10 @@ It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere exce
   images are). An ELF's text segment and a Raw project's code region cover the same flash, so both hash alike.
   Peripheral and system addresses (fixed per device) and float constants of magnitude 2 or more or negative are
   kept; integers and smaller positive floats below the limit are masked.
+- The immediates of a `MOVW`/`MOVT` pair are masked under the same rule for the value they build, and also where the
+  code adds it to the PC (a distance, in position-independent code). Clang writes such a pair for every global on
+  ARMv7, where GCC loads a literal: of the 414 hashable functions of a clang-built FreeRTOS and STM32 HAL program, 277
+  kept their hash in another layout without this, and all do with it. A32 code still hashes with its pairs and pools.
 - `TBB`/`TBH` tables are hashed as data and skipped, so decoding resumes at the first case.
 - BL, B.W and 16-bit B targets are recorded, so a body several functions share is told apart by its callees'
   names, as on x86 and AArch64.
@@ -120,14 +125,14 @@ hashes them. Downloads and build trees stay outside the repository:
 
 ```sh
 python3 -I tools/embedded-signatures/build.py fetch            # WORK defaults to /private/var/tmp/rampage-embsig-work
-python3 -I tools/embedded-signatures/build.py refs             # 255 references from the training toolchains
-python3 -I tools/embedded-signatures/build.py compiler-rt      # 12 more with Homebrew llvm@22
+python3 -I tools/embedded-signatures/build.py refs             # 895 references from the training toolchains
+python3 -I tools/embedded-signatures/build.py compiler-rt      # 12 more with clang 22.1.8 (--clang)
 cargo build -p rampage-eval --example embedded_signatures --example signature_bundle_index
 target/debug/examples/embedded_signatures --output WORK/db.json --gzip WORK/db.json.gz WORK/refs/*.elf
 python3 -I tools/embedded-signatures/build.py profiles > WORK/profiles.json
 target/debug/examples/signature_bundle_index --database WORK/db.json.gz --profiles WORK/profiles.json \
   --asset embedded-thumb.json.gz --output crates/rampage-signatures/data/embedded-thumb.index.json
-python3 -I tools/embedded-signatures/build.py refs --config hooks   # 90 kernels with every hook on (WORK/refs-hooks)
+python3 -I tools/embedded-signatures/build.py refs --config hooks   # 250 kernels with every hook on (WORK/refs-hooks)
 cargo build --release -p rampage-eval --example embedded_call_graph --example embedded_operands
 target/release/examples/embedded_call_graph \
   --output crates/rampage-signatures/data/embedded-callgraph.json.gz WORK/refs/*.elf WORK/refs-hooks/*.elf
@@ -142,9 +147,9 @@ target/debug/examples/signature_bundle_index --database WORK/operands.json.gz \
   --output crates/rampage-signatures/data/embedded-thumb-operands.index.json
 ```
 
-**Embedded call graph.** `data/embedded-callgraph.json.gz` (66 KB gzip; 4,486 caller names, 7,754 distinct call
+**Embedded call graph.** `data/embedded-callgraph.json.gz` (95 KB gzip; 4,623 caller names, 10,036 distinct call
 sequences) holds the same training references' call sequences, plus the kernels built with every application hook
-on (`build.py refs --config hooks`, 90 references): each reference function's direct calls and tail
+on (`build.py refs --config hooks`, 250 references): each reference function's direct calls and tail
 jumps in call-site order, as the callees' symbol names. Firmware that gets the embedded set propagates names with
 it after the signatures, under the bundled call graph's rule (source `rampage-builtin call graph`): a named
 library caller whose sequence fits training names its unnamed callees, two-sided and anchored (see the
@@ -152,20 +157,21 @@ library caller whose sequence fits training names its unnamed callees, two-sided
 deterministic; its `source` records the training compilers, the references' count and a digest of their names and
 contents. It refuses a reference built by a held-out toolchain (GCC 14.3, clang 23).
 
-Override points are left out. A name that is weak with a one-instruction `bx lr` body in some reference and
-non-weak in none is never a caller and is no callee name. That covers the link stubs `build.py` gives symbols
-nothing defines (application hooks such as `vApplicationGetIdleTaskMemory`, linker symbols), the HAL's weak
-`*_MspInit` and `*Callback` defaults, and libgcc's `__aeabi_idiv0`. An application overrides such a function with
-its own code, so propagation must not name that code after the library. A stub of a routine another reference
-defines (`memset` in a FreeRTOS reference) keeps the routine's name as a callee. On the held-out fixtures this costs
-names the fixtures happen to take from the library unchanged: 10 on M4F (the weak HAL defaults it links, and
-`__aeabi_idiv0`) and `__aeabi_idiv0` on M0. The hooks kernels exist for the same reason: an enabled hook
+Override points are left out. A name that is weak with a one-instruction `bx lr` body in some reference and non-weak
+in none is never a caller and is no callee name. That covers the link stubs `build.py` gives symbols nothing defines
+(application hooks such as `vApplicationGetIdleTaskMemory`, linker symbols), the HAL's weak `*_MspInit` and
+`*Callback` defaults, and libgcc's `__aeabi_idiv0`. An application overrides such a function with its own code, so
+propagation must not name that code after the library, and neither signature set holds such a name (the CMSIS-RTOS2
+wrapper has a real default for `vApplicationGetTimerTaskMemory`, which applications often copy). A stub of a routine
+another reference defines (`memset` in a FreeRTOS reference) keeps the routine's name as a callee. On the held-out
+fixtures this costs names the fixtures happen to take from the library unchanged: 10 on M4F (the weak HAL defaults it
+links, and `__aeabi_idiv0`) and `__aeabi_idiv0` on M0. The hooks kernels exist for the same reason: an enabled hook
 (`vApplicationMallocFailedHook` in `pvPortMalloc`) is one more call in a kernel function's sequence, and without a
-training sequence holding it there propagation named the hook after the library function that held that position
-in another configuration (`prvInsertBlockIntoFreeList`, on dev).
+training sequence holding it there propagation named the hook after the library function that held that position in
+another configuration (`prvInsertBlockIntoFreeList`, on dev).
 
-**Operand tier.** `data/embedded-thumb-operands.json.gz` (1.25 MB gzip, 2.35 MB JSON; 21,054 masked entries and
-4,287 callee keys, `embedded-thumb-operands.index.json`) hashes the same references, and the hooks kernels, under
+**Operand tier.** `data/embedded-thumb-operands.json.gz` (2.33 MB gzip, 4.44 MB JSON; 42,168 masked entries and
+6,246 callee keys, `embedded-thumb-operands.index.json`) hashes the same references, and the hooks kernels, under
 hash scheme 4 (`THUMB_OPERAND_SCHEME`): scheme 3 with the offset of every Thumb load and store (`LDR`/`STR` of any
 size `[Rn, #imm]`, `[SP, #imm]`, `LDRD`/`STRD`, `VLDR`/`VSTR`, with `Rn` not the PC) and the stack adjustments
 (`ADD Rd, SP, #imm` and `ADD`/`SUB SP, SP, #imm` in their 16-bit forms, and `ADD.W`/`SUB.W`/`ADDW`/`SUBW SP, SP,
@@ -187,26 +193,26 @@ functions but failed the training gate: drivers that differ only in a register b
 toolchains. A stricter instruction gate (8 to 12) or requiring callee keys of every calling body cost recall without
 removing those collisions.
 
-**Splits.** Training is the references above (GCC 12.3, 13.3, 15.2; clang 22 for compiler-rt). The final split is
-the two GCC 14.3 fixtures below; it is read only to report a change, never to choose one. The dev split, the
-one to iterate on, is `build.py dev`: an owned application (`tools/embedded-signatures/dev-app`), unlike the
-fixture's program, built with the dev kernel configuration (unlike the training ones and the fixture's), scored
-against the library functions of the same toolchain's references. Every cell keeps GCC and changes what training
-has not seen:
+**Splits.** Training is the references above (GCC 10.3, 11.3, 12.3, 13.3, 15.2; clang 22 for compiler-rt). The final
+split is the two GCC 14.3 fixtures below; it is read only to report a change, never to choose one. The dev split, the
+one to iterate on, is `build.py dev`: an owned application (`tools/embedded-signatures/dev-app`), unlike the fixture's
+program, built with the dev kernel configuration (unlike the training ones and the fixture's), scored against the
+library functions of the same toolchain's references. Every cell keeps GCC and changes what training has not seen:
 
 | Dev cells | Toolchain | Cores and options | What is new to training |
 | --- | --- | --- | --- |
-| `dev-gcc11.3-*` | xPack GCC 11.3.1 (its own newlib 4.2 build) | M4F -Os nano + HAL, M0 -O1 full, M3 -O2 nano | the GCC release (older) |
-| `dev-gcc12.2-*` | Arm GNU Toolchain 12.2.rel1 | the same | the GCC release (older) |
-| `dev-gcc13.2-*` | Arm GNU Toolchain 13.2.rel1 | the same | the GCC release |
+| `dev-gcc11.3-*` | xPack GCC 11.3.1 (its own newlib 4.2 build) | M4F -Os nano + HAL, M0 -O1 full, M3 -O2 nano | the build of a trained GCC release and its newlib (the release itself until 2026-12-27) |
+| `dev-gcc12.2-*` | Arm GNU Toolchain 12.2.rel1 | the same, and M7 -O2 full | the GCC release (older) |
+| `dev-gcc13.2-*` | Arm GNU Toolchain 13.2.rel1 | the same as 11.3, and M33 -Os nano | the GCC release |
+| `dev-cube-gcc12.2-*`, `dev-cube-gcc13.2-*` | 12.2.rel1, 13.2.rel1 | M4F -Os, M33 -O2; M0 -O0, M7 -O2, all nano | the GCC release; another program (`dev-cube`, the CMSIS-RTOS2 API over ST's kernel in CubeMX's configuration) |
 | `dev-gcc13.3-*` | Arm GNU Toolchain 13.3.rel1 (training) | M4F -O1 nano + HAL, M0 -Os full | options and kernel configuration only |
 
-The 11 dev images hold 3,562 library functions. The gate is the host arms' (see the [flywheel](flywheel.md#the-gate)):
-training, each GCC release left out in turn, may gain no false positive and lose F1 on no reference; dev must gain,
-with at most one more false positive per 100 names gained and F1 lost on no image; the 12 held-out negatives may
-get no name they did not have. Dev's baseline is main's identification (the scheme-3 set and the call graph
-before the hooks kernels, `--baseline-call-graph`); its candidate must equal what `identify_functions` returns
-with the tier and the new graph compiled in.
+The 17 dev images hold 4,971 library functions (the 11 of the table below, 3,562). The gate is the host arms' (see the
+[flywheel](flywheel.md#the-gate)): training, each GCC release left out in turn, may gain no false positive and lose F1
+on no reference; dev must gain, with at most one more false positive per 100 names gained and F1 lost on no image; the
+12 held-out negatives may get no name they did not have. Dev's baseline is main's identification (the scheme-3 set and
+the call graph before the hooks kernels, `--baseline-call-graph`); its candidate must equal what `identify_functions`
+returns with the tier and the new graph compiled in.
 
 | Gate (operand tier and the hooks call graph together) | Correct before | Correct after | False before | False after |
 | --- | ---: | ---: | ---: | ---: |
@@ -216,13 +222,31 @@ with the tier and the new graph compiled in.
 | Dev (11 images, 3,562 library functions) | 1,835 (51.5%) | 2,007 (56.3%) | 1 | 0 |
 | Held-out negatives (zlib and inih, GCC 12.2 -O1/-O3; 12 references) | — | — | 6 | 6 |
 
-The training rows score the signatures alone over the extents discovery finds in each symbolized reference (a
-stripped whole-archive link reaches few of its functions), and each fold must hold
-on its own. The 6 false names on the held-out negatives are the shipped databases' own
-(`xEventGroupSetBitsFromISR` on one inih function in each build; zlib gets none) and unchanged. The hooks call graph alone, without the tier, gains two dev names and removes the one
-false name, but loses `xTaskIncrementTick.part.0` on one image (its caller's sequence now has a hook-bearing
-rival), which fails the per-image rule on its own; it ships with the tier, under which that image gains 24 names
-and still loses that one.
+The training rows score the signatures alone over the extents discovery finds in each symbolized reference (a stripped
+whole-archive link reaches few of its functions), and each fold must hold on its own. The 6 false names on the
+held-out negatives are the shipped databases' own (`xEventGroupSetBitsFromISR` on one inih function in each build;
+zlib gets none) and unchanged. The hooks call graph alone, without the tier, gains two dev names and removes the one
+false name, but loses `xTaskIncrementTick.part.0` on one image (its caller's sequence now has a hook-bearing rival),
+which fails the per-image rule on its own; it ships with the tier, under which that image gains 24 names and still
+loses that one.
+
+**Older compilers, CubeMX, Cortex-M7 and M33 (2026-12-27).** GCC 10.3 and 11.3, CubeMX's configuration of ST's kernel
+and the two ports joined training together. Dev, as the product identifies it (signatures, operand tier, call graph):
+
+| Dev images | Library functions | Correct before | Correct after | False before | False after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GCC 11.3 (3) | 959 | 428 | 706 | 0 | 0 |
+| GCC 12.2, 13.2 and 13.3 on M0, M3 and M4F (8) | 2,603 | 1,861 | 1,848 | 0 | 0 |
+| The same program on M7 and M33 (2) | 590 | 198 | 419 | 0 | 0 |
+| CubeMX program (4) | 819 | 291 | 696 | 1 | 0 |
+| All (17) | 4,971 | 2,778 | 3,669 | 1 | 0 |
+
+The second row's loss (up to five names an image, such as `pvPortMalloc`) is the call graph's: another kernel release
+and the M33 port's calls to `ulSetInterruptMask` give it rival sequences, and it names nothing it is unsure of.
+Without the M33 kernels in the graph those images keep about three names more and the M33 ones lose 22. Each training
+release left out in turn (10.3, 11.3, 12.3, 13.3, 15.2), the operand tier adds 72 to 434 names and no false one. The
+held-out negatives get the six false names they had. The held-out fixtures below (final read 2) gain one name: GCC
+14.3 is as far from these releases as from the others.
 
 **Held-out measurement.** Arm GNU Toolchain 14.3.rel1 (GCC 14.3.1, newlib 4.5.0 as that release built it) is not
 used for training. `build.py fixture` builds two owned FreeRTOS applications with it
@@ -236,38 +260,38 @@ fixture's own objects), so any name on the fixture's own code counts as spurious
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `embedded-libs-m4f` (ELF) | 158 | 95 | 105 | 0 | 100% | 66.5% (was 60.1%) |
 | `embedded-libs-m4f` (Raw, vector table) | 158 | 95 | 105 | 0 | 100% | 66.5% (was 60.1%) |
-| `embedded-libs-m0` (ELF) | 227 | 78 | 110 | 0 | 100% | 48.5% (was 45.4%) |
-| `embedded-libs-m0` (Raw, vector table) | 227 | 78 | 110 | 0 | 100% | 48.5% (was 45.4%) |
+| `embedded-libs-m0` (ELF) | 227 | 79 | 111 | 0 | 100% | 48.9% (was 45.4%) |
+| `embedded-libs-m0` (Raw, vector table) | 227 | 79 | 111 | 0 | 100% | 48.9% (was 45.4%) |
 
 The operand tier and the hooks call graph were measured on these fixtures once, after both were chosen and gated on
 dev (final read 1 of this split; rebuilding the tier with the split negatives and wide stack adjustments later changed
 no fixture count; discovery later found two more functions of the M0 ELF through its data, and four (M4F) and three
-(M0) that others only tail-call or nothing refers to, all named). Of the signature names, 10 (M4F) and 2 (M0) carry
-the tier's source. The tier names `xQueueGenericReset`, `xQueueGenericCreate`, the ARMv7-M port's three exception
-handlers and `pvPortMalloc` on M4F, `vRestoreContextOfFirstTask` and `SVC_Handler` on M0, and takes over four names
-the call graph gave before; the call graph change alone changes neither fixture. The gain is far below dev's: the
-fixtures' misses are mostly code GCC 14.3 laid out differently (other lengths), which no operand mask reaches. Before
-the call graph (2026-11-21) the signatures alone recalled 51.3% and 31.3%.
+(M0) that others only tail-call or nothing refers to, all named). Of the signature names, 10 (M4F) and 2 (M0) then
+carried the tier's source. The tier names `xQueueGenericReset`, `xQueueGenericCreate`, the ARMv7-M port's three
+exception handlers and `pvPortMalloc` on M4F, `vRestoreContextOfFirstTask` and `SVC_Handler` on M0, and takes over
+four names the call graph gave before; the call graph change alone changes neither fixture. The gain is far below
+dev's: the fixtures' misses are mostly code GCC 14.3 laid out differently (other lengths), which no operand mask
+reaches. Before the call graph (2026-11-21) the signatures alone recalled 51.3% and 31.3%.
 
-The `libid-embedded-m4f` and `libid-embedded-m0` slices of `tests/fixtures/data/eval-manifest.json` gate the
-scheme-3 database alone on the ELF rows (85 and 76); `crates/rampage-api/tests/bundled_signatures.rs` gates
-identification as the product runs it (signatures, the operand tier, then the call graph) on the ELFs, and the MCP Raw-project tests
+The `libid-embedded-m4f` and `libid-embedded-m0` slices of `tests/fixtures/data/eval-manifest.json` gate the scheme-3
+database alone on the ELF rows (93 and 79); `crates/rampage-api/tests/bundled_signatures.rs` gates identification as
+the product runs it (signatures, the operand tier, then the call graph) on the ELFs, and the MCP Raw-project tests
 (`crates/rampage-mcp/tests/raw_project.rs`) on the Raw rows, each requiring exactly those counts with every name
-matching the truth. The fixtures also join the toolid truth as `arm-none-eabi-gcc`
-builds. Misses are mostly code a different GCC generated differently (newlib's C, FreeRTOS), kernel functions whose layout depends on the
-FreeRTOS configuration, bodies below the gate, functions discovery does not reach (unused weak
-callbacks) and collisions without named callees (`_close_r` and friends call libnosys stubs
-that are all alike). With the newest toolchain held out instead (training 12.3, 13.3 and 14.3, firmware built
-with 15.2) the signatures alone recall 36.7% (M4F) and 15.0% (M0), still with no wrong or spurious name. compiler-rt built by clang
-23.1.5 (held out) is recognised at 100% precision and 65–68% recall per core. The same toolchain's own build is
-recognised far better: newlib and libgcc archive code is byte-identical within a toolchain release.
+matching the truth. The fixtures also join the toolid truth as `arm-none-eabi-gcc` builds. Misses are mostly code a
+different GCC generated differently (newlib's C, FreeRTOS), kernel functions whose layout depends on the FreeRTOS
+configuration, bodies below the gate, functions discovery does not reach (unused weak callbacks) and collisions
+without named callees (`_close_r` and friends call libnosys stubs that are all alike). With the newest toolchain held
+out instead (training 12.3, 13.3 and 14.3, firmware built with 15.2) the signatures alone recall 36.7% (M4F) and 15.0%
+(M0), still with no wrong or spurious name. compiler-rt built by clang 23.1.5 (held out) is recognised at 100%
+precision and 65–68% recall per core. The same toolchain's own build is recognised far better: newlib and libgcc
+archive code is byte-identical within a toolchain release.
 
-Limits: one HAL family (STM32F4), GCC-built newlib and FreeRTOS only (no IAR, Keil/armcc, picolibc or vendor
-SDKs), little-endian Thumb only, and FreeRTOS signatures match only configurations whose code agrees with a
-trained one up to structure offsets and stack slots (the operand tier); a configuration that changes a function's
-length or instructions is not reached. A firmware's own copy of a library function with identical code is named after the library, and through the
-operand tier so is its own code that is identical up to load/store offsets and stack slots (a list insertion
-shaped like `vListInsert` over a structure with other field offsets, say); such names carry the source
+Limits: one HAL family (STM32F4), GCC-built newlib and FreeRTOS only (no IAR, Keil/armcc, picolibc or vendor SDKs),
+little-endian Thumb only, and FreeRTOS signatures match only configurations whose code agrees with a trained one up to
+structure offsets and stack slots (the operand tier); a configuration that changes a function's length or instructions
+is not reached. A firmware's own copy of a library function with identical code is named after the library, and
+through the operand tier so is its own code that is identical up to load/store offsets and stack slots (a list
+insertion shaped like `vListInsert` over a structure with other field offsets, say); such names carry the source
 `rampage-builtin embedded operands`.
 
 ## Recognition policy
@@ -295,11 +319,11 @@ not block shipping precision-checked databases, and does not replace the precisi
 
 Identification reports names, and the evaluator compares them, without the build-local counters Zig numbers its
 generated declarations with: `math.ldexp.ldexp__func_40` and `c.stdlib.qsort__struct_61.wrap` are
-`math.ldexp.ldexp__func` and `c.stdlib.qsort__struct.wrap`. Zig 0.17.0 and 0.17.1 give the same instance
-different counters. Instances of one generic declaration then share a name. Applying signatures names the later instances `name@2`,
-`name@3` in address order. The databases keep the spellings they were built with, since their callee keys hash
-them. A callee named by a flywheel row, which is canonical, therefore does not complete a bundled callee key built
-over a counted spelling. The collector's per-body diagnostics pass canonical proposals as callee labels in the
+`math.ldexp.ldexp__func` and `c.stdlib.qsort__struct.wrap`. Zig 0.17.0 and 0.17.1 give the same instance different
+counters. Instances of one generic declaration then share a name. Applying signatures names the later instances
+`name@2`, `name@3` in address order. The databases keep the spellings they were built with, since their callee keys
+hash them. A callee named by a flywheel row, which is canonical, therefore does not complete a bundled callee key
+built over a counted spelling. The collector's per-body diagnostics pass canonical proposals as callee labels in the
 same way.
 
 The bundled call graph (`data/callgraph.json.gz`) is separate from the signature databases. It holds training call

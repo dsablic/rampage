@@ -2477,11 +2477,13 @@ Done: the bundled embedded firmware set (scheme 3; newlib/newlib-nano, libgcc, c
 HAL/LL; [signature corpus](docs/signature-corpus.md#embedded-firmware-set)) and Raw-project `identify_functions`.
 Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
 
-- [ ] Recall across compiler releases: newlib and FreeRTOS C code changes with every GCC major. Add older releases
-  (10.3, 11.3; x86-64 macOS builds) and, if a fuzzy or operand-wildcard tier ever passes its gate on firmware, use
-  it here.
-- [ ] FreeRTOS signatures match only configurations laid out like a trained one; add CubeMX's default
-  configuration and more ports (ARM_CM7, ARM_CM33_NTZ).
+- [ ] Recall across compiler releases: newlib and FreeRTOS C code changes with every GCC major. GCC 10.3 and 11.3 are
+  trained (2026-12-27: 706 of 959 names in GCC 11.3 firmware, 428 before). Open: GCC 14, which is the held-out release
+  (its firmware stays at 105 of 158 and 111 of 227; training on it needs another held-out one), older ones still in use
+  (7, 9), and a fuzzy tier, if one ever passes its gate on firmware.
+- [x] (2026-12-27) FreeRTOS signatures match only configurations laid out like a trained one; add CubeMX's default
+  configuration and more ports (ARM_CM7, ARM_CM33_NTZ). Done with ST's 10.3.1 kernel and the CMSIS-RTOS2 wrapper: 696
+  of 819 names in CubeMX programs (291 before), 419 of 590 on M7 and M33 (198), none wrong.
 - [ ] More families: picolibc, NXP MCUXpresso drivers, Raspberry Pi pico-sdk, Nordic nrfx, and IAR/Keil runtime
   libraries (licences permitting).
 - [x] (2026-12-27) `build_signatures` still writes scheme 2, so a user's own Thumb firmware database keeps
@@ -2495,8 +2497,12 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
   Debian ARM libraries 831 functions gained, 3 wrong, none lost). Of the rest nearly all are referenced by nothing
   or only by such functions (`fseek`, `strtof_l`): a search of the gaps between functions finds them (6 and 1 left;
   2,254 more in the libraries, about 5 wrong, none lost; no start in nine kinds of data appended to an image).
-- [ ] No hash scheme masks the address a `movw`/`movt` pair builds on 32-bit ARM (clang writes one for every global on
-  ARMv7, GCC for ARMv7-A and with `-mslow-flash-data`), so such a function matches only at the same data addresses.
+- [x] (2026-12-27) No hash scheme masks the address a `movw`/`movt` pair builds in Thumb code (clang writes one for
+  every global on ARMv7, GCC for ARMv7-A and with `-mslow-flash-data`), so such a function matches only at the same
+  data addresses. Done in scheme 3, which only the bundled embedded set used in a release: 414 of 414 functions of a
+  clang program match in another layout (277 before).
+- [ ] A32 code is hashed with the addresses in its literal pools and `movw`/`movt` pairs, so it matches only at the same
+  data addresses.
 - [x] ELF discovery does not seed Cortex-M vector-table handlers (Raw projects do), so `xPortPendSVHandler` and
   friends stay unnamed in ELF firmware. Done: an M-profile ELF's table (vector section, or the lowest flash words,
   corroborated by Reset == entry) seeds its handlers. Open: report the ELF table's per-word evidence in

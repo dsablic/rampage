@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use object::{Object, ObjectSymbol, SymbolKind};
 use rampage_api::call_sequences;
+use rampage_eval::override_points::OverridePoints;
 use rampage_loaders::Binary;
 use rampage_signatures::{CallGraph, canonical_functions, canonical_name};
 use sha2::Digest;
@@ -40,9 +40,6 @@ const LICENSE: &str = "LicenseRef-newlib AND GPL-3.0-or-later WITH GCC-exception
 /// Compiler tags in reference file names that mark a held-out build (`build.py`: `HELD_OUT` is Arm GNU Toolchain
 /// 14.3.rel1, GCC 14.3.1; the held-out compiler-rt is built by clang 23).
 const HELD_OUT: [&str; 2] = ["gcc14.3", "clang23"];
-
-/// Thumb `bx lr`, little-endian.
-const BX_LR: [u8; 2] = [0x70, 0x47];
 
 #[derive(Parser)]
 struct Arguments {
@@ -74,24 +71,6 @@ fn training_compiler(path: &Path) -> Result<String, String> {
     Ok(tag)
 }
 
-/// One reference's weak-symbol facts: the addresses where every function symbol is weak, two bytes long and a
-/// `bx lr` (link stubs and empty weak defaults), and the names of its non-weak function symbols.
-fn weak_facts(binary: &Binary, elf: &object::File) -> (BTreeSet<u64>, BTreeSet<String>) {
-    let mut empty: BTreeMap<u64, bool> = BTreeMap::new();
-    let mut strong = BTreeSet::new();
-    for symbol in elf.symbols().filter(|symbol| symbol.kind() == SymbolKind::Text && symbol.size() > 0) {
-        let address = symbol.address() & !1;
-        let is_empty = symbol.is_weak() && symbol.size() == 2 && binary.read(address, 2) == Some(&BX_LR[..]);
-        *empty.entry(address).or_insert(true) &= is_empty;
-        if !symbol.is_weak()
-            && let Ok(name) = symbol.name()
-        {
-            strong.insert(canonical_name(name).into_owned());
-        }
-    }
-    (empty.into_iter().filter(|(_, empty)| *empty).map(|(address, _)| address).collect(), strong)
-}
-
 fn run(arguments: Arguments) -> Result<(), String> {
     let mut references = arguments.references;
     references.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
@@ -101,10 +80,9 @@ fn run(arguments: Arguments) -> Result<(), String> {
     let compilers: BTreeSet<String> =
         references.iter().map(|path| training_compiler(path)).collect::<Result<_, _>>()?;
     let mut digest = sha2::Sha256::new();
-    // Per reference: its architecture, call sequences, every function's name and its empty weak functions; and every
-    // non-weak function name.
+    // Per reference: its architecture, call sequences, every function's name and its empty weak functions.
     let mut analysed = Vec::new();
-    let mut strong: BTreeSet<String> = BTreeSet::new();
+    let mut overrides = OverridePoints::default();
     for path in &references {
         let error = |error: String| format!("{}: {error}", path.display());
         let bytes = std::fs::read(path).map_err(|e| error(e.to_string()))?;
@@ -113,9 +91,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
         digest.update([0]);
         digest.update(sha2::Sha256::digest(&bytes));
         let binary = Binary::open(path).map_err(|e| error(e.to_string()))?;
-        let elf = object::File::parse(&*bytes).map_err(|e| error(e.to_string()))?;
-        let (empty, strong_here) = weak_facts(&binary, &elf);
-        strong.extend(strong_here);
+        let empty = overrides.add(&binary, &bytes).map_err(error)?;
         let program = rampage_analysis::functions::analyze(&binary).map_err(|e| error(e.to_string()))?;
         let calls = call_sequences(&binary, &program);
         let symbols: BTreeMap<u64, String> = canonical_functions(&binary)
@@ -124,15 +100,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
             .collect();
         analysed.push((binary.arch.to_string(), calls, symbols, empty));
     }
-    // Override points by name: empty and weak in some reference, and non-weak in none (application hooks, linker
-    // symbols, the HAL's weak defaults, whose -O0 builds are not empty). A stub of a routine another reference
-    // defines non-weak (memset in a FreeRTOS reference) is that routine.
-    let overrides: BTreeSet<String> = analysed
-        .iter()
-        .flat_map(|(_, _, symbols, empty)| empty.iter().filter_map(|address| symbols.get(address)))
-        .filter(|name| !strong.contains(*name))
-        .cloned()
-        .collect();
+    let overrides = overrides.names();
     let excluded = |symbols: &BTreeMap<u64, String>, empty: &BTreeSet<u64>, address: &u64| {
         empty.contains(address) || symbols.get(address).is_some_and(|name| overrides.contains(name))
     };

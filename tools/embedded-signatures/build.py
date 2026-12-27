@@ -9,7 +9,8 @@ Subcommands:
                libm and libgcc archives, and from FreeRTOS and STM32F4 HAL/LL sources compiled at several
                optimisation levels; `--config hooks` links the kernels with every application hook on
                (WORK/refs-hooks), which the operand tier and the call graph also train on
-  compiler-rt  build LLVM compiler-rt builtins references with clang (--clang, default Homebrew llvm@22)
+  compiler-rt  build LLVM compiler-rt builtins references with clang (--clang, default Homebrew llvm@22; LLVM's own
+               22.1.8 release does as well)
   fixture      build the held-out firmware fixtures with a toolchain not used for training (14.3.rel1); with --eval,
                write their stripped twins, raw images and libid truth into tests/fixtures
   profiles     print the bundled index's build profiles (JSON) for signature_bundle_index
@@ -52,8 +53,23 @@ REPO = HERE.parent.parent
 
 ARM_URL = "https://developer.arm.com/-/media/Files/downloads/gnu/{v}/binrel/arm-gnu-toolchain-{v}-darwin-arm64-arm-none-eabi.tar.xz"
 
+# Arm published these releases for x86-64 macOS only; Rosetta runs them.
+X86_64_URLS = {
+    "10.3-2021.10": "https://developer.arm.com/-/media/Files/downloads/gnu-rm/10.3-2021.10/"
+                    "gcc-arm-none-eabi-10.3-2021.10-mac.tar.bz2",
+    "11.3.rel1": "https://developer.arm.com/-/media/Files/downloads/gnu/11.3.rel1/binrel/"
+                 "arm-gnu-toolchain-11.3.rel1-darwin-x86_64-arm-none-eabi.tar.xz",
+}
+
+
+def toolchain_url(release):
+    return X86_64_URLS.get(release) or ARM_URL.format(v=release)
+
+
 # Pinned inputs: name -> (url, sha256, unpack directory).
 TOOLCHAINS = {
+    "10.3-2021.10": "fb613dacb25149f140f73fe9ff6c380bb43328e6bf813473986e9127e2bc283b",
+    "11.3.rel1": "826353d45e7fbaa9b87c514e7c758a82f349cb7fc3fd949423687671539b29cf",
     "12.3.rel1": "3b2eee0bdf71c1bbeb3c3b7424fbf7bd9d5c3f0f5a3a4a78159c9e3ad219e7bd",
     "13.3.rel1": "fb6921db95d345dc7e5e487dd43b745e3a5b4d5c0c7ca4f707347148760317b4",
     "14.3.rel1": "30f4d08b219190a37cded6aa796f4549504902c53cfc3c7e044a8490b6eba1f7",
@@ -67,6 +83,11 @@ SOURCES = {
     "freertos-V10.6.2": (
         "https://github.com/FreeRTOS/FreeRTOS-Kernel/archive/refs/tags/V10.6.2.tar.gz",
         "219dfc5d6f51d1e7664cdb162c33725ea7e89703bb5a2becfa6a755a0f765c45",
+    ),
+    # ST's copy of the 10.3.1 kernel, which CubeMX projects carry, with the CMSIS-RTOS2 wrapper beside it.
+    "freertos-st-V10.3.1": (
+        "https://github.com/STMicroelectronics/stm32-mw-freertos/archive/refs/tags/v10.3.1_20230818.tar.gz",
+        "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
     ),
     "f4hal-v1.8.3": (
         "https://github.com/STMicroelectronics/stm32f4xx-hal-driver/archive/refs/tags/v1.8.3.tar.gz",
@@ -96,7 +117,7 @@ DEV_TOOLCHAINS = {
 COMPILER_RT_URL = "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/llvm-project-22.1.8.src.tar.xz"
 COMPILER_RT_SHA256 = "922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888"
 
-TRAINING = ["12.3.rel1", "13.3.rel1", "15.2.rel1"]
+TRAINING = ["10.3-2021.10", "11.3.rel1", "12.3.rel1", "13.3.rel1", "15.2.rel1"]
 HELD_OUT = "14.3.rel1"
 
 # Core -> compiler flags. Each selects one of the toolchain's prebuilt multilibs.
@@ -106,9 +127,18 @@ CORES = {
     "m4": ["-mcpu=cortex-m4", "-mthumb", "-mfloat-abi=soft"],
     "m4f": ["-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"],
     "m7d": ["-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard"],
+    "m33": ["-mcpu=cortex-m33", "-mthumb", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard"],
 }
 OPTIMISATIONS = ["Os", "O2", "O3", "Og", "O0"]
-FREERTOS_PORTS = {"m0": "ARM_CM0", "m3": "ARM_CM3", "m4f": "ARM_CM4F"}
+FREERTOS_PORTS = {"m0": "ARM_CM0", "m3": "ARM_CM3", "m4f": "ARM_CM4F", "m7d": "ARM_CM7/r0p1",
+                  "m33": "ARM_CM33_NTZ/non_secure"}
+# Kernel -> the configurations it is built with (tools/embedded-signatures/freertos-*; "cube-reent" is "cube" with
+# newlib re-entrancy). ST's copy goes with CubeMX's configuration only.
+FREERTOS_CONFIGS = {
+    "freertos-V11.1.0": ["full", "small"],
+    "freertos-V10.6.2": ["full", "small"],
+    "freertos-st-V10.3.1": ["cube", "cube-reent"],
+}
 FREERTOS_FILES = ["tasks.c", "queue.c", "list.c", "timers.c", "event_groups.c", "stream_buffer.c"]
 # HAL sources that are templates or need a board, not library code.
 HAL_SKIP = re.compile(r"_template\.c$")
@@ -120,6 +150,7 @@ SECTIONS {
   .ARM.exidx : { *(.ARM.exidx*) } > FLASH
   .data : { *(.data .data.*) } > RAM AT > FLASH
   .bss (NOLOAD) : { *(.bss .bss.* COMMON) } > RAM
+  /DISCARD/ : { *(.stab .stabstr) }
 }
 """
 
@@ -154,7 +185,7 @@ def fetch(work, dev=False):
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1)
                   for name, (url, digest, _) in negative_sources().items()]
     else:
-        items = [(f"arm-{v}.tar.xz", ARM_URL.format(v=v), digest, work / "tc" / v, 1)
+        items = [(f"arm-{v}.tar.{toolchain_url(v).rsplit('.', 1)[1]}", toolchain_url(v), digest, work / "tc" / v, 1)
                  for v, digest in TOOLCHAINS.items()]
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1) for name, (url, digest) in SOURCES.items()]
         # Only compiler-rt's directory of the LLVM monorepo archive is unpacked.
@@ -287,10 +318,33 @@ def library_refs(toolchain, out):
     return jobs
 
 
+def configuration_flags(core):
+    """What the FreeRTOSConfig.h files leave to the core: its interrupt priorities, whether tasks are selected with
+    `clz` (ARMv7-M here), and the settings only the ARMv8-M port knows, which it refuses to build without."""
+    flags = [f"-DEMBSIG_PRIO_BITS={3 if core in ('m0', 'm33') else 4}"]
+    flags.append(f"-DEMBSIG_PORT_OPTIMISED={0 if core in ('m0', 'm33') else 1}")
+    if core == "m33":
+        flags += ["-DconfigENABLE_FPU=1", "-DconfigENABLE_TRUSTZONE=0", "-DconfigRUN_FREERTOS_SECURE_ONLY=0"]
+    return flags
+
+
 def freertos_flags(core, config, optimisation, includes):
     flags = [*CORES[core], f"-{optimisation}", "-ffunction-sections", "-fdata-sections", "-g0"]
-    flags += [f"-DEMBSIG_PRIO_BITS={3 if core == 'm0' else 4}", f"-DEMBSIG_PORT_OPTIMISED={0 if core == 'm0' else 1}"]
+    flags += configuration_flags(core)
+    if config.endswith("-reent"):
+        flags.append("-DEMBSIG_NEWLIB_REENTRANT")
+    config = HERE / f"freertos-{config.removesuffix('-reent')}"
     return flags + [f"-I{path}" for path in [config, *includes]]
+
+
+def kernel_source(work, kernel):
+    """The kernel's directory, and the sources and include directories of the CMSIS-RTOS2 wrapper beside it."""
+    source = work / "src" / kernel
+    if not (source / "Source" / "CMSIS_RTOS_V2").exists():
+        return source, [], []
+    wrapper = source / "Source" / "CMSIS_RTOS_V2"
+    core = work / "src" / "cmsis5" / "CMSIS" / "Core" / "Include"
+    return source / "Source", [wrapper / "cmsis_os2.c"], [wrapper, core]
 
 
 def port_sources(port):
@@ -299,12 +353,13 @@ def port_sources(port):
 
 
 def build_freertos(work, toolchain, kernel, core, config, optimisation, out):
-    source = work / "src" / kernel
+    source, wrapper, wrapper_includes = kernel_source(work, kernel)
     port = source / "portable" / "GCC" / FREERTOS_PORTS[core]
-    includes = [source / "include", port]
-    flags = freertos_flags(core, HERE / f"freertos-{config}", optimisation, includes)
-    sources = [source / file for file in FREERTOS_FILES] + port_sources(port) + [source / "portable" / "MemMang" / "heap_4.c"]
-    name = f"freertos-{kernel.split('-')[1]}-{config}-gcc{toolchain.version}-{core}-{optimisation}"
+    includes = [source / "include", port, *wrapper_includes]
+    flags = freertos_flags(core, config, optimisation, includes)
+    sources = [source / file for file in FREERTOS_FILES] + port_sources(port) + wrapper
+    sources.append(source / "portable" / "MemMang" / "heap_4.c")
+    name = f"{kernel}-{config}-gcc{toolchain.version}-{core}-{optimisation}"
     build = work / "build" / name
     objects = compile_objects(toolchain, flags, sources, build)
     link_reference(toolchain, out / f"{name}.elf", objects)
@@ -411,9 +466,11 @@ def refs(work, releases, out, configs=None):
                     tasks.append(pool.submit(link_reference, toolchain, output, inputs))
                 for optimisation in OPTIMISATIONS:
                     tasks.append(pool.submit(build_hal, work, toolchain, optimisation, out))
-            for kernel in ["freertos-V11.1.0", "freertos-V10.6.2"]:
+            for kernel, own in FREERTOS_CONFIGS.items():
+                if configs == ["hooks"] and "cube" in own:
+                    continue
                 for core in FREERTOS_PORTS:
-                    for config in configs or ["full", "small"]:
+                    for config in configs or own:
                         for optimisation in OPTIMISATIONS:
                             tasks.append(pool.submit(build_freertos, work, toolchain, kernel, core, config, optimisation, out))
         for task in tasks:
@@ -440,7 +497,7 @@ def fixture(work, release, destination, evaluator=None):
         sources = [source / "main.c", source / "startup.c"]
         sources += [kernel / file for file in FREERTOS_FILES] + port_sources(port) + [kernel / "portable" / "MemMang" / "heap_4.c"]
         flags = [*CORES[core], f"-{optimisation}", "-ffunction-sections", "-fdata-sections", "-g0"]
-        flags += [f"-DEMBSIG_PRIO_BITS={3 if core == 'm0' else 4}", f"-DEMBSIG_PORT_OPTIMISED={0 if core == 'm0' else 1}"]
+        flags += configuration_flags(core)
         includes = [source, kernel / "include", port]
         if hal:
             config = hal_configuration(work, build / "conf")
@@ -490,36 +547,47 @@ def commit(work, evaluator, name, elf, destination):
     image.chmod(0o644)
 
 
-# The dev split: cell -> (toolchain release, core, optimisation, libc, uses HAL). Every cell keeps GCC and changes
-# what training has not seen: the GCC release (xPack 11.3, 12.2 and 13.2 never train), or, on a training toolchain
-# (13.3), only the options and the kernel configuration. All build the dev program with the dev kernel
-# configuration (dev-app/FreeRTOSConfig.h), unlike the two training ones and the fixture's.
+# The dev split: cell -> (toolchain release, core, optimisation, libc, uses HAL, program). Every cell keeps GCC and
+# changes what training has not seen: the GCC release (12.2 and 13.2 never train; xPack 11.3 is another build of one
+# that does, with a newlib of its own), or, on a training toolchain (13.3), only the options and the kernel
+# configuration. dev-app is built with a kernel configuration of its own (dev-app/FreeRTOSConfig.h), unlike training's
+# and the fixture's; dev-cube with CubeMX's, which training has, over ST's kernel.
 DEV_CELLS = {
-    f"dev-{tag}-{core}-{optimisation}": (release, core, optimisation, libc, core == "m4f")
+    f"dev-{tag}-{core}-{optimisation}": (release, core, optimisation, libc, core == "m4f", "dev-app")
     for release, tag in [("xpack-11.3.1-1.1", "gcc11.3"), ("12.2.rel1", "gcc12.2"), ("13.2.rel1", "gcc13.2")]
     for core, optimisation, libc in [("m4f", "Os", "nano"), ("m0", "O1", "full"), ("m3", "O2", "nano")]
 }
 DEV_CELLS.update({
-    "dev-gcc13.3-m4f-O1": ("13.3.rel1", "m4f", "O1", "nano", True),
-    "dev-gcc13.3-m0-Os": ("13.3.rel1", "m0", "Os", "full", False),
+    "dev-gcc13.3-m4f-O1": ("13.3.rel1", "m4f", "O1", "nano", True, "dev-app"),
+    "dev-gcc13.3-m0-Os": ("13.3.rel1", "m0", "Os", "full", False, "dev-app"),
+    "dev-gcc12.2-m7d-O2": ("12.2.rel1", "m7d", "O2", "full", False, "dev-app"),
+    "dev-gcc13.2-m33-Os": ("13.2.rel1", "m33", "Os", "nano", False, "dev-app"),
+    "dev-cube-gcc12.2-m4f-Os": ("12.2.rel1", "m4f", "Os", "nano", False, "dev-cube"),
+    "dev-cube-gcc13.2-m0-O0": ("13.2.rel1", "m0", "O0", "nano", False, "dev-cube"),
+    "dev-cube-gcc13.2-m7d-O2": ("13.2.rel1", "m7d", "O2", "nano", False, "dev-cube"),
+    "dev-cube-gcc12.2-m33-O2": ("12.2.rel1", "m33", "O2", "nano", False, "dev-cube"),
 })
 DEV_HAL_MODULES = ["", "_cortex", "_rcc", "_gpio", "_spi", "_i2c", "_adc", "_adc_ex", "_crc", "_dma", "_pwr"]
 
 
 def build_firmware(work, toolchain, core, optimisation, libc, hal, app, output):
-    """Links one FreeRTOS firmware from `app`'s main.c, startup.c, dev.ld and FreeRTOSConfig.h, as `fixture` links
-    the fixtures. Returns copies of the program's own objects (main and startup), beside `output`."""
+    """Links one FreeRTOS firmware from `app`'s main.c and dev-app's startup.c and dev.ld, as `fixture` links the
+    fixtures: dev-app over FreeRTOS 11 with its own FreeRTOSConfig.h, dev-cube over ST's 10.3.1 with CubeMX's. Returns
+    copies of the program's own objects (main and startup), beside `output`."""
+    cube = app.name == "dev-cube"
     build = work / "build" / output.stem
     if build.exists():
         shutil.rmtree(build)
-    kernel = work / "src" / "freertos-V11.1.0"
+    kernel, wrapper, wrapper_includes = kernel_source(work, "freertos-st-V10.3.1" if cube else "freertos-V11.1.0")
     port = kernel / "portable" / "GCC" / FREERTOS_PORTS[core]
-    sources = [app / "main.c", app / "startup.c"]
-    sources += [kernel / file for file in FREERTOS_FILES] + port_sources(port)
+    sources = [app / "main.c", HERE / "dev-app" / "startup.c"]
+    sources += [kernel / file for file in FREERTOS_FILES] + port_sources(port) + wrapper
     sources += [kernel / "portable" / "MemMang" / "heap_4.c"]
     flags = [*CORES[core], f"-{optimisation}", "-ffunction-sections", "-fdata-sections", "-g0"]
-    flags += [f"-DEMBSIG_PRIO_BITS={3 if core == 'm0' else 4}", f"-DEMBSIG_PORT_OPTIMISED={0 if core == 'm0' else 1}"]
-    includes = [app, kernel / "include", port]
+    flags += configuration_flags(core)
+    if cube:
+        flags.append("-DEMBSIG_CUBE")
+    includes = [HERE / "freertos-cube" if cube else app, kernel / "include", port, *wrapper_includes]
     if hal:
         flags += ["-DSTM32F407xx", "-DUSE_HAL_DRIVER", "-DEMBSIG_HAL"]
         includes += [hal_configuration(work, build / "conf"), *hal_includes(work)]
@@ -530,7 +598,7 @@ def build_firmware(work, toolchain, core, optimisation, libc, hal, app, output):
     objects = compile_objects(toolchain, flags, sources, build / "obj")
     specs = ["--specs=nano.specs"] if libc == "nano" else []
     link = [toolchain.gcc, *CORES[core], *specs, "--specs=nosys.specs", "-nostartfiles", "-Wl,--gc-sections"]
-    link += ["-Wl,--build-id=none", f"-Wl,-T,{app / 'dev.ld'}", "-Wl,-e,Reset_Handler", *objects, "-lm", "-o", output]
+    link += ["-Wl,--build-id=none", f"-Wl,-T,{HERE / 'dev-app' / 'dev.ld'}", "-Wl,-e,Reset_Handler", *objects, "-lm", "-o", output]
     run(link)
     program = output.parent / "program"
     program.mkdir(parents=True, exist_ok=True)
@@ -546,9 +614,8 @@ def dev(work, evaluator, cells):
     """The dev split under WORK/dev/<cell>/: the symbolized firmware, its stripped twin and its libid truth (the
     functions the same toolchain's library references define, minus the dev program's objects). A dev
     toolchain's references are linked first, into WORK/refs-dev/<release>; the 13.3 cells use training's."""
-    app = HERE / "dev-app"
     for name in cells:
-        release, core, optimisation, libc, hal = DEV_CELLS[name]
+        release, core, optimisation, libc, hal, app = DEV_CELLS[name]
         toolchain = Toolchain(work, release)
         if release in DEV_TOOLCHAINS:
             libraries = work / "refs-dev" / release
@@ -566,7 +633,7 @@ def dev(work, evaluator, cells):
             shutil.rmtree(cell)
         cell.mkdir(parents=True)
         elf = cell / f"{name}.elf"
-        program = build_firmware(work, toolchain, core, optimisation, libc, hal, app, elf)
+        program = build_firmware(work, toolchain, core, optimisation, libc, hal, HERE / app, elf)
         stripped = cell / f"{name}.stripped.elf"
         run([evaluator, "strip", elf, stripped])
         command = [evaluator, "truth", elf, "--stripped", stripped]
@@ -632,8 +699,11 @@ def negatives(work, which, out):
     print(f"{len(tasks)} negative references in {out}", file=sys.stderr)
 
 
-NEWLIB_VERSIONS = {"12.3.rel1": "4.3.0", "13.3.rel1": "4.4.0", "14.3.rel1": "4.5.0", "15.2.rel1": "4.5.0"}
-GCC_VERSIONS = {"12.3.rel1": "12.3.1", "13.3.rel1": "13.3.1", "14.3.rel1": "14.3.1", "15.2.rel1": "15.2.1"}
+# 11.3.rel1's own header does not say (`_NEWLIB_VERSION` is an unfilled template there).
+NEWLIB_VERSIONS = {"10.3-2021.10": "4.1.0", "11.3.rel1": "4.2.0", "12.3.rel1": "4.3.0", "13.3.rel1": "4.4.0",
+                   "14.3.rel1": "4.5.0", "15.2.rel1": "4.5.0"}
+GCC_VERSIONS = {"10.3-2021.10": "10.3.1", "11.3.rel1": "11.3.1", "12.3.rel1": "12.3.1", "13.3.rel1": "13.3.1",
+                "14.3.rel1": "14.3.1", "15.2.rel1": "15.2.1"}
 RECIPE = ("tools/embedded-signatures/build.py {step}; hashed by crates/rampage-eval/examples/embedded_signatures.rs "
           "(scheme 3 over discovered extents, collision-safe union, exact fallbacks withheld)")
 
@@ -647,13 +717,12 @@ def profiles(releases, operands=False):
     """The bundled index's build profiles: one per library and toolchain (`operands`: the operand tier's, whose
     kernels also include the hooks configuration)."""
     recipe = OPERAND_RECIPE if operands else RECIPE
-    kernels = "the full, small and hooks" if operands else "the full and small"
-    multilibs = "thumb v6-m/nofp, v7-m/nofp, v7e-m/nofp, v7e-m+fp/hard, v7e-m+dp/hard"
+    multilibs = "thumb v6-m/nofp, v7-m/nofp, v7e-m/nofp, v7e-m+fp/hard, v7e-m+dp/hard, v8-m.main+fp/hard"
     rows = []
     for release in releases:
         gcc = GCC_VERSIONS[release]
-        compiler = f"Arm GNU Toolchain {release} (GCC {gcc}), darwin-arm64 binary release"
-        toolchain_url = ARM_URL.format(v=release)
+        host = "darwin-x86_64" if release in X86_64_URLS else "darwin-arm64"
+        compiler = f"Arm GNU Toolchain {release} (GCC {gcc}), {host} binary release"
         for library, version, license_, scope in [
             ("newlib-nano", NEWLIB_VERSIONS[release], "newlib (BSD-style; COPYING.NEWLIB)", "libc_nano.a"),
             ("newlib", NEWLIB_VERSIONS[release], "newlib (BSD-style; COPYING.NEWLIB)", "libc.a"),
@@ -668,23 +737,27 @@ def profiles(releases, operands=False):
                 "compiler": compiler,
                 "optimization": "prebuilt multilib archives as the toolchain ships them (build flags unrecorded)",
                 "license": license_,
-                "source": toolchain_url,
+                "source": toolchain_url(release),
                 "source_recipe": recipe.format(step=f"refs: whole-archive link of {scope} per multilib"),
                 "archive_sha256": TOOLCHAINS[release],
                 "archive_identity_unavailable": None,
             })
-        for kernel in ["freertos-V11.1.0", "freertos-V10.6.2"]:
+        for kernel, configs in FREERTOS_CONFIGS.items():
             url, digest = SOURCES[kernel]
+            st = "cube" in configs
+            configs = ", ".join(configs + (["hooks"] if operands and not st else []))
+            wrapper = " and CMSIS-RTOS2 wrapper" if st else ""
             rows.append({
-                "id": f"{kernel}-gcc{gcc}-cm0-cm3-cm4f",
-                "library": "freertos-kernel",
+                "id": f"{kernel}-gcc{gcc}-cm0-cm3-cm4f-cm7-cm33",
+                "library": f"freertos-kernel{' (STMicroelectronics copy) with cmsis_os2' if st else ''}",
                 "version": kernel.split("-V")[1],
-                "target": "arm-none-eabi cortex-m0 (ARM_CM0), cortex-m3 (ARM_CM3), cortex-m4 hard float (ARM_CM4F)",
+                "target": "arm-none-eabi cortex-m0 (ARM_CM0), cortex-m3 (ARM_CM3), cortex-m4 hard float (ARM_CM4F), "
+                          "cortex-m7 hard float (ARM_CM7/r0p1), cortex-m33 hard float (ARM_CM33_NTZ)",
                 "compiler": compiler,
                 "optimization": " ".join(f"-{level}" for level in OPTIMISATIONS),
-                "license": "MIT",
+                "license": "MIT (kernel); Apache-2.0 (CMSIS-RTOS2 wrapper)" if st else "MIT",
                 "source": url,
-                "source_recipe": recipe.format(step=f"refs: kernel, port and heap_4 with {kernels} "
+                "source_recipe": recipe.format(step=f"refs: kernel, port{wrapper} and heap_4 with the {configs} "
                                                "FreeRTOSConfig.h under tools/embedded-signatures"),
                 "archive_sha256": digest,
                 "archive_identity_unavailable": None,

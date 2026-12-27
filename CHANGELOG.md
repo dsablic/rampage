@@ -1150,6 +1150,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   programs with newlib and zlib, 6 of 280 and 1 of 298 functions are missed now; 87 and 72 were.
 - `binary_info` lists CRC routines no other code reaches, and their callers, in a Cortex-M image's `raw.starting_points`
   however discovery found them.
+- Library functions of Cortex-M firmware are also recognised where GCC 10.3 or 11.3 built it, in STM32CubeMX projects
+  (ST's FreeRTOS 10.3.1 in CubeMX's default configuration, and the CMSIS-RTOS2 functions such as `osDelay`), and with
+  FreeRTOS on Cortex-M7 and Cortex-M33. In four CubeMX test programs 696 of 819 library functions are named (291
+  before), in three built with GCC 11.3 706 of 959 (428); no name is wrong.
+- Signatures of Thumb functions no longer hold the addresses a `movw`/`movt` pair builds, so databases made with
+  `build_signatures` from clang-built firmware match the same code where its data lies elsewhere.
 
 ## 1.22.1 (2026-12-05)
 

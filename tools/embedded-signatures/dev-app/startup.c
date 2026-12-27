@@ -5,10 +5,13 @@
 
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;
 extern int main(void);
-#if defined(__ARM_ARCH_6M__)
-/* FreeRTOS 11's ARMv6-M port installs its handlers under the CMSIS names. */
+#if defined(__ARM_ARCH_8M_MAIN__) || (defined(__ARM_ARCH_6M__) && !defined(EMBSIG_CUBE))
+/* The ARMv8-M port and FreeRTOS 11's ARMv6-M port install their handlers under the CMSIS names. */
 #define vPortSVCHandler SVC_Handler
 #define xPortPendSVHandler PendSV_Handler
+#define xPortSysTickHandler SysTick_Handler
+#elif defined(EMBSIG_CUBE)
+/* The CMSIS-RTOS2 wrapper's handler, which calls the kernel's. */
 #define xPortSysTickHandler SysTick_Handler
 #endif
 extern void vPortSVCHandler(void);

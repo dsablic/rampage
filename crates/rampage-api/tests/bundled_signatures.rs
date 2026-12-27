@@ -68,10 +68,10 @@ fn assert_embedded_firmware_names(
 
 #[test]
 fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m4f() {
-    assert_embedded_firmware_names("m4f", (85, 10), 10, &["vTaskSuspendAll", "xTaskIncrementTick"]);
+    assert_embedded_firmware_names("m4f", (93, 2), 10, &["vTaskSuspendAll", "xTaskIncrementTick"]);
 }
 
 #[test]
 fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m0() {
-    assert_embedded_firmware_names("m0", (76, 2), 32, &["memset", "memmove"]);
+    assert_embedded_firmware_names("m0", (79, 0), 32, &["memset", "memmove"]);
 }

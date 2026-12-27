@@ -334,6 +334,72 @@
       "scope": "complete upstream notice file"
     },
     {
+      "profile": "embedded-newlib-4.1.0-arm-gnu-toolchain-10.3-2021.10",
+      "license_declaration": "newlib collection of BSD-style and similar permissive notices (COPYING.NEWLIB)",
+      "source_class": "toolchain-runtime",
+      "runtime_archive_sha256": "fb613dacb25149f140f73fe9ff6c380bb43328e6bf813473986e9127e2bc283b",
+      "source_notice_path": "newlib-cygwin.git tag newlib-4.1.0: COPYING.NEWLIB",
+      "source_notice_sha256": "bc1fbe427c6165ae8d06203f65af8c9f5fd5463788f2e8f56bceb50eeda19449",
+      "notice": "newlib-4.5.0-COPYING.NEWLIB.txt",
+      "notice_sha256": "fcfb5ec69b6ab52676dcc4dab7cf4338c8000ef97812dadd35b8592a640a8419",
+      "scope": "complete newlib 4.5.0 notice file, byte-identical; the 4.1.0 notice (digest recorded) has the same licences and lacks later additions, and words a few copyright lines and headings differently"
+    },
+    {
+      "profile": "embedded-libgcc-arm-gnu-toolchain-10.3-2021.10",
+      "license_declaration": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "source_class": "toolchain-runtime",
+      "runtime_archive_sha256": "fb613dacb25149f140f73fe9ff6c380bb43328e6bf813473986e9127e2bc283b",
+      "source_notice_path": "gcc.git tag releases/gcc-15.2.0: COPYING.RUNTIME",
+      "source_notice_sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "notice": "gcc-15.2.0-COPYING.RUNTIME.txt",
+      "notice_sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "scope": "complete GCC Runtime Library Exception 3.1 text, byte-identical"
+    },
+    {
+      "profile": "embedded-libgcc-arm-gnu-toolchain-10.3-2021.10",
+      "license_declaration": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "source_class": "toolchain-runtime",
+      "runtime_archive_sha256": "fb613dacb25149f140f73fe9ff6c380bb43328e6bf813473986e9127e2bc283b",
+      "source_notice_path": "gcc.git tag releases/gcc-15.2.0: COPYING3",
+      "source_notice_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "notice": "gcc-15.2.0-COPYING3.txt",
+      "notice_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "scope": "complete GNU GPL version 3 text, byte-identical, which the runtime exception modifies"
+    },
+    {
+      "profile": "embedded-newlib-4.2.0-arm-gnu-toolchain-11.3.rel1",
+      "license_declaration": "newlib collection of BSD-style and similar permissive notices (COPYING.NEWLIB)",
+      "source_class": "toolchain-runtime",
+      "runtime_archive_sha256": "826353d45e7fbaa9b87c514e7c758a82f349cb7fc3fd949423687671539b29cf",
+      "source_notice_path": "newlib-cygwin.git tag newlib-snapshot-20211231: COPYING.NEWLIB",
+      "source_notice_sha256": "60c00eccf8c5bac75897ead93b96c0c73765b3d2f8e413e98a9daaf45ecdb244",
+      "notice": "newlib-4.5.0-COPYING.NEWLIB.txt",
+      "notice_sha256": "fcfb5ec69b6ab52676dcc4dab7cf4338c8000ef97812dadd35b8592a640a8419",
+      "scope": "complete newlib 4.5.0 notice file, byte-identical; the 4.2.0 notice (digest recorded) has the same licences and lacks later additions, and words a few copyright lines and headings differently"
+    },
+    {
+      "profile": "embedded-libgcc-arm-gnu-toolchain-11.3.rel1",
+      "license_declaration": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "source_class": "toolchain-runtime",
+      "runtime_archive_sha256": "826353d45e7fbaa9b87c514e7c758a82f349cb7fc3fd949423687671539b29cf",
+      "source_notice_path": "gcc.git tag releases/gcc-15.2.0: COPYING.RUNTIME",
+      "source_notice_sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "notice": "gcc-15.2.0-COPYING.RUNTIME.txt",
+      "notice_sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "scope": "complete GCC Runtime Library Exception 3.1 text, byte-identical"
+    },
+    {
+      "profile": "embedded-libgcc-arm-gnu-toolchain-11.3.rel1",
+      "license_declaration": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "source_class": "toolchain-runtime",
+      "runtime_archive_sha256": "826353d45e7fbaa9b87c514e7c758a82f349cb7fc3fd949423687671539b29cf",
+      "source_notice_path": "gcc.git tag releases/gcc-15.2.0: COPYING3",
+      "source_notice_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "notice": "gcc-15.2.0-COPYING3.txt",
+      "notice_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "scope": "complete GNU GPL version 3 text, byte-identical, which the runtime exception modifies"
+    },
+    {
       "profile": "embedded-newlib-4.3.0-arm-gnu-toolchain-12.3.rel1",
       "license_declaration": "newlib collection of BSD-style and similar permissive notices (COPYING.NEWLIB)",
       "source_class": "toolchain-runtime",
@@ -451,6 +517,26 @@
       "notice": "freertos-kernel-LICENSE.txt",
       "notice_sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
       "scope": "complete upstream notice file, identical in both kernel releases"
+    },
+    {
+      "profile": "embedded-freertos-kernel-st-10.3.1",
+      "license_declaration": "MIT",
+      "source_archive_sha256": "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
+      "source_notice_path": "LICENSE.md",
+      "source_notice_sha256": "a426d8c9fac77c22e2a7ae9cccdae232eef49ba9609992719bc89735ae796054",
+      "notice": "freertos-kernel-LICENSE.txt",
+      "notice_sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+      "scope": "the MIT license text of the later kernel releases; the 10.3.1 notice (digest recorded) has the same terms"
+    },
+    {
+      "profile": "embedded-cmsis-rtos2-freertos-st-10.3.1",
+      "license_declaration": "Apache-2.0",
+      "source_archive_sha256": "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
+      "source_notice_path": "Source/CMSIS_RTOS_V2/cmsis_os2.c (file header: Copyright (c) 2013-2020 Arm Limited, Apache-2.0)",
+      "source_notice_sha256": "405bde449889d672725bd3ad3908bb9f54e823b168bf437c6afe360246ba0947",
+      "notice": "cmsis-5.9.0-LICENSE.txt",
+      "notice_sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "scope": "complete Apache License 2.0 text, which the file header names"
     },
     {
       "profile": "embedded-stm32f4xx-hal-driver-1.8.3",
