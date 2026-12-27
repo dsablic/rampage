@@ -268,8 +268,8 @@ inline bool giveSwitchCases(ghidra::Funcdata &data, const ExtendedArchitecture &
 }
 
 // Runs `follow`, which has Ghidra follow the flow of `data`, with a FlowWalk for it. Ghidra may do so for another
-// function meanwhile.
-template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) {
+// function meanwhile. Throws FlowTooLarge where the function has more operations than `limit`, if that is not 0.
+template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow, size_t limit = 0) {
     const ExtendedArchitecture &arch = extended(data.getArch());
     struct Scope {
         FlowWalk *&current;
@@ -280,11 +280,13 @@ template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) 
     std::set<ghidra::Address> given;
     std::map<ghidra::Address, ghidra::Address> tableCalls;
     while (true) {
-        FlowWalk walk(data, arch, arch, tableCalls);
+        FlowWalk walk(data, arch, arch, tableCalls, limit);
         const size_t known = tableCalls.size();
         try {
             Scope scope(arch.flowWalk(), &walk);
             follow();
+        } catch (const FlowTooLarge &) {
+            throw;
         } catch (const ghidra::LowlevelError &) {  // Such as from checkTables, or cases outside the code
             if (tableCalls.size() != known) {
                 for (const auto &call : tableCalls) given.insert(call.first);
@@ -300,8 +302,9 @@ template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) 
     }
 }
 
-inline void followFlow(ghidra::Funcdata &data, const ghidra::Address &low, const ghidra::Address &high) {
-    walkFlow(data, [&]() { data.followFlow(low, high); });
+inline void followFlow(ghidra::Funcdata &data, const ghidra::Address &low, const ghidra::Address &high,
+                       size_t limit = 0) {
+    walkFlow(data, [&]() { data.followFlow(low, high); }, limit);
 }
 
 // Follows the function's flow, where that is not done yet, with a FlowWalk.

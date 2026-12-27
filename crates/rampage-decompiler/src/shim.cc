@@ -22,6 +22,7 @@
 #include <functional>
 #include <sstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -932,7 +933,8 @@ struct FlowFacts {
     // An instruction writes the first two float argument registers, where a double is returned.
     bool writesPair = false;
     size_t operations = 0;
-    // Undecodable or unimplemented code: `reads` and `passed` say nothing.
+    // Undecodable or unimplemented code: `reads` and `passed` say nothing. Of a function too large to follow
+    // (flowOperations), `reads` has every byte: it may read any.
     bool undecoded = true;
 };
 
@@ -2027,6 +2029,10 @@ bool jumpCall(const Funcdata &function, const PcodeOp *call) {
     return false;
 }
 
+// The most operations of a function followed for its facts. One of the largest functions, with its switches, can take
+// more memory than a worker may have, and then a small function that calls it does not decompile.
+constexpr size_t flowOperations = 65536;
+
 // The facts of the function at `entry` (FlowFacts), from the raw p-code of every instruction reachable from it in a
 // scratch function, without touching the registered function's own analysis state. They depend only on its code
 // and on which addresses are registered functions, so they are kept until resetCalleeInference.
@@ -2048,7 +2054,7 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
     } aside(arch);
     try {
         Funcdata scratch("rampage_callee_writes", "rampage_callee_writes", global, start, nullptr);
-        rampage::followFlow(scratch, Address(code, 0), Address(code, code->getHighest()));
+        rampage::followFlow(scratch, Address(code, 0), Address(code, code->getHighest()), flowOperations);
         facts.unknown = scratch.hasUnimplemented() || scratch.hasBadData();
         facts.operations = size_t(std::distance(scratch.beginOpAll(), scratch.endOpAll()));
         facts.undecoded = facts.unknown;
@@ -2109,6 +2115,10 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
                 && global->queryFunction(op->getAddr()) != nullptr)
                 facts.foreign = true;
         }
+    } catch (const rampage::FlowTooLarge &) {
+        facts.unknown = facts.undecoded = true;
+        facts.operations = std::numeric_limits<size_t>::max();
+        facts.reads.set();
     } catch (const LowlevelError &) {
         facts.unknown = facts.undecoded = true;
     }

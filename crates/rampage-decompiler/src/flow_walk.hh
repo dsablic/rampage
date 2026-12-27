@@ -35,6 +35,11 @@ struct FunctionEntries {
     virtual bool contradictsCases(const ghidra::Address &function, const ghidra::JumpTable &table) const = 0;
 };
 
+// A function has more operations than are to be followed.
+struct FlowTooLarge : ghidra::LowlevelError {
+    FlowTooLarge() : LowlevelError("Function too large to follow") {}
+};
+
 // One p-code operation as the translator emits it.
 struct RawOperation {
     ghidra::Address address;
@@ -86,6 +91,8 @@ class FlowWalk {
     // The jumps through a table of functions, from one walk to the next, with the function if there is only one.
     std::map<ghidra::Address, ghidra::Address> &tableCalls;
     const bool wanted;
+    const size_t limit;  // how many operations it follows; none if 0
+    size_t followed = 0;
     std::set<ghidra::Address> visited;
     std::map<ghidra::Address, Frames> frames;  // at addresses still to visit, and after indirect jumps
     Frame constants;  // what the instruction at hand holds in temporaries: `add sp, sp, #n` on AArch64
@@ -466,9 +473,9 @@ class FlowWalk {
 
 public:
     FlowWalk(ghidra::Funcdata &function, const ghidra::Architecture &architecture, const FunctionEntries &functions,
-             std::map<ghidra::Address, ghidra::Address> &calls)
+             std::map<ghidra::Address, ghidra::Address> &calls, size_t operationLimit)
         : data(function), arch(architecture), entries(functions), tableCalls(calls),
-          wanted(functions.jumpsCallFunctions()) {}
+          wanted(functions.jumpsCallFunctions()), limit(operationLimit) {}
     FlowWalk(const FlowWalk &) = delete;
     FlowWalk &operator=(const FlowWalk &) = delete;
 
@@ -500,6 +507,8 @@ public:
     // Changes the p-code of the instruction at `address`, which Ghidra visits now.
     void visit(std::vector<RawOperation> &operations, const ghidra::Address &address, const ghidra::Address &next) {
         using namespace ghidra;
+        followed += operations.size();
+        if (limit != 0 && followed > limit) throw FlowTooLarge();
         enterTables();
         visited.insert(address);
         const Override &overrides = data.getOverride();

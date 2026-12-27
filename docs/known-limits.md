@@ -53,6 +53,7 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   limit left the search undone (batch results, which carry no text, do not). A static executable or firmware does not
   say which system it is for, so `open` there may show a mode its flags do not call for, and a static `open` or `fcntl`
   known only by its symbol, not identified as the library's, may show leftover registers as optional arguments.
+  Nothing at all is looked up in a callee of more than 65,536: its callers show that `WARNING`, too.
   Whether a function that a jump at the end leads to returns something is not looked for in one of more than 16,384
   operations either: the jumping function shows as `void`, with a `WARNING`.
   Decompiling a function whose calls miss arguments takes about twice as long, since it is done again with them. A

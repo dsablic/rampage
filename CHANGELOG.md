@@ -1023,6 +1023,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   starts by making a frame. The C went on with its code instead, and with that of the functions it jumps to: in a
   stripped `vim` for x86-64, 328 of 6,740 functions change and have 14,352 lines, down from 47,684.
 
+- A function that calls one of more than 65,536 p-code operations decompiles without following that one for its
+  parameters and results, and says so in a `WARNING`. Doing it could run into the memory limit, however small the
+  caller.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

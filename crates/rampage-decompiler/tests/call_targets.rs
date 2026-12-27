@@ -169,3 +169,30 @@ fn a_jump_through_a_table_of_functions_is_a_call() {
         assert!(code.contains("switch(param_1)"), "{code}");
     }
 }
+
+/// What a function does is looked up for its callers, but not at any price: one of 70,000 instructions is not followed.
+/// Its caller then says that arguments may be missing, although this one, followed, would turn out to take none.
+#[test]
+fn a_callee_too_large_to_follow_is_said_to_be() {
+    let caller = [
+        0xa9bf_7bfdu32, // stp x29, x30, [sp, #-16]!
+        0x9400_03ff,    // bl 0x2000
+        0xa8c1_7bfd,    // ldp x29, x30, [sp], #16
+        0xd65f_03c0,    // ret
+    ];
+    for (length, warned) in [(1_000, false), (70_000, true)] {
+        let mut callee = vec![0x9100_0529u32; length]; // add x9, x9, #1
+        callee.push(0xd65f_03c0); // ret
+        let bytes = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+        let regions = [region(0x1000, bytes(&caller)), region(0x2000, bytes(&callee))];
+        let mut decompiler = Decompiler::open_regions(Arch::Aarch64, false, &regions).unwrap();
+        decompiler.add_symbol(0x2000, "callee");
+        decompiler
+            .set_callee_inference(rampage_decompiler::CalleeInference { register_effects: true, prototypes: true })
+            .unwrap();
+        decompiler.set_parameter_evidence(true).unwrap();
+        let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+        assert!(code.contains("callee("), "{code}");
+        assert_eq!(code.contains("Callees too large to look for arguments"), warned, "{length}: {code}");
+    }
+}
