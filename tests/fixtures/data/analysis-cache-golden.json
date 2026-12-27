@@ -1,5 +1,5 @@
 {
-  "version": 44,
+  "version": 45,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "eb143b3244958cc4023ccd033d7d4682898626e2dd0c9ca1321b6479acba26ab",
@@ -8,7 +8,7 @@
     "bin/auditable-x64.exe": "fc684f0e1c38cf33493ba1758e6612813caf51d0f2ce9a50e4e57ec602209ba5",
     "bin/buildinfo-go-arm64.macho": "a330bd1800ef6089cee59e678c8ea327aadc11ceb99c132066d0b68c92ee402a",
     "bin/buildinfo-go-x64.elf": "673d0c62c3792fb3d167c0a2323092b2aac6d9b7f268165412bdda5aaf7b22ef",
-    "bin/buildinfo-go-x64.exe": "166eb6b32dc1447546e169877caa824e198275bcb03abcdc070cc0b9f9fcebe0",
+    "bin/buildinfo-go-x64.exe": "93c96424d447847765a4463ee1f2bddaa80dedfad01a478bb85dd6c256a02dd7",
     "bin/call-args-arm.elf": "ccb07908b7c958f0e61c0fa24ab2865dc7aa5a148e1487359d127e8158378156",
     "bin/call-args-arm64.elf": "9ba954dc0060f884808cdd4076653cc2f8abe485d3ee0e665040d0f26d4f3f92",
     "bin/call-args-mips.elf": "14a6101d4574f87aac7a9ff50080c1051e1458aaaf311dd54a7cdc6f52deff06",

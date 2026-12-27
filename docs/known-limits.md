@@ -596,8 +596,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   unnamed when the metadata names them differently) ([plan](plans/2026-12-05-swift-metadata.md)).
 - ELF import names with a symbol version or `@plt` suffix (`foo@GLIBC_2.2.5`, `foo@plt`) stay mangled, C++ and
   Swift alike.
-- Not built yet: C++ scalar field types beyond floats (integers, nested structures), ARM64 MSVC and Itanium
-  exception tables, and per-function (rather than
+- Not built yet: C++ scalar field types beyond floats (integers, nested structures), Itanium exception
+  tables, and per-function (rather than
   per-binary) invalidation of stored decompilations after edits.
 
 ## Library identification

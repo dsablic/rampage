@@ -481,3 +481,210 @@ fn an_ip_map_state_past_the_unwind_map_rejects_the_function() {
     assert!(report.functions.is_empty(), "{:#?}", report.functions);
     assert_eq!(report.undecoded_handlers, 1);
 }
+
+/// Writes `bytes` into the code at `at`.
+fn code(image: &mut Image, at: usize, bytes: &[&[u8]]) {
+    let bytes = bytes.concat();
+    image.code[at..at + bytes.len()].copy_from_slice(&bytes);
+}
+
+/// The records of an x86 scope table: (enclosing level, filter, handler), code as offsets with 0 for no filter.
+fn records(image: &mut Image, va: u64, records: &[(i32, u32, u32)]) {
+    let base = image.code_va() as u32;
+    for (index, &(enclosing, filter, handler)) in records.iter().enumerate() {
+        let entry = va + index as u64 * 12;
+        image.put(entry, enclosing as u32);
+        image.put(entry + 4, if filter == 0 { 0 } else { base + filter });
+        image.put(entry + 8, base + handler);
+    }
+}
+
+/// `cl.exe` output: a function that registers `_except_handler4` itself (its table at +0x10), and two that go through
+/// a shared prologue helper at code 0x80 (tables at +0x100, reached by a `jmp`, and +0x118, called directly).
+fn cl_image() -> Image {
+    let mut image = Image::new(0x400, 0x200);
+    let base = image.code_va() as u32;
+    let handler = (base + 0x180).to_le_bytes();
+    let table = |offset: u32| (DATA as u32 + offset).to_le_bytes();
+    let fs_zero = [0u8; 4];
+    // push ebp; mov ebp, esp; push -2; push table; push handler; mov eax, fs:[0]; push eax
+    let inline: &[&[u8]] =
+        &[&[0x55, 0x8b, 0xec, 0x6a, 0xfe, 0x68], &table(0x10), &[0x68], &handler, &[0x64, 0xa1], &fs_zero, &[0x50]];
+    code(&mut image, 0, inline);
+    // The helper: push handler; push fs:[0]; mov eax, [esp+0x10]; mov [esp+0x10], ebp; lea ebp, [esp+0x10]
+    let frame = [0x8b, 0x44, 0x24, 0x10, 0x89, 0x6c, 0x24, 0x10, 0x8d, 0x6c, 0x24, 0x10];
+    code(&mut image, 0x80, &[&[0x68], &handler, &[0x64, 0xff, 0x35], &fs_zero, &frame]);
+    // An incremental-linking thunk to the helper: jmp 0x80 at 0xc0.
+    code(&mut image, 0xc0, &[&[0xe9], &(0x80i32 - 0xc5).to_le_bytes()]);
+    // push 0x10; push table; call the helper: at 0x40 through the thunk, at 0x60 directly.
+    code(&mut image, 0x40, &[&[0x6a, 0x10, 0x68], &table(0x100), &[0xe8], &(0xc0i32 - 0x4c).to_le_bytes()]);
+    code(&mut image, 0x60, &[&[0x6a, 0x10, 0x68], &table(0x118), &[0xe8], &(0x80i32 - 0x6c).to_le_bytes()]);
+    // `_except_handler4`: no /GS cookie (-2), the record's cookie at -0x1c; then the records.
+    for (offset, value) in [(0x10, -2), (0x14, 0), (0x18, -0x1c), (0x1c, 0)] {
+        image.put(DATA + offset, value as u32);
+    }
+    records(&mut image, DATA + 0x20, &[(-2, 0x140, 0x148), (0, 0, 0x150), (1, 0x158, 0x15c)]);
+    // Filters: `mov eax, 1; ret` at 0x140, and at 0x158 code that is no constant.
+    code(&mut image, 0x140, &[&[0xb8, 1, 0, 0, 0, 0xc3]]);
+    // `_except_handler3` tables, one right behind the other: only the next table's address ends the first.
+    records(&mut image, DATA + 0x100, &[(-1, 0x160, 0x164), (0, 0, 0x168)]);
+    records(&mut image, DATA + 0x118, &[(-1, 0, 0x16c)]);
+    image
+}
+
+#[test]
+fn cl_exe_scope_tables_are_found_by_their_pushes_and_through_the_prologue_helper() {
+    let image = cl_image();
+    let code = image.code_va();
+    let binary = image.binary();
+    let report = read(&binary).exceptions;
+    assert_eq!(report.undecoded_handlers, 0);
+    let found: Vec<_> = report
+        .functions
+        .iter()
+        .map(|function| (function.kind, function.table - DATA, function.registrations.clone(), function.handler))
+        .collect();
+    let handler = Some(code + 0x180);
+    assert_eq!(
+        found,
+        [
+            ("except_handler4", 0x10, vec![code + 5], handler),
+            ("except_handler3", 0x100, vec![code + 0x42], handler),
+            ("except_handler3", 0x118, vec![code + 0x62], handler),
+        ]
+    );
+    let scopes = |index: usize| -> Vec<_> {
+        let scopes = report.functions[index].scopes.iter();
+        scopes
+            .map(|scope| (scope.level, scope.enclosing, scope.kind, scope.funclet, scope.target))
+            .map(|(level, enclosing, kind, funclet, target)| {
+                (level.unwrap(), enclosing, kind, funclet.unwrap() - code, target.map(|target| target - code))
+            })
+            .collect()
+    };
+    assert_eq!(
+        scopes(0),
+        [
+            (0, None, "except_always", 0x140, Some(0x148)),
+            (1, Some(0), "finally", 0x150, None),
+            (2, Some(1), "except", 0x158, Some(0x15c)),
+        ]
+    );
+    assert_eq!(scopes(1), [(0, None, "except", 0x160, Some(0x164)), (1, Some(0), "finally", 0x168, None)]);
+    assert_eq!(scopes(2), [(0, None, "finally", 0x16c, None)]);
+    // Filters and `__finally` blocks are reached through the tables only.
+    for start in [0x140, 0x150, 0x158, 0x160, 0x168, 0x16c, 0x180] {
+        assert!(binary.function_starts.binary_search(&(code + start)).is_ok(), "{start:#x}");
+    }
+}
+
+#[test]
+fn an_x86_scope_table_that_does_not_validate_is_counted_not_reported() {
+    let mut image = cl_image();
+    // The first record of the inline function's table encloses itself, and so does that of the second.
+    image.put(DATA + 0x20, 0);
+    image.put(DATA + 0x100, 0);
+    let report = read(&image.binary()).exceptions;
+    let tables: Vec<u64> = report.functions.iter().map(|function| function.table - DATA).collect();
+    assert_eq!((tables, report.undecoded_handlers), (vec![0x118], 2));
+    // Every budget ends the read without a panic.
+    for work in 0..200 {
+        read_with_budget(&cl_image().binary(), work, RETAIN_BUDGET);
+    }
+}
+
+/// The scope table of (begin, end, handler, target) code offsets; handler 0 is `EXCEPTION_EXECUTE_HANDLER`.
+fn scope_words(image: &Image64, scopes: &[(u64, u64, u64, u64)]) -> Vec<u32> {
+    let code = image.code_va();
+    let rva = |offset: u64| if offset == 0 { 0 } else { Image64::rva(code + offset) };
+    let mut words = vec![scopes.len() as u32];
+    for &(begin, end, handler, target) in scopes {
+        let handler = if handler == 0 { 1 } else { rva(handler) };
+        words.extend([Image64::rva(code + begin), Image64::rva(code + end), handler, rva(target)]);
+    }
+    words
+}
+
+/// An unwind range whose handler data is `words` themselves, as a scope table is.
+fn inline_range(image: &mut Image64, start: u64, end: u64, handler: u64, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    // `range` writes one word of data after the handler: the scope count. The rest follows it.
+    let count = crate::pe_test_image::IMAGE_BASE_64 + u64::from(words[0]);
+    image.range(start, end, handler, count);
+    image.write(&bytes[4..]);
+}
+
+#[test]
+fn an_unnamed_c_specific_handler_is_read_when_all_its_scopes_lie_in_their_ranges() {
+    let mut image = Image64::new();
+    let code = image.code_va();
+    let first = scope_words(&image, &[(0x10, 0x20, 0, 0x30), (0x10, 0x20, 0x80, 0)]);
+    let second = scope_words(&image, &[(0x210, 0x240, 0x90, 0x220)]);
+    inline_range(&mut image, 0, 0x40, 0x100, &first);
+    inline_range(&mut image, 0x200, 0x240, 0x100, &second);
+    let report = read(&image.binary()).exceptions;
+    assert_eq!(report.undecoded_handlers, 0, "{:#?}", report.functions);
+    let found: Vec<_> = report
+        .functions
+        .iter()
+        .map(|function| (function.function.unwrap() - code, function.kind, function.handler_import.is_none()))
+        .collect();
+    assert_eq!(found, [(0, "c_specific_handler", true), (0x200, "c_specific_handler", true)]);
+    let kinds: Vec<_> = report.functions[0].scopes.iter().map(|scope| (scope.kind, scope.funclet)).collect();
+    assert_eq!(kinds, [("except_always", None), ("finally", Some(code + 0x80))]);
+    // One range whose table names code outside it: the handler is some other one.
+    let outside = scope_words(&image, &[(0x10, 0x20, 0x80, 0)]);
+    inline_range(&mut image, 0x300, 0x340, 0x100, &outside);
+    let report = read(&image.binary()).exceptions;
+    assert!(report.functions.is_empty(), "{:#?}", report.functions);
+    assert_eq!(report.undecoded_handlers, 3);
+}
+
+#[test]
+fn a_noexcept_functions_empty_func_info_is_read_as_nothing_to_report() {
+    let mut image = Image64::new();
+    let code = image.code_va();
+    // One IP map entry in state 0, which the empty unwind map does not describe.
+    let ips: Vec<u8> = [Image64::rva(code + 8), 0].iter().flat_map(|word| word.to_le_bytes()).collect();
+    let ips = Image64::rva(image.write(&ips));
+    let info: Vec<u8> = [0x1993_0522, 0, 0, 0, 0, 1, ips, 0, 0, 5].iter().flat_map(|word| word.to_le_bytes()).collect();
+    let info = image.write(&info);
+    image.range(0, 0x40, 0x100, info);
+    let report = read(&image.binary()).exceptions;
+    assert_eq!((report.functions.len(), report.undecoded_handlers), (0, 0));
+}
+
+#[test]
+fn arm64_unwind_records_give_length_fragment_and_handler() {
+    let record = |words: &[u32]| {
+        unwind::arm64_record(0x1000, |at| words.get((at - 0x1000) as usize / 4).copied())
+            .map(|record| (record.length, record.fragment, record.handler_field))
+    };
+    let handler = 1 << 20;
+    // 0x40 bytes, two epilogue scopes, one word of codes, then the handler.
+    let two_epilogues = 0x10 | handler | (2 << 22) | (1 << 27);
+    assert_eq!(record(&[two_epilogues, 0, 0, 0xe4, 0, 0]), Some((0x40, false, Some(0x1010))));
+    // A packed epilogue has no scope: the count is an index into the codes.
+    let packed = 0x10 | handler | (1 << 21) | (2 << 22) | (1 << 27);
+    assert_eq!(record(&[packed, 0xe4, 0, 0]), Some((0x40, false, Some(0x1008))));
+    // Both counts zero: the next word holds them (one epilogue, 33 code words).
+    assert_eq!(record(&[0x10 | handler, 1 | (33 << 16), 0, 0xe4]), Some((0x40, false, Some(0x1000 + 12 + 33 * 4))));
+    // `end_c` first: a piece split from its function. No handler.
+    assert_eq!(record(&[0x10 | (1 << 21) | (1 << 27), 0xe3e4_81e5]), Some((0x40, true, None)));
+    // An unknown version, and a record cut short.
+    assert_eq!(record(&[0x10 | (1 << 18) | (1 << 27), 0xe4]), None);
+    assert_eq!(record(&[0x10 | handler]), None);
+}
+
+#[test]
+fn arm64_import_thunks_name_their_slot() {
+    // adrp x16, +1 page; ldr x16, [x16, #0xab8]; br x16
+    let words = |words: [u32; 3]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+    let thunk = words([0xb000_0010, 0xf945_5e10, 0xd61f_0200]);
+    assert_eq!(arm64_thunk_slot(0x1_4000_1ef0, &thunk), Some(0x1_4000_2ab8));
+    // A page before the thunk's.
+    assert_eq!(arm64_thunk_slot(0x1_4000_1ef0, &words([0xf0ff_fff0, 0xf945_5e10, 0xd61f_0200])), Some(0x1_4000_0ab8));
+    // Another register branched to, and too few bytes.
+    assert_eq!(arm64_thunk_slot(0x1_4000_1ef0, &words([0xb000_0010, 0xf945_5e10, 0xd61f_0220])), None);
+    assert_eq!(arm64_thunk_slot(0x1_4000_1ef0, &thunk[..8]), None);
+}

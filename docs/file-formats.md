@@ -78,13 +78,14 @@ SafeSEH handlers, CHPE, hot-patch, enclave and volatile metadata are not decoded
 
 ## MSVC C++ metadata
 
-In x86 and x64 PE images the loader reads the Microsoft C++ ABI's structural metadata once, at load, from
-file-backed bytes: every followed address is checked against the image, address arithmetic is checked, every count
-is capped, and one image shares one work budget and one retained-memory budget (about 64 MiB) across all of it, so
-crafted tables that share a try map or handler array cannot multiply into unbounded work. Running out stops the
-read with a warning in both tools. The tables name code that no call reaches, so they also seed function starts:
-vftable slots (virtual methods and adjustor thunks), catch and cleanup funclets, x86 exception-handler thunks, and
-the destructors and copy constructors of thrown types.
+In x86, x64 and ARM64 PE images the loader reads the Microsoft C++ ABI's structural metadata once, at load, from
+file-backed bytes: every followed address is checked against the image, address arithmetic is checked, every count is
+capped, and one image shares one work budget and one retained-memory budget (about 64 MiB) across all of it, so
+crafted tables that share a try map or handler array cannot multiply into unbounded work. Running out stops the read
+with a warning in both tools. The tables name code that no call reaches, so they also seed function starts: vftable
+slots (virtual methods and adjustor thunks), catch and cleanup funclets, the filters and `__finally` blocks of
+`__try`, exception handlers (x86's per-function thunks among them), and the destructors and copy constructors of
+thrown types.
 
 **Validation so far:** clang-cl and lld-link output using `__CxxFrameHandler3`, and `cl.exe` x64
 `__CxxFrameHandler4` tables (Visual Studio 2019 16.3 and later default to it, `/d2FH4`): the static C++ runtime
@@ -158,30 +159,53 @@ tables reveal, so they also become function starts.
   signature. Calls whose object has no known class (C operations tables `ctx->ops->fn(ctx)`, callbacks behind
   pointer fields, untyped pointers) keep Ghidra's default. Bases reached through a virtual base, and
   constructor-stored vftables in a caller, are not used.
-- **Exception handling** (`exception_handlers`, formats group, **experimental**: its row shape may change): on x64, the unwind info of each `.pdata` entry
-  names its language handler; entries whose handler is the `__CxxFrameHandler3` import (or an unnamed, statically
-  linked handler whose data starts with a valid FuncInfo) are grouped by FuncInfo, and the entry that is not one of
-  its own funclets is the function. On x86 there is no unwind directory: FuncInfo tables are found by their version
-  stamp (`0x19930520`-`0x19930522`) and full validation, and tied to the function that stores the per-function
-  handler thunk (`mov eax, FuncInfo; jmp __CxxFrameHandler3`) into its registration record, by `push imm32` (MSVC)
-  or `mov [ebp+disp], imm32` (clang-cl). A FuncInfo yields the unwind map (each state's destructor funclet), the
-  try blocks with their catch handlers (caught type from its RTTI type descriptor, by-reference and const
-  adjectives, catch funclet) and, on x64, the code each try block covers from the IP-to-state map. x64
-  `__C_specific_handler` scope tables give `__try` ranges with their filter or `__finally` funclets. `list=throws`
-  pages `_ThrowInfo` records: each throw's catchable types, most derived first, with the thrown object's
-  destructor and copy constructors. Each row caps its try blocks, catches, code ranges, cleanups and scopes, with
-  exact `*_total` counts and `truncated`; type names are cut at 256 bytes. With `function` set, `detail_offset`
-  pages that function's try blocks, cleanups and scopes.
+- **Exception handling** (`exception_handlers`, formats group, **experimental**: its row shape may change): on x64 and
+  ARM64, the unwind info of each `.pdata` entry names its language handler; entries whose handler is the
+  `__CxxFrameHandler3` import (or an unnamed, statically linked handler whose data starts with a valid FuncInfo) are
+  grouped by FuncInfo, and the entry that is not one of its own funclets is the function. On x86 there is no unwind
+  directory: FuncInfo tables are found by their version stamp (`0x19930520`-`0x19930522`) and full validation, and
+  tied to the function that stores the per-function handler thunk (`mov eax, FuncInfo; jmp __CxxFrameHandler3`) into
+  its registration record, by `push imm32` (MSVC) or `mov [ebp+disp], imm32` (clang-cl). A FuncInfo yields the unwind
+  map (each state's destructor funclet), the try blocks with their catch handlers (caught type from its RTTI type
+  descriptor, by-reference and const adjectives, catch funclet) and, on x64 and ARM64, the code each try block covers
+  from the IP-to-state map. `__try` scopes come from scope tables (below). `list=throws` pages `_ThrowInfo` records:
+  each throw's catchable types, most derived first, with the thrown object's destructor and copy constructors. Each
+  row caps its try blocks, catches, code ranges, cleanups and scopes, with exact `*_total` counts and `truncated`;
+  type names are cut at 256 bytes. With `function` set, `detail_offset` pages that function's try blocks, cleanups and
+  scopes.
 
-Not decoded: x86 SEH (`_except_handler3/4`) and ARM64 tables (ARM64 MSVC uses `__CxxFrameHandler4` behind its own
-unwind encoding). Funclets become
-their own functions, and the continuation addresses a catch funclet returns can appear as small functions inside
-their parent, so try/catch structure is reported as evidence beside the decompiled parent rather than inside it.
+**Scope tables** (`scopes`) list the `__try` blocks of a function, each `except` (a filter funclet and the `target`
+where its body starts), `except_always` (the filter only returns `EXCEPTION_EXECUTE_HANDLER`) or `finally` (a
+funclet):
+
+- On x64 and ARM64 (`kind` `c_specific_handler`) they are the handler data of `__C_specific_handler`, and each scope
+  gives the code it guards (`start`, `end`). A statically linked handler has no name: it is taken when every range
+  that names it holds a scope table whose scopes lie inside that range, which also covers `__GSHandlerCheck_SEH`.
+- On x86 (`except_handler3`, `except_handler4`) a function registers its table and handler at run time, so the table
+  is found through that code: `push -1` or `push -2`, the table and the handler (`cl.exe`), stores into the record
+  (clang-cl), or a call of the shared prologue helper (`__SEH_prolog`, `__SEH_prolog4`). The guarded code is not
+  known: a scope has a `level`, the number the function keeps in a frame slot while it is inside, and the `enclosing`
+  one. A table holds no count. It ends at the next table some function names, or at the first entry that does not
+  validate. `cl.exe` puts filters and `__finally` blocks inside the function; they still become functions of their
+  own, since nothing else reaches a filter.
+
+`tools/msvc-seh/check.py` compares this with sources outside the reader. In two owned programs linked with the static
+runtime `cl.exe` compiled (14.44), every one of the 60 and 68 x86 functions whose object file holds a scope table was
+reported with that table, and every ARM64 scope table (80 and 86) equalled the image's words.
+
+An ARM64 image's `.pdata` (8-byte entries, packed or with an `.xdata` record) is read like x64's. The ARM64 runtime
+uses `__CxxFrameHandler3`; `__CxxFrameHandler4` tables are read on x64 only and count as undecoded elsewhere.
+
+Funclets become their own functions, so try/catch structure is reported as evidence beside the decompiled parent
+rather than inside it. A `.pdata` entry covers one function: an address strictly inside it that code only
+forms, such as the one a catch funclet returns for its parent to resume at, starts no function. x86 has no such
+ranges, so there the resume addresses can still appear as small functions inside their parent.
 
 Owned fixtures built with clang-cl and lld-link (`tests/fixtures/msvc-cpp`, rebuilt by its `build.sh`) pin this
-against their PDBs: every PDB procedure and thunk is discovered, all 20 vftables per architecture are found with
-every slot resolving to a PDB function, and the four functions with C++ exception state report their three try
-blocks, seven catch handlers and seven cleanup funclets.
+against their PDBs on x86, x64 and ARM64: every PDB procedure and thunk is discovered, every vftable (20; 19 on
+ARM64, whose compiler left an unused one out) is found with every slot resolving to a PDB function, and the
+four functions with C++ exception state report their three try blocks, seven catch handlers and seven cleanup
+funclets. `tests/fixtures/msvc-seh` does the same for `__try`: one function per kind of scope and a nested one.
 
 ## Swift metadata
 

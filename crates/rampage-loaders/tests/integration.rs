@@ -19,6 +19,7 @@ mod linkage;
 mod load;
 mod m_profile;
 mod msvc_cpp;
+mod msvc_seh;
 mod objc;
 mod objects;
 mod pdb;

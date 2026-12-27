@@ -1,4 +1,4 @@
-//! Paged MSVC C++ evidence for x86 and x64 PE images: per-function try blocks with typed catch handlers, cleanup
+//! Paged MSVC C++ evidence for x86, x64 and ARM64 PE images: per-function try blocks with typed catch handlers, cleanup
 //! (unwind) funclets and SEH scopes, the thrown types of `_ThrowInfo` records, and the vftable page of
 //! `class_evidence`. Everything is read once at load (`Binary::msvc_metadata`); these views only page it, with
 //! every row capped so one function's tables can never exceed a page.
@@ -57,7 +57,7 @@ pub struct TryRegion {
     pub try_low: i32,
     pub try_high: i32,
     pub catch_high: i32,
-    /// Code covered by the try block (x64, from the IP-to-state map); empty on x86.
+    /// Code covered by the try block (x64 and ARM64, from the IP-to-state map); empty on x86.
     pub ranges: Vec<msvc::AddressRange>,
     pub ranges_total: usize,
     pub catches: Vec<Catch>,
@@ -66,7 +66,8 @@ pub struct TryRegion {
 
 #[derive(Debug, Serialize)]
 pub struct HandlerRow {
-    /// The function the tables belong to: its unwind range on x64, the function holding the registration on x86.
+    /// The function the tables belong to: its unwind range on x64 and ARM64, the function holding the
+    /// registration on x86.
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub function: Option<u64>,
     pub name: Option<String>,
@@ -127,16 +128,17 @@ pub struct ExceptionPage {
 
 const LIMITATIONS: [&str; 5] = [
     "Experimental: the row shape may change. Validated on clang-cl __CxxFrameHandler3 output and on cl.exe x64 \
-     __CxxFrameHandler4 tables (the static C++ runtime and a release application); cl.exe x86 places catch blocks \
-     inline in the parent function rather than as separate funclets, which has not been validated.",
-    "Decoded: __CxxFrameHandler3 FuncInfo (x86 and x64), x64 __CxxFrameHandler4 FuncInfo4 (also behind \
-     __GSHandlerCheck_EH4; a statically linked, unnamed handler only when every table it names decodes), the x64 \
-     __C_specific_handler scope table when the handler is an import thunk, and _ThrowInfo records. FH4 cleanups give \
-     the destructor itself with its object's frame offset (kind and object). x86 SEH (_except_handler3/4) and \
-     ARM64 tables are not read.",
-    "x86 tables are found by their FuncInfo version stamp and full validation, and tied to a function only \
-     through a store of the handler thunk's address inside it; x86 try blocks carry no code ranges because the \
-     state is a frame slot written at run time.",
+     __CxxFrameHandler4 tables (the static C++ runtime and a release application), and the scope tables on the static \
+     C runtime; cl.exe x86 places catch blocks inline in the parent function rather than as separate funclets, which \
+     has not been validated.",
+    "Decoded: __CxxFrameHandler3 FuncInfo, x64 __CxxFrameHandler4 FuncInfo4 (also behind __GSHandlerCheck_EH4), the \
+     scope tables of __C_specific_handler (x64, ARM64) and of _except_handler3/4 (x86), and _ThrowInfo records. A \
+     statically linked, unnamed handler is taken only when every table it names decodes. FH4 cleanups give the \
+     destructor itself with its object's frame offset (kind and object).",
+    "x86 C++ tables are found by their FuncInfo version stamp and full validation, scope tables by the code that \
+     registers them; both belong to the function holding that code. x86 try blocks and scopes carry no code ranges \
+     because the state is a frame slot written at run time: a scope's `level` is the number it holds there, \
+     `enclosing` the level around it.",
     "Funclets are code the runtime enters, not calls: catch handlers, cleanups and filters are reported here and \
      seeded as function starts, so they appear as their own functions.",
     "Rows are capped: each lists a window of its try blocks, catches, ranges, cleanups and scopes with exact \
@@ -282,8 +284,10 @@ impl Project {
         detail_offset: usize,
         limit: usize,
     ) -> Result<ExceptionPage, ApiError> {
-        if self.binary.format != Format::Pe || !matches!(self.binary.arch, Arch::X86 | Arch::X86_64) {
-            return Err(ApiError::Invalid("exception handlers are read only from x86 and x64 PE images".to_owned()));
+        if self.binary.format != Format::Pe || !matches!(self.binary.arch, Arch::X86 | Arch::X86_64 | Arch::Aarch64) {
+            return Err(ApiError::Invalid(
+                "exception handlers are read only from x86, x64 and ARM64 PE images".to_owned(),
+            ));
         }
         if detail_offset > 0 && function.is_none() {
             return Err(ApiError::Invalid("detail_offset pages one function's tables; set `function` too".to_owned()));

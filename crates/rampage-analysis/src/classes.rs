@@ -579,9 +579,9 @@ pub fn recover(binary: &Binary) -> ClassRecovery {
                 .push("MSVC metadata budget exhausted at load; vftables after that point were not read.".to_owned());
         }
         result.limitations.push(
-            "`vftables` (x86/x64 PE) are MSVC tables whose preceding word points to a validated RTTI complete \
-             object locator; slots run to the first non-code word, so a table directly followed by another code \
-             pointer array reads too long, and tables of classes without RTTI (/GR-) are not found. Slot targets \
+            "`vftables` (x86, x64 and ARM64 PE) are MSVC tables whose preceding word points to a validated RTTI \
+             complete object locator; slots run to the first non-code word, so a table directly followed by another \
+             code pointer array reads too long, and tables of classes without RTTI (/GR-) are not found. Slot targets \
              are code addresses, not proven function starts; adjustor thunks appear as their own targets."
                 .to_owned(),
         );

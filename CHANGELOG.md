@@ -1107,6 +1107,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
   has the method (`+[NSWindow(Extras) …]` sent to `NSPanel`).
 - `rampage language objc-sends`, `data types get` and `function evaluate` print results over 60,000 characters whole;
   they failed with "EOF while parsing a string".
+- Windows ARM64 programs are read like x64 ones: the exception directory gives the function starts (a stripped program
+  with 3,462 entries went from 516 functions found to 3,928), and C++ vftables, try/catch tables and virtual call
+  comments work.
+- `exception_handlers` reads the `__try` scopes of 32-bit x86 programs (`_except_handler3`, `_except_handler4`) and of
+  programs that link the C runtime statically, on x64 and ARM64. x86 scopes have a nesting `level` in place of a code
+  range.
+- In x64 and ARM64 Windows programs the address a `catch` block resumes at no longer becomes a function of its own; the
+  code belongs to the function around it again.
 
 ## 1.22.1 (2026-12-05)
 

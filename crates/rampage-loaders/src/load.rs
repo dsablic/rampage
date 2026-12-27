@@ -92,6 +92,10 @@ pub struct Binary {
     /// ends with a range of no single function. Empty without a table.
     #[serde(skip)]
     pub arm_exidx_ranges: Vec<crate::ExidxRange>,
+    /// x64 and ARM64 PE: the code each `.pdata` entry covers, sorted by start; an entry describes one function, or a
+    /// fragment of one. Empty without an exception directory.
+    #[serde(skip)]
+    pub unwind_ranges: Vec<std::ops::Range<u64>>,
     /// The functions the loader runs before the entry logic, in run order (ELF and Mach-O).
     #[serde(skip)]
     pub initializers: crate::Initializers,
@@ -154,7 +158,7 @@ pub struct Binary {
     /// PE only: the image base and exception directory from the headers.
     #[serde(skip)]
     pe_layout: Option<crate::msvc::PeLayout>,
-    /// x86/x64 PE only: vftables and exception tables, read once at load.
+    /// x86, x64 and ARM64 PE only: vftables and exception tables, read once at load.
     #[serde(skip)]
     msvc: Option<crate::msvc::MsvcMetadata>,
     #[serde(skip)]
@@ -329,6 +333,7 @@ impl Binary {
             exports: Vec::new(),
             function_starts: raw.seeds().to_vec(),
             arm_exidx_ranges: Vec::new(),
+            unwind_ranges: Vec::new(),
             initializers: crate::Initializers::default(),
             slices: vec![arch],
             warnings: raw.warnings(),
@@ -616,6 +621,7 @@ impl Binary {
             thumb,
             function_starts,
             arm_exidx_ranges: Vec::new(),
+            unwind_ranges: Vec::new(),
             initializers: crate::Initializers::default(),
             symbols: Vec::new(),
             imports: Vec::new(),
@@ -1401,6 +1407,7 @@ impl Binary {
             exports,
             function_starts: Vec::new(),
             arm_exidx_ranges: Vec::new(),
+            unwind_ranges: Vec::new(),
             initializers: crate::Initializers::default(),
             slices,
             warnings,
@@ -1474,8 +1481,9 @@ impl Binary {
         }
         binary.got = binary.read_got();
         if let Some(directory) = exception_directory {
-            let (starts, warning) = starts::pe(&binary, &directory);
+            let (starts, ranges, warning) = starts::pe(&binary, &directory);
             function_starts.extend(starts);
+            binary.unwind_ranges = ranges;
             binary.warnings.extend(warning);
         }
         if let Some(directory) = tls_directory {
@@ -1483,7 +1491,7 @@ impl Binary {
         }
         binary.pe_layout = pe_layout;
         let msvc = crate::msvc::read(&binary);
-        function_starts.extend(crate::msvc::code_targets(&binary, &msvc));
+        function_starts.extend(crate::msvc::code_targets(&msvc));
         binary.msvc = (binary.format == Format::Pe).then_some(msvc);
         // musl's MIPS `_start` reaches `_start_c` only through a word after its `bal`, which discovery cannot follow.
         if let Some(pointer) = binary.musl_mips_start_c_pointer() {
@@ -1654,8 +1662,8 @@ impl Binary {
         self.pe_layout
     }
 
-    /// The MSVC C++ vftables and exception tables of an x86 or x64 PE image, read once at load under a bounded
-    /// budget; `None` for other formats.
+    /// The MSVC C++ vftables and exception tables of an x86, x64 or ARM64 PE image, read once at load under a
+    /// bounded budget; `None` for other formats.
     pub fn msvc_metadata(&self) -> Option<&crate::msvc::MsvcMetadata> {
         self.msvc.as_ref()
     }

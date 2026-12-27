@@ -3647,6 +3647,9 @@ std::vector<size_t> tablesAt(const Handle *handle, const std::vector<size_t> &ba
     return std::vector<size_t>(result.begin(), result.end());
 }
 
+// Whether `name` is the register an MSVC method takes `this` in: ECX on x86 (__thiscall), RCX on x64, x0 on ARM64.
+bool isThisRegister(const std::string &name) { return name == "ECX" || name == "RCX" || name == "x0"; }
+
 // The tables `shape`'s vfptr can hold in `function`: from the object pointer's class type, else from the function
 // being a slot of known tables when the object pointer is its `this`.
 std::vector<size_t> virtualTables(const Handle *handle, Funcdata *function, const VirtualShape &shape) {
@@ -3658,7 +3661,7 @@ std::vector<size_t> virtualTables(const Handle *handle, Funcdata *function, cons
     if (!shape.object->isInput()) return {};
     auto member = handle->vtablesByMember.find(function->getAddress().getOffset());
     if (member == handle->vtablesByMember.end()) return {};
-    // `this` is RCX on x64 and ECX (__thiscall) on x86, recovered as a parameter or not. On x86 a method that
+    // `this` is in its register (isThisRegister), recovered as a parameter or not. On x86 a method that
     // never reads ECX recovers its first stack argument as parameter 0, which is not `this`; a stack `this` is
     // taken only from a locked __stdcall prototype (a COM method the analyst declared).
     const FuncProto &proto = function->getFuncProto();
@@ -3666,7 +3669,7 @@ std::vector<size_t> virtualTables(const Handle *handle, Funcdata *function, cons
     if (shape.object->getSpace()->getType() == IPTR_PROCESSOR) {
         std::string name = handle->arch->translate->getRegisterName(shape.object->getSpace(),
             shape.object->getOffset(), shape.object->getSize());
-        self = name == "ECX" || name == "RCX";
+        self = isThisRegister(name);
     } else if (proto.numParams() > 0 && proto.getParam(0)->getAddress() == shape.object->getAddr()) {
         self = proto.isInputLocked() && proto.getModelName() == "__stdcall";
     }
@@ -3732,8 +3735,8 @@ FuncProto *agreedPrototype(Handle *handle, Funcdata *function, const VirtualSite
             if (agreed->intypes[index]->getSize() != pieces->intypes[index]->getSize()) return nullptr;
     }
     if (agreed == nullptr) return nullptr;
-    // A target that never reads `this` derives no parameter for it, but the call still passes it. On x64 that is
-    // RCX, the first parameter. On x86 it is ECX under __thiscall, but a COM __stdcall method takes it on the
+    // A target that never reads `this` derives no parameter for it, but the call still passes it. On x64 and ARM64
+    // that is the first parameter. On x86 it is ECX under __thiscall, but a COM __stdcall method takes it on the
     // stack; leave those to the call site's own __thiscall check (resolveVirtualCalls).
     int4 width = arch->getDefaultDataSpace()->getAddrSize();
     bool passesThis = false;
@@ -3741,7 +3744,7 @@ FuncProto *agreedPrototype(Handle *handle, Funcdata *function, const VirtualSite
         Funcdata *first = global->queryFunction(Address(code, targets.front()));
         const Address &storage = first->getFuncProto().getParam(0)->getAddress();
         std::string name = arch->translate->getRegisterName(storage.getSpace(), storage.getOffset(), width);
-        passesThis = name == "ECX" || name == "RCX";
+        passesThis = isThisRegister(name);
     }
     if (!passesThis && width == 4) return nullptr;
     if (agreed->intypes.empty()) {

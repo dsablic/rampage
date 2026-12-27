@@ -145,9 +145,13 @@ impl Memory for Binary {
     ///
     /// 32-bit ARM with `.ARM.exidx`: a range with an `.ARM.extab` entry of its own holds exactly one function
     /// (linkers merge only ranges with equal inline descriptors), so a value pointing strictly inside one is a number
-    /// or an interior label (`movw`/`movt` of a constant that happens to land in code), not a function start.
+    /// or an interior label (`movw`/`movt` of a constant that happens to land in code), not a function start. So is a
+    /// value strictly inside the code of one `.pdata` entry of an x64 or ARM64 PE, such as the address a catch funclet
+    /// returns for its parent to resume at.
     fn may_point_to_code(&self, address: u64) -> bool {
-        if !rampage_loaders::exidx_allows(&self.arm_exidx_ranges, Memory::code_address(self, address)) {
+        if !rampage_loaders::exidx_allows(&self.arm_exidx_ranges, Memory::code_address(self, address))
+            || !rampage_loaders::unwind_allows(&self.unwind_ranges, address)
+        {
             return false;
         }
         // MIPS32 functions are 4-byte aligned and MIPS16e code pointers odd. Strings share the executable segment of

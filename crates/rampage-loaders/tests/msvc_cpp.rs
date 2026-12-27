@@ -20,8 +20,11 @@ fn non_msvc_pe_fixtures_yield_no_msvc_metadata() {
     }
 }
 
-const ARCHES: [(&str, [u64; 3]); 2] =
-    [("x64", [0x1_4000_1000, 0x1_4000_3000, 0x1_4000_5000]), ("x86", [0x40_1000, 0x40_2000, 0x40_3000])];
+const ARCHES: [(&str, [u64; 3]); 3] = [
+    ("x64", [0x1_4000_1000, 0x1_4000_3000, 0x1_4000_5000]),
+    ("x86", [0x40_1000, 0x40_2000, 0x40_3000]),
+    ("arm64", [0x1_4000_1000, 0x1_4000_2000, 0x1_4000_3000]),
+];
 
 fn path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/msvc-cpp").join(name)
@@ -104,7 +107,7 @@ fn frame_handler_tables_give_try_blocks_typed_catches_and_cleanups() {
         );
 
         let owner = |function: &rampage_loaders::msvc::EhFunction| match arch {
-            "x64" => function.function.unwrap(),
+            "x64" | "arm64" => function.function.unwrap(),
             // x86 tables are tied to a function by the store that registers their handler thunk.
             _ => {
                 let at = function.registrations[0];

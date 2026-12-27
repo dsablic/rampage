@@ -2589,10 +2589,12 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   Needs a cross-program fixture.
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
-- [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6); fold catch-resume points back into parents; x86 SEH
-  (`_except_handler3/4`) and ARM64 tables; PDB types; virtual calls through virtual bases or vftables stored by a
-  constructor in the caller. Done 2026-11-13: virtual call → vftable slot in decompilation, paged `rtti_classes`
-  with base-only rows, `/OPT:ICF` in debug-type import.
+- [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6): PDB types; virtual
+  calls through virtual bases or vftables stored by a constructor in the caller; fold catch-resume points back into
+  parents on x86 too (no unwind ranges there), where `cl.exe`'s inline catch blocks are also unverified. Done
+  2026-12-27: x86 SEH scope tables (`_except_handler3/4`), ARM64 `.pdata` starts, C++ and SEH tables and vftables,
+  static `__C_specific_handler`, and catch-resume points on x64 and ARM64. Done 2026-11-13: virtual call → vftable
+  slot in decompilation, paged `rtti_classes` with base-only rows, `/OPT:ICF` in debug-type import.
 - [ ] C++ class LAYOUT reconstruction (fields/sizes), building on the RTTI name/hierarchy recovery now in place.
 
 ## Heuristic-database layer (pluggable detection DBs)

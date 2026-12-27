@@ -4213,8 +4213,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             Group::Formats,
             "exception_handlers",
-            "Experimental. MSVC C++ exception handling of an x86/x64 PE (__CxxFrameHandler3 FuncInfo, x64 \
-             __CxxFrameHandler4 FuncInfo4 and __C_specific_handler scope tables): per function, try blocks with each \
+            "Experimental. MSVC C++ and SEH exception tables of an x86/x64/ARM64 PE (__CxxFrameHandler3/4 FuncInfo; \
+             scope tables of __C_specific_handler and x86 _except_handler3/4): per function, try blocks with each \
              catch's type and funclet, cleanups (FH4: the destructor and its object's frame offset) and SEH scopes; \
              list=throws pages _ThrowInfo records. `function` keeps one function's tables, paged by detail_offset; offset/limit page rows (default 50).",
             |project, arguments: ExceptionHandlerArgs| {

@@ -1,6 +1,6 @@
-//! Microsoft C++ ABI metadata in x86 and x64 PE images: vftables located through their RTTI complete object
+//! Microsoft C++ ABI metadata in x86, x64 and ARM64 PE images: vftables located through their RTTI complete object
 //! locators, and the exception-handling tables (`FuncInfo` of `__CxxFrameHandler3`, the compressed `FuncInfo4` of
-//! `__CxxFrameHandler4`, the `__C_specific_handler` scope table, and `_ThrowInfo`).
+//! `__CxxFrameHandler4`, the scope tables of `__try` blocks, and `_ThrowInfo`).
 //!
 //! Everything here is structural and read from file-backed image bytes: each followed address must be mapped,
 //! every count is capped, address arithmetic is checked, and a record that does not validate is skipped. One
@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use rampage_arch::Arch;
 use serde::Serialize;
 
+use self::unwind::UnwindRange;
 use crate::{Binary, Format, SectionKind};
 
 /// Upper bound on reported vftables, on functions with exception tables and on throw-info records.
@@ -32,8 +33,6 @@ const MAX_IP_ENTRIES: u32 = 262_144;
 const MAX_CATCHABLE_TYPES: u32 = 64;
 const MAX_BASES: u32 = 1024;
 const MAX_NAME_BYTES: usize = 4096;
-/// Upper bound on `__C_specific_handler` scope records in one function.
-const MAX_SCOPES: u32 = 4096;
 /// How far before its `mov eax, offset FuncInfo` an x86 handler thunk may begin (a security-cookie check).
 const X86_THUNK_PREFIX: u64 = 64;
 
@@ -41,7 +40,7 @@ const X86_THUNK_PREFIX: u64 = 64;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PeLayout {
     pub image_base: u64,
-    /// The exception directory's absolute address and size (x64 `.pdata`).
+    /// The exception directory's absolute address and size (x64 and ARM64 `.pdata`).
     pub exception_directory: Option<(u64, u64)>,
 }
 
@@ -125,18 +124,26 @@ pub struct TryBlock {
     pub catches: Vec<CatchHandler>,
 }
 
-/// A `__try` scope of `__C_specific_handler`.
+/// A `__try` scope of a scope table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SehScope {
-    #[serde(serialize_with = "rampage_arch::hex::address")]
-    pub start: u64,
+    /// The guarded code. Absent on x86, where the function keeps the level it is at in a frame slot at run time.
+    #[serde(serialize_with = "rampage_arch::hex::optional_address")]
+    pub start: Option<u64>,
     /// Exclusive.
-    #[serde(serialize_with = "rampage_arch::hex::address")]
-    pub end: u64,
+    #[serde(serialize_with = "rampage_arch::hex::optional_address")]
+    pub end: Option<u64>,
+    /// x86: the number the function stores in that slot while it is in this scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<i32>,
+    /// x86: the level of the scope around this one; absent for an outermost scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosing: Option<i32>,
     /// `except` with a filter function, `except_always` (the filter is the constant
     /// `EXCEPTION_EXECUTE_HANDLER`) or `finally`.
     pub kind: &'static str,
-    /// The filter funclet of an `except`, or the termination funclet of a `finally`.
+    /// The filter funclet of an `except` (on x86 of an `except_always` too), or the termination funclet of a
+    /// `finally`. In `cl.exe`'s x86 code these are blocks inside the function.
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub funclet: Option<u64>,
     /// Where an `except` block's body starts.
@@ -147,24 +154,24 @@ pub struct SehScope {
 /// The exception tables of one function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EhFunction {
-    /// The function's start. On x64 it is the unwind range the tables hang off that is not one of their own
-    /// funclets; on x86 it is absent, since only code that registers the handler thunk ties it to a function
-    /// (see `registrations`).
+    /// The function's start. On x64 and ARM64 it is the unwind range the tables hang off that is not one of their
+    /// own funclets; on x86 it is absent, since only code that registers the handler ties it to a function (see
+    /// `registrations`).
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub function: Option<u64>,
-    /// Exclusive end of the function's unwind range (x64).
+    /// Exclusive end of the function's unwind range (x64 and ARM64).
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub function_end: Option<u64>,
-    /// `cxx_frame_handler3` (a `FuncInfo`), `cxx_frame_handler4` (a compressed `FuncInfo4`) or `c_specific_handler`
-    /// (a scope table).
+    /// `cxx_frame_handler3` (a `FuncInfo`), `cxx_frame_handler4` (a compressed `FuncInfo4`), or a scope table:
+    /// `c_specific_handler`, and on x86 `except_handler3` or `except_handler4`.
     pub kind: &'static str,
-    /// The language handler: on x64 the routine named by the unwind info, on x86 the per-function thunk that
-    /// loads the `FuncInfo` address and jumps to the frame handler.
+    /// The language handler: on x64 and ARM64 the routine named by the unwind info, on x86 the one registered: for
+    /// C++ the per-function thunk that loads the `FuncInfo` address and jumps to the frame handler.
     #[serde(serialize_with = "rampage_arch::hex::optional_address")]
     pub handler: Option<u64>,
     /// The import the handler jumps to, when it is an import thunk.
     pub handler_import: Option<String>,
-    /// x86: instructions that push the handler thunk to register it, each inside the owning function.
+    /// x86: instructions that register the handler thunk or the scope table, each inside the owning function.
     #[serde(serialize_with = "rampage_arch::hex::addresses")]
     pub registrations: Vec<u64>,
     /// The `FuncInfo` (or scope table) address.
@@ -223,11 +230,33 @@ pub struct MsvcMetadata {
 pub struct EhReport {
     pub functions: Vec<EhFunction>,
     pub throws: Vec<ThrowInfo>,
-    /// x64 unwind entries this reader does not decode: other language handlers (`__GSHandlerCheck`,
-    /// `__GSHandlerCheck_SEH`), a statically linked handler whose tables are neither `FuncInfo` nor all valid
-    /// `FuncInfo4`, and a table that does not validate.
+    /// x64 and ARM64 unwind entries this reader does not decode: other language handlers (`__GSHandlerCheck`), a
+    /// statically linked handler whose tables are neither `FuncInfo` nor all valid scope tables or `FuncInfo4`, and
+    /// a table that does not validate; on x86, scope tables that do not validate.
     pub undecoded_handlers: usize,
     pub warnings: Vec<String>,
+}
+
+impl EhReport {
+    /// Reports the function of a `__C_specific_handler` range, or counts it as undecoded without `scopes`.
+    fn scope_function(&mut self, range: &UnwindRange, import: Option<&str>, scopes: Option<Vec<SehScope>>) {
+        match scopes {
+            Some(scopes) if self.functions.len() < MAX_RECORDS => self.functions.push(EhFunction {
+                function: Some(range.start),
+                function_end: Some(range.end),
+                kind: "c_specific_handler",
+                handler: Some(range.handler),
+                handler_import: import.map(str::to_owned),
+                registrations: Vec::new(),
+                table: range.data,
+                max_state: 0,
+                unwind: Vec::new(),
+                try_blocks: Vec::new(),
+                scopes,
+            }),
+            _ => self.undecoded_handlers += 1,
+        }
+    }
 }
 
 /// Field reads and validation steps one image may cost, across vftables, `FuncInfo` and `_ThrowInfo` parsing.
@@ -280,7 +309,7 @@ impl<'a> Reader<'a> {
         let layout = binary.pe_layout()?;
         let wide = match binary.arch {
             Arch::X86 => false,
-            Arch::X86_64 => true,
+            Arch::X86_64 | Arch::Aarch64 => true,
             _ => return None,
         };
         (binary.format == Format::Pe).then(|| Reader {
@@ -345,7 +374,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A table cross-reference field: an image-relative RVA on x64, an absolute address on x86. Zero is null.
+    /// A table cross-reference field: an image-relative RVA on x64 and ARM64, an absolute address on x86. Zero is null.
     fn reference(&self, address: u64) -> Option<Option<u64>> {
         let field = self.u32(address)?;
         Some(match field {
@@ -450,9 +479,13 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The import a `jmp [slot]` thunk at `address` reaches.
+    /// The import a `jmp [slot]` thunk (on ARM64 `adrp`, `ldr`, `br`) at `address` reaches.
     fn import_thunk(&self, address: u64) -> Option<&'a str> {
         let bytes = self.binary.code_from(address)?;
+        if self.binary.arch == Arch::Aarch64 {
+            let slot = arm64_thunk_slot(address, bytes)?;
+            return self.binary.import_slot(slot).map(|slot| slot.name.as_str());
+        }
         if bytes.len() < 6 || bytes[..2] != [0xff, 0x25] {
             return None;
         }
@@ -464,6 +497,24 @@ impl<'a> Reader<'a> {
         };
         self.binary.import_slot(slot).map(|slot| slot.name.as_str())
     }
+}
+
+/// The slot an ARM64 import thunk loads its target from: `adrp xN, page; ldr xM, [xN, #offset]; br xM`.
+fn arm64_thunk_slot(address: u64, code: &[u8]) -> Option<u64> {
+    let word = |index: usize| Some(u32::from_le_bytes(code.get(index * 4..index * 4 + 4)?.try_into().ok()?));
+    let (page, load, branch) = (word(0)?, word(1)?, word(2)?);
+    let (base, target) = (page & 0x1f, load & 0x1f);
+    let matches = page & 0x9f00_0000 == 0x9000_0000
+        && load & 0xffc0_0000 == 0xf940_0000
+        && (load >> 5) & 0x1f == base
+        && branch == 0xd61f_0000 | (target << 5);
+    if !matches {
+        return None;
+    }
+    let pages = ((page >> 29) & 3) | (((page >> 5) & 0x7_ffff) << 2);
+    let pages = (i64::from(pages) << 43) >> 43;
+    let offset = u64::from((load >> 10) & 0xfff) * 8;
+    (address & !0xfff).checked_add_signed(pages << 12)?.checked_add(offset)
 }
 
 /// Vftables with RTTI, sorted by address.
@@ -549,6 +600,13 @@ struct FuncInfo {
     ip_states: Vec<(u64, i32)>,
 }
 
+impl FuncInfo {
+    /// Neither states nor try blocks (a `noexcept` function's): nothing to report.
+    fn is_empty(&self) -> bool {
+        self.unwind.is_empty() && self.try_blocks.is_empty()
+    }
+}
+
 fn is_func_info_magic(magic: u32) -> bool {
     // The top three bits are flags; the rest is the version stamp.
     (0x1993_0520..=0x1993_0522).contains(&(magic & 0x1fff_ffff))
@@ -625,6 +683,10 @@ fn func_info(reader: &Reader, address: u64) -> Option<FuncInfo> {
     if max_state > MAX_STATES || try_count > MAX_TRY_BLOCKS || ip_count > MAX_IP_ENTRIES {
         return None;
     }
+    // A `noexcept` function's table: its IP map may still name a state, which nothing describes.
+    if max_state == 0 && try_count == 0 {
+        return Some(FuncInfo { max_state: 0, unwind: Vec::new(), try_blocks: Vec::new(), ip_states: Vec::new() });
+    }
     let table = |field: u64, count: u32| -> Option<u64> {
         if count == 0 { Some(0) } else { reader.data_reference(at(address, field)?) }
     };
@@ -667,83 +729,7 @@ fn func_info(reader: &Reader, address: u64) -> Option<FuncInfo> {
         ip_states.push((ip, state));
     }
     ip_states.sort_unstable();
-    (!unwind.is_empty() || !try_blocks.is_empty()).then_some(FuncInfo {
-        max_state: max_state as i32,
-        unwind,
-        try_blocks,
-        ip_states,
-    })
-}
-
-/// One x64 unwind range and where its language handler and handler data lie.
-struct UnwindRange {
-    start: u64,
-    end: u64,
-    handler: u64,
-    data: u64,
-}
-
-fn x64_unwind_ranges(reader: &Reader, report: &mut EhReport) -> Vec<UnwindRange> {
-    let Some((directory, size)) = reader.binary.pe_layout().and_then(|layout| layout.exception_directory) else {
-        return Vec::new();
-    };
-    let available = reader.binary.read_to_segment_end(directory).unwrap_or_default();
-    let table = &available[..size.min(available.len() as u64) as usize];
-    let mut ranges = Vec::new();
-    for entry in table.as_chunks::<12>().0 {
-        let field = |offset: usize| u32::from_le_bytes(entry[offset..offset + 4].try_into().unwrap());
-        let (begin, end, unwind) = (field(0), field(4), field(8));
-        if begin == 0 || end <= begin || unwind & 1 != 0 {
-            continue;
-        }
-        let Some(info) = reader.image_base.checked_add(u64::from(unwind)) else { continue };
-        let Some(header) = reader.binary.read(info, 4) else { continue };
-        let flags = header[0] >> 3;
-        // Bit 0 and 1: an exception or termination handler follows the unwind codes; bit 2: chained info.
-        if flags & 0x4 != 0 || flags & 0x3 == 0 {
-            continue;
-        }
-        let codes = u64::from(header[2]).div_ceil(2) * 4;
-        let (Some(handler_field), Some(data)) = (at(info, 4 + codes), at(info, 8 + codes)) else { continue };
-        let (Some(start), Some(end)) =
-            (reader.image_base.checked_add(u64::from(begin)), reader.image_base.checked_add(u64::from(end)))
-        else {
-            continue;
-        };
-        let Some(Some(handler)) = reader.code_reference(handler_field) else {
-            report.undecoded_handlers += 1;
-            continue;
-        };
-        ranges.push(UnwindRange { start, end, handler, data });
-    }
-    ranges.sort_by_key(|range| range.start);
-    ranges
-}
-
-fn scope_table(reader: &Reader, range: &UnwindRange) -> Option<Vec<SehScope>> {
-    let count = reader.u32(range.data)?;
-    if count == 0 || count > MAX_SCOPES {
-        return None;
-    }
-    let mut scopes = Vec::new();
-    for index in 0..u64::from(count) {
-        reader.spend(4)?;
-        reader.retain(SCOPE_BYTES)?;
-        let entry = element(at(range.data, 4)?, index, 16)?;
-        let start = reader.code_reference(entry)??;
-        let end = reader.code_reference(at(entry, 4)?)??;
-        let handler = reader.u32(at(entry, 8)?)?;
-        let target = reader.code_reference(at(entry, 12)?)?;
-        let funclet = if handler == 1 { None } else { Some(reader.code_reference(at(entry, 8)?)??) };
-        let kind = match (target, funclet) {
-            (None, Some(_)) => "finally",
-            (Some(_), None) => "except_always",
-            (Some(_), Some(_)) => "except",
-            (None, None) => return None,
-        };
-        scopes.push(SehScope { start, end, kind, funclet, target });
-    }
-    Some(scopes)
+    Some(FuncInfo { max_state: max_state as i32, unwind, try_blocks, ip_states })
 }
 
 /// Code ranges whose state lies in `low..=high`: each IP map entry holds until the next one or the end of the
@@ -778,11 +764,13 @@ fn state_ranges(
     Some(ranges)
 }
 
-fn x64_functions(reader: &Reader, report: &mut EhReport) {
-    let ranges = x64_unwind_ranges(reader, report);
+/// The functions of an x64 or ARM64 image, from the unwind ranges that name a language handler.
+fn unwind_functions(reader: &Reader, report: &mut EhReport) {
+    let ranges = unwind::ranges(reader, report);
     // Unwind ranges by the table they share: a function and each of its funclets name the same `FuncInfo`.
     let mut by_table: BTreeMap<u64, Vec<&UnwindRange>> = BTreeMap::new();
-    // Ranges of other handlers, by handler: `__CxxFrameHandler4` candidates.
+    // Ranges of other handlers, by handler: a static `__C_specific_handler` or `__CxxFrameHandler4`.
+    let mut unnamed: BTreeMap<u64, Vec<&UnwindRange>> = BTreeMap::new();
     let mut fh4_candidates: BTreeMap<u64, Vec<&UnwindRange>> = BTreeMap::new();
     let mut imports: HashMap<u64, Option<&str>> = HashMap::new();
     for range in &ranges {
@@ -791,22 +779,8 @@ fn x64_functions(reader: &Reader, report: &mut EhReport) {
         }
         let import = *imports.entry(range.handler).or_insert_with(|| reader.import_thunk(range.handler));
         if import == Some("__C_specific_handler") {
-            match scope_table(reader, range) {
-                Some(scopes) if report.functions.len() < MAX_RECORDS => report.functions.push(EhFunction {
-                    function: Some(range.start),
-                    function_end: Some(range.end),
-                    kind: "c_specific_handler",
-                    handler: Some(range.handler),
-                    handler_import: import.map(str::to_owned),
-                    registrations: Vec::new(),
-                    table: range.data,
-                    max_state: 0,
-                    unwind: Vec::new(),
-                    try_blocks: Vec::new(),
-                    scopes,
-                }),
-                _ => report.undecoded_handlers += 1,
-            }
+            let scopes = seh::scope_table(reader, range);
+            report.scope_function(range, import, scopes);
             continue;
         }
         // `__CxxFrameHandler3` and its security-cookie wrapper both start their data with the `FuncInfo` RVA. A
@@ -816,10 +790,29 @@ fn x64_functions(reader: &Reader, report: &mut EhReport) {
         });
         match table {
             Some(table) => by_table.entry(table).or_default().push(range),
-            None if import.is_none_or(|name| FH4_HANDLERS.contains(&name)) => {
+            None if import.is_none() => unnamed.entry(range.handler).or_default().push(range),
+            None if import.is_some_and(|name| FH4_HANDLERS.contains(&name)) => {
                 fh4_candidates.entry(range.handler).or_default().push(range);
             }
             None => report.undecoded_handlers += 1,
+        }
+    }
+    // A statically linked `__C_specific_handler` (or its cookie-checking wrapper, whose data starts with the same
+    // table) has no name: it is taken when all its ranges name scope tables that lie inside them.
+    for (handler, ranges) in unnamed {
+        let tables: Option<Vec<_>> = ranges
+            .iter()
+            .map(|range| seh::scope_table(reader, range).filter(|scopes| seh::inside(scopes, range)))
+            .collect();
+        match tables {
+            Some(tables) => {
+                for (range, scopes) in ranges.into_iter().zip(tables) {
+                    report.scope_function(range, None, Some(scopes));
+                }
+            }
+            None => {
+                fh4_candidates.insert(handler, ranges);
+            }
         }
     }
     for (table, ranges) in by_table {
@@ -830,6 +823,9 @@ fn x64_functions(reader: &Reader, report: &mut EhReport) {
             report.undecoded_handlers += ranges.len();
             continue;
         };
+        if info.is_empty() {
+            continue;
+        }
         let mut function = EhFunction {
             function: None,
             function_end: None,
@@ -871,6 +867,11 @@ fn fh4_functions(reader: &Reader, report: &mut EhReport, candidates: BTreeMap<u6
     type Decoded<'r> = (&'r UnwindRange, u64, fh4::Table);
     let mut decoded: Vec<Decoded> = Vec::new();
     for (handler, ranges) in candidates {
+        // cl.exe's ARM64 runtime uses the older tables; whether it has a compressed form like x64's is unknown.
+        if reader.binary.arch != Arch::X86_64 {
+            report.undecoded_handlers += ranges.len();
+            continue;
+        }
         let named = reader.import_thunk(handler).is_some();
         let tables: Vec<Option<(u64, fh4::Table)>> = ranges
             .iter()
@@ -1019,7 +1020,7 @@ fn x86_functions(reader: &Reader, report: &mut EhReport) {
                 continue;
             }
             let Some(address) = at(start, (skew + index * 4) as u64) else { break };
-            if let Some(info) = func_info(reader, address) {
+            if let Some(info) = func_info(reader, address).filter(|info| !info.is_empty()) {
                 tables.insert(address, info);
             }
         }
@@ -1146,13 +1147,12 @@ fn throws(reader: &Reader, report: &mut EhReport) {
 }
 
 /// Reads the image's vftables and exception tables under one budget. Empty for formats and machines other than
-/// x86 and x64 PE.
+/// x86, x64 and ARM64 PE.
 ///
 /// Decoded: vftables found through their RTTI complete object locators; `FuncInfo` of `__CxxFrameHandler3`
-/// (unwind map, try blocks with typed catch handlers and, on x64, the code ranges of each try block); the
-/// compressed `FuncInfo4` of `__CxxFrameHandler4` (x64; the same, plus each destructor's object offset); the
-/// `__C_specific_handler` scope table when that handler is an import thunk; and `_ThrowInfo` records. Not decoded:
-/// SEH on x86.
+/// (unwind map, try blocks with typed catch handlers and, on x64 and ARM64, the code ranges of each try block); the
+/// compressed `FuncInfo4` of `__CxxFrameHandler4` (the same, plus each destructor's object offset); the scope tables
+/// of `__C_specific_handler` and, on x86, of `_except_handler3` and `_except_handler4`; and `_ThrowInfo` records.
 pub fn read(binary: &Binary) -> MsvcMetadata {
     read_with_budget(binary, WORK_BUDGET, RETAIN_BUDGET)
 }
@@ -1162,9 +1162,10 @@ fn read_with_budget(binary: &Binary, work: u64, retain: u64) -> MsvcMetadata {
     let mut metadata = MsvcMetadata { vftables: read_vftables(&reader), ..MsvcMetadata::default() };
     let report = &mut metadata.exceptions;
     if reader.wide {
-        x64_functions(&reader, report);
+        unwind_functions(&reader, report);
     } else {
         x86_functions(&reader, report);
+        seh::x86_functions(&reader, report);
     }
     throws(&reader, report);
     report.functions.sort_by_key(|function| (function.function, function.table));
@@ -1178,16 +1179,14 @@ fn read_with_budget(binary: &Binary, work: u64, retain: u64) -> MsvcMetadata {
     metadata
 }
 
-/// Code addresses the tables name that calls do not reach: vftable slots, funclets, x86 handler thunks, and the
-/// destructors and copy constructors of thrown types.
-pub(crate) fn code_targets(binary: &Binary, metadata: &MsvcMetadata) -> Vec<u64> {
+/// Code addresses the tables name that calls do not reach: vftable slots, funclets, language handlers (on x86 the
+/// per-function thunks, elsewhere often an import thunk only unwind records name), and the destructors and copy
+/// constructors of thrown types.
+pub(crate) fn code_targets(metadata: &MsvcMetadata) -> Vec<u64> {
     let mut targets: Vec<u64> = metadata.vftables.iter().flat_map(|table| table.slots.iter().copied()).collect();
     for function in &metadata.exceptions.functions {
         targets.extend(function.funclets());
-        // On x64 the handler is the shared frame handler, already an unwind range or import thunk.
-        if binary.arch == Arch::X86 {
-            targets.extend(function.handler);
-        }
+        targets.extend(function.handler);
     }
     for throw in &metadata.exceptions.throws {
         targets.extend(throw.destructor);
@@ -1197,5 +1196,7 @@ pub(crate) fn code_targets(binary: &Binary, metadata: &MsvcMetadata) -> Vec<u64>
 }
 
 mod fh4;
+mod seh;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unwind;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild the owned MSVC-ABI C++ fixtures with clang-cl and lld-link: msvc-cpp-x64.exe and msvc-cpp-x86.exe, each
-# with its PDB and a truth listing dumped from that PDB by llvm-pdbutil.
+# Rebuild the owned MSVC-ABI C++ fixtures with clang-cl and lld-link: msvc-cpp-x64.exe, msvc-cpp-x86.exe and
+# msvc-cpp-arm64.exe, each with its PDB and a truth listing dumped from that PDB by llvm-pdbutil.
 #
 # Licence: nothing from the Microsoft CRT or Windows SDK goes in. shapes.cpp includes no header, the link uses
 # /nodefaultlib with its own entry point, and the only runtime references are imports by name from
@@ -54,6 +54,7 @@ build() {
 
 build x64 x86_64-pc-windows-msvc i386:x86-64 x64 0x140000000
 build x86 i686-pc-windows-msvc i386 x86 0x400000
+build arm64 aarch64-pc-windows-msvc arm64 arm64 0x140000000
 
 # Identical-code folding: icf.cpp's byte-identical function pairs fold under /OPT:ICF, so its PDB names one address
 # with several procedure and public records.
@@ -75,4 +76,5 @@ cp msvc-icf-x64.exe msvc-icf-x64.pdb "$source_dir/"
     /base:0x400000 /opt:ref /opt:noicf /safeseh:no /Brepro /timestamp:0 /noimplib
 cp msvc-ops-x86.exe msvc-ops-x86.pdb "$source_dir/"
 python3 -I "$source_dir/../scrub-paths.py" --check msvc-cpp-x64.exe msvc-cpp-x64.pdb msvc-cpp-x86.exe \
-    msvc-cpp-x86.pdb msvc-icf-x64.exe msvc-icf-x64.pdb msvc-ops-x86.exe msvc-ops-x86.pdb
+    msvc-cpp-x86.pdb msvc-cpp-arm64.exe msvc-cpp-arm64.pdb \
+    msvc-icf-x64.exe msvc-icf-x64.pdb msvc-ops-x86.exe msvc-ops-x86.pdb

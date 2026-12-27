@@ -1,5 +1,7 @@
 //! Function start addresses recorded by the toolchain in format metadata.
 
+use std::ops::Range;
+
 use object::LittleEndian as LE;
 use object::read::macho::LoadCommandVariant;
 use object::{Object, macho, pe};
@@ -58,9 +60,8 @@ fn read_uleb128(bytes: &[u8]) -> Option<(u64, &[u8])> {
     None
 }
 
-/// Where an x64 image's exception directory (`.pdata`) lies: the image base, and the directory's absolute address
-/// and size. Other machines use different `RUNTIME_FUNCTION` layouts (ARM64 entries are 8 bytes), so they are not
-/// read here.
+/// Where an x64 or ARM64 image's exception directory (`.pdata`) lies: the image base, and the directory's absolute
+/// address and size. Other machines use other layouts and are not read here.
 pub(crate) struct ExceptionDirectory {
     image_base: u64,
     address: u64,
@@ -75,7 +76,7 @@ impl ExceptionDirectory {
 }
 
 pub(crate) fn pe_exception_directory(parsed: &object::File) -> Option<ExceptionDirectory> {
-    if parsed.architecture() != object::Architecture::X86_64 {
+    if !matches!(parsed.architecture(), object::Architecture::X86_64 | object::Architecture::Aarch64) {
         return None;
     }
     let directory = match parsed {
@@ -144,32 +145,70 @@ fn read_le_pointer(binary: &Binary, address: u64, size: u8) -> Option<u64> {
 const RUNTIME_FUNCTION_SIZE: usize = 12;
 const UNW_FLAG_CHAININFO: u8 = 0x4;
 
-/// Reads x64 `RUNTIME_FUNCTION` entries, skipping chained entries, which describe fragments of another function.
-/// A directory larger than its file data is read as far as the data goes, with a warning.
-pub(crate) fn pe(binary: &Binary, directory: &ExceptionDirectory) -> (Vec<u64>, Option<String>) {
+/// Reads x64 and ARM64 `RUNTIME_FUNCTION` entries: the function starts, leaving out entries that describe fragments
+/// of another function, and the code every entry covers, sorted by start. A directory larger than its file data is
+/// read as far as the data goes, with a warning.
+pub(crate) fn pe(binary: &Binary, directory: &ExceptionDirectory) -> (Vec<u64>, Vec<Range<u64>>, Option<String>) {
     let ExceptionDirectory { image_base, address, size } = *directory;
     let available = binary.read_to_segment_end(address).unwrap_or_default();
     let warning = (size > available.len() as u64)
         .then(|| format!(".pdata directory claims {size:#x} bytes but only {:#x} are present", available.len()));
     let table = &available[..size.min(available.len() as u64) as usize];
-    let starts = table
-        .as_chunks::<RUNTIME_FUNCTION_SIZE>()
-        .0
-        .iter()
-        .filter_map(|entry| {
-            let begin = u32::from_le_bytes(entry[0..4].try_into().unwrap());
-            let unwind = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-            if begin == 0 || unwind & 1 != 0 {
-                return None;
-            }
-            let flags = binary.read(image_base.checked_add(u64::from(unwind))?, 1)?[0] >> 3;
-            if flags & UNW_FLAG_CHAININFO != 0 {
-                return None;
-            }
-            image_base.checked_add(u64::from(begin))
-        })
-        .collect();
-    (starts, warning)
+    let entries: Vec<(Range<u64>, bool)> = if binary.arch == rampage_arch::Arch::Aarch64 {
+        table.as_chunks::<8>().0.iter().filter_map(|entry| arm64_entry(binary, image_base, entry)).collect()
+    } else {
+        table
+            .as_chunks::<RUNTIME_FUNCTION_SIZE>()
+            .0
+            .iter()
+            .filter_map(|entry| x64_entry(binary, image_base, entry))
+            .collect()
+    };
+    let starts = entries.iter().filter(|(_, function)| *function).map(|(range, _)| range.start).collect();
+    let mut ranges: Vec<Range<u64>> = entries.into_iter().map(|(range, _)| range).collect();
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    (starts, ranges, warning)
+}
+
+/// The code an x64 `.pdata` entry covers, and whether it is a function rather than a fragment of one (chained).
+fn x64_entry(binary: &Binary, image_base: u64, entry: &[u8; RUNTIME_FUNCTION_SIZE]) -> Option<(Range<u64>, bool)> {
+    let field = |offset: usize| u32::from_le_bytes(entry[offset..offset + 4].try_into().unwrap());
+    let (begin, end, unwind) = (field(0), field(4), field(8));
+    if begin == 0 || unwind & 1 != 0 {
+        return None;
+    }
+    let flags = binary.read(image_base.checked_add(u64::from(unwind))?, 1)?[0] >> 3;
+    let address = |rva: u32| image_base.checked_add(u64::from(rva));
+    Some((address(begin)?..address(end)?, flags & UNW_FLAG_CHAININFO == 0))
+}
+
+/// The code an ARM64 `.pdata` entry covers, and whether it is a function rather than a fragment of one. The entry is
+/// the begin and either a packed description, whose low two bits are 1 for a function and 2 for a fragment, or the
+/// address of an `.xdata` record.
+fn arm64_entry(binary: &Binary, image_base: u64, entry: &[u8; 8]) -> Option<(Range<u64>, bool)> {
+    let field = |offset: usize| u32::from_le_bytes(entry[offset..offset + 4].try_into().unwrap());
+    let (begin, unwind) = (field(0), field(4));
+    if begin == 0 || unwind == 0 {
+        return None;
+    }
+    let start = image_base.checked_add(u64::from(begin))?;
+    let (length, function) = match unwind & 3 {
+        0 => {
+            let word = |at: u64| Some(u32::from_le_bytes(binary.read(at, 4)?.try_into().ok()?));
+            let record = crate::msvc::unwind::arm64_record(image_base.checked_add(u64::from(unwind))?, word)?;
+            (record.length, !record.fragment)
+        }
+        3 => return None,
+        flag => (u64::from((unwind >> 2) & 0x7ff) * 4, flag == 1),
+    };
+    Some((start..start.checked_add(length)?, function))
+}
+
+/// Whether `.pdata` allows a function to start at `start`: not strictly inside the code of one entry, which is one
+/// function's (or one fragment's). `ranges` is sorted by start, as [`Binary::unwind_ranges`] is.
+pub fn unwind_allows(ranges: &[Range<u64>], start: u64) -> bool {
+    let index = ranges.partition_point(|range| range.start <= start);
+    index.checked_sub(1).is_none_or(|index| ranges[index].start == start || start >= ranges[index].end)
 }
 
 /// Reads function starts from the `.eh_frame` call frame information that most ELF toolchains emit even in

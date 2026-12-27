@@ -50,7 +50,8 @@ struct Copy(PathBuf);
 
 impl Copy {
     fn new(name: &str) -> Self {
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/msvc-cpp").join(name);
+        let folder = if name.starts_with("msvc-seh") { "msvc-seh" } else { "msvc-cpp" };
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(folder).join(name);
         let directory = std::env::temp_dir().join(format!("rampage-mcp-msvc-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         for file in [name.to_owned(), name.replace(".exe", ".pdb")] {
@@ -68,7 +69,7 @@ impl Drop for Copy {
 
 /// Code addresses of the PDB's procedure and thunk records, from the truth listing build.sh dumps.
 fn truth_code(arch: &str) -> BTreeSet<u64> {
-    let base = if arch == "x64" { 0x1_4000_1000 } else { 0x40_1000 };
+    let base = if arch == "x86" { 0x40_1000 } else { 0x1_4000_1000 };
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/msvc-cpp/truth-{arch}.txt"));
     std::fs::read_to_string(path)
@@ -104,15 +105,32 @@ async fn all_functions(client: &RunningService<RoleClient, TestClient>, path: &P
 #[tokio::test]
 async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
     let client = connect().await;
-    for arch in ["x64", "x86"] {
+    for arch in ["x64", "x86", "arm64"] {
         let exe = Copy::new(&format!("msvc-cpp-{arch}.exe"));
         let found = all_functions(&client, &exe.0).await;
         let truth = truth_code(arch);
         let missed: Vec<String> = truth.difference(&found).map(|address| format!("{address:#x}")).collect();
         assert!(missed.is_empty(), "{arch}: discovery misses PDB functions {missed:?}");
+        // Beyond the PDB's procedures there are only funclets: the address a catch funclet returns lies in its
+        // parent, which the unwind range shows (x86 has none).
+        let handlers = call(&client, "exception_handlers", json!({"path": exe.0})).await;
+        let mut funclets = BTreeSet::new();
+        for row in handlers["functions"].as_array().unwrap() {
+            let catches =
+                row["try_blocks"].as_array().unwrap().iter().flat_map(|block| {
+                    block["catches"].as_array().unwrap().iter().map(|catch| address(&catch["handler"]))
+                });
+            funclets.extend(catches);
+            funclets.extend(row["cleanups"].as_array().unwrap().iter().map(|cleanup| address(&cleanup["action"])));
+        }
+        let extra = found.difference(&truth).filter(|start| !funclets.contains(start));
+        let extra: Vec<String> = extra.map(|start| format!("{start:#x}")).collect();
+        assert!(arch == "x86" || extra.is_empty(), "{arch}: functions the PDB does not have {extra:?}");
 
+        // The ARM64 fixture's newer compiler leaves out the vftable of `geo::Shape`, which nothing uses.
+        let table_count = if arch == "arm64" { 19 } else { 20 };
         let classes = call(&client, "class_evidence", json!({"path": exe.0})).await;
-        assert_eq!(classes["vftables_total"], 20, "{arch}");
+        assert_eq!(classes["vftables_total"], table_count, "{arch}");
         assert_eq!(classes["vftables"].as_array().unwrap().len(), 16, "{arch}: default page");
         // Page the vftables seven at a time.
         let mut collected = Vec::new();
@@ -125,13 +143,13 @@ async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
             offset = page["vftables_next_offset"].as_u64();
         }
         let tables = &collected;
-        assert_eq!(tables.len(), 20, "{arch}");
+        assert_eq!(tables.len(), table_count, "{arch}");
         let sprite: Vec<u64> = tables
             .iter()
             .filter(|table| table["class"] == "geo::Sprite")
             .map(|table| table["offset"].as_u64().unwrap())
             .collect();
-        assert_eq!(sprite, [0, if arch == "x64" { 24 } else { 16 }, if arch == "x64" { 32 } else { 20 }]);
+        assert_eq!(sprite, if arch == "x86" { [0, 16, 20] } else { [0, 24, 32] });
         for table in tables {
             for slot in table["slots"].as_array().unwrap() {
                 assert!(found.contains(&address(slot)), "{arch}: vftable slot {slot} is not a function");
@@ -149,11 +167,9 @@ async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
             .filter(|class| class["source"] == "rtti_base")
             .map(|class| class["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            base_only,
-            BTreeSet::from(["Box<short>", "geo::Drawable", "geo::Node", "geo::Serializable"]),
-            "{arch}"
-        );
+        let mut expected = BTreeSet::from(["Box<short>", "geo::Drawable", "geo::Node", "geo::Serializable"]);
+        expected.extend((arch == "arm64").then_some("geo::Shape"));
+        assert_eq!(base_only, expected, "{arch}");
         // Fourth field run: `contains` narrows every list (a base counts) before paging.
         let sprite = call(&client, "class_evidence", json!({"path": exe.0, "contains": "SPRITE"})).await;
         assert!(sprite["vftables"].as_array().unwrap().iter().all(|table| table["class"] == "geo::Sprite"), "{arch}");
@@ -184,7 +200,7 @@ async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
             row.as_object().unwrap().keys().all(|key| ["name", "vtable", "slot_count"].contains(&key.as_str()))
         }));
         let compact_tables = compact["vftables"].as_array().unwrap();
-        assert_eq!(compact_tables.len(), 20, "{arch}: compact pages 100 vftables by default");
+        assert_eq!(compact_tables.len(), table_count, "{arch}: compact pages 100 vftables by default");
         assert!(compact_tables.iter().all(|table| table["slots"] == json!([])));
         // An empty compact page still names its list.
         let none =
@@ -241,12 +257,12 @@ async fn msvc_functions_vftables_and_exception_handlers_match_the_pdb() {
 #[tokio::test]
 async fn virtual_calls_name_their_slot_targets_and_pass_this() {
     let client = connect().await;
-    for arch in ["x64", "x86"] {
+    for arch in ["x64", "x86", "arm64"] {
         let exe = Copy::new(&format!("msvc-cpp-{arch}.exe"));
         let pdb = exe.0.with_extension("pdb");
         let imported = call(&client, "import_pdb_names", json!({"path": exe.0, "pdb": pdb, "apply": true})).await;
         assert_eq!(imported["ok"], true, "{imported}");
-        let width = if arch == "x64" { 8 } else { 4 };
+        let width = if arch == "x86" { 4 } else { 8 };
         let decompile = |at: &'static str| {
             let path = exe.0.clone();
             let client = &client;
@@ -261,7 +277,7 @@ async fn virtual_calls_name_their_slot_targets_and_pass_this() {
         let comment = format!("Virtual call: vftable slot 3 (+{:#x}) -> geo::Sprite::name", 3 * width);
         assert!(code.contains(&comment), "{arch}:\n{code}");
         // `name()` ignores `this`, but the call still passes it.
-        let primary = if arch == "x64" { "param_1 + -0x20" } else { "param_1 + -0x14" };
+        let primary = if arch == "x86" { "param_1 + -0x14" } else { "param_1 + -0x20" };
         let call_text = code.split(&comment).nth(1).unwrap().lines().nth(1).unwrap();
         let arguments = call_text.rsplit_once("))(").unwrap().1;
         assert!(arguments.contains(primary), "{arch}: {call_text}");
@@ -276,11 +292,14 @@ async fn virtual_calls_name_their_slot_targets_and_pass_this() {
         call(&client, "set_signature", json!({"path": exe.0, "at": at, "text": "int4 measure(geo_Shape *shape);"}))
             .await;
         let code = decompile("measure").await;
-        for (slot, targets) in [
-            (1, "geo::Rect::area, geo::Circle::area"),
-            (2, "geo::Rect::perimeter, geo::Circle::perimeter"),
-            (3, "geo::Rect::name, geo::Shape::name, geo::Square::name, geo::Circle::name, geo::Sprite::name"),
-        ] {
+        // `geo::Shape`'s own table is not in the ARM64 fixture.
+        let names = match arch {
+            "arm64" => "geo::Rect::name, geo::Square::name, geo::Circle::name, geo::Sprite::name",
+            _ => "geo::Rect::name, geo::Shape::name, geo::Square::name, geo::Circle::name, geo::Sprite::name",
+        };
+        for (slot, targets) in
+            [(1, "geo::Rect::area, geo::Circle::area"), (2, "geo::Rect::perimeter, geo::Circle::perimeter"), (3, names)]
+        {
             let comment = format!("vftable slot {slot} (+{:#x}) -> ", slot * width);
             let start = code.find(&comment).unwrap_or_else(|| panic!("{arch}: no slot {slot}:\n{code}"));
             let text: String = code[start + comment.len()..]
@@ -322,6 +341,30 @@ async fn operations_tables_and_unknown_objects_keep_the_default_indirect_call() 
     let code = decompile("count_twice").await;
     assert_eq!(code.matches("(**(code **)(*param_1 + 4))();").count(), 2, "{code}");
     assert!(!code.contains("Virtual call"), "{code}");
+}
+
+#[tokio::test]
+async fn structured_exception_scopes_are_reported_with_their_function() {
+    let client = connect().await;
+    for (arch, kind) in [("x64", "c_specific_handler"), ("arm64", "c_specific_handler"), ("x86", "except_handler3")] {
+        let exe = Copy::new(&format!("msvc-seh-{arch}.exe"));
+        call(&client, "import_pdb_names", json!({"path": exe.0, "pdb": exe.0.with_extension("pdb"), "apply": true}))
+            .await;
+        let page = call(&client, "exception_handlers", json!({"path": exe.0})).await;
+        assert_eq!((page["functions_total"].as_u64(), page["undecoded_handlers"].as_u64()), (Some(4), Some(0)));
+        let rows = page["functions"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["kind"] == kind), "{arch}: {rows:?}");
+        let nested = rows.iter().find(|row| row["name"].as_str().unwrap().ends_with("guarded_nested")).unwrap();
+        let scopes = nested["scopes"].as_array().unwrap();
+        assert_eq!(nested["scopes_total"], if arch == "x86" { 2 } else { 3 }, "{arch}");
+        // x64 and ARM64 give the guarded code; x86 the level that a frame slot holds there.
+        assert!(scopes.iter().all(|scope| scope["start"].is_null() == (arch == "x86")), "{arch}: {scopes:?}");
+        assert!(scopes.iter().all(|scope| scope["level"].is_null() == (arch != "x86")), "{arch}: {scopes:?}");
+        assert!(arch != "x86" || scopes[1]["enclosing"] == 0, "{scopes:?}");
+        let inside = address(&nested["function"]) + 8;
+        let one = call(&client, "exception_handlers", json!({"path": exe.0, "function": format!("{inside:#x}")})).await;
+        assert_eq!((one["total"].as_u64(), &one["functions"][0]["table"]), (Some(1), &nested["table"]), "{arch}");
+    }
 }
 
 #[tokio::test]
