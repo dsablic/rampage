@@ -37,7 +37,11 @@ def test_owned_stopped_fixture_registered_json_operations(tmp_path: Path) -> Non
     source, executable = tmp_path / "bridge_fixture.c", tmp_path / "bridge_fixture"
     source.write_text(
         "volatile unsigned char bridge_bytes[4] = {0x12, 0x34, 0x56, 0x78};\n"
-        "int main(void) { return bridge_bytes[0]; }\n"
+        "__attribute__((noinline)) int bridge_leaf(int depth) {\n"
+        "    if (depth) return bridge_leaf(depth - 1) + 1;\n"
+        "    return bridge_bytes[0];\n"
+        "}\n"
+        "int main(void) { return bridge_leaf(40); }\n"
     )
     subprocess.run(
         ["clang", "-g", "-O0", str(source), "-o", str(executable)],
@@ -86,6 +90,24 @@ def test_owned_stopped_fixture_registered_json_operations(tmp_path: Path) -> Non
         "    assert int(context['sp'], 16) == frame.GetSP()\n"
         "    assert all(name in context['registers'] for name in registers['data']['required_registers'])\n"
         "    target = debugger.GetSelectedTarget()\n"
+        "    frames, offset = [], 0\n"
+        "    while offset is not None:\n"
+        "        page = send('list_frames', expected_token=token, thread_id=thread.GetThreadID(),\n"
+        "                    offset=offset, limit=16)\n"
+        "        assert page['ok'], page\n"
+        "        frames += page['data']['items']\n"
+        "        offset = page['data']['next_offset']\n"
+        "    assert page['data']['unwind_ended'] and len(frames) == thread.GetNumFrames(), len(frames)\n"
+        "    names = [row['function'] for row in frames]\n"
+        "    assert names[:41] == ['bridge_leaf'] * 41 and names[41] == 'main', names\n"
+        "    program = target.GetModuleAtIndex(0)\n"
+        "    for index, row in enumerate(frames):\n"
+        "        frame = thread.GetFrameAtIndex(index)\n"
+        "        assert int(row['pc'], 16) == frame.GetPC() and row['module'], row\n"
+        "        assert row['module']['uuid'] == frame.GetModule().GetUUIDString(), row\n"
+        "        assert int(row['file_address'], 16) == frame.GetPCAddress().GetFileAddress(), row\n"
+        "    start = program.FindSymbol('bridge_leaf').GetStartAddress()\n"
+        "    assert start.GetFileAddress() < int(frames[1]['file_address'], 16) < start.GetFileAddress() + 256\n"
         "    location = target.FindFirstGlobalVariable('bridge_bytes').GetLoadAddress()\n"
         "    lldb_bridge.require_permission_description_support(lldb)\n"
         "    unknown = lldb.SBMemoryRegionInfo()\n"
@@ -123,7 +145,7 @@ def test_owned_stopped_fixture_registered_json_operations(tmp_path: Path) -> Non
     )
     commands = [
         "settings set target.disable-aslr false",
-        "breakpoint set -n main",
+        "breakpoint set -n bridge_leaf -c 'depth == 0'",
         "run",
         f"command script import {shlex.quote(str(bridge_path))}",
         f"command script import {shlex.quote(str(checks))}",

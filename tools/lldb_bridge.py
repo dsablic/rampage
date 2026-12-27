@@ -23,11 +23,14 @@ MAX_MAPPING_QUERIES = 1024
 MAX_RESOLUTION_WORK = 16384
 MAX_MODULE_SECTIONS = 4096
 MAX_SECTION_DEPTH = 32
+MAX_FRAMES = 1024
+MAX_FUNCTION_NAME = 512
 SESSION_ID = uuid.uuid4().hex
 OPERATIONS = {
     "describe_session": set(),
     "list_modules": {"offset", "limit"},
     "list_threads": {"offset", "limit"},
+    "list_frames": {"thread_id", "offset", "limit"},
     "read_registers": {"thread_id", "registers"},
     "read_memory": {"address", "size", "permissions", "thread_id"},
     "resolve_module_address": {"module_uuid", "file_address"},
@@ -223,10 +226,13 @@ def parse_request(command: str) -> dict[str, Any]:
         integer(token["process_unique_id"], "process_unique_id", 1, 2**64 - 1)
         integer(token["stop_id"], "stop_id", 0, 2**64 - 1)
         integer(token["target_index"], "target_index", 0, 2**32 - 2)
-    if operation in {"list_modules", "list_threads"}:
-        integer(request.get("offset", 0), "offset", 0, max(MAX_MODULES, MAX_THREADS))
+    if operation in {"list_modules", "list_threads", "list_frames"}:
+        most = (
+            MAX_FRAMES if operation == "list_frames" else max(MAX_MODULES, MAX_THREADS)
+        )
+        integer(request.get("offset", 0), "offset", 0, most)
         integer(request.get("limit", 32), "limit", 1, MAX_PAGE_ITEMS)
-    if operation == "read_registers" or "thread_id" in request:
+    if operation in {"read_registers", "list_frames"} or "thread_id" in request:
         integer(
             address(request.get("thread_id"), "thread_id"), "thread_id", 1, 2**64 - 2
         )
@@ -350,6 +356,8 @@ class QueryContext:
     module_handles: list[Any]
     threads: list[dict[str, Any]]
     register_contexts: dict[int, dict[str, Any]]
+    frames_request: tuple[int, int, int] | None
+    frames_context: dict[str, Any] | None
     mapping_context: list[dict[str, Any]] | None
     memory_request: tuple[int, int, str] | None
     mapping_queries: int
@@ -383,6 +391,8 @@ class QueryContext:
                 "expected_token does not identify the current backend session/process/stop",
             )
         self.register_contexts = {}
+        self.frames_request = None
+        self.frames_context = None
         self.mapping_context = None
         self.memory_request = None
         self.mapping_queries = 0
@@ -711,6 +721,122 @@ class QueryContext:
             "registers": {name: hex(value) for name, value in values.items()},
         }
 
+    def frame_module(
+        self, frame: Any, pc: int
+    ) -> tuple[dict[str, Any] | None, int | None, str | None]:
+        """The enumerated module and file address of a frame's PC, or why there is none."""
+        location = frame.GetPCAddress()
+        module = location.GetModule() if location.IsValid() else None
+        if module is None or not module.IsValid():
+            return None, None, "no module of the session contains this address"
+        index = next(
+            (
+                index
+                for index, handle in enumerate(self.module_handles)
+                if handle == module
+            ),
+            None,
+        )
+        if index is None:
+            raise QueryError(
+                "state_changed", "frame module is not in the enumerated module list"
+            )
+        if location.GetLoadAddress(self.target) != pc:
+            raise QueryError(
+                "unavailable", "frame PC differs from its module-qualified address"
+            )
+        row = self.modules[index]
+        name = {"index": index, "name": row["name"], "uuid": row["uuid"]}
+        file_address = location.GetFileAddress()
+        if file_address == self.lldb.LLDB_INVALID_ADDRESS:
+            return name, None, "the module gives this address no file address"
+        return (
+            name,
+            backend_integer(file_address, "frame file address", 0, 2**64 - 2),
+            None,
+        )
+
+    def read_frame(self, frame: Any, index: int) -> dict[str, Any]:
+        width = 2 ** (8 * self.target_context[2])
+        if backend_integer(frame.GetFrameID(), "frame ID", 0, 2**32 - 1) != index:
+            raise QueryError(
+                "unavailable", "LLDB frame identity differs from its index"
+            )
+        pc = backend_integer(frame.GetPC(), "frame PC", 0, width - 1)
+        stack = {}
+        for field, value in (("sp", frame.GetSP()), ("cfa", frame.GetCFA())):
+            stack[field] = (
+                None
+                if value == self.lldb.LLDB_INVALID_ADDRESS
+                else hex(backend_integer(value, f"frame {field}", 0, width - 1))
+            )
+        flags = {"inlined": frame.IsInlined(), "artificial": frame.IsArtificial()}
+        if any(type(flag) is not bool for flag in flags.values()):
+            raise QueryError("unavailable", "invalid LLDB frame flags")
+        name = frame.GetFunctionName()
+        if name is not None and not isinstance(name, str):
+            raise QueryError("unavailable", "invalid LLDB frame function name")
+        module, file_address, reason = self.frame_module(frame, pc)
+        return {
+            "index": index,
+            "pc": hex(pc),
+            "pc_kind": "stop" if index == 0 else "caller",
+            **stack,
+            **flags,
+            "function": name[:MAX_FUNCTION_NAME] if name else None,
+            "function_truncated": bool(name) and len(name) > MAX_FUNCTION_NAME,
+            "module": module,
+            "file_address": None if file_address is None else hex(file_address),
+            "unqualified_reason": reason,
+        }
+
+    def read_frames(self, identity: int, offset: int, limit: int) -> dict[str, Any]:
+        """One page of LLDB's unwind of a stopped thread, unwinding no further than the page needs.
+
+        SBThread.GetNumFrames unwinds the whole stack, however deep; GetFrameAtIndex stops at the index.
+        """
+        self.ensure_identity()
+        expected = next(
+            (row for row in self.threads if row["thread_id"] == hex(identity)), None
+        )
+        if expected is None:
+            raise QueryError(
+                "unavailable", "requested thread is not a member of the stopped process"
+            )
+        evidence = self.thread_stop_evidence(expected)
+        thread = self.process.GetThreadByID(identity)
+        items: list[dict[str, Any]] = []
+        ended = False
+        for index in range(offset, min(offset + limit, MAX_FRAMES)):
+            self.ensure_selected_thread_context(thread, expected)
+            frame = thread.GetFrameAtIndex(index)
+            if not frame.IsValid():
+                ended = True
+                break
+            items.append(self.read_frame(frame, index))
+        self.ensure_selected_thread_context(thread, expected)
+        end = offset + len(items)
+        if not items and offset < MAX_FRAMES:
+            if offset == 0:
+                raise QueryError("unavailable", "thread has no valid stack frame")
+            raise QueryError("invalid_request", "offset exceeds the unwound frames")
+        if not ended and end < MAX_FRAMES:
+            ended = not thread.GetFrameAtIndex(end).IsValid()
+            self.ensure_selected_thread_context(thread, expected)
+        return {
+            "thread_id": hex(identity),
+            "stop_evidence": evidence,
+            "items": items,
+            "offset": offset,
+            "next_offset": None if ended or end >= MAX_FRAMES else end,
+            "unwind_ended": ended,
+            "frame_limit": MAX_FRAMES,
+            "pc_semantics": "a stop PC is the next instruction to run; a caller PC is normally the return "
+            "address after its call, and the interrupted instruction below a signal or trap frame",
+            "source": "LLDB unwinder",
+            "proven_flow": False,
+        }
+
     def data_byte_order(
         self, registers: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -798,6 +924,11 @@ class QueryContext:
                     raise QueryError(
                         "state_changed", "fresh frame/register/status context changed"
                     )
+            if (
+                self.frames_request is not None
+                and self.read_frames(*self.frames_request) != self.frames_context
+            ):
+                raise QueryError("state_changed", "stack frames changed")
             if (
                 self.memory_request is not None
                 and self.read_mappings(*self.memory_request) != self.mapping_context
@@ -1257,6 +1388,14 @@ class QueryContext:
             self.resolution_module, self.resolution_section = module, section
             self.resolution_hierarchy = hierarchy
             return data
+        if operation == "list_frames":
+            self.frames_request = (
+                address(request["thread_id"], "thread_id"),
+                request.get("offset", 0),
+                request.get("limit", 32),
+            )
+            self.frames_context = self.read_frames(*self.frames_request)
+            return self.frames_context
         registers = None
         if operation == "read_registers" or "thread_id" in request:
             identity = address(request["thread_id"], "thread_id")

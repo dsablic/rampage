@@ -163,6 +163,25 @@ mod unix {
     }
 
     #[test]
+    fn stack_frames_are_queried_for_an_explicit_thread() {
+        let mut socket = Socket::new();
+        let expected = json!({"version":1,"operation":"list_frames","expected_token":token(),"thread_id":"0x2a",
+            "offset":32,"limit":8});
+        let sent = expected.clone();
+        let server = socket.serve(1, move |received| {
+            assert_eq!(received, sent);
+            let mut response = success("list_frames");
+            response["data"] = json!({"thread_id":"0x2a","offset":32,"next_offset":40,"unwind_ended":false,"items":[]});
+            response
+        });
+        let output = socket.query(&expected);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["data"]["next_offset"], 40);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn module_resolution_missing_uuid_token_or_invalid_addresses_never_connect() {
         let socket = Socket::new();
         let valid = json!({"version":1,"operation":"resolve_module_address","expected_token":token(),

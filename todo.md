@@ -2426,8 +2426,10 @@ If they do not transfer, fix the demonstrated general limitation before starting
 
 ### P1: confirm selected links at runtime (after the first static effect map)
 
-- [ ] Add bounded read-only stack-frame enumeration to the existing stop-token-pinned LLDB protocol and
-  API/CLI/MCP; include thread/frame identity and qualified module/image/load addresses with explicit failures.
+- [x] (2026-12-28) Add bounded read-only stack-frame enumeration to the existing stop-token-pinned LLDB protocol and
+  API/CLI/MCP; include thread/frame identity and qualified module/image/load addresses with explicit failures. Done:
+  `list_frames` ([protocol](docs/lldb-query.md#stack-frames)). On an owned recursive program every frame agrees with
+  LLDB's own.
 - [ ] Replace the custom stack-walk script in the authorized disposable-host experiment with rampage queries.
 - [ ] Observe one selected processing callback and one parameter/state path when safely reachable, then compare
   them with the static map. Keep registered, reachable and observed-execution claims separate.

@@ -680,7 +680,10 @@ fn validate_session(session: &Value, request: &DebuggerCaptureRequest) -> Result
     let operations = session["operations"].as_array().ok_or_else(|| invalid("unknown session operations"))?;
     let expected =
         ["describe_session", "list_modules", "list_threads", "read_registers", "read_memory", "resolve_module_address"];
-    if operations.len() != expected.len()
+    // `list_frames` came later: a bridge without it still serves a capture.
+    let frames = operations.iter().filter(|value| value.as_str() == Some("list_frames")).count();
+    if frames > 1
+        || operations.len() != expected.len() + frames
         || expected
             .iter()
             .any(|operation| operations.iter().filter(|value| value.as_str() == Some(*operation)).count() != 1)

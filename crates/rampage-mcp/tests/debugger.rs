@@ -198,6 +198,35 @@ async fn backend_failure_remains_json_and_an_mcp_error() {
 }
 
 #[tokio::test]
+async fn stack_frames_are_listed_with_their_modules_for_an_explicit_thread() {
+    let client = connect(RampageServer::with_groups([Group::Runtime])).await;
+    let base = json!({"version":1,"operation":"list_frames","expected_token":response()["token"],"thread_id":"0x2a"});
+    let mut socket = Socket::new();
+    let mut invalid = base.clone();
+    invalid.as_object_mut().unwrap().remove("thread_id");
+    let result = call(&client, "query_debugger", json!({"socket":socket.path,"request":invalid})).await;
+    assert_eq!(result.is_error, Some(true));
+    let sent = base.clone();
+    let server = socket.serve(move |request| {
+        assert_eq!(request["operation"], "list_frames");
+        assert_eq!(request["thread_id"], sent["thread_id"]);
+        assert_eq!(request["expected_token"], sent["expected_token"]);
+        assert!(request["response_budget"].as_u64().unwrap() <= 60000);
+        let mut result = response();
+        result["operation"] = json!("list_frames");
+        result["data"] = json!({"thread_id":"0x2a","offset":0,"next_offset":null,"unwind_ended":true,"items":[
+            {"index":0,"pc":"0x1804","file_address":"0x100000004","module":{"index":0,"name":"fixture","uuid":"ab"}}]});
+        result
+    });
+    let result = call(&client, "query_debugger", json!({"socket":socket.path,"request":base})).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let value: Value = serde_json::from_str(text(&result)).unwrap();
+    assert_eq!(value["data"]["items"][0]["file_address"], "0x100000004");
+    server.join().unwrap();
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn module_resolution_uses_shared_schema_budget_and_raw_qualified_results() {
     let client = connect(RampageServer::with_groups([Group::Runtime])).await;
     let tools = client.list_all_tools().await.unwrap();

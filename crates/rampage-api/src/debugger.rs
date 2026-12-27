@@ -12,6 +12,8 @@ use crate::ApiError;
 pub const MAX_DEBUGGER_REQUEST_BYTES: usize = 16_384;
 pub const MAX_DEBUGGER_RESPONSE_BYTES: usize = 262_144;
 const DEFAULT_RESPONSE_BYTES: usize = 65_536;
+/// The bridge unwinds no thread further than this.
+const MAX_FRAMES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +103,21 @@ pub enum DebuggerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         limit: Option<usize>,
     },
+    /// One page of a stopped thread's call stack as LLDB unwinds it, innermost frame first.
+    ListFrames {
+        #[schemars(range(min = 1, max = 1))]
+        version: u8,
+        expected_token: DebuggerToken,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        response_budget: Option<usize>,
+        thread_id: DebuggerAddress,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        #[schemars(range(max = 1024))]
+        offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        #[schemars(range(min = 1, max = 128))]
+        limit: Option<usize>,
+    },
     ReadRegisters {
         #[schemars(range(min = 1, max = 1))]
         version: u8,
@@ -162,6 +179,7 @@ impl DebuggerRequest {
             Self::DescribeSession { .. } => "describe_session",
             Self::ListModules { .. } => "list_modules",
             Self::ListThreads { .. } => "list_threads",
+            Self::ListFrames { .. } => "list_frames",
             Self::ReadRegisters { .. } => "read_registers",
             Self::ReadMemory { .. } => "read_memory",
             Self::ResolveModuleAddress { .. } => "resolve_module_address",
@@ -175,6 +193,7 @@ impl DebuggerRequest {
             }
             Self::ListModules { version, expected_token, response_budget, .. }
             | Self::ListThreads { version, expected_token, response_budget, .. }
+            | Self::ListFrames { version, expected_token, response_budget, .. }
             | Self::ReadRegisters { version, expected_token, response_budget, .. }
             | Self::ResolveModuleAddress { version, expected_token, response_budget, .. }
             | Self::ReadMemory { version, expected_token, response_budget, .. } => {
@@ -189,6 +208,7 @@ impl DebuggerRequest {
             Self::DescribeSession { response_budget, .. }
             | Self::ListModules { response_budget, .. }
             | Self::ListThreads { response_budget, .. }
+            | Self::ListFrames { response_budget, .. }
             | Self::ReadRegisters { response_budget, .. }
             | Self::ResolveModuleAddress { response_budget, .. }
             | Self::ReadMemory { response_budget, .. } => response_budget,
@@ -208,6 +228,12 @@ impl DebuggerRequest {
             Self::ListModules { offset, limit, .. } | Self::ListThreads { offset, limit, .. } => {
                 if offset.unwrap_or(0) > 4096 || !(1..=128).contains(&limit.unwrap_or(32)) {
                     return Err(invalid("offset must be in 0..=4096 and limit in 1..=128"));
+                }
+            }
+            Self::ListFrames { thread_id, offset, limit, .. } => {
+                validate_thread(thread_id)?;
+                if offset.unwrap_or(0) > MAX_FRAMES || !(1..=128).contains(&limit.unwrap_or(32)) {
+                    return Err(invalid("offset must be in 0..=1024 and limit in 1..=128"));
                 }
             }
             Self::ReadRegisters { thread_id, registers, .. } => {

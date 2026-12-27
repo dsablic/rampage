@@ -81,6 +81,8 @@ class Thread:
     sp_override: int | None = None
     registers: dict[str, int]
     frames: int = 0
+    callers: list[Caller]
+    unwound: list[int]
     queries: list[str]
     on_register: Callable[[str], None] | None = None
     process: Process | None = None
@@ -93,6 +95,8 @@ class Thread:
             "cpsr": 0,
         }
         self.queries = []
+        self.callers = []
+        self.unwound = []
 
     def IsValid(self) -> bool:
         return self.valid
@@ -113,8 +117,15 @@ class Thread:
             else SimpleNamespace(IsValid=lambda: False)
         )
 
+    def GetNumFrames(self) -> int:
+        raise AssertionError("counting frames unwinds the whole stack")
+
     def GetFrameAtIndex(self, index: int) -> Any:
-        assert index == 0
+        self.unwound.append(index)
+        if index:
+            if index > len(self.callers):
+                return SimpleNamespace(IsValid=lambda: False)
+            return self.callers[index - 1].frame(index)
         self.frames += 1
         pc = (
             self.pc_override
@@ -131,7 +142,25 @@ class Thread:
             GetFrameID=lambda: self.frame_id,
             GetPC=lambda: pc,
             GetSP=lambda: sp,
+            GetCFA=lambda: sp + 0x10,
+            IsInlined=lambda: False,
+            IsArtificial=lambda: False,
+            GetFunctionName=lambda: "stopped_here",
+            GetPCAddress=lambda: self.locate(pc),
             FindRegister=self.find_register,
+        )
+
+    def locate(self, pc: int) -> Any:
+        """The address in the first module, whose only section is loaded at 0x1000."""
+        assert self.process is not None
+        section = self.process.module_section
+        inside = (
+            section is not None and section.load <= pc < section.load + section.size
+        )
+        return (
+            ResolvedAddress(section, pc - section.load)
+            if inside
+            else ResolvedAddress(None, 0)
         )
 
     def find_register(self, name: str) -> Any:
@@ -141,6 +170,40 @@ class Thread:
             self.on_register(name)
         return SimpleNamespace(
             IsValid=lambda: value is not None, GetValueAsUnsigned=lambda error: value
+        )
+
+
+class Caller:
+    """One frame above the stopped one."""
+
+    pc: int
+    name: str | None
+    location: Any
+    inlined: bool
+    identity: int | None
+
+    def __init__(
+        self,
+        pc: int,
+        name: str | None,
+        location: Any,
+        inlined: bool = False,
+        identity: int | None = None,
+    ) -> None:
+        self.pc, self.name, self.location = pc, name, location
+        self.inlined, self.identity = inlined, identity
+
+    def frame(self, index: int) -> Any:
+        return SimpleNamespace(
+            IsValid=lambda: True,
+            GetFrameID=lambda: index if self.identity is None else self.identity,
+            GetPC=lambda: self.pc,
+            GetSP=lambda: 0x8000 + 0x20 * index,
+            GetCFA=lambda: 2**64 - 1,
+            IsInlined=lambda: self.inlined,
+            IsArtificial=lambda: False,
+            GetFunctionName=lambda: self.name,
+            GetPCAddress=lambda: self.location,
         )
 
 
@@ -377,6 +440,7 @@ class Process:
     on_read: Callable[[], None] | None = None
     short_read: bool = False
     failed_read: bool = False
+    module_section: Section | None = None
 
     def __init__(self) -> None:
         self.threads = [Thread()]
@@ -449,6 +513,7 @@ class Target:
 
     def __init__(self) -> None:
         self.process, self.modules = Process(), [Module()]
+        self.process.module_section = self.modules[0].sections[0]
 
     def IsValid(self) -> bool:
         return self.valid
@@ -566,6 +631,17 @@ def resolve_address(
         "resolve_module_address",
         expected_token=expected,
         **({"module_uuid": Module.uuid, "file_address": "0x100000004"} | fields),
+    )
+
+
+def list_frames(
+    environment: Any, expected: dict[str, Any], **fields: Any
+) -> dict[str, Any]:
+    return send(
+        environment,
+        "list_frames",
+        expected_token=expected,
+        **({"thread_id": 1} | fields),
     )
 
 
@@ -2565,3 +2641,153 @@ def test_existing_operations_keep_their_original_module_header_observation(
     if operation == "list_modules":
         assert response["data"]["items"][0]["runtime_base"] == hex(module.runtime)
         assert response["data"]["items"][0]["image_base"] == hex(module.image)
+
+
+def stack(environment: Any, depth: int) -> None:
+    section = environment.target.modules[0].sections[0]
+    environment.thread.callers = [
+        Caller(
+            0x1100 + 4 * index,
+            f"caller_{index}",
+            ResolvedAddress(section, 0x100 + 4 * index),
+        )
+        for index in range(depth)
+    ]
+
+
+def test_frames_carry_thread_stop_and_module_qualified_addresses(
+    environment: Any,
+) -> None:
+    stack(environment, 2)
+    environment.thread.callers[0].inlined = True
+    response = list_frames(environment, token(environment))
+    assert response["ok"], response
+    data = response["data"]
+    assert (data["thread_id"], data["offset"], data["next_offset"]) == ("0x1", 0, None)
+    assert data["unwind_ended"] is True and data["proven_flow"] is False
+    assert data["stop_evidence"]["stop_reason"] == 3
+    assert [row["index"] for row in data["items"]] == [0, 1, 2]
+    assert [row["pc_kind"] for row in data["items"]] == ["stop", "caller", "caller"]
+    assert [row["inlined"] for row in data["items"]] == [False, True, False]
+    assert data["items"][0] == {
+        "index": 0,
+        "pc": "0x1000",
+        "pc_kind": "stop",
+        "sp": "0x8000",
+        "cfa": "0x8010",
+        "inlined": False,
+        "artificial": False,
+        "function": "stopped_here",
+        "function_truncated": False,
+        "module": {"index": 0, "name": "fixture", "uuid": Module.uuid},
+        "file_address": "0x100000000",
+        "unqualified_reason": None,
+    }
+    assert data["items"][2]["file_address"] == "0x100000104"
+    assert data["items"][2]["cfa"] is None
+
+
+def test_frame_pages_unwind_no_further_than_they_need(environment: Any) -> None:
+    stack(environment, 9)
+    expected = token(environment)
+    environment.thread.unwound.clear()
+    first = list_frames(environment, expected, limit=4)["data"]
+    assert (len(first["items"]), first["next_offset"], first["unwind_ended"]) == (
+        4,
+        4,
+        False,
+    )
+    assert max(environment.thread.unwound) == 4
+    second = list_frames(environment, expected, offset=4, limit=4)["data"]
+    assert [row["index"] for row in second["items"]] == [4, 5, 6, 7]
+    last = list_frames(environment, expected, offset=8, limit=4)["data"]
+    assert (len(last["items"]), last["next_offset"], last["unwind_ended"]) == (
+        2,
+        None,
+        True,
+    )
+    assert_error(list_frames(environment, expected, offset=11), "invalid_request")
+
+
+def test_a_deep_stack_stops_at_the_frame_limit_and_says_so(environment: Any) -> None:
+    stack(environment, 1500)
+    limit = environment.bridge.MAX_FRAMES
+    data = list_frames(environment, token(environment), offset=limit - 2, limit=8)[
+        "data"
+    ]
+    assert [row["index"] for row in data["items"]] == [limit - 2, limit - 1]
+    assert data["next_offset"] is None and data["unwind_ended"] is False
+    assert data["frame_limit"] == limit
+    assert max(environment.thread.unwound) == limit - 1
+
+
+def test_a_frame_outside_every_module_is_listed_with_the_reason(
+    environment: Any,
+) -> None:
+    environment.thread.callers = [Caller(0x9000, None, ResolvedAddress(None, 0))]
+    row = list_frames(environment, token(environment))["data"]["items"][1]
+    assert (row["pc"], row["module"], row["file_address"]) == ("0x9000", None, None)
+    assert row["function"] is None
+    assert row["unqualified_reason"] == "no module of the session contains this address"
+
+
+def test_long_function_names_are_cut_and_marked(environment: Any) -> None:
+    stack(environment, 1)
+    environment.thread.callers[0].name = "n" * 5000
+    row = list_frames(environment, token(environment))["data"]["items"][1]
+    assert row["function"] == "n" * environment.bridge.MAX_FUNCTION_NAME
+    assert row["function_truncated"] is True
+
+
+def test_inconsistent_frames_refuse_the_whole_page(environment: Any) -> None:
+    expected = token(environment)
+    section = environment.target.modules[0].sections[0]
+    foreign = Module("other")
+    for caller, code in [
+        (Caller(0x1104, "a", ResolvedAddress(section, 0x100)), "unavailable"),
+        (
+            Caller(0x1100, "a", ResolvedAddress(section, 0x100), identity=7),
+            "unavailable",
+        ),
+        (Caller(0x1000, "a", ResolvedAddress(foreign.sections[0], 0)), "state_changed"),
+        (Caller(True, "a", ResolvedAddress(section, 0)), "unavailable"),
+    ]:
+        environment.thread.callers = [caller]
+        assert_error(list_frames(environment, expected), code)
+    environment.thread.callers = []
+    environment.thread.frame_valid = False
+    assert_error(list_frames(environment, expected), "unavailable")
+
+
+def test_frames_need_a_current_stop_and_an_enumerated_thread(environment: Any) -> None:
+    stack(environment, 1)
+    expected = token(environment)
+    assert_error(list_frames(environment, expected, thread_id=99), "unavailable")
+    assert_error(list_frames(environment, expected | {"stop_id": 11}), "stale_token")
+    for fields in [
+        {"thread_id": 0},
+        {"limit": 129},
+        {"limit": 0},
+        {"offset": 1025},
+        {"registers": ["pc"]},
+    ]:
+        assert_error(list_frames(environment, expected, **fields), "invalid_request")
+    environment.thread.reason = 0
+    environment.thread.stopped = False
+    assert_error(list_frames(environment, expected), "unavailable")
+
+
+def test_a_stack_that_changes_during_the_query_is_refused(
+    environment: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack(environment, 1)
+    expected = token(environment)
+    original = Thread.GetFrameAtIndex
+
+    def moving(thread: Thread, index: int) -> Any:
+        if index == 1:
+            thread.callers[0].name = f"caller {len(thread.unwound)}"
+        return original(thread, index)
+
+    monkeypatch.setattr(Thread, "GetFrameAtIndex", moving)
+    assert_error(list_frames(environment, expected), "state_changed")

@@ -1162,7 +1162,8 @@ pub fn file_tools() -> Vec<FileTool> {
             group: Group::Runtime,
             name: "query_debugger",
             description: "Read a stopped LLDB session through the Unix socket of an operator-started \
-                rampage-query-serve: describe_session, list_modules, list_threads, read_registers, read_memory or \
+                rampage-query-serve: describe_session, list_modules, list_threads, list_frames (a thread's call \
+                stack, each frame with its module and file address), read_registers, read_memory or \
                 resolve_module_address. Read-only: nothing attaches, resumes or writes. Start with describe_session; \
                 every later request needs expected_token from a previous response. Lower the page or memory size if a \
                 response passes 60000 bytes.",

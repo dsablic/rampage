@@ -1160,6 +1160,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   three test programs built with SDK 2.1.1, 530 of 748 library functions are named (179 before); no name is wrong.
 - More library functions of Cortex-M firmware are named from their callers, where training holds several versions of
   the caller and what its callees do tells them apart.
+- `query_debugger` and `runtime debugger query` list the call stack of a thread in a stopped LLDB session
+  (`list_frames`), each frame with its module's UUID and the address in that module's image.
 
 ## 1.22.1 (2026-12-05)
 

@@ -73,6 +73,7 @@ sensitive: use an authorized local client and do not share responses externally 
 | `describe_session` | Optional `expected_token` |
 | `list_modules` | `expected_token`, optional `offset`, `limit` |
 | `list_threads` | `expected_token`, optional `offset`, `limit` |
+| `list_frames` | `expected_token`, `thread_id`, optional `offset`, `limit` |
 | `read_registers` | `expected_token`, `thread_id`, optional `registers` |
 | `read_memory` | `expected_token`, `address`, `size`, exact `permissions`, optional `thread_id` |
 | `resolve_module_address` | `expected_token`, explicit `module_uuid`, `file_address` |
@@ -85,7 +86,8 @@ arbitrary debugger commands.
 ## Limits and evidence
 
 - Requests: 16 KiB; responses: at most 256 KiB; memory reads: at most 64 KiB.
-- Enumeration: at most 4,096 modules/threads; pages: at most 128 items; mapping queries: at most 1,024.
+- Enumeration: at most 4,096 modules/threads and 1,024 frames of a thread; pages: at most 128 items; mapping
+  queries: at most 1,024.
 - Memory requires complete readable coverage and exact known permissions. Unknown SDK permission states,
   contradictory descriptions and SDKs that cannot distinguish unknown from denied permissions refuse reads.
 - Target, module and thread provenance are rechecked. Register-bearing requests resolve fresh frames and
@@ -109,6 +111,31 @@ inspection, but it cannot authorize snapshot export. Neither `SBTarget.GetByteOr
 register read or target-expression fallback. See [runtime data order](runtime-data-order.md) for the pinned
 SDK/architecture evidence, the status of older ARM64 export measurements and the acceptance boundary; the
 [snapshot guide](runtime-snapshots.md#export-from-lldb) describes the supported x86-64/ARM32 export workflow.
+
+## Stack frames
+
+`list_frames` returns one page of a stopped thread's call stack as LLDB unwinds it, innermost frame first:
+
+```json
+{"version":1,"operation":"list_frames","expected_token":{},"thread_id":"0x2a","offset":0,"limit":32}
+```
+
+(`expected_token` is the returned token.) Each frame has its `index`, `pc`, `sp` and `cfa` (null where LLDB has none),
+whether it is `inlined` or `artificial`, the `function` name LLDB's symbols give (cut at 512 characters, marked by
+`function_truncated`), and where the PC lies: the `module` (its `list_modules` index, name and UUID) and the
+`file_address` in it, the image virtual address rampage's other commands take. A PC outside every module, as in
+generated code, keeps its raw address with `unqualified_reason`. To check an address against the module's sections and
+memory mapping, pass the UUID and `file_address` to `resolve_module_address`.
+
+`pc_kind` is `stop` for frame 0, whose PC is the next instruction to run. It is `caller` for the others: normally the
+return address, so the call is the instruction before it, but the interrupted instruction below a signal or trap frame.
+The bridge unwinds no further than the page needs. `unwind_ended` says LLDB gave no further frame; that is where its
+unwinder stopped, not proof that the stack ends there. At the 1,024-frame limit `next_offset` is null and `unwind_ended`
+false.
+
+A thread that is not in the session, a thread without stop evidence, a frame whose identity, PC or module disagrees
+with the session, and frames that differ when read again fail the whole request. A call stack shows which calls were
+active at this stop (`proven_flow` is false): it does not show that data flowed along them.
 
 ## Module-qualified address observations
 

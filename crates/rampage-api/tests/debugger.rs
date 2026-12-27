@@ -72,6 +72,39 @@ fn module_resolution_requires_bounded_sdk_uuid_address_and_explicit_token() {
 }
 
 #[test]
+fn frame_pages_need_a_thread_and_a_stop_token_and_are_bounded() {
+    let frames = json!({"version":1,"operation":"list_frames","expected_token":token(),"thread_id":"0x2a"});
+    let paged = json!({"version":1,"operation":"list_frames","expected_token":token(),"thread_id":42,
+        "offset":1024,"limit":128,"response_budget":1024});
+    for value in [&frames, &paged] {
+        let request = DebuggerRequest::from_json(&value.to_string()).unwrap();
+        assert_eq!(request.operation(), "list_frames");
+        assert_eq!(&serde_json::to_value(request).unwrap(), value);
+    }
+    for (field, value) in [
+        ("thread_id", json!(0)),
+        ("thread_id", Value::Null),
+        ("expected_token", Value::Null),
+        ("offset", json!(1025)),
+        ("offset", json!(-1)),
+        ("limit", json!(0)),
+        ("limit", json!(129)),
+        ("limit", Value::Null),
+        ("registers", json!(["pc"])),
+        ("expression", json!("frame variable")),
+    ] {
+        let mut invalid = frames.clone();
+        invalid[field] = value;
+        assert!(DebuggerRequest::from_json(&invalid.to_string()).is_err(), "{invalid}");
+    }
+    for field in ["thread_id", "expected_token"] {
+        let mut invalid = frames.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(DebuggerRequest::from_json(&invalid.to_string()).is_err());
+    }
+}
+
+#[test]
 fn typed_resolution_schema_requires_uuid_file_address_and_stop_token() {
     let schema = serde_json::to_value(schemars::schema_for!(DebuggerRequest)).unwrap();
     let variant = schema["oneOf"]
@@ -171,9 +204,15 @@ fn file_tool_schema_requires_explicit_socket_and_read_only_request() {
     assert!(required.contains(&json!("socket")) && required.contains(&json!("request")));
     assert!(tool.input_schema["properties"].get("path").is_none());
     let schema = tool.input_schema.to_string();
-    for operation in
-        ["describe_session", "list_modules", "list_threads", "read_registers", "read_memory", "resolve_module_address"]
-    {
+    for operation in [
+        "describe_session",
+        "list_modules",
+        "list_threads",
+        "list_frames",
+        "read_registers",
+        "read_memory",
+        "resolve_module_address",
+    ] {
         assert!(schema.contains(operation));
     }
     assert!(!schema.contains("command") && !schema.contains("expression") && !schema.contains("attach"));

@@ -24,8 +24,15 @@ use crate::workspace::{Job, Workspace};
 const TIMEOUT_MS: u64 = 3000;
 #[cfg(test)]
 const TIMEOUT_MS: u64 = 30_000;
-const OPERATIONS: [&str; 6] =
-    ["describe_session", "list_modules", "list_threads", "read_registers", "read_memory", "resolve_module_address"];
+const OPERATIONS: [&str; 7] = [
+    "describe_session",
+    "list_modules",
+    "list_threads",
+    "read_registers",
+    "read_memory",
+    "resolve_module_address",
+    "list_frames",
+];
 
 pub(crate) struct Debugger {
     pub shown: bool,
@@ -964,6 +971,7 @@ impl Workflow {
             DebuggerRequest::DescribeSession { expected_token, .. } => expected_token.as_ref(),
             DebuggerRequest::ListModules { expected_token, .. }
             | DebuggerRequest::ListThreads { expected_token, .. }
+            | DebuggerRequest::ListFrames { expected_token, .. }
             | DebuggerRequest::ReadRegisters { expected_token, .. }
             | DebuggerRequest::ReadMemory { expected_token, .. }
             | DebuggerRequest::ResolveModuleAddress { expected_token, .. } => Some(expected_token),
@@ -1111,6 +1119,9 @@ impl Workflow {
             }
             DebuggerRequest::ResolveModuleAddress { .. } => {
                 return Err("Use the guarded static-resolution view.".into());
+            }
+            DebuggerRequest::ListFrames { .. } => {
+                return Err("Use the raw request view for stack frames.".into());
             }
         }
         Ok(())
@@ -2239,6 +2250,7 @@ fn template(index: usize) -> String {
     let fields = match index {
         1 | 2 => ",\n  \"offset\": 0,\n  \"limit\": 32",
         3 => ",\n  \"thread_id\": \"REPLACE_THREAD_ID\"",
+        6 => ",\n  \"thread_id\": \"REPLACE_THREAD_ID\",\n  \"offset\": 0,\n  \"limit\": 32",
         5 => ",\n  \"module_uuid\": \"REPLACE_MODULE_UUID\",\n  \"file_address\": \"REPLACE_FILE_ADDRESS\"",
         _ => ",\n  \"address\": \"REPLACE_ADDRESS\",\n  \"size\": 64,\n  \"permissions\": \"r--\"",
     };

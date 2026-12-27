@@ -134,7 +134,7 @@ fn replies(binary: &Binary, request: &DebuggerCaptureRequest) -> Vec<Value> {
         "target_byte_order": "little", "data_byte_order": data_order, "address_byte_size": 8,
         "module_count": 1, "thread_count": 1,
         "operations": [
-            "describe_session", "list_modules", "list_threads", "read_registers", "read_memory",
+            "describe_session", "list_frames", "list_modules", "list_threads", "read_registers", "read_memory",
             "resolve_module_address",
         ],
         "limits": {
@@ -398,6 +398,24 @@ fn nine_queries_prepare_without_publishing_and_explicit_compare_uses_exact_origi
     assert_eq!(comparison.changed_bytes, 0);
     assert_eq!(comparison.unavailable_bytes, 0);
     assert_eq!(std::fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
+}
+
+#[test]
+fn a_bridge_without_frame_listing_still_serves_a_capture_and_other_operations_refuse() {
+    let mut fixture = Fixture::new();
+    for index in [0, 8] {
+        fixture.replies[index]["data"]["operations"].as_array_mut().unwrap().retain(|name| name != "list_frames");
+    }
+    let server = fixture.server();
+    fixture.prepare(&server.path).unwrap();
+    assert_eq!(server.finish().len(), 9);
+    for extra in ["list_frames", "write_memory"] {
+        let mut fixture = Fixture::new();
+        fixture.replies[0]["data"]["operations"].as_array_mut().unwrap().push(json!(extra));
+        let server = fixture.server();
+        assert!(fixture.prepare(&server.path).is_err(), "{extra}");
+        assert_eq!(server.finish().len(), 1);
+    }
 }
 
 #[test]
