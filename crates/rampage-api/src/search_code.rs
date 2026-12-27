@@ -2439,6 +2439,23 @@ mod tests {
         assert!(!matched.contains(&earlier), "{needle:?}: {earlier:#x} is another literal");
     }
 
+    /// The headers of a position-independent image that another linker linked: the words are 0 in the file, and the
+    /// loader writes the addresses.
+    #[test]
+    fn go_headers_that_the_loader_fills_bound_literals() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin/go-headers-x64-pie.elf");
+        let project = Project::new(Binary::open(path).unwrap());
+        let headers = project.go_strings(&project.analysis().unwrap().program).expect("Go image");
+        let texts: BTreeSet<_> = headers
+            .in_range(0, u64::MAX)
+            .iter()
+            .filter_map(|header| std::str::from_utf8(project.binary.read(header.start, header.length?)?).ok())
+            .collect();
+        for text in ["brisk and early", "rather overcast", "quite undecided"] {
+            assert!(texts.contains(text), "{text:?} not among {} literals", texts.len());
+        }
+    }
+
     /// A literal referenced only from a static `{ptr, len}` header in data gets a start and its exact length: the
     /// code-referenced literal before it ends at its start, and its own text ends at the header length.
     #[test]

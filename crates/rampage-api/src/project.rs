@@ -1645,7 +1645,9 @@ impl Project {
     /// The static `{ptr, len}` string headers of a Go image, read once; `None` outside Go images.
     pub(crate) fn go_strings(&self, program: &Program) -> Option<&crate::go_strings::GoStrings> {
         self.binary.go_table.is_some().then(|| {
-            self.go_strings.get_or_init(|| crate::go_strings::read(&self.binary, program, self.scanned_strings()))
+            self.go_strings.get_or_init(|| {
+                crate::go_strings::read(&self.binary, self.loaded_pointers(), program, self.scanned_strings())
+            })
         })
     }
 

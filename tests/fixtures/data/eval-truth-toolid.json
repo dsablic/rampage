@@ -595,6 +595,7 @@
     "../bin/Microsoft.Bcl.HashCode.dll.LICENSE.txt": "not a binary",
     "../bin/frame-args-arm.elf": "a hard-float A32 C executable for unoptimised callees and the arguments they only seem to read, built with clang and lld without a libc (build-unsure-args.sh)",
     "../bin/frame-args-arm64.elf": "an AArch64 C executable for unoptimised callees and the arguments they only seem to read, built with clang and lld without a libc (build-unsure-args.sh)",
+    "../bin/go-headers-x64-pie.elf": "a position-independent x86-64 Go program linked by ld.lld, whose string headers only the relocation records fill (build-go-headers.sh)",
     "../bin/frame-args-mips.elf": "a big-endian MIPS32 C executable for unoptimised callees and the arguments they only seem to read, built with clang and lld without a libc (build-unsure-args.sh)",
     "../bin/frame-args-mips64.elf": "a big-endian MIPS64 C executable for unoptimised callees and the arguments they only seem to read, built with clang and lld without a libc (build-unsure-args.sh)",
     "../bin/frame-args-ppc.elf": "a 32-bit PowerPC C executable for unoptimised callees and the arguments they only seem to read, built with clang and lld without a libc (build-unsure-args.sh)",

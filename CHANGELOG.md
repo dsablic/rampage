@@ -986,6 +986,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - A decompiler or plugin worker ends when the process that started it is killed by a signal. It went on for as long as
   its function took.
 
+- The literals of a Go program that another linker linked as position-independent (with cgo) are told apart by the
+  string headers in its data. Those pointers are 0 in the file, and the addresses in the relocation records were not
+  used.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

@@ -470,9 +470,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 - Go string literal bounds come from code references and pointer-aligned static `{ptr, len}` headers in data
   that point into a printable region of the string blob. Code references win: a header may not run across a
   code-referenced start, and disagreeing header lengths give only a start. Not covered: literals that start with
-  `\n` or a non-ASCII byte (the pointer must land on printable ASCII); headers in externally linked ELF PIE
-  images, whose pointer words are stored as 0 and filled by RELA relocations; and headers the program builds at
-  run time. The scan stops after 256 MiB of data or 1,048,576 candidates, and `list_strings` notes then say some
+  `\n` or a non-ASCII byte (the pointer must land on printable ASCII), and headers the program builds at run
+  time. The scan stops after 256 MiB of data or 1,048,576 candidates, and `list_strings` notes then say some
   starts are missing. Such literals still end at the next referenced literal.
 - Encrypted or packed code is detected, not unpacked: a stretch of code judged `likely_encrypted_or_packed` (see
   [triage](features.md#triage-and-detection)) is left out of function discovery, so a protected or packed binary

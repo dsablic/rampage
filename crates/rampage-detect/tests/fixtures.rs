@@ -268,6 +268,7 @@ fn detect_it_easy_signatures_fire_only_where_expected_across_every_fixture() {
     found.sort();
     let expected = [
         "bin/buildinfo-go-x64.elf: Go",
+        "bin/go-headers-x64-pie.elf: Go",
         "bin/gotypes-go1.16-x86.elf: Go",
         "bin/gotypes-go1.20-x64.elf: Go",
         "bin/gotypes-go1.26-x86.elf: Go",

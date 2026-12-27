@@ -56,6 +56,7 @@
     "bin/frame-args-ppc.elf": "115b3e51d8f84014e045c4e36fd897f4468585170b476ec9d4bd702c1f1acfae",
     "bin/frame-args-riscv64.elf": "ece85d6ee3750329d1c4d11725fefa663d795b0c1f13d702cbf09a34717776ec",
     "bin/frame-args-x64.elf": "e2f0fe4c32542c8cea9d78f3dc9c444a757ca9f8cbefbb194f1d95fe1477fbd3",
+    "bin/go-headers-x64-pie.elf": "2956c0b69b083a007ffc981781b09f1866369a718fa3dc9dc2ddfe06b1beee88",
     "bin/gotypes-go1.16-x86.elf": "eabcb2ae892392be25b61bb8cf852eb6ac1a91144b034d15af185b3e37c1d5d3",
     "bin/gotypes-go1.20-x64.elf": "f5bb51d514ae07592778ff1dc80694a3fd7e3f6a24da446cc8406a3041fdfe6f",
     "bin/gotypes-go1.26-x86.elf": "5c3917c7f3c3980fb1a66549edd56bc7c6e8cdc03606aae74625c0ee277400fa",

@@ -9,7 +9,7 @@
 
 use rampage_analysis::discover::{Program, XrefKind};
 use rampage_analysis::strings::{Encoding, FoundString};
-use rampage_loaders::{Binary, SectionKind};
+use rampage_loaders::{Binary, LoadedPointers, SectionKind};
 
 /// Data bytes scanned for headers, across all sections.
 const MAX_SCAN_BYTES: usize = 256 << 20;
@@ -89,8 +89,8 @@ fn blob_regions(runs: &[(u64, u64)], targets: &[u64]) -> Vec<(u64, u64)> {
 /// Reads the `{ptr, len}` headers in a Go image's non-code sections. Conservative: the pointer must land on
 /// printable text inside one Go string blob region, and the literal must stay inside that region, be at most
 /// [`MAX_LENGTH`] bytes, valid UTF-8, free of NUL bytes, and must not run across a code-referenced start. Only
-/// call this for images recognised as Go.
-pub(crate) fn read(binary: &Binary, program: &Program, strings: &[FoundString]) -> GoStrings {
+/// call this for images recognised as Go. `loaded` are the words that the loader fills, which the file may hold as 0.
+pub(crate) fn read(binary: &Binary, loaded: &LoadedPointers, program: &Program, strings: &[FoundString]) -> GoStrings {
     let Some(pointer) = binary.arch.pointer_size().filter(|size| matches!(size, 4 | 8)).map(usize::from) else {
         return GoStrings::default();
     };
@@ -147,7 +147,11 @@ pub(crate) fn read(binary: &Binary, program: &Program, strings: &[FoundString]) 
                 break 'sections;
             }
             let at = base + (index * pointer) as u64;
-            let start = binary.rebase_target(at).unwrap_or_else(|| word(&pair[..pointer]));
+            let start = match loaded.words.binary_search_by_key(&at, |&(at, _)| at) {
+                Ok(index) => loaded.words[index].1,
+                Err(_) if loaded.exhaustive => continue,
+                Err(_) => word(&pair[..pointer]),
+            };
             if start < low || start >= high {
                 continue;
             }

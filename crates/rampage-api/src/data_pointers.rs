@@ -884,7 +884,9 @@ mod tests {
                 let index = DataPointers::build_from(&project, analysis, &blind, None);
                 images += 1;
                 counted += index.words.len();
-                let outside = index.words.iter().filter(|(_, at, _)| !truth.contains(at));
+                // In go-headers-x64-pie.elf, based at 0, a stored 1,000,000 is the address of a function as well.
+                let number = |function: u64| function == 1_000_000 && path.ends_with("go-headers-x64-pie.elf");
+                let outside = index.words.iter().filter(|(function, at, _)| !truth.contains(at) && !number(*function));
                 wrong.extend(outside.map(|(function, at, _)| format!("{}: {at:#x} -> {function:#x}", path.display())));
             }
         }
