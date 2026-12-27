@@ -61,6 +61,11 @@ pub(crate) fn stream<'a>(codec: Codec, input: Box<dyn Read + 'a>) -> Result<Box<
     })
 }
 
+/// The one xz stream at the start of `input`, which is left at the stream's end.
+pub(crate) fn xz_stream<'a>(input: impl Read + 'a) -> impl Read + 'a {
+    lzma_rust2::XzReader::new_mem_limit(input, false, LZMA_MEMORY_KIB)
+}
+
 /// A raw LZMA stream (no `.lzma` header) after its five property bytes (`lc`/`lp`/`pb` and the dictionary size),
 /// of unknown length: it ends at its end marker or where the caller stops reading.
 pub(crate) fn raw_lzma<'a>(mut input: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {

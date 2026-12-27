@@ -932,7 +932,8 @@ pub fn file_tools() -> Vec<FileTool> {
             group: Group::Carve,
             name: "fs_list",
             description: "List a firmware filesystem image (SquashFS, ext2/3/4, Android sparse, OTA payload.bin, cpio, \
-                          tar, ZIP/APK, UBI/UBIFS, device tree, Inno Setup 6 installer) in any file: path, type, size, mode, link per entry, paged. image_offset reads one \
+                          tar, ZIP/APK, UBI/UBIFS, device tree, Inno Setup 6 installer; also gzip, xz, bzip2 or zstd \
+                          compressed) in any file: path, type, size, mode, link per entry, paged. image_offset reads one \
                           embedded in a larger file; inner opens nested images. read \
                           returns member files as text (init scripts, configuration), several per call.",
             input_schema: schema::<FsListArgs>(),

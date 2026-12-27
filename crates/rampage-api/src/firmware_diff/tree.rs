@@ -300,7 +300,7 @@ fn sniff(path: &std::path::Path) -> &'static str {
     if let Some(format) = rampage_unpack::executable_format(&head) {
         return format;
     }
-    if let Some(format) = rampage_unpack::detect_bytes(&head) {
+    if let Some(format) = rampage_unpack::detect_bytes(&head).or_else(|| rampage_unpack::sniff(path)) {
         return format.name();
     }
     if head.first() == Some(&rampage_loaders::esp::ESP_IMAGE_MAGIC) {

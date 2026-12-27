@@ -234,7 +234,16 @@ async fn ubi_volumes_open_as_nested_images() {
 #[tokio::test]
 async fn opening_a_filesystem_image_as_a_binary_points_at_fs_list() {
     let client = connect(RampageServer::default()).await;
-    for name in ["squashfs-gzip.img", "ext4.img", "payload.bin", "ext4.simg", "ubi.img", "ubifs-lzo.ubifs"] {
+    for name in [
+        "squashfs-gzip.img",
+        "ext4.img",
+        "payload.bin",
+        "ext4.simg",
+        "ubi.img",
+        "ubifs-lzo.ubifs",
+        "rootfs.tar.gz",
+        "rootfs.tar.xz",
+    ] {
         let result = call(&client, "triage_report", json!({ "path": fsimage(name) })).await;
         assert_eq!(result.is_error, Some(true), "{name}");
         assert!(text(&result).contains("fs_list"), "{name}: {}", text(&result));
@@ -607,6 +616,51 @@ async fn a_member_missing_from_the_image_is_found_two_layers_down() {
         "{}",
         text(&refused)
     );
+    client.cancel().await.unwrap();
+}
+
+/// A compressed archive is read as the archive inside it, wherever an image is: `.tar.gz` had to be decompressed first.
+#[tokio::test]
+async fn compressed_archives_are_read_in_place() {
+    let client = connect(RampageServer::with_groups(Group::ALL)).await;
+    let output = Output::new();
+    // SAFETY: nextest runs each test in a process of its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", output.dir("cache")) };
+    for (extension, format) in [("gz", "gzip"), ("xz", "xz"), ("bz2", "bzip2"), ("zst", "zstd")] {
+        let archive = fsimage(&format!("rootfs.tar.{extension}"));
+        let listed = json_of(&call(&client, "fs_list", json!({ "path": archive })).await);
+        assert_eq!((&listed["layers"][0]["format"], &listed["layers"][1]["format"]), (&json!(format), &json!("tar")));
+        let hello = format!("{}::bin/hello", archive.display());
+        let info = json_of(&call(&client, "binary_info", json!({ "path": hello })).await);
+        assert_eq!(info["format"], "elf", "{info}");
+        let found = json_of(&call(&client, "endpoint_inventory", json!({ "path": archive })).await);
+        assert_eq!(found["domains"][0]["domain"], "example.invalid", "{found}");
+        let layout = json_of(&call(&client, "file_layout", json!({ "path": archive })).await);
+        let evidence = layout["hints"][0]["evidence"][0].as_str().unwrap();
+        assert!(evidence.starts_with(&format!("{format} data holding a filesystem image")), "{layout}");
+
+        // Inside an update: named by the inventory, and by the "did you mean" of a member left without its step.
+        let name = format!("rootfs.tar.{extension}");
+        let update = output.dir(&format!("update-{extension}.zip"));
+        std::fs::write(&update, stored_zip(&[(&name, &std::fs::read(&archive).unwrap())])).unwrap();
+        let update = std::fs::canonicalize(&update).unwrap();
+        let outer = json_of(&call(&client, "endpoint_inventory", json!({ "path": update })).await);
+        assert_eq!(outer["nested_images"], json!([{ "path": name, "format": format, "inner": [name] }]), "{outer}");
+        let missing = call(&client, "binary_info", json!({ "path": format!("{}::bin/hello", update.display()) })).await;
+        let expected = format!("did you mean `{}::{name}::bin/hello`", update.display());
+        assert!(text(&missing).contains(&expected), "{}", text(&missing));
+    }
+
+    // Two updates whose archive was only packed again: the file differs, and what is in it does not.
+    let pack = |name: &str, archive: &str| {
+        let path = output.dir(name);
+        std::fs::write(&path, stored_zip(&[("rootfs.tar.xz", &std::fs::read(fsimage(archive)).unwrap())])).unwrap();
+        path
+    };
+    let (old, new) = (pack("old.zip", "rootfs.tar.xz"), pack("new.zip", "rootfs-parts.tar.xz"));
+    let diff = json_of(&call(&client, "diff_firmware", json!({ "path": old, "other": new })).await);
+    let inside = diff["components"].as_array().unwrap().iter().find(|c| c["id"] == "fs::rootfs.tar.xz::fs");
+    assert_eq!(inside.unwrap_or(&json!(null))["status"], "unchanged", "{diff:#}");
     client.cancel().await.unwrap();
 }
 

@@ -555,7 +555,7 @@ fn scan_container(
                         Ok(())
                     }
                 });
-                rampage_unpack::detect_bytes(&head)
+                rampage_unpack::detect_entry(container, index, &head, budget)
                     .is_some_and(|format| format != Format::DeviceTree && disk_image(format))
             }
             _ => false,

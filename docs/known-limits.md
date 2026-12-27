@@ -499,7 +499,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   is not a MAC, so anyone who can write the store file (mode 0600, so the user or root) can change what a later
   open or decompilation returns.
 - Firmware filesystem images: vendor SquashFS variants, SquashFS 3.x, delta OTA payloads (they need the previous
-  build), compressed tar, ZIP members that are encrypted or use a method other than stored or deflate, UBIFS
+  build), images compressed with legacy LZMA, LZ4 or lzop (gzip, xz, bzip2 and zstd are read, decompressed again by
+  each call), ZIP members that are encrypted or use a method other than stored or deflate, UBIFS
   extended attributes and fscrypt-encrypted UBIFS content are not read; UBIFS HMAC authentication is not checked,
   and UBI eraseblock sizes must be powers of two from 4 KiB to 16 MiB. `carve` finds SquashFS, ext2/3/4, UBI,
   UBIFS, JFFS2, CramFS, Android sparse, OTA payload, cpio and tar images inside a container (pass the offset as

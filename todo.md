@@ -1666,7 +1666,8 @@ above stay under review until each is approved.
 - [x] (2026-11-18 and 2026-11-19, carve signature waves 1 and 2; vendor headers skipped, see above)
   **Finding images inside vendor containers.** `carve` tags SquashFS and cpio but not ext4, Android sparse, OTA
   payloads or UBI; teach it those (and `file_layout` hints), so `image_offset` comes from a tool, not by hand.
-- [ ] Compressed tar (`.tar.gz`, `.tar.xz`). (The CLI route, `rampage binary fs-list`/`fs-extract`, is done.)
+- [x] (2026-12-27, any image compressed with gzip, xz, bzip2 or zstd) Compressed tar (`.tar.gz`, `.tar.xz`). (The CLI
+  route, `rampage binary fs-list`/`fs-extract`, is done.)
 - [ ] Acceptance on a real vendor update (local only, never committed or named): from the vendor's update file to
   the binaries inside.
 - [x] **Telemetry endpoint inventory, first slice** ([docs](docs/endpoint-inventory.md)). `endpoint_inventory` and

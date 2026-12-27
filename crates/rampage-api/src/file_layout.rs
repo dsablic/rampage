@@ -549,6 +549,13 @@ pub(crate) fn layout(
                          in place as `<installer>::<path>`",
                         if offset == 0 { String::new() } else { format!(" with image_offset {offset}") }
                     )
+                } else if format.is_compression() {
+                    format!(
+                        "{} data holding a filesystem image or archive starts here: fs_list{} lists the files in it, \
+                         and endpoint_inventory and fs_extract read them; this byte layout sees only compressed blocks",
+                        format.name(),
+                        if offset == 0 { String::new() } else { format!(" with image_offset {offset}") }
+                    )
                 } else {
                     format!(
                         "the magic numbers of a filesystem image or archive ({}) start here: fs_list{} lists its \

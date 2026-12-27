@@ -1085,6 +1085,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   what made it and how sure it is, and an unpaired function says when its evidence fits several. The section
   "Functions matched by name only" is now "Functions matched, bodies not compared".
 
+- Compressed archives and images (`.tar.gz`, `.tar.xz`, `.cpio.gz`, `.img.zst`; gzip, xz, bzip2 and zstd) are read as
+  the image inside them by `fs_list`, `fs_extract`, `endpoint_inventory`, `diff_firmware` and member paths
+  (`rootfs.tar.gz::bin/busybox`), also nested in another image. They had to be decompressed first.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

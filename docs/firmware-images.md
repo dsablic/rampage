@@ -22,10 +22,24 @@ carry the MCP read-only annotation (`fs_list`) or the one for writing new files 
 | Device tree (`.dtb`, U-Boot FIT) | version 16 or later: nodes list as directories and properties as files holding their raw values, each property's `note` its decoded value (strings, `<cells>` or `[bytes]`); the layer notes give `model`, `compatible` and `chosen/bootargs`. A FIT image's `images/*/data` properties are its kernel, device trees and ramdisks |
 | Inno Setup installer | 6.0 to 6.4 setup programs: files listed by install destination and read with checksums checked; see [Inno Setup installers](#inno-setup-installers) |
 | ZIP (APK, AAB, JAR) | stored and deflate members, ZIP64; the central directory is authoritative, and inflation stops at a member's declared size; encrypted members and other methods are listed with a note and not read; members whose data overlap another's are noted. [`dex_metadata`](android.md) reads an APK's manifest and DEX files |
+| Compressed image | an image of any format above (a device tree excepted) compressed with gzip, xz, bzip2 or zstd: `.tar.gz`, `.tar.xz`, `.cpio.gz`, `.img.zst`; see [Compressed images](#compressed-images) |
 
 A delta OTA payload lists its partitions, each noted with the first operation that needs the previous build
 (SOURCE_COPY, BSDIFF, PUFFDIFF, ...); rebuilding one is refused with that reason, since the payload alone cannot
 reproduce it. Partition and operation SHA-256 hashes in the manifest are checked, and a mismatch is an error.
+
+### Compressed images
+
+A `.tar.gz` lists as the tar inside it, with no step in `inner`: `layers` has the compression (`gzip`, `xz`, `bzip2`
+or `zstd`; its `size` is the decompressed one, its notes the compressed one), then the image. Several streams one
+after another, as pigz, pbzip2 and pzstd write, are read as one, and checksums are checked. Bytes after the last
+stream, such as a signature, are left and counted in the notes (not for bzip2, whose decoder does not say where a
+stream ends). Compressed data that holds no image (a kernel, a text file, a second compression) is no image either,
+and other tools treat it as they do any file: `carve` and `file_layout` name `decode_file_range` for it.
+
+Each call decompresses the whole stream into an unlinked temporary file, held to `max_file_bytes`, `max_bytes` and
+`max_ratio` as a nested image is, and takes that long: write a large archive out once with `fs_extract` to read it
+many times. A member opened as `<archive>::<path>` is staged, so later calls on it decompress nothing.
 
 ### Inno Setup installers
 
@@ -142,8 +156,9 @@ Every image is treated as hostile:
   below another symlink, or one escaping the root, is skipped. Symlinks are never followed.
 - **Special files.** Device nodes, FIFOs and sockets are skipped. Files are written 0755 when any execute bit was
   set, else 0644; directories 0755. No setuid, setgid or sticky bit is ever written.
-- **Limits.** `max_bytes` (total written, default 4 GiB, at most 64 GiB; nested images spooled to temporary files
-  and OTA partitions rebuilt on the way count too), `max_files` (files, directories and links written, default
+- **Limits.** `max_bytes` (total written, default 4 GiB, at most 64 GiB; nested images and compressed
+  ones spooled to temporary files and OTA partitions rebuilt on the way count too), `max_files` (files, directories
+  and links written, default
   100,000, at most 1,000,000), `max_file_bytes` (any one file or nested image, default 2 GiB, at most 16 GiB) and
   `max_ratio` (default 1000, at most 100,000): once more than 64 MiB has come out, more than `max_ratio` output bytes
   per input byte is refused as a decompression bomb. Bytes that are synthesised rather than decompressed count too,
@@ -227,8 +242,9 @@ blocklist. See [endpoint inventory and blocklists](endpoint-inventory.md).
 
 Vendor SquashFS variants and SquashFS 3.x; JFFS2, CramFS and YAFFS2 (`carve` finds JFFS2 and CramFS images but
 `fs_list` does not read them); UBIFS extended attributes and fscrypt-encrypted content; UBI images whose eraseblock
-size is not a power of two; delta OTA payloads (by design: they need the previous build); compressed tar
-(`.tar.gz`: decompress it first); opening images inside vendor containers automatically (`carve` finds the offset of
+size is not a power of two; delta OTA payloads (by design: they need the previous build); images compressed with
+legacy LZMA (`.tar.lzma`), LZ4 or lzop, or behind two compressions; opening
+images inside vendor containers automatically (`carve` finds the offset of
 a SquashFS, ext, UBI, UBIFS, Android sparse, OTA payload, cpio, tar or ZIP image, also inside TRX, FAT, MBR/GPT or
 UEFI containers; pass it as `image_offset`). ESP32/ESP8266 flash partitions are not listed by `fs_list`: `binary_info`
 and `file_layout` name them, and an app partition opens with its offset in `"format": "esp"`

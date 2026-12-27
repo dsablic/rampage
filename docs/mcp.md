@@ -789,7 +789,8 @@ metadata, or a static (`ar`) library's members with their index symbols and an `
 [object files](object-files.md#static-libraries)). Its member ordinals and metadata hashes are not payload validation or extraction-safe paths; whole-record
 JSON pages stay within 60,000 bytes and errors within 4,096 bytes. See [archive inventory](archive-inventory.md).
 `fs_list` and `fs_extract` list and extract firmware filesystem images (SquashFS, ext2/3/4, Android sparse, Android
-OTA payloads, cpio, tar, UBI volumes, UBIFS) and ZIP archives (APKs included) in any file, at an `image_offset` or nested through `inner`; `fs_extract` writes into a new
+OTA payloads, cpio, tar, UBI volumes, UBIFS) and ZIP archives (APKs included), also compressed (`.tar.gz`,
+`.tar.xz`), in any file, at an `image_offset` or nested through `inner`; `fs_extract` writes into a new
 or empty `output_dir` under traversal, symlink, special-file and size limits and returns the executables it wrote.
 See [firmware filesystem images](firmware-images.md).
 `endpoint_inventory` lists the URLs, hosts, IPs, pins and certificates of a file, a filesystem image (also at an

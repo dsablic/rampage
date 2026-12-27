@@ -4,9 +4,9 @@
 # bin/hello-mips.elf), plus a character device and a setuid file where the tool can make them without root.
 #
 # Requires mksquashfs (squashfs-tools 4.6+), mke2fs, debugfs and e2fsck (e2fsprogs; keg-only on Homebrew),
-# bsdtar and python3. On macOS: brew install squashfs e2fsprogs. Android sparse images and OTA payloads have no
-# local tool here, so craft_fsimages.py writes them from the ext4 and SquashFS images. SquashFS with legacy LZMA
-# compression is built by a test-side generator (crates/rampage-unpack/tests), since Homebrew's mksquashfs has no
+# bsdtar, gzip, xz, bzip2, zstd and python3. On macOS: brew install squashfs e2fsprogs xz zstd. Android
+# sparse images and OTA payloads have no local tool here, so craft_fsimages.py writes them from the ext4 and SquashFS
+# images. SquashFS with legacy LZMA compression is built by a test-side generator (crates/rampage-unpack/tests), since Homebrew's mksquashfs has no
 # LZMA support. Timestamps, UUIDs and hash seeds are fixed, so rebuilding with the same tools reproduces the bytes.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -69,6 +69,18 @@ done
   --uid 0 --gid 0 --uname root --gname root -n -T -) > "$out/rootfs.tar"
 
 python3 -I craft_fsimages.py "$out"
+
+# The same archives compressed, and as two streams one after another (what pigz, pbzip2, pzstd and `xz -T` over
+# parts write); split at a byte that is no tar block boundary.
+gzip -9 -n -c "$out/rootfs.tar" > "$out/rootfs.tar.gz"
+gzip -9 -n -c "$out/rootfs.cpio" > "$out/rootfs.cpio.gz"
+xz -9 -T1 -c "$out/rootfs.tar" > "$out/rootfs.tar.xz"
+bzip2 -9 -c "$out/rootfs.tar" > "$out/rootfs.tar.bz2"
+zstd -19 -T1 -q -c "$out/rootfs.tar" > "$out/rootfs.tar.zst"
+for tool in gzip:gz xz:xz bzip2:bz2 zstd:zst; do
+  { head -c 10001 "$out/rootfs.tar" | "${tool%%:*}" -c; tail -c +10002 "$out/rootfs.tar" | "${tool%%:*}" -c; } \
+    > "$out/rootfs-parts.tar.${tool#*:}"
+done
 
 # Ratio bombs made of synthesised or highly compressible bytes: a 200 MiB hole in ext4, a 200 MiB file of sparse
 # SquashFS blocks, and 200 MiB of one byte in 1 MiB xz blocks.

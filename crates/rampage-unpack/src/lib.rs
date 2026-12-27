@@ -1,6 +1,7 @@
 //! Lists and extracts firmware filesystem images: SquashFS 4.0, ext2/3/4, Android sparse images, Android OTA
 //! payloads (full payloads), cpio (newc), tar, ZIP (APK, AAB, JAR), UBI, UBIFS, device trees and Inno Setup 6.x
-//! installers, nested inside one another. Every image is treated as hostile:
+//! installers, nested inside one another, and any of them compressed with gzip, xz, bzip2 or zstd. Every image is
+//! treated as hostile:
 //! see [`Limits`] and [`extract`] for what is enforced. Design: docs/plans/2026-11-15-firmware-unpacking.md.
 
 mod codec;
@@ -13,6 +14,7 @@ mod image;
 mod inno;
 mod limits;
 mod ota;
+mod packed;
 mod source;
 mod sparse;
 mod squashfs;
@@ -28,8 +30,8 @@ pub use codec::{Codec, decompress};
 pub use error::{Result, UnpackError};
 pub use extract::{Executable, ExtractReport, Skipped, boot_image_format, executable_format, safe_components};
 pub use image::{
-    Entry, EntryKind, Format, Image, Layer, Opened, detect, detect_bytes, detect_slice, find, normalize, open_chain,
-    open_entry,
+    Entry, EntryKind, Format, Image, Layer, Opened, detect, detect_bytes, detect_entry, detect_slice, find, normalize,
+    open_chain, open_entry,
 };
 pub use inno::encode_call_instructions;
 pub use limits::{Budget, Limits, RATIO_FLOOR};

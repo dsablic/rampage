@@ -185,8 +185,8 @@ Areas marked *experimental* may change in any release; see the [stability policy
   a folder with each file's sniffed format, and `triage` on a file with no executable header answers with its
   layout, compressed components and carve candidates, so an agent given only a directory can start.
 - **Firmware filesystem images:** `fs_list` and `fs_extract` read SquashFS, ext2/3/4, UBI volumes, UBIFS, Android
-  sparse images, full Android OTA payloads, cpio, tar and ZIP (APKs included) in pure Rust, with hostile-input
-  limits. See [firmware filesystem images](docs/firmware-images.md).
+  sparse images, full Android OTA payloads, cpio, tar and ZIP (APKs included), also compressed (`.tar.gz`,
+  `.tar.xz`, ...), in pure Rust, with hostile-input limits. See [firmware filesystem images](docs/firmware-images.md).
 - **Processors:** x86 and x86-64; AArch64, ARM and Thumb from Arm's machine-readable specification; MIPS
   (position-independent Linux userland with GOT and `$gp` resolution, MIPS16e decoded natively beside MIPS32 as
   OpenWrt builds it, and MIPS32 boot ROMs as Raw projects),

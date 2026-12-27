@@ -5,6 +5,7 @@ mod fuzz;
 mod generator;
 mod hardening;
 mod inno;
+mod packed;
 mod refusals;
 mod round_trip;
 mod support;

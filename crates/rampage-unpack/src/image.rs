@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::error::{Result, UnpackError};
-use crate::limits::{Budget, Limits};
+use crate::limits::Budget;
 use crate::source::{ReadAt, Source, Spool, read_prefix};
 
 /// A recognised image format.
@@ -28,9 +28,22 @@ pub enum Format {
     DeviceTree,
     /// An Inno Setup installer (a Windows setup program): the files it installs, by destination.
     InnoSetup,
+    /// A gzip stream holding an image of another format (`.tar.gz`, `.cpio.gz`, `.img.gz`).
+    Gzip,
+    /// An xz stream holding an image.
+    Xz,
+    /// A bzip2 stream holding an image.
+    Bzip2,
+    /// A zstd stream holding an image.
+    Zstd,
 }
 
 impl Format {
+    /// Whether this is a compression around an image rather than an image.
+    pub fn is_compression(self) -> bool {
+        matches!(self, Format::Gzip | Format::Xz | Format::Bzip2 | Format::Zstd)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Format::Squashfs => "squashfs",
@@ -44,15 +57,21 @@ impl Format {
             Format::Zip => "zip",
             Format::DeviceTree => "device_tree",
             Format::InnoSetup => "inno_setup",
+            Format::Gzip => "gzip",
+            Format::Xz => "xz",
+            Format::Bzip2 => "bzip2",
+            Format::Zstd => "zstd",
         }
     }
 }
 
 /// The format of the image at the start of `source`, from its magic numbers, or an Inno Setup installer this crate
-/// reads (its loader's offset table and setup data banner check out and name 6.0 to 6.4).
+/// reads (its loader's offset table and setup data banner check out and name 6.0 to 6.4). A gzip, xz, bzip2 or zstd
+/// stream counts when what it decompresses to starts an image.
 pub fn detect(source: &dyn ReadAt) -> Option<Format> {
     let head = read_prefix(source, 0, 1024 + 64).ok()?;
-    detect_bytes(&head)
+    detect_plain(&head)
+        .or_else(|| crate::packed::detect_source(source))
         .or_else(|| (head.starts_with(b"MZ") && crate::inno::readable(source)).then_some(Format::InnoSetup))
 }
 
@@ -62,8 +81,27 @@ pub fn detect_slice(bytes: &[u8]) -> Option<Format> {
     detect(&bytes)
 }
 
-/// [`detect`] on the first 1088 bytes of an image (fewer for a short one).
+/// [`detect`] on the first 1088 bytes of an image (fewer for a short one). That much of a gzip stream shows whether
+/// an image is inside; the other compressions decode in larger blocks and need more ([`detect_entry`]).
 pub fn detect_bytes(head: &[u8]) -> Option<Format> {
+    detect_plain(head).or_else(|| crate::packed::detect(head))
+}
+
+/// The format of entry `index` of `image`, whose first bytes are `head`: as [`detect_bytes`], reading more of the
+/// entry when `head` starts compressed data it is too short to tell from.
+pub fn detect_entry(image: &dyn Image, index: usize, head: &[u8], budget: &mut Budget) -> Option<Format> {
+    crate::packed::detect_with(head, |count| {
+        let mut bytes = Vec::new();
+        let outcome = image.read(index, budget, &mut |chunk| {
+            bytes.extend_from_slice(&chunk[..chunk.len().min(count - bytes.len())]);
+            if bytes.len() >= count { Err(UnpackError::Invalid("head read".to_owned())) } else { Ok(()) }
+        });
+        (outcome.is_ok() || bytes.len() >= count).then_some(bytes)
+    })
+}
+
+/// The uncompressed image format whose magic number is in `head`.
+pub(crate) fn detect_plain(head: &[u8]) -> Option<Format> {
     let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
     if at(0, b"hsqs") || at(0, b"sqsh") {
         return Some(Format::Squashfs);
@@ -180,7 +218,7 @@ pub trait Image {
 #[derive(Debug, Clone, Serialize)]
 pub struct Layer {
     pub format: Format,
-    /// The image's size in bytes (the unsparsed size for a sparse image).
+    /// The image's size in bytes (the unsparsed size for a sparse image, the decompressed one for a compressed image).
     pub size: u64,
     /// The entry of the previous layer this image was read from; `None` for the outer image.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,8 +233,10 @@ pub struct Opened {
     pub image: Box<dyn Image>,
 }
 
-/// Opens the image in `source`, unwrapping an Android sparse image to the filesystem inside it.
-pub fn open(source: Source, entry: Option<String>, limits: &Limits, depth: usize) -> Result<Opened> {
+/// Opens the image in `source`, unwrapping an Android sparse image to the filesystem inside it and a compressed one
+/// to the image it holds (unpacked into a temporary file, charged to `budget`).
+pub fn open(source: Source, entry: Option<String>, budget: &mut Budget, depth: usize) -> Result<Opened> {
+    let limits = &budget.limits.clone();
     if depth >= limits.max_depth {
         return Err(UnpackError::Limit(format!("images nested deeper than {} layers", limits.max_depth)));
     }
@@ -206,9 +246,12 @@ pub fn open(source: Source, entry: Option<String>, limits: &Limits, depth: usize
         if let Some(refusal) = crate::inno::refusal(&*source) {
             return refusal;
         }
+        if let Some(refusal) = crate::packed::refusal(&*source) {
+            return refusal;
+        }
         UnpackError::Unsupported(
             "no SquashFS, ext2/3/4, Android sparse, OTA payload, cpio, tar, ZIP, UBI, UBIFS or device-tree image \
-             (nor an Inno Setup installer) starts here"
+             (nor an Inno Setup installer), compressed or not, starts here"
                 .to_owned(),
         )
     })?;
@@ -229,12 +272,19 @@ pub fn open(source: Source, entry: Option<String>, limits: &Limits, depth: usize
             let inner: Source = Arc::new(sparse);
             let layer = Layer { format, size: inner.size(), entry, notes };
             if detect(&*inner).is_some() {
-                let mut opened = open(inner, None, limits, depth + 1)?;
+                let mut opened = open(inner, None, budget, depth + 1)?;
                 opened.layers.insert(0, layer);
                 return Ok(opened);
             }
             let image = Box::new(crate::sparse::Unsparsed::new(inner));
             return Ok(Opened { layers: vec![layer], image });
+        }
+        Format::Gzip | Format::Xz | Format::Bzip2 | Format::Zstd => {
+            let (inner, notes) = crate::packed::unpack(&source, format, budget)?;
+            let layer = Layer { format, size: inner.size(), entry, notes };
+            let mut opened = open(inner, None, budget, depth + 1)?;
+            opened.layers.insert(0, layer);
+            return Ok(opened);
         }
     };
     let layer = Layer { format, size, entry, notes: image.notes() };
@@ -274,21 +324,19 @@ pub(crate) fn spool(image: &dyn Image, index: usize, budget: &mut Budget) -> Res
 /// Opens entry `index` of `image` as an image of its own, spooled once and charged to `budget`, as one step of
 /// [`open_chain`] does.
 pub fn open_entry(image: &dyn Image, index: usize, budget: &mut Budget) -> Result<Opened> {
-    let limits = budget.limits;
     let entry = image.entries().get(index).ok_or_else(|| UnpackError::Invalid(format!("no entry {index}")))?;
     if !entry.kind.has_content() {
         return Err(UnpackError::Invalid(format!("entry `{}` is not a file or partition", entry.path)));
     }
     let path = entry.path.clone();
     let nested = spool(image, index, budget)?;
-    open(nested, Some(path), &limits, 1)
+    open(nested, Some(path), budget, 1)
 }
 
 /// Opens the image in `source` and descends through `inner`, a chain of entry paths each naming an image inside
 /// the previous one (an OTA partition, then a file inside it).
 pub fn open_chain(source: Source, inner: &[String], budget: &mut Budget) -> Result<Opened> {
-    let limits = budget.limits;
-    let mut opened = open(source, None, &limits, 0)?;
+    let mut opened = open(source, None, budget, 0)?;
     for path in inner {
         let index = find(&*opened.image, path).ok_or_else(|| {
             UnpackError::Invalid(format!("no entry `{path}` in the {} image", opened.image.format().name()))
@@ -299,7 +347,7 @@ pub fn open_chain(source: Source, inner: &[String], budget: &mut Budget) -> Resu
         }
         let entry_path = entry.path.clone();
         let nested = spool(&*opened.image, index, budget)?;
-        let next = open(nested, Some(entry_path), &limits, opened.layers.len())?;
+        let next = open(nested, Some(entry_path), budget, opened.layers.len())?;
         let mut layers = std::mem::take(&mut opened.layers);
         layers.extend(next.layers);
         opened = Opened { layers, image: next.image };

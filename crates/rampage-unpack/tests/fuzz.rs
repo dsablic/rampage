@@ -65,6 +65,12 @@ fn mutate(rng: &mut Rng, original: &[u8]) -> Vec<u8> {
 }
 
 fn fuzz(name: &str, cases: usize, seed: u64) {
+    // Most mutations leave a readable image: the fuzzing reaches the readers, not only the magic check.
+    assert!(opened_of(name, cases, seed) > 0, "{name}: no mutated image opened");
+}
+
+/// Reads `cases` mutations of `name`, and returns how many opened.
+fn opened_of(name: &str, cases: usize, seed: u64) -> usize {
     let original = std::fs::read(fixture(name)).unwrap();
     let mut rng = Rng(seed);
     let limits = Limits { max_total_bytes: 64 << 20, max_file_bytes: 16 << 20, ..Limits::default() };
@@ -90,9 +96,8 @@ fn fuzz(name: &str, cases: usize, seed: u64) {
             assert!(total <= limits.max_file_bytes);
         }
     }
-    // Most mutations leave a readable image: the fuzzing reaches the readers, not only the magic check.
-    assert!(opened > 0, "{name}: no mutated image opened");
     let _ = read;
+    opened
 }
 
 #[test]
@@ -102,6 +107,15 @@ fn squashfs_survives_mutation() {
     fuzz("squashfs-lz4.img", 150, 3);
     fuzz("squashfs-lzo.img", 150, 4);
     fuzz("squashfs-zstd.img", 150, 5);
+}
+
+#[test]
+fn compressed_images_survive_mutation() {
+    for (index, extension) in ["gz", "xz", "bz2", "zst"].into_iter().enumerate() {
+        // Their checksums catch nearly every mutation, so none need open.
+        opened_of(&format!("rootfs.tar.{extension}"), 400, 40 + index as u64);
+        opened_of(&format!("rootfs-parts.tar.{extension}"), 400, 50 + index as u64);
+    }
 }
 
 #[test]

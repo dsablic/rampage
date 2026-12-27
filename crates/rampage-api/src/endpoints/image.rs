@@ -146,7 +146,7 @@ pub(super) fn scan(
                 .filter(|head| {
                     matches!(file_kind(Path::new(&relative), &head[..head.len().min(HEAD_BYTES)]), FileKind::Other)
                 })
-                .and_then(rampage_unpack::detect_bytes)
+                .and_then(|head| rampage_unpack::detect_entry(image, *index, head, budget))
                 .filter(|format| *format != rampage_unpack::Format::DeviceTree);
             if let Some(nested) = nested {
                 inventory.add_nested(&query.inner, &entry.path, nested.name());
