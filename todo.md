@@ -2160,11 +2160,11 @@ interactive debugger or editor. Existing views are wrapped (kept, fixed, no new 
 [docs/plans/2026-11-20-ui-inspection.md](docs/plans/2026-11-20-ui-inspection.md). It starts only after the
 functionality work in "Next up" and its follow-ups; analysis features come first.
 
-- [ ] 1. Assessment tab (detection, packed regions, library identification, capabilities, start-here links).
-- [ ] 2. Surfaces, always on request (network, persistence, privacy, crypto, locks).
+- [x] 1. Assessment tab (detection, packed regions, library identification, capabilities, start-here links).
+- [x] 2. Surfaces, always on request (network, persistence, privacy, crypto, locks).
 - [ ] 3. Findings ledger view.
 - [ ] 4. Files that are not executables (file layout, filesystem tree, APK summary).
-- [ ] 5. Export the assessment.
+- [x] 5. Export the assessment.
 
 ## Head-to-head agent benchmark follow-ups (2026-11-05)
 

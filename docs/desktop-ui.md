@@ -4,9 +4,9 @@ The desktop client is an egui app over the same API as the CLI and MCP server. I
 keys and local files may change in any release (see the [stability policy](stability.md)).
 
 Its role is to let a person inspect and assess a binary and follow what an agent has done; rampage's analysis
-work is done through MCP. The views below are kept as they are. Planned additions are an assessment page, the
-guided reports on request and a view of the findings ledger ([plan](plans/2026-11-20-ui-inspection.md)); a type
-editor and execution control in the UI are not planned.
+work is done through MCP. Planned additions are a view of the findings ledger and views of files that are not
+executables ([plan](plans/2026-11-20-ui-inspection.md)); a type editor and execution control in the UI are not
+planned.
 
 ```sh
 cargo run --release -p rampage-ui -- sample.elf
@@ -18,10 +18,33 @@ The file is optional; drop a file on the window to open it. The UI also opens un
 [runtime snapshots](runtime-snapshots.md) and validated embedded executable views. A sibling worker is selected
 when installed; see the [decompiler reference](../crates/rampage-decompiler/README.md) for native supervision.
 
+## Assessment
+
+A file opens on its **Assessment** tab, one page that says what the file is and where to start:
+
+- the format, platform and signing state, and the compiler, linker, runtime and packer signatures that match;
+- code regions that read as packed or encrypted, with the measurements behind that;
+- **Start here**: the candidate for `main` with its confidence and evidence, and the entry point;
+- what its imports and strings suggest it can do, by area, and how many functions match library signatures, by
+  signature source (no function is renamed);
+- hashes, entropy and sections.
+
+Every address leads to the listing. Each part is computed in the background and appears when it is ready.
+
+**Guided reports** (network, persistence, privacy, cryptography and lock mechanisms) run only when clicked, because
+they cost more than the rest of the page together. They are the same reports as `network_surface`,
+`persistence_surface`, `privacy_surface`, `find_crypto` and `lock_mechanisms`: each finding has its confidence and
+evidence, a section that is cut says how many findings it has, and the report's limits are listed under it. The page
+keeps the names it was computed with: **Refresh** computes it again after renames, without the guided reports.
+
+**Save assessment...** writes the triage report (as `workflow run triage-report` gives it), the `main` report and the
+guided reports on the page to a new file: Markdown, or a JSON array of the reports for a name ending in `.json`. It
+never overwrites a file. The page and the file hold text from the binary, so treat them like the binary itself.
+
 ## Views and controls
 
 Docked functions, strings, imports and exports lists share a disassembly listing with clickable references,
-a hex view for data, a control-flow graph, cross-references, triage and a navigation band across the image.
+a hex view for data, a control-flow graph, cross-references and a navigation band across the image.
 On an ordinary open, the Pseudocode tab loads Ghidra decompilation in the background and navigates address-linked
 tokens; reported recovery issues remain visible rather than treating any rendered C as correct.
 

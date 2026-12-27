@@ -171,7 +171,7 @@ fn exact_open_navigation_and_every_panel_leave_genuine_backend_caches_uninitiali
                         crate::tabs::Tab::Pseudocode,
                         crate::tabs::Tab::Xrefs,
                         crate::tabs::Tab::Assistant,
-                        crate::tabs::Tab::Triage,
+                        crate::tabs::Tab::Assessment,
                     ] {
                         ui.push_id(tab as u8, |ui| {
                             let mut viewer = crate::tabs::Viewer { workspace: &mut workspace };

@@ -56,23 +56,95 @@ fn main_window_with_a_binary() {
     harness.run();
     let ctx = harness.ctx.clone();
     harness.state_mut().open(&ctx, fixture("hello-x64-dyn.elf"), None);
+    harness.state_mut().focus_tab(rampage_ui::Tab::Disassembly);
     harness.run();
     harness.run();
     harness.run();
     harness.snapshot("main-elf");
 }
 
+/// The whole Assessment page, however long: a window tall enough that nothing scrolls away.
+fn tall(app: App) -> Harness<'static, App> {
+    Harness::builder().with_size(egui::vec2(1400.0, 1500.0)).build_ui_state(|ui, app: &mut App| app.show(ui), app)
+}
+
 #[test]
-fn arm64_main_with_triage() {
-    let mut harness = harness(App::blocking());
+fn a_file_opens_on_its_assessment() {
+    let mut harness = tall(App::blocking());
     harness.run();
     let ctx = harness.ctx.clone();
-    let app = harness.state_mut();
-    app.open(&ctx, fixture("hello-arm64.macho"), None);
-    app.workspace_mut().unwrap().goto_text("_main");
-    app.focus_tab(rampage_ui::Tab::Triage);
+    harness.state_mut().open(&ctx, fixture("hello-arm64.macho"), None);
     harness.run();
-    harness.snapshot("arm64-triage");
+    harness.get_by_label("Mach-O for aarch64");
+    harness.get_by_label("Start here");
+    // The guided reports wait to be asked for.
+    harness.get_by_label("Network").click();
+    harness.run();
+    harness.get_by_label("Limits of this report");
+    harness.snapshot("assessment");
+    // Computing the page again leaves the reports to be asked for again.
+    harness.get_by_label("Refresh").click();
+    harness.run();
+    harness.get_by_label("Apple ld");
+    assert!(harness.query_by_label("Limits of this report").is_none());
+
+    // The candidate for main leads to its listing.
+    let main = harness.state_mut().workspace_mut().unwrap().project.resolve("_main").unwrap();
+    let label = format!("{main:#x}");
+    harness.get_all_by_label(&label).next().unwrap().click();
+    harness.run();
+    assert_eq!(harness.state_mut().workspace_mut().unwrap().cursor, main);
+}
+
+#[test]
+fn the_assessment_of_a_stripped_cpp_program() {
+    let mut harness = tall(App::blocking());
+    harness.run();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open(&ctx, fixture("../bench-v2/bin/widgets-x64.elf"), None);
+    harness.run();
+    harness.get_by_label("musl");
+    harness.get_by_label("Cryptography").click();
+    harness.run();
+    harness.snapshot("assessment-cpp");
+}
+
+#[test]
+fn a_packed_file_says_so_and_its_reports_can_be_saved() {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/rampage-ui-tests/assessment");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("packed.elf");
+    std::fs::copy(fixture("../packed/upx-musl-static-x86_64.elf"), &path).unwrap();
+    let mut harness = tall(App::blocking());
+    harness.run();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open(&ctx, path, None);
+    harness.run();
+    harness.get_by_label("UPX");
+    harness.get_by_label("Lock mechanisms").click();
+    harness.run();
+    assert!(harness.get_all_by_label_contains("0 lock mechanisms").count() > 0);
+    harness.snapshot("assessment-packed");
+
+    harness.get_by_label("Save assessment...").click();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    let saved = std::fs::read_to_string(directory.join("packed.elf.assessment.md")).unwrap();
+    for title in ["# triage report", "# find main", "# lock mechanisms", "## Limitations"] {
+        assert!(saved.contains(title), "{title} is missing from {saved}");
+    }
+    assert!(!saved.contains("# network surface"), "a report nobody asked for: {saved}");
+    // The same name again: the file stays as it was, and the form says why.
+    std::fs::write(directory.join("packed.elf.assessment.md"), "mine").unwrap();
+    harness.get_by_label("Save assessment...").click();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert!(harness.get_all_by_label_contains("File exists").count() > 0);
+    assert_eq!(std::fs::read_to_string(directory.join("packed.elf.assessment.md")).unwrap(), "mine");
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
@@ -109,7 +181,8 @@ fn large_binary_frames_stay_fast() {
     let started = std::time::Instant::now();
     harness.run();
     println!("first frame: {:?}", started.elapsed());
-    for tab in [rampage_ui::Tab::Functions, rampage_ui::Tab::Strings, rampage_ui::Tab::Imports, rampage_ui::Tab::Triage]
+    for tab in
+        [rampage_ui::Tab::Functions, rampage_ui::Tab::Strings, rampage_ui::Tab::Imports, rampage_ui::Tab::Assessment]
     {
         harness.state_mut().focus_tab(tab);
         let started = std::time::Instant::now();

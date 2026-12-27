@@ -44,6 +44,19 @@ pub struct SignatureMatch {
     pub source: String,
 }
 
+impl SignatureApplication {
+    /// How many functions each database named, for prose, the largest first.
+    pub fn by_origin(&self) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for found in &self.matches {
+            *counts.entry(found.origin()).or_default() += 1;
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        counts
+    }
+}
+
 impl SignatureMatch {
     /// The database that named the function, for prose: "the bundled signature corpus", "data pack `x`".
     pub fn origin(&self) -> String {

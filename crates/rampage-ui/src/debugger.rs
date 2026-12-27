@@ -3842,6 +3842,8 @@ mod tests {
         fn inspection_harness(fixture: &StaticFixture, mock: &MockSocket) -> Harness<'static, crate::App> {
             let mut app = crate::App::blocking();
             app.open(&egui::Context::default(), fixture.path.clone(), None);
+            // The page behind the window: the assessment has labels of its own (`r-x`).
+            app.focus_tab(crate::Tab::Disassembly);
             app.show_debugger();
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(1700.0, 1500.0))

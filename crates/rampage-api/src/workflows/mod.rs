@@ -308,6 +308,54 @@ impl WorkflowReport {
         }
     }
 
+    /// The report as a Markdown document, for a ticket or a chat. Text from the binary cannot end a line or start
+    /// markup of its own.
+    pub fn markdown(&self) -> String {
+        let mut out = format!("# {}\n\n", markdown_text(&self.workflow.replace('_', " ")));
+        if let Some(target) = &self.target {
+            let entry = target.entry.map_or_else(|| "no entry point".to_owned(), |entry| format!("entry `{entry:#x}`"));
+            out += &format!("{:?} {}, {entry}, SHA-256 `{}`\n\n", target.format, target.arch, target.sha256);
+        }
+        if let Some(input) = &self.input {
+            out += &format!("{} {}\n\n", input.kind, markdown_text(&input.path));
+        }
+        if let Some(other) = &self.other {
+            out += &format!("Compared with {:?} {}, SHA-256 `{}`\n\n", other.format, other.arch, other.sha256);
+        }
+        for line in &self.summary {
+            out += &format!("- {}\n", markdown_text(line));
+        }
+        for section in &self.sections {
+            out += &format!("\n## {}\n\n", markdown_text(&section.title));
+            if section.findings.is_empty() && section.excerpt.is_none() {
+                out += "Nothing observed.\n";
+            }
+            for finding in &section.findings {
+                let at = finding.address.map(|at| format!(" (`{at:#x}`)")).unwrap_or_default();
+                out += &format!("- **{}** {}{at}\n", finding.confidence.as_str(), markdown_text(&finding.observation));
+                for evidence in &finding.evidence {
+                    out += &format!("  - {}\n", markdown_text(evidence));
+                }
+            }
+            if section.truncated {
+                out += &format!("\n{} of {} findings shown.\n", section.findings.len(), section.total);
+            }
+            if let Some(excerpt) = &section.excerpt {
+                // Indented code: no fence that the text could close.
+                out += "\n";
+                excerpt.text.lines().for_each(|line| out += &format!("    {line}\n"));
+                if excerpt.truncated {
+                    out += "    ... (cut)\n";
+                }
+            }
+        }
+        if !self.limitations.is_empty() {
+            out += "\n## Limitations\n\n";
+            self.limitations.iter().for_each(|line| out += &format!("- {}\n", markdown_text(line)));
+        }
+        out
+    }
+
     /// The section titled `title`, for tests and renderers.
     pub fn section(&self, title: &str) -> Option<&Section> {
         self.sections.iter().find(|section| section.title == title)
@@ -342,6 +390,29 @@ impl Default for ReportLimits {
     fn default() -> Self {
         Self::new(None)
     }
+}
+
+/// `text` on one line, with the characters that start Markdown or HTML markup escaped; `code` spans stay.
+fn markdown_text(text: &str) -> String {
+    // A stray backtick would open a span reaching into later text.
+    let spans = text.matches('`').count().is_multiple_of(2);
+    let mut code = false;
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '`' if spans => {
+                code = !code;
+                out.push('`');
+            }
+            _ if character.is_control() => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '~' | '&' | '!' if !code => {
+                out.push('\\');
+                out.push(character);
+            }
+            _ => out.push(character),
+        }
+    }
+    out
 }
 
 /// `text` cut to `MAX_QUOTE_CHARS` characters, marked when cut.
@@ -709,6 +780,35 @@ mod tests {
         for confidence in [Confidence::Low, Confidence::Medium, Confidence::High, Confidence::Observed] {
             assert_eq!(serde_json::to_value(confidence).unwrap(), confidence.as_str());
         }
+    }
+
+    #[test]
+    fn markdown_shows_everything_and_no_markup_from_the_file() {
+        let limits = ReportLimits::new(Some(1));
+        let mut report = WorkflowReport {
+            workflow: "find_main",
+            target: None,
+            input: None,
+            other: None,
+            summary: vec!["starts in `sub_10`".to_owned()],
+            limitations: vec!["only a guess".to_owned()],
+            next_steps: Vec::new(),
+            next_steps_omitted: 0,
+            sections: Vec::new(),
+        };
+        let mut section = Section::new("Strings", limits);
+        section.push(
+            Finding::new("test", Confidence::High, "text \"<img src=x>\n# [a](b) `\"").at(0x10).evidence(["*x*"]),
+        );
+        section.push(Finding::new("test", Confidence::Low, "left out"));
+        report.sections.push(section);
+        report.sections.push(Section::new("Empty", limits));
+        assert_eq!(
+            report.markdown(),
+            "# find main\n\n- starts in `sub_10`\n\n## Strings\n\n\
+             - **high** text \"\\<img src=x\\> \\# \\[a\\](b) \\`\" (`0x10`)\n  - \\*x\\*\n\n\
+             1 of 2 findings shown.\n\n## Empty\n\nNothing observed.\n\n## Limitations\n\n- only a guess\n"
+        );
     }
 
     #[test]

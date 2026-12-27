@@ -586,7 +586,8 @@ and delivery path. See [the flywheel](flywheel.md).
 
 *Experimental.* An egui viewer over the same API, for a person to inspect a binary and what an agent established
 about it: docked functions, strings, imports and exports, a disassembly listing with clickable references, hex,
-graph, cross-references, triage, Ghidra pseudocode, shared annotations (rename, comment, undo), project workspaces
+graph, cross-references, Ghidra pseudocode, shared annotations (rename, comment, undo), project workspaces, an
+assessment page (what the file is, packed code, where to start, guided reports on request, saved as Markdown or JSON)
 and an optional assistant that sends questions and tool results to Anthropic's API. It is not a type or struct
 editor, a patch editor or a debugger: those stay with the agent through MCP. See the
 [desktop UI reference](desktop-ui.md).

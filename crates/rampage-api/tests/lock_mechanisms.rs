@@ -284,6 +284,22 @@ fn categories_filter_and_pages() {
 }
 
 #[test]
+fn a_report_reads_as_a_guided_one() {
+    let project = firmware(true);
+    let query = LockQuery { limit: 2, ..LockQuery::default() };
+    let page = project.lock_mechanisms(&query).unwrap();
+    let guided = page.as_workflow(&project);
+    let mechanisms = guided.section("Mechanisms").unwrap();
+    assert_eq!((mechanisms.findings.len(), mechanisms.total, mechanisms.truncated), (2, page.total, page.total > 2));
+    for (finding, mechanism) in mechanisms.findings.iter().zip(&page.mechanisms) {
+        assert!(finding.observation.ends_with(&mechanism.summary), "{}", finding.observation);
+        assert_eq!(finding.confidence.as_str(), mechanism.confidence);
+        assert_eq!(finding.address, mechanism.decision.as_ref().map(|decision| decision.at));
+    }
+    assert_eq!(guided.limitations, page.limitations);
+}
+
+#[test]
 fn ordinary_programs_report_no_locks() {
     let bin = format!("{FIXTURES}bin/");
     let mut checked = 0;

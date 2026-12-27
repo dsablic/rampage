@@ -1,6 +1,7 @@
 //! The rampage desktop UI: an egui front end over the same API the CLI and MCP server use.
 
 mod about;
+mod assessment;
 pub mod assistant;
 mod band;
 mod cached_inventory_ui;
@@ -58,7 +59,7 @@ pub struct App {
 }
 
 fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Disassembly, Tab::Graph, Tab::Pseudocode, Tab::Triage]);
+    let mut dock = DockState::new(vec![Tab::Assessment, Tab::Disassembly, Tab::Graph, Tab::Pseudocode]);
     let surface = dock.main_surface_mut();
     let [center, _] =
         surface.split_left(NodeIndex::root(), 0.20, vec![Tab::Functions, Tab::Strings, Tab::Imports, Tab::Exports]);
@@ -115,6 +116,7 @@ impl App {
         match opened {
             Ok(()) => {
                 self.error = None;
+                self.focus_tab(Tab::Assessment);
             }
             Err(error) => {
                 if let Some(carve) = &mut self.carve {

@@ -2,7 +2,6 @@
 
 use egui::{Color32, RichText, Sense, TextEdit, Ui, WidgetText};
 use egui_extras::{Column, TableBuilder};
-use rampage_loaders::Details;
 
 use crate::workspace::{Filter, Workspace, matches};
 use crate::{graph, listing, theme};
@@ -18,7 +17,7 @@ pub enum Tab {
     Pseudocode,
     Xrefs,
     Assistant,
-    Triage,
+    Assessment,
 }
 
 pub struct Viewer<'a> {
@@ -53,14 +52,14 @@ impl egui_dock::TabViewer for Viewer<'_> {
             Tab::Pseudocode => "Pseudocode".to_owned(),
             Tab::Xrefs => "Xrefs".to_owned(),
             Tab::Assistant => "Assistant".to_owned(),
-            Tab::Triage => "Triage".to_owned(),
+            Tab::Assessment => "Assessment".to_owned(),
         };
         title.into()
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         if self.workspace.analysis_deferred()
-            && matches!(tab, Tab::Functions | Tab::Strings | Tab::Graph | Tab::Xrefs | Tab::Triage)
+            && matches!(tab, Tab::Functions | Tab::Strings | Tab::Graph | Tab::Xrefs | Tab::Assessment)
         {
             ui.label("Global analysis not started.");
             if ui.button("Start global analysis").clicked() {
@@ -86,7 +85,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                     self.workspace.assistant.ask(&project, ui.ctx());
                 }
             }
-            Tab::Triage => triage(ui, self.workspace),
+            Tab::Assessment => crate::assessment::show(ui, self.workspace),
         }
     }
 
@@ -239,7 +238,7 @@ fn status(ui: &mut Ui, message: &str) {
     ui.centered_and_justified(|ui| ui.label(RichText::new(message).color(theme::DIM)));
 }
 
-fn mono(text: impl Into<String>, color: Color32) -> RichText {
+pub(crate) fn mono(text: impl Into<String>, color: Color32) -> RichText {
     RichText::new(text).color(color).monospace()
 }
 
@@ -247,7 +246,7 @@ fn address(address: u64) -> RichText {
     mono(format!("{address:x}"), theme::ADDRESS)
 }
 
-fn yes_no(value: bool) -> &'static str {
+pub(crate) fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
@@ -422,127 +421,5 @@ fn xrefs(ui: &mut Ui, workspace: &mut Workspace) {
     });
     if let Some(address) = chosen {
         workspace.goto(address);
-    }
-}
-
-/// The triage panel's facts about the format, as (label, value) pairs.
-fn facts(details: &Details) -> Vec<(&'static str, String)> {
-    let mut facts = Vec::new();
-    let mut fact = |label, value: String| {
-        if !value.is_empty() {
-            facts.push((label, value));
-        }
-    };
-    match details {
-        Details::Pe(pe) => {
-            fact("Built", format!("{} UTC", pe.timestamp_utc));
-            fact("Subsystem", pe.subsystem.to_owned());
-            fact("Linker", pe.linker_version.clone());
-            fact("Mitigations", pe.characteristics.join(", "));
-            fact("Signed", yes_no(pe.signed).to_owned());
-            if pe.dotnet {
-                fact(".NET", "yes: the code is IL".to_owned());
-            }
-            if !pe.rich.is_empty() {
-                fact("Rich header", format!("{} tool entries", pe.rich.len()));
-            }
-        }
-        Details::Elf(elf) => {
-            fact("Kind", format!("{}{}", elf.kind, if elf.pie { " (PIE)" } else { "" }));
-            fact("Interpreter", elf.interpreter.clone().unwrap_or_default());
-            fact("Needed", elf.needed.join(", "));
-            fact("Hardening", format!("NX {}, RELRO {}", yes_no(elf.nx), elf.relro));
-            fact("Build ID", elf.build_id.clone().unwrap_or_default());
-            fact("Stripped", yes_no(elf.stripped).to_owned());
-        }
-        Details::MachO(macho) => {
-            fact("Type", macho.file_type.to_owned());
-            if let (Some(platform), Some(min_os)) = (&macho.platform, &macho.min_os) {
-                fact("Platform", format!("{platform} {min_os}"));
-            }
-            fact("Libraries", macho.dylibs.join(", "));
-            fact("Flags", macho.flags.join(", "));
-            fact("UUID", macho.uuid.clone().unwrap_or_default());
-            fact("Signed", yes_no(macho.code_signature).to_owned());
-            if macho.encrypted {
-                fact("Encrypted", "yes".to_owned());
-            }
-        }
-        Details::None => {}
-    }
-    facts
-}
-
-fn triage(ui: &mut Ui, workspace: &mut Workspace) {
-    let Some(triage) = workspace.triage.ready() else {
-        status(ui, workspace.triage.error().unwrap_or("Hashing..."));
-        return;
-    };
-    let overlay = workspace.project.binary.overlay;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        egui::Grid::new("triage-facts").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-            let mut field = |name: &str, value: &str| {
-                ui.label(RichText::new(name).color(theme::DIM));
-                ui.add(egui::Label::new(RichText::new(value).monospace()).wrap());
-                ui.end_row();
-            };
-            field("Size", &format!("{} bytes", triage.image_size));
-            field("SHA-256", &triage.image_hashes.sha256);
-            field("SHA-1", &triage.image_hashes.sha1);
-            field("MD5", &triage.image_hashes.md5);
-            if let Some(imphash) = &triage.imphash {
-                field("Imphash", imphash);
-            }
-            for (label, value) in facts(&triage.details) {
-                field(label, &value);
-            }
-            if let Some(overlay) = overlay {
-                field("Overlay", &format!("{} bytes at file offset {:#x}", overlay.size, overlay.file_offset));
-            }
-        });
-        ui.add_space(10.0);
-        ui.label(RichText::new(format!("Entropy {:.2} bits per byte", triage.entropy)).color(theme::DIM));
-        entropy_chart(ui, &triage.entropy_profile);
-        ui.add_space(10.0);
-        if !triage.hints.is_empty() {
-            ui.label(RichText::new("Hints").color(theme::DIM));
-            for hint in &triage.hints {
-                ui.label(RichText::new(format!("•  {hint}")).color(theme::WARNING));
-            }
-            ui.add_space(10.0);
-        }
-        ui.label(RichText::new("Sections").color(theme::DIM));
-        egui::Grid::new("triage-sections").num_columns(4).striped(true).spacing([16.0, 2.0]).show(ui, |ui| {
-            for section in &triage.sections {
-                ui.label(RichText::new(&section.name).monospace());
-                ui.label(address(section.address));
-                ui.label(mono(&section.perms, theme::DIM));
-                let color = if section.entropy > 7.2 { theme::WARNING } else { theme::TEXT };
-                ui.label(mono(format!("{:.2}", section.entropy), color));
-                ui.end_row();
-            }
-        });
-    });
-}
-
-/// Bars of entropy across the file, scaled to 8 bits per byte.
-fn entropy_chart(ui: &mut Ui, profile: &[f64]) {
-    let width = ui.available_width().min(520.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 56.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, theme::BACKGROUND);
-    let bar = rect.width() / profile.len().max(1) as f32;
-    for (index, &bits) in profile.iter().enumerate() {
-        let height = rect.height() * (bits as f32 / 8.0);
-        let x = rect.left() + index as f32 * bar;
-        let color = if bits > 7.2 { theme::WARNING } else { theme::BAND_FUNCTION };
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(x + 0.5, rect.bottom() - height),
-                egui::pos2(x + bar - 0.5, rect.bottom()),
-            ),
-            0.0,
-            color,
-        );
     }
 }

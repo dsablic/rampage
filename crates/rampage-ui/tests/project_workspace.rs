@@ -164,7 +164,7 @@ fn actual_exact_open_and_explicit_run_keep_global_caches_idle_and_return_source_
     harness.run();
     harness.get_by_label("Open selected path").click();
     harness.run();
-    for tab in [rampage_ui::Tab::Strings, rampage_ui::Tab::Pseudocode, rampage_ui::Tab::Triage] {
+    for tab in [rampage_ui::Tab::Strings, rampage_ui::Tab::Pseudocode, rampage_ui::Tab::Assessment] {
         harness.state_mut().focus_tab(tab);
         harness.run();
         let workspace = harness.state_mut().workspace_mut().unwrap();

@@ -117,7 +117,7 @@ const LINEAR_LINES: usize = 400;
 const ANNOTATION_REFRESH: Duration = Duration::from_secs(1);
 
 /// The error with its causes: a load error alone names only the file.
-fn text(error: ApiError) -> String {
+pub(crate) fn text(error: ApiError) -> String {
     let mut text = error.to_string();
     let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
@@ -186,6 +186,7 @@ pub struct Workspace {
     pub functions: Job<Vec<FunctionRow>>,
     pub strings: Job<Vec<FoundString>>,
     pub triage: Job<Triage>,
+    pub(crate) assessment: crate::assessment::Assessment,
     pub pseudocode: Job<rampage_api::Decompilation>,
     pseudocode_address: Option<u64>,
     pseudocode_cancellation: Arc<std::sync::atomic::AtomicBool>,
@@ -298,6 +299,7 @@ impl Workspace {
             functions: Job::Idle,
             strings: Job::Idle,
             triage: Job::Idle,
+            assessment: crate::assessment::Assessment::default(),
             pseudocode: Job::Idle,
             pseudocode_address: None,
             pseudocode_cancellation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -348,6 +350,11 @@ impl Workspace {
         if self.blocking {
             self.refresh_cursor_views();
         }
+    }
+
+    /// Whether background work runs inline.
+    pub(crate) fn blocking(&self) -> bool {
+        self.blocking
     }
 
     pub fn analysis_deferred(&self) -> bool {
@@ -461,6 +468,7 @@ impl Workspace {
         let analyzed = self.functions.poll();
         self.strings.poll();
         self.triage.poll();
+        self.assessment.poll();
         self.pseudocode.poll();
         if analyzed {
             self.refresh_cursor_views();
@@ -744,6 +752,7 @@ impl Workspace {
         self.functions = Job::Idle;
         self.strings = Job::Idle;
         self.triage = Job::Idle;
+        self.assessment = crate::assessment::Assessment::default();
         self.pseudocode = Job::Idle;
         self.listing = None;
         self.xrefs = None;

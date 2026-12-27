@@ -1129,6 +1129,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the same results: on a 110 MB Mach-O 0.7 s in place of 4.4 s, 1.9 s in place of 5.6 s and 3.3 s in place of 15.7 s.
   They use several cores, and Sleigh instruction decoding, which `evaluate_function` and the register access scan use
   too, no longer rebuilds its caches for every instruction.
+- The desktop UI opens a file on an Assessment page in place of the Triage tab: format, toolchain and packer
+  signatures, packed code, where to start, likely capabilities, library matches, hashes and sections, with the network,
+  persistence, privacy, cryptography and lock reports on request. The page can be saved as Markdown or JSON
+  (see [desktop UI](docs/desktop-ui.md#assessment)).
 - ELF files packed with UPX are reported as such; only packed PE files were.
 
 ## 1.22.1 (2026-12-05)

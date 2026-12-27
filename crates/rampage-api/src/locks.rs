@@ -20,6 +20,7 @@ use rampage_analysis::discover::XrefKind;
 use rampage_constants::Kind;
 use serde::Serialize;
 
+use crate::workflows::{Confidence, Finding, MAX_SECTION_LIMIT, ReportLimits, Section, WorkflowReport};
 use crate::{ApiError, Project};
 
 mod flow;
@@ -87,6 +88,57 @@ pub struct LockReport {
     pub not_locks_total: usize,
     pub coverage: Coverage,
     pub limitations: Vec<String>,
+}
+
+impl LockReport {
+    /// This page of the report in the shape of the guided workflows, for a reader that shows those.
+    pub fn as_workflow(&self, project: &Project) -> WorkflowReport {
+        let limits = ReportLimits::new(Some(MAX_SECTION_LIMIT));
+        let mut report = WorkflowReport::new("lock_mechanisms", project);
+        let mut mechanisms = Section::new("Mechanisms", limits);
+        for mechanism in &self.mechanisms {
+            let confidence = match mechanism.confidence {
+                "high" => Confidence::High,
+                "medium" => Confidence::Medium,
+                _ => Confidence::Low,
+            };
+            let category = mechanism.category.replace('_', " ");
+            let finding = Finding::new("lock_mechanisms", confidence, format!("{category}: {}", mechanism.summary))
+                .evidence(mechanism.decision.iter().map(|decision| {
+                    format!("{} in `{}` at {:#x}", decision.condition, decision.function_name, decision.at)
+                }))
+                .evidence(mechanism.outcomes.iter().map(|outcome| format!("{}: {}", outcome.path, outcome.detail)))
+                .evidence(mechanism.evidence.iter().cloned());
+            mechanisms.push(match &mechanism.decision {
+                Some(decision) => finding.at(decision.at),
+                None => finding,
+            });
+        }
+        mechanisms.total = self.total;
+        mechanisms.truncated = mechanisms.findings.len() < self.total;
+        report.sections.push(mechanisms);
+        let mut others = Section::new("Checks that are not locks", limits);
+        for other in &self.not_locks {
+            let observation =
+                format!("{} in `{}`: {}", other.kind.replace('_', " "), other.function_name, other.detail);
+            others.push(Finding::new("lock_mechanisms", Confidence::Medium, observation).at(other.at));
+        }
+        others.total = self.not_locks_total;
+        others.truncated = others.findings.len() < self.not_locks_total;
+        report.sections.push(others);
+        let coverage = &self.coverage;
+        report.summary = vec![
+            format!("{} lock mechanisms; {} other checks.", self.total, self.not_locks_total),
+            format!(
+                "Traced {} of {} functions, the ones evidence led to{}.",
+                coverage.functions_analyzed,
+                coverage.functions_discovered,
+                if coverage.incomplete { "; the budget ran out, so mechanisms may be missing" } else { "" }
+            ),
+        ];
+        report.limitations = self.limitations.clone();
+        report
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
