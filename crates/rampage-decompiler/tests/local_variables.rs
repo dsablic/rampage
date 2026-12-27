@@ -538,3 +538,37 @@ fn final_name_collisions_with_unselected_or_type_only_symbols_are_refused_before
     assert!(text.contains("valid_after_collision"), "{text}");
     assert_eq!(engine.structured_result().unwrap().signature.parameters[0].name, "valid_after_collision");
 }
+
+/// A stack slot whose first byte is written apart from the other seven, which are never set, and then two words at 1
+/// and 4 through a pointer that Ghidra follows only later: it splits the slot a second time, into 1, 3, 1 and 3 bytes.
+/// What the first split left must neither overlap the new pieces nor pass for one of them.
+#[test]
+fn stack_slots_split_twice_keep_every_write() {
+    const CODE: [u32; 16] = [
+        0xd100_83ff, // sub sp, sp, #0x20
+        0x9100_03e9, // mov x9, sp
+        0xf900_0be9, // str x9, [sp, #0x10]
+        0x3940_0028, // ldrb w8, [x1]
+        0x3900_03e8, // strb w8, [sp]
+        0xf940_03e8, // ldr x8, [sp]
+        0xf900_0008, // str x8, [x0]
+        0xf940_0be9, // ldr x9, [sp, #0x10]
+        0xb940_0428, // ldr w8, [x1, #4]
+        0xb800_1128, // stur w8, [x9, #1]
+        0xb940_0828, // ldr w8, [x1, #8]
+        0xb900_0528, // str w8, [x9, #4]
+        0xf940_0128, // ldr x8, [x9]
+        0xf900_0408, // str x8, [x0, #8]
+        0x9100_83ff, // add sp, sp, #0x20
+        0xd65f_03c0, // ret
+    ];
+    let bytes: Vec<u8> = CODE.into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut engine =
+        Decompiler::open(Arch::Aarch64, false, &[Segment { base: 0x1000, bytes: &bytes, writable: false }]).unwrap();
+    let code = engine.decompile(0x1000, "slots", false).unwrap();
+    for word in ["(param_2 + 4)", "(param_2 + 8)"] {
+        assert!(code.contains(word), "{code}");
+    }
+    // The first four bytes of the last value: the tag and the low three bytes of the first word.
+    assert!(code.contains("CONCAT31(axStack_1f._0_3_,xVar1)"), "{code}");
+}

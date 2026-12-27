@@ -1000,6 +1000,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   before the known cases replaced them. It now stops at the first such table. Of 7,061 functions in an AArch64 `rustup`,
   8 do not decompile, down from 37.
 
+- A stack slot that Ghidra splits again in a later pass, such as a Rust enum whose tag and payload are written apart,
+  keeps every write. The C could read old bytes in place of those written last, or put the old upper half of a value
+  back after each write (`rustup`'s `TarGzPackage::new` has 2,816 lines, down from 11,360), and some functions ended
+  with `Overlapping input varnodes`. After such an error a worker could also crash with SIGSEGV.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

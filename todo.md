@@ -2049,9 +2049,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       Rust programs. Of 82 generated functions 4 had the right cases, and all have now, as ELF and as Mach-O.
 - [x] (2026-12-27) Of 7,061 functions in an AArch64 `rustup`, 37 did not decompile, most of them for more than 1 GiB
       of memory: Ghidra followed tables read past their end into other functions (`FlowWalk::checkTables`). 8 are left.
-- [ ] Those 8: `hyper`'s `Lazy::poll` still takes more than 1 GiB, 4 run into the time limit (`regex`'s
-      `ExecBuilder::build`), 2 crash the worker with SIGSEGV (`pulldown_cmark`'s `Parser::new`), and one ends with
-      `Overlapping input varnodes` (`Parser::handle_inline_pass1`).
+- [x] (2026-12-27) 3 of those 8 ended with `Overlapping input varnodes` or, on the second try, with SIGSEGV
+      (`pulldown_cmark`'s `Parser::new`): a stack slot split twice (`Heritage::refinement`, `placeMultiequals`). The
+      same fault made the C of about 20 others wrong without a word.
+- [ ] The other 5: `hyper`'s `Lazy::poll` still takes more than 1 GiB, and 4 run into the time limit (`regex`'s
+      `ExecBuilder::build`).
 - [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then
       `and x9, x9, #0xff` for the table) counts as one without a bound in discovery (`h2`'s `State::is_recv_headers`).
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the

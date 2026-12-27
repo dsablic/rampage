@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: clear() drops the COPYs of load guards that an unfinished pass left, refinement() joins no 1
+// and 3 byte pieces between which a known input starts or ends, and placeMultiequals() removes the markers of earlier
+// passes from a range before its refinement.
 #include "heritage.hh"
 #include "funcdata.hh"
 #include "prefersplit.hh"
@@ -1907,7 +1910,22 @@ TaskList::iterator Heritage::refinement(TaskList::iterator memiter,const vector<
   }
   if (lastpos == 0) return disjoint.end(); // No non-trivial refinements
   refine[lastpos] = size-lastpos;
+  vector<int4> exact(refine);
   remove13Refinement(refine);
+  // rampage: a joined piece would overlap the input, which stays as it is
+  for(uint4 i=0;i<inputvars.size();++i) {
+    uintb start = inputvars[i]->getOffset() - addr.getOffset();
+    uintb end = start + inputvars[i]->getSize();
+    int4 pos = 0;
+    while(pos < size) {
+      int4 next = pos + refine[pos];
+      if ((pos < start && start < next)||(pos < end && end < next)) {
+	refine = exact;
+	next = size;
+      }
+      pos = next;
+    }
+  }
   vector<Varnode *> newvn;
   for(uint4 i=0;i<readvars.size();++i)
     refineRead(readvars[i],addr,refine,newvn);
@@ -2608,6 +2626,11 @@ void Heritage::placeMultiequals(void)
   for(iter=disjoint.begin();iter!=disjoint.end();++iter) { 
     int4 max = collect(*iter,readvars,writevars,inputvars,removevars); // Collect reads/writes
     if ((*iter).size > 4 && max < (*iter).size) {
+      // rampage: an earlier marker larger than one of the refined pieces would count as a write of that piece
+      if (!removevars.empty() && (!readvars.empty() || !(*iter).oldAddresses())) {
+	removeRevisitedMarkers(removevars, (*iter).addr, (*iter).size);
+	collect(*iter,readvars,writevars,inputvars,removevars);
+      }
       TaskList::iterator refiter = refinement(iter,readvars,writevars,inputvars);
       if (refiter != disjoint.end()) {
 	iter = refiter;
@@ -2865,6 +2888,7 @@ void Heritage::clear(void)
   clearInfoList();
   loadGuard.clear();
   storeGuard.clear();
+  loadCopyOps.clear();	// rampage: a pass that ended with an exception leaves ops here that are freed by now
   maxdepth = -1;
   pass = 0;
 }
