@@ -62,12 +62,16 @@ a header whose words agree with the bytes after it:
 {"kind": "compressed_component_candidate", "offset": 48,
  "evidence": ["little-endian word at 0x30 equals the 609-byte payload length from 0x40",
               "word at 0x34 equals the payload's byte_sum16 0xea79",
-              "word at 0x3c (840) is a candidate decoded size for probe_compression or decode_file_range"],
- "container": {"payload_offset": 64, "payload_length": 609, "decoded_size_candidates": [{"offset": 60, "value": 840}]}}
+              "the payload decodes to exactly 840 bytes: decode_file_range or write_decoded_range with ..."],
+ "container": {"payload_offset": 64, "payload_length": 609, "decoded_size_candidates": [{"offset": 60, "value": 840}],
+               "decode": {"codec": "lzss-4k", "offset": 64, "length": 609, "expected_output_size": 840,
+                          "initial_write_offset": 4078, "dictionary_fill": 0}}}
 ```
 
-Hand the payload range and decoded size to `probe_compression`, which tries LZSS and LZ4-block parameter sets and
-ranks the ones that decode the range to that size:
+`carve` lists the same component under `container_records` when its checksum has 32 bits or a decoder fits. `decode`
+is there only where a common codec fits. For other variants, and for the load address below, hand the payload range and
+decoded size to `probe_compression`, which tries LZSS and LZ4-block parameter sets and ranks the ones that decode the
+range to that size:
 
 ```json
 {"path": "/work/update/update.bin", "offset": "0x40", "length": 609, "expected_output_size": 840}

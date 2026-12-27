@@ -473,14 +473,7 @@ pub(crate) fn layout(
             .flat_map(|image| image.elements().map(|(_, element)| element.data_offset))
             .collect();
         merge_hints(&mut hints, &mut bounds.hints, formats);
-        let (found, mut search) = crate::layout_containers::candidates(
-            bytes,
-            offset,
-            &boundaries.occupied,
-            &boundaries.fill,
-            crate::layout_containers::SearchLimits::default(),
-        );
-        search.seed_limit_reached |= boundaries.occupied_truncated;
+        let (found, search) = boundaries.containers(bytes, offset);
         bounds.container_search = Some(search);
         let found = found.into_iter().filter(|candidate| {
             elements.iter().all(|&start| {
@@ -644,8 +637,9 @@ pub(crate) fn layout(
             "String clusters are dense printable runs, not a full string list; use list_strings for every string.",
             "Hints are heuristic candidates. A vector-table candidate proves no architecture, base address or entry.",
             "A compressed-component candidate is a header whose words agree with the bytes after it (a size, and a \
-             byte sum or CRC-32, or a packed payload ending at a boundary); field roles are inferred, not known, and \
-             nothing is decoded. Hand its payload range and decoded-size candidates to probe_compression.",
+             byte sum or CRC-32, or a packed payload ending at a boundary); field roles are inferred, not known. \
+             Its `decode` arguments were tried, in memory, and give exactly a size the header states; without them, \
+             hand the payload range and decoded-size candidates to probe_compression.",
             "Hashes bind the selected bytes as read; reads are not atomic and are not an authenticity proof.",
             "An arm_zimage hint decodes the kernel inside (in memory, within a budget) for its size and version \
              banner; its decode arguments go to decode_file_range or write_decoded_range.",
@@ -761,6 +755,33 @@ fn regions_and_hints(
         region.entropy_bits_per_byte = Some(entropy(slice));
     }
     (regions, hints, boundaries)
+}
+
+impl Boundaries {
+    /// The compressed components headers in `bytes` describe, with the decode arguments that reproduce them.
+    fn containers(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+    ) -> (Vec<crate::layout_containers::ContainerCandidate>, crate::layout_containers::ContainerSearch) {
+        let limits = crate::layout_containers::SearchLimits::default();
+        let (mut found, mut search) =
+            crate::layout_containers::candidates(bytes, offset, &self.occupied, &self.fill, limits);
+        search.seed_limit_reached |= self.occupied_truncated;
+        crate::layout_containers::decode(bytes, offset, &mut found);
+        (found, search)
+    }
+}
+
+/// The compressed components headers in `bytes`, the start of a file, describe.
+pub(crate) fn described_components(
+    bytes: &[u8],
+) -> (Vec<crate::layout_containers::ContainerCandidate>, crate::layout_containers::ContainerSearch) {
+    let request = FileLayoutRequest { region_limit: Some(1), hints: Some(false), ..FileLayoutRequest::default() };
+    let parameters = LayoutParameters::from_request(&request).expect("the default parameters are valid");
+    let (_, _, boundaries) =
+        regions_and_hints(bytes, 0, &parameters, &mut LayoutSummary::default(), &mut LayoutBounds::default());
+    boundaries.containers(bytes, 0)
 }
 
 /// Keeps `item` when fewer than `limit` are kept, and counts it either way.

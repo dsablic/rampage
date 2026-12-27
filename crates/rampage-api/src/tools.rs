@@ -1200,9 +1200,10 @@ pub fn file_tools() -> Vec<FileTool> {
                 magic_only. Inside ext, UBI, tar, cpio and zip only validated candidates are listed, inside \
                 compressed images (squashfs, UBIFS, JFFS2, ...) only validated executables; the image's notes count \
                 the rest. Inside TRX, DTB, MBR, GPT, FAT and UEFI containers all are listed, each marked. Pass an executable's offset as image_offset to analyze it in place. Nothing is extracted; only a \
-                zlib stream's first 4 KiB and a uImage payload (for its decode_file_range arguments) are \
-                decompressed. Paged with offset/limit; `more` says whether another page follows; the scan stops at \
-                4096 candidates.",
+                zlib stream's first 4 KiB, a uImage payload and what a header describes (for their decode_file_range \
+                arguments) are decompressed. `container_records` on the first page: compressed components without a \
+                magic number whose header states length, checksum or decoded size, verified. Paged with \
+                offset/limit; `more` says whether another page follows; the scan stops at 4096 candidates.",
             input_schema: schema::<CarveArgs>(),
             handler: |_, input| {
                 let args: CarveArgs =

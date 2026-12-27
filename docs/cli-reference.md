@@ -31,7 +31,7 @@ other direction), and the findings commands take `--at` for `--address`.
 | `binary wasm-module FILE [--list KIND --offset N]` | — | WebAssembly summary and one list page |
 | `binary audit FILE [--include-discovery]` | `audit` | Bounded decode coverage and unreliable-code evidence |
 | `binary peripheral-map FILE [--function AT --start A --end A --by-function --offset N --limit N]` | — | Firmware peripheral blocks the loads and stores reach, with offsets and functions ([peripheral map](raw-code.md#which-code-drives-which-peripheral)) |
-| `binary carve FILE [--max-candidates N]` | `carve` | Validated embedded headers; no extraction/decompression |
+| `binary carve FILE [--max-candidates N]` | `carve` | Validated embedded headers, and compressed components a header describes; nothing is extracted |
 | `binary fs-list FILE [--inner ENTRY]... [--prefix P] [--offset N] [--limit N]` | `fs_list` | Entries of a filesystem image or archive, or a device tree's nodes and properties (`--image-offset`/`--image-length` place it in the file) |
 | `binary fs-extract FILE --output-dir DIR [--path ENTRY]... [--inner ENTRY]... [--max-bytes N] [--max-files N] [--max-file-bytes N] [--max-ratio N]` | `fs_extract` | Write entries to a new directory within limits |
 | `binary endpoints PATH [--inner ENTRY]... [--cursor C] [--max-files N] [--timeout-ms N] [--xrefs BOOL] [--decode] [--kind K]... [--limit N]` | `endpoint_inventory` | Network endpoints in a binary, directory or filesystem image ([endpoint inventory](endpoint-inventory.md)) |

@@ -169,7 +169,11 @@ full it displaces the last hint of another kind, never a vector-table hint. Vect
   little or big endian, within the 64 bytes before the payload. A candidate needs a size word of at least 64 that
   fits in the range, and either a checksum over exactly the payload (a 16-bit sum also needs a boundary or a
   packed payload) or a payload of at least 6.5 bits per byte that ends at the range end or a fill run, with a
-  decoded-size word. Nothing is decoded: hand `payload_offset`, `payload_length` and a
+  decoded-size word. `decode` holds `decode_file_range` arguments that were tried in memory and turn exactly the
+  payload into exactly a stated size: the classic 4 KiB-ring LZSS, an LZ4 block, or the codec of `payload_codec` (at
+  most 32 decodes within 1 s, payloads with a checksum first). `dictionary_fill_unproven` says that the LZSS stream
+  copies from the ring before writing there, so the sizes cannot tell the right `dictionary_fill`. Without `decode`,
+  hand `payload_offset`, `payload_length` and a
   decoded-size candidate to `probe_compression` ([decoding](decoding.md#probing-an-unknown-variant)). Not
   checked: checksums over the header or the decoded bytes, checksums other than these three, and fields wider
   or narrower than 32 bits other than 16-bit sums. Payload entropy is measured over its first 64 KiB. Byte sums
@@ -220,7 +224,8 @@ every list is full of long entries, such as escape-heavy string previews and alt
 - Random data contains short printable runs by chance, so high-entropy regions show chance string clusters (of
   short strings, density up to about 0.5 with the defaults). Read clusters against the entropy spans, or raise
   `min_string_length`.
-- No format, architecture or codec detection (a compressed-component candidate names no codec): [`carve`](cli-reference.md) finds embedded headers,
+- No format, architecture or codec detection (a compressed-component candidate names a codec only where one was tried and
+  fits): [`carve`](cli-reference.md) finds embedded headers and the components whose header verifies,
   [explicit decoding](decoding.md) decompresses a range with supplied or probed parameters, and `binary triage` reports
   whole-file entropy of loadable formats, plus code sections judged encrypted or packed from their entropy and
   decode evidence.

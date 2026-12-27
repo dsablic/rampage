@@ -472,8 +472,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   decodes only kernels whose size is unknown. `carve` decodes a uImage payload only when its header names gzip or
   LZMA. zstd, bzip2 and Brotli streams are not decoded.
 - Container records (the words before a compressed stream naming its length, decoded size, checksum and address)
-  are reported by `probe_compression`, `decode_file_range` and `integrity_checks`, not by `carve` or `file_layout`;
-  their roles are inferred from values.
+  are reported by `probe_compression`, `decode_file_range`, `integrity_checks`, `file_layout` and `carve`; their roles
+  are inferred from values. `carve` lists only records that verify, in the first 64 MiB, and outside containers it
+  recognises; it and `file_layout` try the classic 4 KiB-ring LZSS, LZ4 blocks and streams with a header of their own,
+  so another LZSS variant is left to `probe_compression`.
 - An odd address formed into a Cortex-M image that does not start a printable NUL-terminated run is still taken
   as a Thumb code pointer; odd-aligned binary constants can become false function starts.
 - Go string literal bounds come from code references and pointer-aligned static `{ptr, len}` headers in data

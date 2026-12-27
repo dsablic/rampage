@@ -2,11 +2,16 @@
 //! self-consistent with the bytes after it. Generic structure only; no container format is recognised by name.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use rampage_analysis::triage::entropy;
+use rampage_decode::DecodeOptions;
 use serde::Serialize;
 
 use super::file_layout::LayoutHint;
+use crate::decode_codecs::ContentCodec;
+use crate::decode_content::{MAX_DECODE_EXPANSION_RATIO, MAX_DECODE_INPUT_BYTES, MAX_DECODE_OUTPUT_BYTES};
+use crate::{DecodeArguments, default_initial_write_offset};
 
 /// The furthest a payload starts after a seed, in bytes.
 const SEED_REACH: usize = 128;
@@ -85,6 +90,14 @@ pub struct ContainerCandidate {
     /// (the earlier part's size), and the second is smaller.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub decoded_size_sums: Vec<SizeSum>,
+    /// The `decode_file_range` arguments that were tried and turn exactly this payload into exactly one of those
+    /// sizes: the classic 4 KiB-ring LZSS, an LZ4 block, or the codec whose stream header starts the payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode: Option<DecodeArguments>,
+    /// The LZSS stream copies from the ring before it writes there, so `dictionary_fill` changes the decoded bytes and
+    /// the sizes cannot tell which fill is right.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dictionary_fill_unproven: bool,
     /// The header window's other words, uninterpreted (a load address or flags may be among them).
     pub other_header_words: Vec<HeaderWord>,
     /// The names of the checks that passed.
@@ -393,6 +406,8 @@ fn at_seed(
                         .map(crate::decode_codecs::name),
                     decoded_size_candidates: decoded,
                     decoded_size_sums: sums,
+                    decode: None,
+                    dictionary_fill_unproven: false,
                     other_header_words: others,
                     checks_passed: checks,
                 };
@@ -442,46 +457,134 @@ fn checksum(
         .map(|at| field(at, "byte_sum16", u32::from(sum as u16)))
 }
 
-/// The layout hint for a candidate.
-pub(crate) fn hint(candidate: ContainerCandidate) -> LayoutHint {
-    let mut evidence = vec![
-        "header-checked compressed-component candidate: header words are consistent with the bytes after them"
-            .to_owned(),
-        format!(
-            "{}-endian word at {:#x} equals the {}-byte payload length from {:#x}",
-            candidate.byte_order, candidate.size_field.offset, candidate.payload_length, candidate.payload_offset
-        ),
-    ];
-    if let Some(field) = &candidate.checksum_field {
-        evidence.push(format!("word at {:#x} equals the payload's {} {:#x}", field.offset, field.kind, field.value));
+/// Decodes one search may try, and the time they share.
+const MAX_DECODES: usize = 32;
+const DECODE_DEADLINE: Duration = Duration::from_secs(1);
+/// Decoded sizes tried per payload.
+const MAX_SIZES: usize = 4;
+
+/// Fills in [`ContainerCandidate::decode`] for the payloads of `bytes`, which start at `offset` of the file: those a
+/// checksum verifies first, within a budget.
+pub(crate) fn decode(bytes: &[u8], offset: u64, candidates: &mut [ContainerCandidate]) {
+    let deadline = Instant::now() + DECODE_DEADLINE;
+    let mut left = MAX_DECODES;
+    let mut try_decode = |input: &[u8], codec: ContentCodec, size: usize, fill: u8| {
+        left = left.checked_sub(1)?;
+        let options = DecodeOptions {
+            expected_output_size: size,
+            max_output_size: MAX_DECODE_OUTPUT_BYTES,
+            max_expansion_ratio: MAX_DECODE_EXPANSION_RATIO,
+            max_steps: crate::decode_content::MAX_DECODE_STEPS,
+        };
+        let decoder = crate::decode_codecs::provider(codec, None, default_initial_write_offset(codec), fill).ok()?;
+        let decoded = decoder.decode(input, &options, &mut || Instant::now() >= deadline).ok()?;
+        (decoded.consumed == input.len() && decoded.bytes.len() == size).then_some(decoded.bytes)
+    };
+    let mut order: Vec<&mut ContainerCandidate> = candidates.iter_mut().collect();
+    order.sort_by_key(|candidate| candidate.checksum_field.is_none());
+    for candidate in order {
+        if candidate.payload_length > MAX_DECODE_INPUT_BYTES as u64 {
+            continue;
+        }
+        let start = (candidate.payload_offset - offset) as usize;
+        let input = &bytes[start..start + candidate.payload_length as usize];
+        let words = candidate.decoded_size_candidates.iter().map(|word| u64::from(word.value));
+        let sizes: Vec<usize> = words
+            .take(MAX_SIZES)
+            .chain(candidate.decoded_size_sums.iter().map(|sum| sum.value).take(1))
+            .filter(|&size| size <= MAX_DECODE_OUTPUT_BYTES as u64)
+            .map(|size| size as usize)
+            .collect();
+        let framed = crate::compression_probe::framed_codec(input);
+        let codecs = framed.map_or(vec![ContentCodec::Lz4Block, ContentCodec::Lzss4k], |codec| vec![codec]);
+        let tries = codecs.iter().flat_map(|&codec| sizes.iter().map(move |&size| (codec, size)));
+        for (codec, size) in tries {
+            let Some(output) = try_decode(input, codec, size, 0) else { continue };
+            let ring = codec == ContentCodec::Lzss4k;
+            // Read from the ring's initial content, a fill of spaces (the other common one) gives other bytes.
+            candidate.dictionary_fill_unproven =
+                ring && try_decode(input, codec, size, b' ').is_none_or(|other| other != output);
+            candidate.decode = Some(DecodeArguments {
+                codec,
+                offset: candidate.payload_offset,
+                length: candidate.payload_length,
+                expected_output_size: size,
+                initial_write_offset: ring.then(|| default_initial_write_offset(codec)),
+                dictionary_fill: ring.then_some(0),
+                lzss: None,
+                timeout_ms: None,
+            });
+            break;
+        }
     }
-    match candidate.payload_end {
-        "none" => {}
-        end => evidence.push(format!("the payload ends at a boundary ({end})")),
-    }
-    evidence.push(format!("payload entropy {:.2} bits/byte", candidate.payload_entropy_bits_per_byte));
-    if let Some(codec) = candidate.payload_codec {
-        evidence.push(format!(
-            "the payload starts with a {codec} stream header: decode_file_range with codec {codec}, offset {:#x}, \
+}
+
+impl ContainerCandidate {
+    /// What the header's words are and what to do with the payload, a statement each.
+    pub fn evidence(&self) -> Vec<String> {
+        let mut evidence = vec![
+            "header-checked compressed-component candidate: header words are consistent with the bytes after them"
+                .to_owned(),
+            format!(
+                "{}-endian word at {:#x} equals the {}-byte payload length from {:#x}",
+                self.byte_order, self.size_field.offset, self.payload_length, self.payload_offset
+            ),
+        ];
+        if let Some(field) = &self.checksum_field {
+            evidence
+                .push(format!("word at {:#x} equals the payload's {} {:#x}", field.offset, field.kind, field.value));
+        }
+        match self.payload_end {
+            "none" => {}
+            end => evidence.push(format!("the payload ends at a boundary ({end})")),
+        }
+        evidence.push(format!("payload entropy {:.2} bits/byte", self.payload_entropy_bits_per_byte));
+        if let Some(arguments) = &self.decode {
+            evidence.push(format!(
+                "the payload decodes to exactly {} bytes: decode_file_range or write_decoded_range with {}{}; \
+             probe_compression over the same range also ranks load addresses for the decoded bytes",
+                arguments.expected_output_size,
+                serde_json::to_string(arguments).unwrap_or_default(),
+                if self.dictionary_fill_unproven {
+                    "; its first copies read the ring's fill, so another dictionary_fill gives other bytes: \
+                 probe_compression lists the alternatives"
+                } else {
+                    ""
+                }
+            ));
+        } else if let Some(codec) = self.payload_codec {
+            evidence.push(format!(
+                "the payload starts with a {codec} stream header: decode_file_range with codec {codec}, offset {:#x}, \
              length {} (a wrong expected_output_size is refused with the decoded size)",
-            candidate.payload_offset, candidate.payload_length
-        ));
-    }
-    if let Some(word) = candidate.decoded_size_candidates.first() {
-        evidence.push(format!(
-            "word at {:#x} ({}) is a candidate decoded size for probe_compression or decode_file_range; a declared \
+                self.payload_offset, self.payload_length
+            ));
+        }
+        if self.decode.is_none()
+            && let Some(word) = self.decoded_size_candidates.first()
+        {
+            evidence.push(format!(
+                "word at {:#x} ({}) is a candidate decoded size for probe_compression or decode_file_range; a declared \
              size can leave out data the stream also holds (bytes after an Intel HEX end record, say), so a decode \
              refused for its size names the real one to retry with",
-            word.offset, word.value
-        ));
-    }
-    if let Some(sum) = candidate.decoded_size_sums.first() {
-        evidence.push(format!(
-            "the adjacent words at {:#x} ({} and {}) sum to {}: an offset and a length, the first also an earlier \
+                word.offset, word.value
+            ));
+        }
+        if self.decode.is_none()
+            && let Some(sum) = self.decoded_size_sums.first()
+        {
+            evidence.push(format!(
+                "the adjacent words at {:#x} ({} and {}) sum to {}: an offset and a length, the first also an earlier \
              part's size, so the parts may end at the sum; try it after the single words",
-            sum.offset, sum.words[0], sum.words[1], sum.value
-        ));
+                sum.offset, sum.words[0], sum.words[1], sum.value
+            ));
+        }
+        evidence
     }
+}
+
+/// The layout hint for a candidate.
+pub(crate) fn hint(candidate: ContainerCandidate) -> LayoutHint {
+    let evidence = candidate.evidence();
     LayoutHint {
         kind: "compressed_component_candidate",
         offset: candidate.header_offset,

@@ -954,10 +954,11 @@ pub fn wasm_module(
 }
 
 pub fn carve(out: &mut impl Write, path: &Path, max_candidates: usize, options: &Options) -> Result<()> {
-    let carving = rampage_api::carve(path, Some(max_candidates))?;
+    let report = rampage_api::carve_report(path, Some(max_candidates))?;
     if options.json {
-        return write_json(out, &carving);
+        return write_json(out, &report);
     }
+    let carving = &report.carving;
     for candidate in &carving.candidates {
         let mut facts = vec![candidate.kind.to_string(), candidate.confidence.to_string()];
         facts.extend(candidate.arch.clone());
@@ -972,6 +973,16 @@ pub fn carve(out: &mut impl Write, path: &Path, max_candidates: usize, options: 
         }
         for note in &candidate.notes {
             writeln!(out, "  {note}")?;
+        }
+    }
+    for record in &report.container_records {
+        writeln!(
+            out,
+            "{:#010x} compressed component described by the header at {:#x}, {} bytes",
+            record.payload_offset, record.header_offset, record.payload_length
+        )?;
+        for line in record.evidence().iter().skip(1) {
+            writeln!(out, "  {line}")?;
         }
     }
     writeln!(

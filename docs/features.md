@@ -42,8 +42,8 @@ Areas marked *experimental* are outside the [stability policy](stability.md).
   See [MCP](mcp.md). Limits: one directory per call, 1,000,000 entries read; formats come from magic bytes only.
 - [File layout](file-layout.md) maps any file or range of up to 64 MiB in one call: padding and occupied
   regions with hashes, block entropy, string clusters and labelled hints, including header-checked
-  compressed-component candidates. Limits: statistics and heuristic
-  candidates only; no format or architecture detection, and a compressed-component candidate names no codec.
+  compressed-component candidates, with decode arguments where a common codec reproduces the stated size (`carve`
+  lists those that verify). Limits: statistics and heuristic candidates only; no format or architecture detection.
 - Bounded [raw-code windows](raw-code.md#raw-code-windows) accept explicit ranges and asserted architecture/mode/order/base
   through MCP without a native executable header. Limits: little-endian x86/x64/ARM/AArch64, linear decoding
   only; no code detection, function discovery or execution.

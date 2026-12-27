@@ -219,10 +219,11 @@ decoded code.
 - [x] **Write decoded bytes to a file** (`decode_file_range` with an absolute `output_path`, same rules as
   `fs_extract`), for tools that need a file.
 - [x] **String and data tools on Raw projects.** `list_strings` and `inspect_data` refuse them.
-- [ ] **Image records in containers.** Recognise records that name a payload's offset, compressed length, checksum and
+- [x] **Image records in containers.** Recognise records that name a payload's offset, compressed length, checksum and
   decoded size, and report them from `carve`/`file_layout` with the matching `decode` arguments. Started:
   `probe_compression` and `decode_file_range` report a `container_record` before the stream (length and size words
-  found by value, byte-sum32/CRC-32 and address fields, `base_hints`); `carve`/`file_layout` do not yet.
+  found by value, byte-sum32/CRC-32 and address fields, `base_hints`). Done 2026-12-27: `carve` lists the records that
+  verify (`container_records`), and `file_layout`'s candidates carry the `decode` arguments that were tried.
 - [x] **Vector table placed at runtime.** When offset 0 is code that writes VTOR, follow the VTOR store to find the
   table. In the run's image the reset code does not store VTOR itself: it first copies sections (next item) and
   jumps into the copy, so the store is only reachable once copied code is mapped. Done: the reset-code follow

@@ -1140,6 +1140,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - A Findings tab in the desktop UI shows what agents recorded with `record_finding`, with the evidence of each entry.
 - ELF files packed with UPX are reported as such; only packed PE files were.
 - Strings, certificates and constant tables that lie across two adjoining segments of an ESP image are found whole.
+- `carve` lists compressed components that only a header describes (`container_records`: the length beside a checksum
+  or the decoded size, verified), and they and `file_layout`'s candidates carry the `decode_file_range` arguments that
+  were tried and reproduce the stated size.
 
 ## 1.22.1 (2026-12-05)
 

@@ -162,7 +162,7 @@ pub use benchmark::{Comparison, ReferenceAnalysis};
 pub use branch_observation::{BranchObservation, BranchSlotStatus};
 pub use build_info::{BuildInfo, BuildInfoQuery, GoBuildInfo, PclntabCheck, RustAudit};
 pub use call_arguments::CallArgument;
-pub use carve::{CarvingPage, MAX_CARVE_PAGE, carve, carve_page};
+pub use carve::{CarvingPage, CarvingReport, MAX_CARVE_PAGE, carve, carve_page, carve_report, container_records};
 pub use class_recovery::{ClassRecoveryReport, RecoveredClass};
 pub use compression_probe::{
     DecodeArguments, OPEN_AS_RAW_NEXT, ProbeCompressionReport, ProbeCompressionRequest, open_as_raw, probe_compression,

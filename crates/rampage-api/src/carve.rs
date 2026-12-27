@@ -4,12 +4,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rampage_decode::DecodeOptions;
-use rampage_loaders::carve::{Candidate, Carving, Kind, Limits, MAX_CANDIDATES};
+use rampage_loaders::carve::{Candidate, Carving, Confidence, Kind, Limits, MAX_CANDIDATES};
 use serde::Serialize;
 
 use crate::ApiError;
 use crate::decode_codecs::ContentCodec;
 use crate::decode_content::{MAX_DECODE_EXPANSION_RATIO, MAX_DECODE_INPUT_BYTES, MAX_DECODE_OUTPUT_BYTES};
+use crate::layout_containers::ContainerCandidate;
 
 /// The most candidates one page returns, so that a page fits one tool result.
 pub const MAX_CARVE_PAGE: usize = 100;
@@ -20,6 +21,9 @@ pub const MAX_CARVE_PAGE: usize = 100;
 pub struct CarvingPage {
     #[serde(flatten)]
     pub carving: Carving,
+    /// On the first page: see [`container_records`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub container_records: Vec<ContainerCandidate>,
     pub offset: usize,
     pub more: bool,
 }
@@ -42,6 +46,61 @@ pub fn carve(path: &Path, max_candidates: Option<usize>) -> Result<Carving, ApiE
         }
     }
     Ok(carving)
+}
+
+/// A whole carving with its container records, as `rampage carve --json` writes it.
+#[derive(Debug, Serialize)]
+pub struct CarvingReport {
+    #[serde(flatten)]
+    pub carving: Carving,
+    /// See [`container_records`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub container_records: Vec<ContainerCandidate>,
+}
+
+/// [`carve`] with [`container_records`].
+pub fn carve_report(path: &Path, max_candidates: Option<usize>) -> Result<CarvingReport, ApiError> {
+    let mut carving = carve(path, max_candidates)?;
+    let container_records = container_records(path, &mut carving);
+    Ok(CarvingReport { carving, container_records })
+}
+
+/// Compressed components that a header in the file describes without any magic number: a word that is the payload's
+/// length beside a byte sum or CRC-32 of the payload, or beside the size it decodes to. Only records that verify are
+/// kept (a 32-bit checksum matches, or the payload decodes to exactly a stated size), and none inside a container
+/// that `carving` lists with its extent, whose own header says the same. What cut the search short is added to
+/// `carving`'s limitations. Reads the first [`MAX_LAYOUT_BYTES`] of the file.
+///
+/// [`MAX_LAYOUT_BYTES`]: crate::file_layout::MAX_LAYOUT_BYTES
+pub fn container_records(path: &Path, carving: &mut Carving) -> Vec<ContainerCandidate> {
+    use std::io::Read;
+    let limit = crate::file_layout::MAX_LAYOUT_BYTES;
+    let mut bytes = Vec::new();
+    if std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes)).is_err() {
+        return Vec::new();
+    }
+    let (mut records, search) = crate::file_layout::described_components(&bytes);
+    let covered = |record: &ContainerCandidate| {
+        let end = record.payload_offset + record.payload_length;
+        carving.candidates.iter().filter(|candidate| candidate.confidence == Confidence::Validated).any(|candidate| {
+            let extent = candidate.extent.unwrap_or(0);
+            candidate.offset <= record.header_offset && candidate.offset.saturating_add(extent) >= end
+        })
+    };
+    records.retain(|record| {
+        let summed = record.checksum_field.is_some_and(|field| matches!(field.kind, "byte_sum32" | "crc32"));
+        (summed || record.decode.is_some()) && !covered(record)
+    });
+    if carving.file_size > limit {
+        carving.limitations.push(format!("container_records were looked for in the first {limit} bytes only"));
+    }
+    if search.seed_limit_reached || search.crc_budget_exhausted || search.entropy_budget_exhausted {
+        carving.limitations.push(
+            "the search for container_records reached a budget, so some may be missing: file_layout searches a range"
+                .to_owned(),
+        );
+    }
+    records
 }
 
 /// uImages per carve whose payload is decoded, and the time all of them may take.
@@ -136,8 +195,9 @@ pub fn carve_page(path: &Path, offset: Option<usize>, limit: Option<usize>) -> R
     if page_end < MAX_CANDIDATES {
         carving.treat_candidate_cap_as_page_end();
     }
+    let container_records = if offset == 0 { container_records(path, &mut carving) } else { Vec::new() };
     carving.candidates = carving.candidates.into_iter().skip(offset).take(limit).collect();
-    Ok(CarvingPage { carving, offset, more })
+    Ok(CarvingPage { carving, container_records, offset, more })
 }
 
 #[cfg(test)]
@@ -182,6 +242,51 @@ mod tests {
         file.extend(payload);
         file.extend([0xff; 32]);
         file
+    }
+
+    /// A record that names a stream's length, sum and decoded size is listed with the arguments that decode it, on the
+    /// first page only; the same record inside a listed container, or with a wrong sum and size, is not.
+    #[test]
+    fn a_verified_container_record_gets_decode_arguments() {
+        let original = rampage_decode::encode::synthetic_firmware(20_000, 5);
+        let stream = rampage_decode::encode::lzss(&rampage_decode::Lzss::classic_4k(4078, 0), &original);
+        let sum = stream.iter().fold(0u32, |sum, &byte| sum.wrapping_add(u32::from(byte)));
+        let container = |sum: u32, size: u32| {
+            let mut file = vec![0x5a; 0x28];
+            for value in [0x6000_0000, 0x40, stream.len() as u32, sum, 0x6000_0000, size] {
+                file.extend(value.to_le_bytes());
+            }
+            file.extend(&stream);
+            file.resize(file.len().next_multiple_of(4) + 64, 0xff);
+            file
+        };
+        let path = std::env::temp_dir().join(format!("rampage-carve-record-{}", std::process::id()));
+        let page = |file: &[u8], offset| {
+            std::fs::write(&path, file).unwrap();
+            carve_page(&path, Some(offset), None).unwrap()
+        };
+        let size = original.len() as u32;
+        let found = page(&container(sum, size), 0).container_records;
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].payload_offset, found[0].payload_length), (0x40, stream.len() as u64));
+        let arguments = found[0].decode.as_ref().unwrap();
+        assert_eq!((arguments.codec, arguments.expected_output_size), (ContentCodec::Lzss4k, original.len()));
+        assert!(page(&container(sum, size), 1).container_records.is_empty());
+
+        // The sizes alone prove the stream; the sum alone does too, but gives no decode arguments.
+        let unsummed = page(&container(sum ^ 0x55, size), 0).container_records;
+        assert!(unsummed[0].checksum_field.is_none_or(|field| field.kind == "byte_sum16"));
+        assert!(unsummed[0].decode.is_some());
+        let unsized_ = page(&container(sum, size + 1), 0).container_records;
+        assert_eq!(unsized_[0].checksum_field.unwrap().kind, "byte_sum32");
+        assert!(unsized_[0].decode.is_none());
+        assert!(page(&container(sum ^ 0x5555_5555, size + 1), 0).container_records.is_empty());
+
+        // A uImage's own header words say what its entry says already.
+        let inside = page(&uimage(&container(sum, size), 0, 16), 0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(inside.carving.candidates[0].kind, Kind::UImage);
+        assert!(inside.container_records.is_empty(), "{:?}", inside.container_records);
     }
 
     /// Field gap: a uImage's LZMA kernel was described by carve but decoded with a script.
