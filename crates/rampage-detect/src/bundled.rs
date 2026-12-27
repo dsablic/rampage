@@ -30,6 +30,10 @@ fn ep(pattern: &str) -> Condition {
     Condition::Entry { pattern: BytePattern::parse(pattern).expect("bundled pattern parses"), ep_only: true }
 }
 
+fn file_bytes(offset: u64, pattern: &str) -> Condition {
+    Condition::FileBytes { offset, pattern: BytePattern::parse(pattern).expect("bundled pattern parses") }
+}
+
 fn format(format: Format) -> Condition {
     Condition::Format(format)
 }
@@ -85,8 +89,24 @@ fn versioned_import(prefix: &str) -> Condition {
     Condition::VersionedImportLibrary(prefix.to_owned())
 }
 
+/// An ELF packed by UPX has no sections to name it, but the packer's loader information follows the program headers:
+/// a checksum of 4 bytes, then the magic. Where that is depends on the class and on how many headers there are.
+fn upx_elf() -> impl Iterator<Item = Signature> {
+    [("01", 52, 32), ("02", 64, 56)].into_iter().flat_map(|(class, header, entry)| {
+        (2..=4).map(move |count| {
+            let conditions = vec![
+                format(Format::Elf),
+                file_bytes(4, class),
+                // "UPX!"
+                file_bytes(header + count * entry + 4, "55 50 58 21"),
+            ];
+            Signature::new("UPX", Kind::Packer, conditions).with_note("UPX! after the program headers")
+        })
+    })
+}
+
 fn packers() -> Vec<Signature> {
-    vec![
+    let mut signatures = vec![
         // UPX renames the first two sections UPX0 (unpacked) and UPX1 (packed); both present is a reliable tell.
         Signature::new("UPX", Kind::Packer, vec![section("UPX0"), section("UPX1")]).with_note("UPX0 and UPX1 sections"),
         // The classic 32-bit UPX stub: pushad, then a pointer load into esi/edi.
@@ -103,7 +123,9 @@ fn packers() -> Vec<Signature> {
         Signature::new("NsPack", Kind::Packer, vec![unique_section(&[".nsp0", ".nsp1", ".nsp2"])])
             .with_note("NsPack section names"),
         Signature::new("FSG", Kind::Packer, vec![ep("87 25 ?? ?? ?? ?? 61 94")]).with_note("FSG entry stub"),
-    ]
+    ];
+    signatures.extend(upx_elf());
+    signatures
 }
 
 fn protectors() -> Vec<Signature> {

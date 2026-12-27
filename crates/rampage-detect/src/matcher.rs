@@ -716,6 +716,27 @@ mod tests {
     }
 
     #[test]
+    fn upx_is_found_after_the_program_headers_of_either_elf_class() {
+        let packed = |class: u8, at: usize, format| {
+            let mut image = vec![0; 0x200];
+            image[4] = class;
+            image[at..at + 4].copy_from_slice(b"UPX!");
+            let fake = Fake { format: Some(format), image, ..Fake::default() };
+            let db = crate::bundled::bundled();
+            db.signatures.iter().any(|sig| sig.name == "UPX" && evaluate(&fake, sig).is_some())
+        };
+        // 32-bit files have headers of 52 and 32 bytes, 64-bit ones of 64 and 56.
+        assert!(packed(1, 52 + 2 * 32 + 4, Format::Elf));
+        assert!(packed(1, 52 + 3 * 32 + 4, Format::Elf));
+        assert!(packed(2, 64 + 2 * 56 + 4, Format::Elf));
+        assert!(packed(2, 64 + 4 * 56 + 4, Format::Elf));
+        // The magic elsewhere, in the other class or in another format says nothing.
+        assert!(!packed(2, 64 + 3 * 56 + 8, Format::Elf));
+        assert!(!packed(1, 64 + 3 * 56 + 4, Format::Elf));
+        assert!(!packed(2, 64 + 3 * 56 + 4, Format::Pe));
+    }
+
+    #[test]
     fn any_section_name_matches_either_alternative() {
         let sig = Signature::new(
             "MPRESS",

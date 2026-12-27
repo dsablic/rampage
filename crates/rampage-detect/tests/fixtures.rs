@@ -1,6 +1,6 @@
 //! Tests against the shared real fixtures. These cover the compiler/linker/Go paths on genuine binaries and
-//! confirm an ordinary unpacked binary is not misreported as packed. No UPX binary is installed, so the packer
-//! path is exercised only by the crafted-image unit tests in `src/matcher.rs`.
+//! confirm an ordinary unpacked binary is not misreported as packed. The other packers are exercised only by the
+//! crafted-image unit tests in `src/matcher.rs`.
 
 use rampage_detect::{Confidence, Kind, SignatureDb, Source, identify};
 use rampage_loaders::Binary;
@@ -155,6 +155,16 @@ fn no_libc_runtime_is_claimed_without_libc_evidence() {
         let detections = detect(name);
         assert!(runtimes(&detections).is_empty(), "{name}: {detections:?}");
     }
+}
+
+#[test]
+fn upx_is_named_in_packed_elf_and_pe_files() {
+    for name in ["../packed/upx-musl-static-x86_64.elf", "../packed/upx-hello-x64.exe"] {
+        let detections = detect(name);
+        let upx = detections.iter().find(|d| d.name == "UPX").unwrap_or_else(|| panic!("{name}: {detections:?}"));
+        assert_eq!((upx.kind, upx.confidence), (Kind::Packer, Confidence::Strong), "{name}");
+    }
+    assert!(!named(&detect("musl-static-x86_64.elf"), "UPX"));
 }
 
 #[test]
