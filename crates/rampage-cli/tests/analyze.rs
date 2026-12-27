@@ -70,6 +70,42 @@ fn missing_workers_and_unknown_functions_remain_failed_tasks_without_native_fall
 }
 
 #[test]
+fn decompile_holds_its_worker_to_the_time_limit_asked_for() {
+    let run = |arguments: &[&str]| {
+        let mut command = Command::cargo_bin("rampage").unwrap();
+        command.env("RAMPAGE_ANALYSIS_CACHE", "off").args(["function", "decompile"]);
+        command.arg(fixture("hello-x64.elf")).args(arguments).output().unwrap()
+    };
+    let one = run(&["--at", "main", "--timeout-ms", "1"]);
+    assert!(!one.status.success() && String::from_utf8_lossy(&one.stderr).contains("timed out"), "{one:?}");
+    assert!(run(&["--at", "main", "--timeout-ms", "60000", "--memory-mib", "2048"]).status.success());
+    // The functions of a program are decompiled many at a time, each within the limit.
+    let all = String::from_utf8(run(&["--all", "--timeout-ms", "1"]).stdout).unwrap();
+    assert!(all.contains("main: not decompiled: ") && all.contains("timed out"), "{all}");
+    for refused in [["--timeout-ms", "0"], ["--memory-mib", "63"]] {
+        assert!(!run(&[&["--at", "main"], &refused[..]].concat()).status.success(), "{refused:?}");
+    }
+}
+
+/// The limits are the worker's: without one they would do nothing.
+#[test]
+fn decompile_refuses_limits_without_a_worker() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("rampage-limits-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let alone = root.join("rampage");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("rampage"), &alone).unwrap();
+    let output = std::process::Command::new(&alone)
+        .env_remove("RAMPAGE_WORKER")
+        .args(["function", "decompile", "--at", "main", "--memory-mib", "2048"])
+        .arg(fixture("hello-x64.elf"))
+        .output();
+    std::fs::remove_dir_all(&root).unwrap();
+    let output = output.unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("limits of rampage-worker"), "{output:?}");
+}
+
+#[test]
 fn incompatible_selectors_and_unbounded_function_requests_are_rejected() {
     for args in [
         vec!["--arch", "aarch64", "analyze", "--all-architectures"],

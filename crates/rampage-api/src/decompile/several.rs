@@ -112,6 +112,7 @@ impl Project {
             wanted.push((start, self.function_name_in(&annotations, start)));
             stores.extend(stored.map(|stored| (start, stored)));
         }
+        let function_time = function_time.min(config.timeout);
         // Those left: one function can end the worker for all, and most are in the half without it.
         let mut pending = vec![wanted];
         while let Some(functions) = pending.pop() {

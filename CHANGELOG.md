@@ -1030,6 +1030,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - A function that loads a stack slot between two tests of the same condition and stores it to another one no longer
   fails with `Conditional execution: Illegal op in iblock`.
 
+- `function decompile` takes the limits of its worker process, for the few functions that need more than 30 seconds or
+  1 GiB: `--timeout-ms` and `--memory-mib`, also with `--all`.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

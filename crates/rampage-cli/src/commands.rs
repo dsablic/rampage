@@ -1015,12 +1015,8 @@ pub fn summarize(
 /// with `error`), and does not fail the command.
 fn decompile_all(out: &mut impl Write, project: &Project, jobs: Option<u16>, options: &Options) -> Result<()> {
     let started = std::time::Instant::now();
-    match rampage_api::find_decompiler_worker() {
-        Some(worker) => project.set_decompiler_worker(Some(rampage_api::DecompilerWorkerConfig {
-            executable: Some(worker),
-            ..Default::default()
-        })),
-        None => eprintln!("rampage: no rampage-worker beside this program: decompiling in one process"),
+    if !project.decompiles_in_worker() {
+        eprintln!("rampage: no rampage-worker beside this program: decompiling in one process");
     }
     let processors = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let jobs = jobs.map_or(processors.div_ceil(2), usize::from);
@@ -1080,10 +1076,32 @@ fn comment_text(text: &str) -> String {
     text.replace("*/", "* /").replace('\n', " ")
 }
 
+/// The worker at `executable` with the limits of `args`, its own where they give none.
+fn worker_config(
+    executable: Option<std::path::PathBuf>,
+    args: &crate::args::DecompileArgs,
+) -> rampage_api::DecompilerWorkerConfig {
+    let mut worker = rampage_api::DecompilerWorkerConfig { executable, ..Default::default() };
+    if let Some(milliseconds) = args.timeout_ms {
+        worker.timeout = std::time::Duration::from_millis(milliseconds);
+    }
+    if let Some(mebibytes) = args.memory_mib {
+        worker.memory_limit_bytes = mebibytes << 20;
+    }
+    worker
+}
+
 pub fn decompile(out: &mut impl Write, args: &crate::args::DecompileArgs, options: &Options) -> Result<()> {
     let project = open(&args.file, options)?;
-    if args.isolated {
-        project.set_decompiler_worker(Some(rampage_api::DecompilerWorkerConfig::default()));
+    let executable = rampage_api::find_decompiler_worker();
+    let limited = args.timeout_ms.is_some() || args.memory_mib.is_some();
+    if limited && executable.is_none() {
+        anyhow::bail!(
+            "--timeout-ms and --memory-mib are limits of rampage-worker, and there is none beside this program"
+        );
+    }
+    if args.isolated || executable.is_some() {
+        project.set_decompiler_worker(Some(worker_config(executable, args)));
     }
     if let Some(compiler) = args.compiler.as_deref() {
         project.set_decompiler_options(Some(rampage_api::DecompilerOptions {
@@ -4151,7 +4169,25 @@ fn render_pack(out: &mut impl Write, pack: &PackInfo) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use rampage_loaders::dotnet::{BodyKind, EventAccessor, EventDef, MethodDef, TypeDef, UNREADABLE};
+
+    #[test]
+    fn the_decompiler_worker_gets_the_limits_asked_for_and_else_its_own() {
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: crate::args::DecompileArgs,
+        }
+        let limits = |options: &[&str]| {
+            let line = [&["decompile", "file", "--all"], options].concat();
+            let config = super::worker_config(None, &Line::parse_from(line).args);
+            (config.timeout.as_millis(), config.memory_limit_bytes)
+        };
+        assert_eq!(limits(&[]), (30_000, 1 << 30));
+        assert_eq!(limits(&["--timeout-ms", "120000"]), (120_000, 1 << 30));
+        assert_eq!(limits(&["--memory-mib", "4096"]), (30_000, 4 << 30));
+    }
 
     #[test]
     fn event_text_preserves_names_and_metadata_bindings_when_types_are_unreadable() {

@@ -1118,6 +1118,12 @@ pub(crate) struct DecompileArgs {
     /// Isolate native decompilation in a supervised sibling rampage-worker process
     #[arg(long)]
     pub(crate) isolated: bool,
+    /// How long the rampage-worker process may take for one function, in milliseconds (default: 30000)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
+    pub(crate) timeout_ms: Option<u64>,
+    /// How much memory a rampage-worker process may use, in MiB (default: 1024). With --all, each of --jobs may
+    #[arg(long, value_parser = clap::value_parser!(u64).range(64..=1_048_576))]
+    pub(crate) memory_mib: Option<u64>,
     /// Treat --at as an exact entry with bounded local context, not a containing-function query
     #[arg(long)]
     pub(crate) exact_entry: bool,

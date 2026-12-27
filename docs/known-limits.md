@@ -19,6 +19,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 
 ## Decompilation and safety
 
+- **A few very large functions need more than the worker's 30 seconds or 1 GiB** and fail with an error that says
+  which. `function decompile` takes higher limits (`--timeout-ms`, `--memory-mib`); the MCP server's are fixed.
 - **The worker is optional, and without it decompilation runs in-process.** rampage decompiles in a supervised
   `rampage-worker` process when it finds one: `RAMPAGE_WORKER`, or `rampage-worker` beside `rampage`. When it
   finds none, `decompile` runs Ghidra's native decompiler inside the `rampage` process itself, without the
