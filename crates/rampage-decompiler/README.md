@@ -69,6 +69,9 @@ method, and simplifies stack probes. The translator hands it each instruction's 
   becomes the same: `ResolveCalls` notes it (`resolvedJumps`) and starts the analysis over. The callee's result is not
   the function's where the code speaks against one (`leavesNoResult`): it reads `x8` on AArch64, which passes only the
   address of a structure to return, or another path ends in a library function that returns nothing.
+- Tables of functions (`callsFunctions`): a jump through a table whose targets are all such entries, with the frame
+  gone, is a call through the table's entry and a RETURN. The walk learns that from the table Ghidra recovers, and
+  starts over.
 - Calls that do not return (`endsAfterCall`): the path ends at a call, or at the nops behind it, with a literal behind
   it that the function loads or, while the frame is still there, an entry of which `startsSeparateFunction` says that a
   function certainly starts there.

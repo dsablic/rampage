@@ -64,6 +64,9 @@ public:
 // one made while the frame may still be there is flow into code that uses the frame, whatever else calls that code. To
 // know, the stack pointer is followed from the entry along the first path to each instruction.
 //
+// A jump through a table of functions is a call and a return as well, not a switch whose cases are the functions. That
+// shows only once Ghidra has the table, so the walk notes the jump and starts over.
+//
 // The path ends at a call, or at the nops behind it, when what follows is no code the call can return to: a literal the
 // function loads, or the start of another function while this one's frame is still there. The callee does not return,
 // though nothing else says so.
@@ -80,6 +83,8 @@ class FlowWalk {
     ghidra::Funcdata &data;
     const ghidra::Architecture &arch;
     const FunctionEntries &entries;
+    // The jumps through a table of functions, from one walk to the next, with the function if there is only one.
+    std::map<ghidra::Address, ghidra::Address> &tableCalls;
     const bool wanted;
     std::set<ghidra::Address> visited;
     std::map<ghidra::Address, Frames> frames;  // at addresses still to visit, and after indirect jumps
@@ -364,7 +369,15 @@ class FlowWalk {
             }
             if (!branched) computeConstant(op);
             if (op.code == CPUI_BRANCHIND) {
-                if (const Address *found = wanted ? entries.resolvedJump(data.getAddress(), address) : nullptr) {
+                const auto table = tableCalls.find(address);
+                if (table != tableCalls.end() && table->second.isInvalid()) {
+                    result.push_back({address, CPUI_CALLIND, false, VarnodeData(), {op.inputs[0]}});
+                    result.push_back({address, CPUI_RETURN, false, VarnodeData(), {{arch.getConstantSpace(), 0, 1}}});
+                    continue;
+                }
+                const Address *found = table != tableCalls.end() ? &table->second
+                    : wanted ? entries.resolvedJump(data.getAddress(), address) : nullptr;
+                if (found != nullptr) {
                     const uint4 size = uint4(found->getAddrSize());
                     callAndReturn(result, address, {found->getSpace(), found->getOffset(), size});
                     continue;
@@ -440,9 +453,22 @@ class FlowWalk {
         return found != frames.end() && !found->second.empty() && !isFrameGone(found->second);
     }
 
+    // Whether all that the table's jump goes to are other functions, with the frame gone.
+    bool callsFunctions(const ghidra::JumpTable &table) const {
+        const auto jump = frames.find(table.getOpAddress());
+        if (!wanted || table.numEntries() == 0 || jump == frames.end() || !isFrameGone(jump->second)) return false;
+        for (ghidra::int4 i = 0; i < table.numEntries(); ++i) {
+            const ghidra::Address target = table.getAddressByIndex(i);
+            if (target == data.getAddress() || !entries.jumpCallsFunction(target)) return false;
+        }
+        return true;
+    }
+
 public:
-    FlowWalk(ghidra::Funcdata &function, const ghidra::Architecture &architecture, const FunctionEntries &functions)
-        : data(function), arch(architecture), entries(functions), wanted(functions.jumpsCallFunctions()) {}
+    FlowWalk(ghidra::Funcdata &function, const ghidra::Architecture &architecture, const FunctionEntries &functions,
+             std::map<ghidra::Address, ghidra::Address> &calls)
+        : data(function), arch(architecture), entries(functions), tableCalls(calls),
+          wanted(functions.jumpsCallFunctions()) {}
     FlowWalk(const FlowWalk &) = delete;
     FlowWalk &operator=(const FlowWalk &) = delete;
 
@@ -452,9 +478,20 @@ public:
         return stack != nullptr && stack->numSpacebase() == 1;
     }
 
-    // Ends the walk before it follows a table with a target that is none of the switch's known cases. A table read past
-    // its end leads into other functions, whose tables lead further on, up to the memory limit.
+    // Ends the walk before it follows a table of functions, or one with a target that is none of the switch's known
+    // cases. A table read past its end leads into other functions, whose tables lead further on, up to the memory
+    // limit.
     void checkTables() {
+        const size_t known = tableCalls.size();
+        for (ghidra::int4 i = checkedTables; i < data.numJumpTables(); ++i) {
+            const ghidra::JumpTable &table = *data.getJumpTable(i);
+            if (!callsFunctions(table)) continue;
+            ghidra::Address only = table.getAddressByIndex(0);
+            for (ghidra::int4 j = 1; j < table.numEntries(); ++j)
+                if (table.getAddressByIndex(j) != only) only = ghidra::Address();
+            tableCalls.emplace(table.getOpAddress(), only);
+        }
+        if (tableCalls.size() != known) throw ghidra::LowlevelError("Jumps through a table of functions");
         for (; checkedTables < data.numJumpTables(); ++checkedTables)
             if (entries.contradictsCases(data.getAddress(), *data.getJumpTable(checkedTables)))
                 throw ghidra::LowlevelError("Switch has other cases");

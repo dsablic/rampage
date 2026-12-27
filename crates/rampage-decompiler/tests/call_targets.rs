@@ -128,3 +128,44 @@ fn a_jump_behind_a_frame_given_back_by_an_addition_is_a_call() {
         assert_eq!(code.matches("increment(").count(), 2, "{code}");
     }
 }
+
+/// `if (n < 4) return table[n](); return 0;`, where the four functions lie at 0x3000 and on, 16 bytes apart, and those
+/// of `known` are known to be functions. `framed` leaves the frame of the caller in place.
+fn jump_through_table(known: &[u64], framed: bool) -> String {
+    let caller: [u32; 9] = [
+        if framed { 0xd100_43ff } else { 0xd503_201f }, // sub sp, sp, #16, or nop
+        0xf100_101f,                                    // cmp x0, #4
+        0x5400_0082,                                    // b.hs 0x1018
+        0x1000_7fa9,                                    // adr x9, 0x2000
+        0xf860_7928,                                    // ldr x8, [x9, x0, lsl #3]
+        0xd61f_0100,                                    // br x8
+        0x5280_0000,                                    // mov w0, #0
+        if framed { 0x9100_43ff } else { 0xd503_201f }, // add sp, sp, #16, or nop
+        0xd65f_03c0,                                    // ret
+    ];
+    let functions: Vec<u8> = (0..4u32)
+        .flat_map(|index| [0x5280_0140 + (index << 5), 0xd65f_03c0, 0xd503_201f, 0xd503_201f]) // mov w0, #10 + index
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let table: Vec<u8> = (0..4u64).flat_map(|index| (0x3000 + 16 * index).to_le_bytes()).collect();
+    let regions = [
+        region(0x1000, caller.iter().flat_map(|word| word.to_le_bytes()).collect()),
+        MemoryRegion { executable: false, ..region(0x2000, table) },
+        region(0x3000, functions),
+    ];
+    let mut decompiler = Decompiler::open_regions(Arch::Aarch64, false, &regions).unwrap();
+    decompiler.set_called_functions(known).unwrap();
+    decompiler.decompile(0x1000, "fixture", false).unwrap()
+}
+
+#[test]
+fn a_jump_through_a_table_of_functions_is_a_call() {
+    let functions = [0x3000, 0x3010, 0x3020, 0x3030];
+    let code = jump_through_table(&functions, false);
+    assert!(code.contains("= (**(code **)(param_1 * 8 + 0x2000))();"), "{code}");
+    assert!(!code.contains("switch") && !code.contains("WARNING"), "{code}");
+    // Cases of a switch: one is not known to be a function, or they run on the function's own frame.
+    for code in [jump_through_table(&functions[..3], false), jump_through_table(&functions, true)] {
+        assert!(code.contains("switch(param_1)"), "{code}");
+    }
+}

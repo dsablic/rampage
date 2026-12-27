@@ -1015,6 +1015,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - The same for frames that a function of the compiler's runtime probes (`mov eax, N; call f; sub rsp, rax`), whether it
   has a name (`__rust_probestack`, `___chkstk_darwin`, `__chkstk`) or not: 24 functions of the x86-64 `ssh` of macOS.
 
+- A function that ends in a jump through a table of functions (`return table[n](x);`) shows that call. The C was a
+  `switch` with the code of every function in the table, and `libaom`'s `av1_lowbd_fwd_txfm_neon`, 13 instructions long,
+  ran into the memory limit.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

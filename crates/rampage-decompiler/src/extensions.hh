@@ -235,7 +235,7 @@ inline ghidra::Datatype *inferenceHint(const ghidra::Funcdata &function, const g
 // Gives Ghidra the cases of those switches whose table it finds no end of: of a jump it has no table for, or one with a
 // target that is not among the known ones. Returns whether there are any; the flow must then be followed again, from
 // the start. Ghidra keeps what it is given when the analysis starts over. `given` has the jumps already done here, so
-// that a table Ghidra has no use for is not given again.
+// that a table Ghidra has no use for is not given again, and those that are no switch.
 inline bool giveSwitchCases(ghidra::Funcdata &data, const ExtendedArchitecture &arch,
                             std::set<ghidra::Address> &given) {
     using namespace ghidra;
@@ -278,12 +278,19 @@ template <typename Follow> void walkFlow(ghidra::Funcdata &data, Follow follow) 
         ~Scope() { current = outer; }
     };
     std::set<ghidra::Address> given;
+    std::map<ghidra::Address, ghidra::Address> tableCalls;
     while (true) {
-        FlowWalk walk(data, arch, arch);
+        FlowWalk walk(data, arch, arch, tableCalls);
+        const size_t known = tableCalls.size();
         try {
             Scope scope(arch.flowWalk(), &walk);
             follow();
         } catch (const ghidra::LowlevelError &) {  // Such as from checkTables, or cases outside the code
+            if (tableCalls.size() != known) {
+                for (const auto &call : tableCalls) given.insert(call.first);
+                data.getArch()->clearAnalysis(&data);
+                continue;
+            }
             if (giveSwitchCases(data, arch, given)) continue;
             throw;
         }

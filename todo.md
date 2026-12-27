@@ -2064,6 +2064,10 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       did not know the stack pointer: 32 functions in `bat`, `uv` and `rg`, mostly their largest (`FlowWalk`).
 - [x] (2026-12-27) The same behind a call that probes the stack, with the size in `rax` (`x15` for Windows on AArch64):
       each function with a frame of 4 KiB or more in macOS programs for x86-64 (`JumpSleigh::stackProbe`).
+- [x] (2026-12-27) A jump through a table of functions was a switch with their code as its cases
+      (`FlowWalk::callsFunctions`): `libaom`'s `av1_lowbd_fwd_txfm_neon` took 5 GB for 13 instructions.
+- [ ] Such a call can show the register it jumps through as an argument, where the callee passes registers on
+      (`libc_start_main_stage2(…, 0x205a9)` in `hello-thumb.elf`).
 - [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for
       an over-aligned frame on AArch64, which only leaves a needless `while` in the C.
 - [ ] The other 4 need 50 to 116 s and less than 1 GiB, and the worker has 30 s. They have 3,000 to 6,000 instructions
