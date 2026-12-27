@@ -1156,6 +1156,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   before), in three built with GCC 11.3 706 of 959 (428); no name is wrong.
 - Signatures of Thumb functions no longer hold the addresses a `movw`/`movt` pair builds, so databases made with
   `build_signatures` from clang-built firmware match the same code where its data lies elsewhere.
+- Library functions of Raspberry Pi Pico firmware (RP2040 and RP2350) are recognised: the Pico SDK 1.5.1 and 2.2.0. In
+  three test programs built with SDK 2.1.1, 530 of 748 library functions are named (179 before); no name is wrong.
+- More library functions of Cortex-M firmware are named from their callers, where training holds several versions of
+  the caller and what its callees do tells them apart.
 
 ## 1.22.1 (2026-12-05)
 

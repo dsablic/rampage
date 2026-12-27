@@ -510,6 +510,10 @@
     "../firmware/embedded-libs-m0.elf": {
       "toolchain": "arm-none-eabi-gcc",
       "built": "tools/embedded-signatures/build.py fixture, Cortex-M0 -O1, newlib, FreeRTOS; stripped twin"
+    },
+    "../firmware/embedded-libs-pico.elf": {
+      "toolchain": "arm-none-eabi-gcc",
+      "built": "tools/embedded-signatures/build.py fixture, RP2040 (Cortex-M0+) -O2, newlib, Pico SDK 2.1.1; stripped twin"
     }
   },
   "excluded": {

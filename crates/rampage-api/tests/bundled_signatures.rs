@@ -68,10 +68,16 @@ fn assert_embedded_firmware_names(
 
 #[test]
 fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m4f() {
-    assert_embedded_firmware_names("m4f", (93, 2), 10, &["vTaskSuspendAll", "xTaskIncrementTick"]);
+    assert_embedded_firmware_names("m4f", (93, 2), 12, &["vTaskSuspendAll", "xTaskIncrementTick"]);
 }
 
 #[test]
 fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m0() {
-    assert_embedded_firmware_names("m0", (79, 0), 32, &["memset", "memmove"]);
+    assert_embedded_firmware_names("m0", (79, 0), 37, &["memset", "memmove", "abort", "_exit"]);
+}
+
+/// A Raspberry Pi Pico program, whose SDK release (2.1.1) the embedded set does not hold either.
+#[test]
+fn embedded_signatures_name_library_code_in_a_held_out_pico_program() {
+    assert_embedded_firmware_names("pico", (114, 1), 31, &["memset", "_exit"]);
 }

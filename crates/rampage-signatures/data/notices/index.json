@@ -569,6 +569,66 @@
       "scope": "complete upstream notice file; CMSIS core headers are inlined into the HAL builds"
     },
     {
+      "profile": "embedded-pico-sdk-1.5.1",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "source_notice_path": "LICENSE.TXT",
+      "source_notice_sha256": "483f865953435b66c443dee7558debe3cc3cf8fcbb6a112fd9fc6a795d53f1f6",
+      "notice": "pico-sdk-LICENSE.txt",
+      "notice_sha256": "483f865953435b66c443dee7558debe3cc3cf8fcbb6a112fd9fc6a795d53f1f6",
+      "scope": "complete upstream notice file, identical in the three SDK releases"
+    },
+    {
+      "profile": "embedded-pico-sdk-printf-1.5.1",
+      "license_declaration": "MIT",
+      "source_archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "source_notice_path": "src/rp2_common/pico_printf/printf.c (file header: Marco Paland, MIT)",
+      "source_notice_sha256": "744252e24dfdfe2c91e37dcc684b4f0a7ad332df8608981dd1555cf4d8396aef",
+      "notice": "pico-sdk-printf-LICENSE.txt",
+      "notice_sha256": "3fd3a80a06465d0b4affa1d1a16e18a8d2ef42a52eb52060109ae12f1f878f72",
+      "scope": "the notice file of the later SDK releases; this one states the same licence in the file header"
+    },
+    {
+      "profile": "embedded-pico-sdk-2.2.0",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
+      "source_notice_path": "LICENSE.TXT",
+      "source_notice_sha256": "483f865953435b66c443dee7558debe3cc3cf8fcbb6a112fd9fc6a795d53f1f6",
+      "notice": "pico-sdk-LICENSE.txt",
+      "notice_sha256": "483f865953435b66c443dee7558debe3cc3cf8fcbb6a112fd9fc6a795d53f1f6",
+      "scope": "complete upstream notice file, identical in the three SDK releases"
+    },
+    {
+      "profile": "embedded-pico-sdk-printf-2.2.0",
+      "license_declaration": "MIT",
+      "source_archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
+      "source_notice_path": "src/rp2_common/pico_printf/LICENSE",
+      "source_notice_sha256": "3fd3a80a06465d0b4affa1d1a16e18a8d2ef42a52eb52060109ae12f1f878f72",
+      "notice": "pico-sdk-printf-LICENSE.txt",
+      "notice_sha256": "3fd3a80a06465d0b4affa1d1a16e18a8d2ef42a52eb52060109ae12f1f878f72",
+      "scope": "complete upstream notice file, identical in the 2.x releases"
+    },
+    {
+      "profile": "embedded-pico-sdk-2.1.1",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "179c5531e75ac7f82d0679e70b6e8881f871738dc0ef17baf3b4ff4679291c41",
+      "source_notice_path": "LICENSE.TXT",
+      "source_notice_sha256": "483f865953435b66c443dee7558debe3cc3cf8fcbb6a112fd9fc6a795d53f1f6",
+      "notice": "pico-sdk-LICENSE.txt",
+      "notice_sha256": "483f865953435b66c443dee7558debe3cc3cf8fcbb6a112fd9fc6a795d53f1f6",
+      "scope": "complete upstream notice file, identical in the three SDK releases; linked into tests/fixtures/firmware/embedded-libs-pico.elf only"
+    },
+    {
+      "profile": "embedded-pico-sdk-printf-2.1.1",
+      "license_declaration": "MIT",
+      "source_archive_sha256": "179c5531e75ac7f82d0679e70b6e8881f871738dc0ef17baf3b4ff4679291c41",
+      "source_notice_path": "src/rp2_common/pico_printf/LICENSE",
+      "source_notice_sha256": "3fd3a80a06465d0b4affa1d1a16e18a8d2ef42a52eb52060109ae12f1f878f72",
+      "notice": "pico-sdk-printf-LICENSE.txt",
+      "notice_sha256": "3fd3a80a06465d0b4affa1d1a16e18a8d2ef42a52eb52060109ae12f1f878f72",
+      "scope": "complete upstream notice file, identical in the 2.x releases; linked into tests/fixtures/firmware/embedded-libs-pico.elf only"
+    },
+    {
       "profile": "embedded-compiler-rt-builtins-22.1.8",
       "license_declaration": "Apache-2.0 WITH LLVM-exception",
       "source_archive_sha256": "922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888",

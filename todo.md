@@ -2479,13 +2479,17 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
 
 - [ ] Recall across compiler releases: newlib and FreeRTOS C code changes with every GCC major. GCC 10.3 and 11.3 are
   trained (2026-12-27: 706 of 959 names in GCC 11.3 firmware, 428 before). Open: GCC 14, which is the held-out release
-  (its firmware stays at 105 of 158 and 111 of 227; training on it needs another held-out one), older ones still in use
+  (its firmware is at 107 of 158 and 116 of 227; training on it needs another held-out one), older ones still in use
   (7, 9), and a fuzzy tier, if one ever passes its gate on firmware.
 - [x] (2026-12-27) FreeRTOS signatures match only configurations laid out like a trained one; add CubeMX's default
   configuration and more ports (ARM_CM7, ARM_CM33_NTZ). Done with ST's 10.3.1 kernel and the CMSIS-RTOS2 wrapper: 696
   of 819 names in CubeMX programs (291 before), 419 of 590 on M7 and M33 (198), none wrong.
-- [ ] More families: picolibc, NXP MCUXpresso drivers, Raspberry Pi pico-sdk, Nordic nrfx, and IAR/Keil runtime
-  libraries (licences permitting).
+- [ ] More families: picolibc, NXP MCUXpresso drivers, Nordic nrfx, and IAR/Keil runtime libraries (licences
+  permitting). The Pico SDK is done (2026-12-28: 530 of 748 names in three programs, 179 before, none wrong).
+- [ ] Assembly functions whose symbols have no size (112 of 341 in a Pico RP2040 program: its floating point, divider
+  and memory routines) are never learned, since the signature sets take only functions a symbol table delimits.
+- [ ] Try the embedded call graph's rule (a training sequence that a callee contradicts does not count while another
+  one fits; 72 more names in 17 dev images, none wrong) on the host-library graph, gated on the flywheel corpus.
 - [x] (2026-12-27) `build_signatures` still writes scheme 2, so a user's own Thumb firmware database keeps
   literal-pool addresses in its hashes; build scheme 3 for Thumb there (an additive output change). Done for all
   32-bit ARM, patterns included. Two programs sharing zlib and newlib (GCC 8.5): 106 of 210 shared functions named on

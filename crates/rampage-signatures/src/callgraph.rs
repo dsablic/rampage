@@ -9,7 +9,11 @@
 //!
 //! A callee is named only when:
 //! - every usable training sequence of the caller's name with the target's length agrees with the caller's
-//!   already-named callees, and all of them give the same name at the callee's position;
+//!   already-named callees, and all of them give the same name at the callee's position. In a graph that
+//!   [discards contradicted sequences](CallGraph::discard_contradicted), one that a callee contradicts, because its
+//!   own calls fit no training sequence of the name given to it, does not count while another one stands: two
+//!   libraries' versions of a function (newlib's `__assert_func` calls `fiprintf` and `abort`, the Pico SDK's
+//!   `printf` and `_exit`) are told apart by what their callees do;
 //! - the callee's own call sequence fits a training sequence of that name (two-sided), and, when it calls anything,
 //!   one of its calls is already named and agrees (anchored), so an inlined wrapper's position is not enough;
 //! - no other function has that name, no other callee is offered it, and the callee is offered no other name.
@@ -43,13 +47,23 @@ pub struct CallGraph {
     pub source: String,
     /// The SPDX licence expression of the code the names were read from.
     pub license: String,
+    /// Whether a sequence that a callee's own calls contradict stops counting while another one stands. The embedded
+    /// graph sets it; the host-library graph was gated without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_contradicted: bool,
     /// Architecture name -> caller name -> distinct sequences.
     pub arches: BTreeMap<String, BTreeMap<String, Vec<CallSequence>>>,
 }
 
 impl CallGraph {
     pub fn new(source: &str, license: &str) -> CallGraph {
-        CallGraph { schema: SCHEMA, source: source.to_owned(), license: license.to_owned(), arches: BTreeMap::new() }
+        CallGraph {
+            schema: SCHEMA,
+            source: source.to_owned(),
+            license: license.to_owned(),
+            discard_contradicted: false,
+            arches: BTreeMap::new(),
+        }
     }
 
     /// Records one caller's sequence, seen in `build` (for leave-one-build-out measurement) or none.
@@ -70,6 +84,7 @@ impl CallGraph {
     /// The same sequences without their builds, sorted: what ships.
     pub fn without_builds(&self) -> CallGraph {
         let mut graph = CallGraph::new(&self.source, &self.license);
+        graph.discard_contradicted = self.discard_contradicted;
         for (arch, callers) in &self.arches {
             for (caller, sequences) in callers {
                 for sequence in sequences {
@@ -129,16 +144,21 @@ impl CallGraph {
                     None => true,
                 })
         };
+        let agrees_with_any = |names: &BTreeMap<u64, String>, targets: &[u64], sequences: &[CallSequence]| {
+            sequences.iter().any(|sequence| usable(sequence) && agrees(names, targets, sequence))
+        };
         // Whether a callee's own calls fit a training sequence of `name`, anchored by an already-named call.
         let fits = |names: &BTreeMap<u64, String>, name: &str, targets: &[u64]| {
             let anchored = targets.is_empty() || targets.iter().any(|target| names.contains_key(target));
-            anchored
-                && callers.get(name).is_some_and(|sequences| {
-                    sequences
-                        .iter()
-                        .filter(|sequence| usable(sequence))
-                        .any(|sequence| agrees(names, targets, sequence))
-                })
+            anchored && callers.get(name).is_some_and(|sequences| agrees_with_any(names, targets, sequences))
+        };
+        // Whether an unnamed callee's own calls fit no training sequence of the name `sequence` gives it.
+        let contradicted = |names: &BTreeMap<u64, String>, targets: &[u64], sequence: &CallSequence| {
+            targets.iter().zip(&sequence.callees).any(|(target, expected)| {
+                let (Some(own), Some(name)) = (calls.get(target), expected) else { return false };
+                !names.contains_key(target)
+                    && callers.get(name).is_some_and(|sequences| !agrees_with_any(names, own, sequences))
+            })
         };
         let mut names = names.clone();
         let mut added = BTreeMap::new();
@@ -153,10 +173,14 @@ impl CallGraph {
                 if targets.iter().all(|target| names.contains_key(target)) {
                     continue;
                 }
-                let matching: Vec<&CallSequence> =
+                let mut matching: Vec<&CallSequence> =
                     sequences.iter().filter(|sequence| usable(sequence) && agrees(&names, targets, sequence)).collect();
                 if matching.is_empty() {
                     continue;
+                }
+                if self.discard_contradicted && matching.iter().any(|sequence| !contradicted(&names, targets, sequence))
+                {
+                    matching.retain(|sequence| !contradicted(&names, targets, sequence));
                 }
                 for (position, target) in targets.iter().enumerate() {
                     if names.contains_key(target) || refused.contains(target) {
@@ -210,7 +234,7 @@ pub fn bundled_call_graph() -> Option<&'static CallGraph> {
 
 /// The compressed embedded firmware call graph shipped with rampage (`data/embedded-callgraph.json.gz`): the call
 /// sequences of the embedded signature set's training references (newlib, libgcc, compiler-rt, FreeRTOS, STM32F4
-/// HAL), built by `crates/rampage-eval/examples/embedded_call_graph.rs`.
+/// HAL, Pico SDK), built by `crates/rampage-eval/examples/embedded_call_graph.rs`.
 pub const EMBEDDED_BYTES: &[u8] = include_bytes!("../data/embedded-callgraph.json.gz");
 
 static EMBEDDED: OnceLock<Result<CallGraph, SignatureDbError>> = OnceLock::new();
@@ -273,6 +297,37 @@ mod tests {
         // A name some other function already has is not given again.
         let added = graph().propagate("x86_64", &calls, &names(&[(0x10, "outer"), (0x99, "leaf")]), None);
         assert!(!added.values().any(|name| name == "leaf"));
+    }
+
+    #[test]
+    fn a_sequence_its_callees_contradict_does_not_block_another() {
+        let some = |name: &str| Some(name.to_owned());
+        let mut graph = CallGraph::new("test", "MIT");
+        graph.insert("arm", "check", vec![some("report"), some("abort")], None);
+        graph.insert("arm", "check", vec![some("print"), some("halt")], None);
+        graph.insert("arm", "abort", vec![some("raise"), some("halt")], None);
+        for leaf in ["report", "print", "raise", "halt"] {
+            graph.insert("arm", leaf, vec![], None);
+        }
+        // check (0x10) calls 0x20 and 0x30; 0x30 calls raise (named) and 0x50, so it is no halt, which calls nothing.
+        let calls: BTreeMap<u64, Vec<u64>> =
+            [(0x10, vec![0x20, 0x30]), (0x20, vec![]), (0x30, vec![0x40, 0x50]), (0x40, vec![]), (0x50, vec![])].into();
+        let known = names(&[(0x10, "check"), (0x40, "raise")]);
+        // Without the setting the two sequences of check only block each other.
+        assert!(graph.propagate("arm", &calls, &known, None).is_empty());
+        graph.discard_contradicted = true;
+        let added = graph.propagate("arm", &calls, &known, None);
+        assert_eq!(added, names(&[(0x20, "report"), (0x30, "abort"), (0x50, "halt")]));
+        // With a last callee that could be either (it calls nothing the graph contradicts), nothing is named.
+        graph.insert("arm", "halt", vec![some("raise"), None], None);
+        assert!(graph.propagate("arm", &calls, &known, None).is_empty());
+        // Where every sequence is contradicted, the agreeing positions still count as before.
+        let mut graph = CallGraph::new("test", "MIT");
+        graph.discard_contradicted = true;
+        graph.insert("arm", "check", vec![some("report"), some("halt")], None);
+        graph.insert("arm", "report", vec![], None);
+        graph.insert("arm", "halt", vec![], None);
+        assert_eq!(graph.propagate("arm", &calls, &known, None), names(&[(0x20, "report")]));
     }
 
     #[test]

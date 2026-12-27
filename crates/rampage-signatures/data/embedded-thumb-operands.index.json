@@ -3,11 +3,11 @@
   "arch": "arm",
   "scheme": 4,
   "asset": "embedded-thumb-operands.json.gz",
-  "gzip_sha256": "b04c37fe4abafada8c23653a2d7dfa458c9580b08c16114f1297dea196331cea",
-  "compressed_bytes": 2329030,
-  "json_bytes": 4429923,
-  "signatures": 42168,
-  "callee_keys": 6246,
+  "gzip_sha256": "00735d5d73fe95bbef55c3f0a73d3f9d93ff884927e469b5cecd628283e590b3",
+  "compressed_bytes": 2807585,
+  "json_bytes": 5308650,
+  "signatures": 50761,
+  "callee_keys": 6970,
   "recognition": "same_build",
   "profiles": [
     {
@@ -99,6 +99,32 @@
       "source": "https://github.com/STMicroelectronics/stm32-mw-freertos/archive/refs/tags/v10.3.1_20230818.tar.gz",
       "source_recipe": "tools/embedded-signatures/build.py refs: kernel, port and CMSIS-RTOS2 wrapper and heap_4 with the cube, cube-reent FreeRTOSConfig.h under tools/embedded-signatures; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
       "archive_sha256": "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-1.5.1-gcc10.3.1-rp2040",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "1.5.1",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus)",
+      "compiler": "Arm GNU Toolchain 10.3-2021.10 (GCC 10.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/1.5.1.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-2.2.0-gcc10.3.1-rp2040-rp2350",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "2.2.0",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus), RP2350 (cortex-m33, softfp)",
+      "compiler": "Arm GNU Toolchain 10.3-2021.10 (GCC 10.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
       "archive_identity_unavailable": null
     },
     {
@@ -206,6 +232,32 @@
       "archive_identity_unavailable": null
     },
     {
+      "id": "pico-sdk-1.5.1-gcc11.3.1-rp2040",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "1.5.1",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus)",
+      "compiler": "Arm GNU Toolchain 11.3.rel1 (GCC 11.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/1.5.1.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-2.2.0-gcc11.3.1-rp2040-rp2350",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "2.2.0",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus), RP2350 (cortex-m33, softfp)",
+      "compiler": "Arm GNU Toolchain 11.3.rel1 (GCC 11.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
+      "archive_identity_unavailable": null
+    },
+    {
       "id": "stm32f4xx-hal-driver-1.8.3-gcc11.3.1-cm4f",
       "library": "stm32f4xx-hal-driver (HAL and LL, with cmsis-device-f4 2.6.10 system file, CMSIS 5.9.0 core)",
       "version": "1.8.3",
@@ -307,6 +359,32 @@
       "source": "https://github.com/STMicroelectronics/stm32-mw-freertos/archive/refs/tags/v10.3.1_20230818.tar.gz",
       "source_recipe": "tools/embedded-signatures/build.py refs: kernel, port and CMSIS-RTOS2 wrapper and heap_4 with the cube, cube-reent FreeRTOSConfig.h under tools/embedded-signatures; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
       "archive_sha256": "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-1.5.1-gcc12.3.1-rp2040",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "1.5.1",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus)",
+      "compiler": "Arm GNU Toolchain 12.3.rel1 (GCC 12.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/1.5.1.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-2.2.0-gcc12.3.1-rp2040-rp2350",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "2.2.0",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus), RP2350 (cortex-m33, softfp)",
+      "compiler": "Arm GNU Toolchain 12.3.rel1 (GCC 12.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
       "archive_identity_unavailable": null
     },
     {
@@ -414,6 +492,32 @@
       "archive_identity_unavailable": null
     },
     {
+      "id": "pico-sdk-1.5.1-gcc13.3.1-rp2040",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "1.5.1",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus)",
+      "compiler": "Arm GNU Toolchain 13.3.rel1 (GCC 13.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/1.5.1.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-2.2.0-gcc13.3.1-rp2040-rp2350",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "2.2.0",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus), RP2350 (cortex-m33, softfp)",
+      "compiler": "Arm GNU Toolchain 13.3.rel1 (GCC 13.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
+      "archive_identity_unavailable": null
+    },
+    {
       "id": "stm32f4xx-hal-driver-1.8.3-gcc13.3.1-cm4f",
       "library": "stm32f4xx-hal-driver (HAL and LL, with cmsis-device-f4 2.6.10 system file, CMSIS 5.9.0 core)",
       "version": "1.8.3",
@@ -515,6 +619,32 @@
       "source": "https://github.com/STMicroelectronics/stm32-mw-freertos/archive/refs/tags/v10.3.1_20230818.tar.gz",
       "source_recipe": "tools/embedded-signatures/build.py refs: kernel, port and CMSIS-RTOS2 wrapper and heap_4 with the cube, cube-reent FreeRTOSConfig.h under tools/embedded-signatures; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
       "archive_sha256": "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-1.5.1-gcc15.2.1-rp2040",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "1.5.1",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus)",
+      "compiler": "Arm GNU Toolchain 15.2.rel1 (GCC 15.2.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/1.5.1.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "pico-sdk-2.2.0-gcc15.2.1-rp2040-rp2350",
+      "library": "pico-sdk (the libraries a default program can link)",
+      "version": "2.2.0",
+      "target": "arm-none-eabi RP2040 (cortex-m0plus), RP2350 (cortex-m33, softfp)",
+      "compiler": "Arm GNU Toolchain 15.2.rel1 (GCC 15.2.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2 -O3 -Og -O0",
+      "license": "BSD-3-Clause; MIT (pico_printf)",
+      "source": "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the SDK's sources with its default configuration, without its CMake; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
       "archive_identity_unavailable": null
     },
     {

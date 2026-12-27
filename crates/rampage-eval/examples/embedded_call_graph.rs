@@ -131,6 +131,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
         rampage_arch::hex::bytes(&digest.finalize())
     );
     let mut graph = CallGraph::new(&source, LICENSE);
+    graph.discard_contradicted = true;
     for (arch, caller, callees) in sequences {
         graph.insert(&arch, &caller, callees, None);
     }

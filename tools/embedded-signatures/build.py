@@ -89,6 +89,14 @@ SOURCES = {
         "https://github.com/STMicroelectronics/stm32-mw-freertos/archive/refs/tags/v10.3.1_20230818.tar.gz",
         "fad329f1a87300e89abc30d5fa46a256e5a11acf06cacb55188e4f0c7375a3b9",
     ),
+    "pico-sdk-1.5.1": (
+        "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/1.5.1.tar.gz",
+        "95f5e522be3919e36a47975ffd3b208c38880c14468bd489ac672cfe3cec803c",
+    ),
+    "pico-sdk-2.2.0": (
+        "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
+        "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
+    ),
     "f4hal-v1.8.3": (
         "https://github.com/STMicroelectronics/stm32f4xx-hal-driver/archive/refs/tags/v1.8.3.tar.gz",
         "8e8a1a4872ab9617684806a6e7bd5aa82b71b5bfe0f88b6679760ca2933a8c02",
@@ -112,6 +120,14 @@ DEV_TOOLCHAINS = {
     "xpack-11.3.1-1.1": (XPACK_URL, "99de78184f5548c65b980130c9438a31a602ddbbe9515f3d82bf000b67f8c835"),
     "12.2.rel1": (ARM_URL.format(v="12.2.rel1"), "21a9e875250bcb0db8df4cb23dd43c94c00a1d3b98ecba9cdd6ed51586b12248"),
     "13.2.rel1": (ARM_URL.format(v="13.2.rel1"), "39c44f8af42695b7b871df42e346c09fee670ea8dfc11f17083e296ea2b0d279"),
+}
+
+# A Pico SDK release training does not use, for the dev split.
+DEV_SOURCES = {
+    "pico-sdk-2.1.1": (
+        "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.1.1.tar.gz",
+        "179c5531e75ac7f82d0679e70b6e8881f871738dc0ef17baf3b4ff4679291c41",
+    ),
 }
 
 COMPILER_RT_URL = "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/llvm-project-22.1.8.src.tar.xz"
@@ -184,6 +200,7 @@ def fetch(work, dev=False):
                       work / "tc" / "13.3.rel1", 1))
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1)
                   for name, (url, digest, _) in negative_sources().items()]
+        items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1) for name, (url, digest) in DEV_SOURCES.items()]
     else:
         items = [(f"arm-{v}.tar.{toolchain_url(v).rsplit('.', 1)[1]}", toolchain_url(v), digest, work / "tc" / v, 1)
                  for v, digest in TOOLCHAINS.items()]
@@ -400,6 +417,78 @@ def build_hal(work, toolchain, optimisation, out):
     shutil.rmtree(build)
 
 
+# Pico SDK chip -> (core tag in reference names, compiler flags as the SDK's own build passes them, board, definitions).
+PICO_CHIPS = {
+    "rp2040": ("m0", ["-mcpu=cortex-m0plus", "-mthumb"], "pico", ["PICO_RP2040=1"]),
+    "rp2350": ("m33", ["-mcpu=cortex-m33", "-mthumb", "-march=armv8-m.main+fp+dsp", "-mfloat-abi=softfp", "-mcmse"],
+               "pico2", ["PICO_RP2350=1", "PICO_RP2040=0", "PICO_ARM=1", "PICO_RISCV=0"]),
+}
+PICO_SDKS = {"pico-sdk-1.5.1": ["rp2040"], "pico-sdk-2.2.0": ["rp2040", "rp2350"]}
+# Sources a default Arm build does not compile: other libraries the SDK wraps, RISC-V, the stand-ins that replace a
+# library ("none", "compiler", floats without the FPU), optional ones, and the second-stage boot loader. Also the one
+# source of 1.5.1 licensed only for use on a Raspberry Pi device (or under the GPL; 2.x has a BSD one instead), and the
+# I2C slave library, whose copyright is not Raspberry Pi's.
+PICO_SKIP = re.compile(r"btstack|cyw43|lwip|mbedtls|tinyusb|stdio_usb|stdio_rtt|stdio_semihosting|riscv|hazard3"
+                       r"|async_context|status_led|bootsel_via|clib_interface/(llvm|picolibc)|_none\.S|_compiler\.c"
+                       r"|boot_stage2|\.inc\.S|float_aeabi_dcp|float_sci_m33\.S"
+                       r"|double_v1_rom_shim\.S|i2c_slave")
+# Sources of one chip only.
+PICO_ONLY = {
+    "rp2040": re.compile(r"_rp2040|hardware_rtc|hardware_divider/|divider_hardware|mem_ops_aeabi|pico_int64_ops"),
+    "rp2350": re.compile(r"_dcp|_m33|_vfp|_rp2350|hardware_powman|sha256|hardware_dcp|hardware_rcp|boot_lock"),
+}
+
+
+def compile_pico(work, toolchain, sdk, chip, optimisation, build):
+    """Compiles the SDK's libraries for `chip` without its CMake: every library a default build can link, with the
+    definitions and generated headers CMake gives them. Returns the objects and the flags."""
+    source = work / "src" / sdk / "src"
+    _, cpu, board, definitions = PICO_CHIPS[chip]
+    version = sdk.rsplit("-", 1)[1]
+    major, minor, revision = version.split(".")
+    generated = build / "generated" / "pico"
+    generated.mkdir(parents=True, exist_ok=True)
+    (generated / "version.h").write_text(
+        f"#pragma once\n#define PICO_SDK_VERSION_MAJOR {major}\n#define PICO_SDK_VERSION_MINOR {minor}\n"
+        f'#define PICO_SDK_VERSION_REVISION {revision}\n#define PICO_SDK_VERSION_STRING "{version}"\n')
+    (generated / "config_autogen.h").write_text(
+        f'#include "boards/{board}.h"\n#include "cmsis/rename_exceptions.h"\n')
+    others = [pattern for other, pattern in PICO_ONLY.items() if other != chip]
+    tops = [source / top for top in ("common", "rp2_common")]
+    sources = [path for top in tops for suffix in ("c", "S") for path in sorted(top.glob(f"*/*.{suffix}"))]
+    sources += sorted((source / chip).glob("pico_platform/*.c"))
+    wanted = lambda path: not PICO_SKIP.search(path) and not any(pattern.search(path) for pattern in others)
+    sources = [path for path in sources if wanted(str(path.relative_to(source)))]
+    includes = [path for top in [*tops, source / chip] for path in sorted(top.glob("*/include"))]
+    includes = [path for path in includes if not re.search("riscv|hazard3", path.parent.name)]
+    includes += [source / "boards" / "include"]
+    cmsis = source / "rp2_common" / "cmsis" / "stub" / "CMSIS"
+    includes += [cmsis / "Core" / "Include", *sorted(cmsis.glob(f"Device/{chip.upper()}/Include"))]
+    includes += sorted(cmsis.glob("Device/RaspberryPi/RP2040/Include"))
+    libraries = {path.parent.name for path in sources} | {"pico_stdlib", "cmsis_core"}
+    definitions = [*definitions, "PICO_ON_DEVICE=1", "PICO_NO_HARDWARE=0", "PICO_BUILD=1", "PICO_32BIT=1",
+                   f'PICO_BOARD="{board}"', "PICO_NO_FLASH=0", "PICO_COPY_TO_RAM=0", "PICO_USE_BLOCKED_RAM=0",
+                   "PICO_CXX_ENABLE_EXCEPTIONS=0", 'PICO_TARGET_NAME="firmware"', 'PICO_CMAKE_BUILD_TYPE="Release"',
+                   *(f"LIB_{name.upper()}=1" for name in sorted(libraries))]
+    flags = [*cpu, f"-{optimisation}", "-ffunction-sections", "-fdata-sections", "-g0", "-w", f"-I{build / 'generated'}"]
+    flags += [f"-I{path}" for path in includes] + [f"-D{definition}" for definition in definitions]
+    # As CMake does: a debug build (-O0 and -Og here) keeps its assertions.
+    flags += [] if optimisation in ("O0", "Og") else ["-DNDEBUG"]
+    objects = []
+    for path in sources:
+        objects.append(build / f"{path.parent.name}-{path.name}.o")
+        run([toolchain.gcc, *flags, "-c", path, "-o", objects[-1]])
+    return objects, flags
+
+
+def build_pico(work, toolchain, sdk, chip, optimisation, out):
+    name = f"{sdk}-{chip}-gcc{toolchain.version}-{PICO_CHIPS[chip][0]}-{optimisation}"
+    build = work / "build" / name
+    objects, _ = compile_pico(work, toolchain, sdk, chip, optimisation, build)
+    link_reference(toolchain, out / f"{name}.elf", objects)
+    shutil.rmtree(build)
+
+
 CLANG_TARGETS = {
     "m0": ["--target=thumbv6m-none-eabi", "-mfloat-abi=soft"],
     "m3": ["--target=thumbv7m-none-eabi", "-mfloat-abi=soft"],
@@ -466,6 +555,9 @@ def refs(work, releases, out, configs=None):
                     tasks.append(pool.submit(link_reference, toolchain, output, inputs))
                 for optimisation in OPTIMISATIONS:
                     tasks.append(pool.submit(build_hal, work, toolchain, optimisation, out))
+                    for sdk, chips in PICO_SDKS.items():
+                        for chip in chips:
+                            tasks.append(pool.submit(build_pico, work, toolchain, sdk, chip, optimisation, out))
             for kernel, own in FREERTOS_CONFIGS.items():
                 if configs == ["hooks"] and "cube" in own:
                     continue
@@ -483,6 +575,8 @@ FIXTURES = {
     "embedded-libs-m4f": ("m4f", "Os", "nano", True),
     "embedded-libs-m0": ("m0", "O1", "full", False),
 }
+# The Pico fixture: dev-pico with the held-out toolchain. Training has neither that nor this SDK release.
+PICO_FIXTURE = ("embedded-libs-pico", "rp2040", "O2")
 
 
 def fixture(work, release, destination, evaluator=None):
@@ -526,6 +620,49 @@ def fixture(work, release, destination, evaluator=None):
         print(f"{elf}: GCC {toolchain.version} {core} -{optimisation} newlib-{libc}", file=sys.stderr)
         if evaluator:
             commit(work, evaluator, name, elf, destination)
+    name, chip, optimisation = PICO_FIXTURE
+    elf = destination / name / f"{name}.elf"
+    program, library = build_pico_firmware(work, toolchain, chip, optimisation, elf)
+    if evaluator:
+        stripped = REPO / "tests" / "fixtures" / "firmware" / f"{name}.elf"
+        run([evaluator, "strip", elf, stripped])
+        libraries = [library, *sorted((work / "refs-heldout").glob("*.elf"))]
+        truth = pico_truth(evaluator, toolchain, elf, stripped, libraries, program)
+        (REPO / "tests" / "fixtures" / "data" / "eval-truth-embedded-pico.json").write_text(truth)
+
+
+def pico_truth(evaluator, toolchain, elf, stripped, libraries, program):
+    """The libid truth of a Pico image: the library functions its symbol table delimits, and the functions `--wrap`
+    puts in the place of a C library or libgcc one. The SDK writes many of those in assembly without a size; they go
+    by the name they replace, which is what callers mean, in the spelling the truth uses for libgcc's aliases."""
+    command = [evaluator, "truth", elf, "--stripped", stripped]
+    for library in libraries:
+        command += ["--library", library]
+    for item in program:
+        command += ["--program", item]
+    truth = json.loads(run(command).stdout)
+    known = {int(address, 16) for address in truth}
+    readelf = toolchain.bin / "arm-none-eabi-readelf"
+    symbols = run([readelf, "-sW", elf]).stdout
+    # libgcc defines most of its functions under two names (`__aeabi_dmul`, `__muldf3`).
+    aliases = {}
+    for library in libraries:
+        if "libgcc" in library.name:
+            together = {}
+            for value, name in re.findall(r"^ *\d+: ([0-9a-f]+) +[1-9]\d* FUNC .* (\S+)$", run([readelf, "-sW", library]).stdout,
+                                          re.M):
+                together.setdefault(value, set()).add(name)
+            for names in together.values():
+                for name in names:
+                    aliases.setdefault(name, set()).update(names)
+    wrapped = {}
+    for value, name in re.findall(r"^ *\d+: ([0-9a-f]+) +0 FUNC .* __wrap_(\S+)$", symbols, re.M):
+        address = int(value, 16) & ~1
+        if address not in known:
+            wrapped.setdefault(address, set()).update(aliases.get(name, {name}))
+    for address, names in wrapped.items():
+        truth[f"{address:#x}"] = min(names, key=lambda name: (name.startswith("_"), len(name), name))
+    return json.dumps(dict(sorted(truth.items(), key=lambda item: int(item[0], 16))), indent=2) + "\n"
 
 
 def commit(work, evaluator, name, elf, destination):
@@ -551,7 +688,8 @@ def commit(work, evaluator, name, elf, destination):
 # changes what training has not seen: the GCC release (12.2 and 13.2 never train; xPack 11.3 is another build of one
 # that does, with a newlib of its own), or, on a training toolchain (13.3), only the options and the kernel
 # configuration. dev-app is built with a kernel configuration of its own (dev-app/FreeRTOSConfig.h), unlike training's
-# and the fixture's; dev-cube with CubeMX's, which training has, over ST's kernel.
+# and the fixture's; dev-cube with CubeMX's, which training has, over ST's kernel; dev-pico (whose core is the chip)
+# with a Pico SDK release training does not have.
 DEV_CELLS = {
     f"dev-{tag}-{core}-{optimisation}": (release, core, optimisation, libc, core == "m4f", "dev-app")
     for release, tag in [("xpack-11.3.1-1.1", "gcc11.3"), ("12.2.rel1", "gcc12.2"), ("13.2.rel1", "gcc13.2")]
@@ -566,6 +704,9 @@ DEV_CELLS.update({
     "dev-cube-gcc13.2-m0-O0": ("13.2.rel1", "m0", "O0", "nano", False, "dev-cube"),
     "dev-cube-gcc13.2-m7d-O2": ("13.2.rel1", "m7d", "O2", "nano", False, "dev-cube"),
     "dev-cube-gcc12.2-m33-O2": ("12.2.rel1", "m33", "O2", "nano", False, "dev-cube"),
+    "dev-pico-gcc13.2-rp2040-O3": ("13.2.rel1", "rp2040", "O3", "full", False, "dev-pico"),
+    "dev-pico-gcc12.2-rp2350-Os": ("12.2.rel1", "rp2350", "Os", "full", False, "dev-pico"),
+    "dev-pico-gcc13.3-rp2350-O3": ("13.3.rel1", "rp2350", "O3", "full", False, "dev-pico"),
 })
 DEV_HAL_MODULES = ["", "_cortex", "_rcc", "_gpio", "_spi", "_i2c", "_adc", "_adc_ex", "_crc", "_dma", "_pwr"]
 
@@ -610,6 +751,37 @@ def build_firmware(work, toolchain, core, optimisation, libc, hal, app, output):
     return kept
 
 
+def build_pico_firmware(work, toolchain, chip, optimisation, output):
+    """Links dev-pico as the SDK does: its start-up code and linker script, and `--wrap` for the C library and libgcc
+    functions it replaces. Returns the program's own objects and a reference of the SDK's, kept beside `output`."""
+    sdk = "pico-sdk-2.1.1"
+    build = work / "build" / output.stem
+    if build.exists():
+        shutil.rmtree(build)
+    objects, flags = compile_pico(work, toolchain, sdk, chip, optimisation, build)
+    program = output.parent / "program"
+    program.mkdir(parents=True, exist_ok=True)
+    main = program / "main.o"
+    run([toolchain.gcc, *flags, "-c", HERE / "dev-pico" / "main.c", "-o", main])
+    extra = []
+    if chip == "rp2040":
+        # The linker script wants 256 bytes of boot loader; which one depends on the flash chip.
+        (build / "boot2.s").write_text('.section .boot2,"ax",%progbits\n.space 256\n')
+        extra.append(build / "boot2.o")
+        run([toolchain.gcc, *PICO_CHIPS[chip][1], "-c", build / "boot2.s", "-o", extra[0]])
+    (build / "pico_flash_region.ld").write_text("FLASH(rx) : ORIGIN = 0x10000000, LENGTH = 2048k\n")
+    nm = toolchain.bin / "arm-none-eabi-nm"
+    wrapped = sorted(set(re.findall(r" [TtWw] __wrap_(\S+)", run([nm, *objects]).stdout)))
+    script = work / "src" / sdk / "src" / "rp2_common" / "pico_crt0" / chip / "memmap_default.ld"
+    link = [toolchain.gcc, *PICO_CHIPS[chip][1], "--specs=nosys.specs", "-nostartfiles", "-Wl,--gc-sections"]
+    link += ["-Wl,--build-id=none", f"-Wl,-T,{script}", f"-L{build}", *(f"-Wl,--wrap={name}" for name in wrapped)]
+    run([*link, main, *objects, *extra, "-lm", "-o", output])
+    library = program / "pico-sdk.elf"
+    link_reference(toolchain, library, objects)
+    shutil.rmtree(build)
+    return [main], library
+
+
 def dev(work, evaluator, cells):
     """The dev split under WORK/dev/<cell>/: the symbolized firmware, its stripped twin and its libid truth (the
     functions the same toolchain's library references define, minus the dev program's objects). A dev
@@ -633,15 +805,22 @@ def dev(work, evaluator, cells):
             shutil.rmtree(cell)
         cell.mkdir(parents=True)
         elf = cell / f"{name}.elf"
-        program = build_firmware(work, toolchain, core, optimisation, libc, hal, HERE / app, elf)
+        if app == "dev-pico":
+            program, sdk = build_pico_firmware(work, toolchain, core, optimisation, elf)
+        else:
+            program = build_firmware(work, toolchain, core, optimisation, libc, hal, HERE / app, elf)
         stripped = cell / f"{name}.stripped.elf"
         run([evaluator, "strip", elf, stripped])
-        command = [evaluator, "truth", elf, "--stripped", stripped]
-        for library in libraries:
-            command += ["--library", library]
-        for obj in program:
-            command += ["--program", obj]
-        (cell / f"{name}.truth.json").write_text(run(command).stdout)
+        if app == "dev-pico":
+            truth = pico_truth(evaluator, toolchain, elf, stripped, [sdk, *libraries], program)
+        else:
+            command = [evaluator, "truth", elf, "--stripped", stripped]
+            for library in libraries:
+                command += ["--library", library]
+            for obj in program:
+                command += ["--program", obj]
+            truth = run(command).stdout
+        (cell / f"{name}.truth.json").write_text(truth)
         print(f"{elf}: GCC {toolchain.version} {core} -{optimisation} newlib-{libc}", file=sys.stderr)
 
 
@@ -759,6 +938,23 @@ def profiles(releases, operands=False):
                 "source": url,
                 "source_recipe": recipe.format(step=f"refs: kernel, port{wrapper} and heap_4 with the {configs} "
                                                "FreeRTOSConfig.h under tools/embedded-signatures"),
+                "archive_sha256": digest,
+                "archive_identity_unavailable": None,
+            })
+        for sdk, chips in PICO_SDKS.items():
+            url, digest = SOURCES[sdk]
+            targets = {"rp2040": "RP2040 (cortex-m0plus)", "rp2350": "RP2350 (cortex-m33, softfp)"}
+            rows.append({
+                "id": f"{sdk}-gcc{gcc}-{'-'.join(chips)}",
+                "library": "pico-sdk (the libraries a default program can link)",
+                "version": sdk.rsplit("-", 1)[1],
+                "target": f"arm-none-eabi {', '.join(targets[chip] for chip in chips)}",
+                "compiler": compiler,
+                "optimization": " ".join(f"-{level}" for level in OPTIMISATIONS),
+                "license": "BSD-3-Clause; MIT (pico_printf)",
+                "source": url,
+                "source_recipe": recipe.format(step="refs: the SDK's sources with its default configuration, without "
+                                               "its CMake"),
                 "archive_sha256": digest,
                 "archive_identity_unavailable": None,
             })
