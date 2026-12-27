@@ -997,13 +997,17 @@ see the [stability policy](docs/stability.md) for what the version promises.
 
 - Small functions with a switch no longer end with `decompiler worker memory exceeds 1073741824 bytes`. Ghidra read the
   table past its end and followed the targets it found there into other functions, and the tables of those further on,
-  before the known cases replaced them. It now stops at the first such table. Of 7,061 functions in an AArch64 `rustup`,
-  8 do not decompile, down from 37.
+  before the known cases replaced them. It now stops at the first such table. With this and the next two changes, 4 of
+  7,061 functions in an AArch64 `rustup` do not decompile, down from 37.
 
 - A stack slot that Ghidra splits again in a later pass, such as a Rust enum whose tag and payload are written apart,
   keeps every write. The C could read old bytes in place of those written last, or put the old upper half of a value
   back after each write (`rustup`'s `TarGzPackage::new` has 2,816 lines, down from 11,360), and some functions ended
   with `Overlapping input varnodes`. After such an error a worker could also crash with SIGSEGV.
+
+- AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
+  call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
+  `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.
 
 ## 1.22.1 (2026-12-05)
 

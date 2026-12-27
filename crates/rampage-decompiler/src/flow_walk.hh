@@ -80,6 +80,7 @@ class FlowWalk {
     const bool wanted;
     std::set<ghidra::Address> visited;
     std::map<ghidra::Address, Frames> frames;  // at addresses still to visit, and after indirect jumps
+    Frame constants;  // what the instruction at hand holds in temporaries: `add sp, sp, #n` on AArch64
     std::set<ghidra::Address> tables;  // the indirect jumps whose targets have their frames
     std::set<ghidra::Address> literals;  // constant addresses that instructions so far load from
     ghidra::Address calledFrom;  // the last call instruction, while only nops have followed it
@@ -112,6 +113,28 @@ class FlowWalk {
         });
     }
 
+    bool constantValue(const ghidra::VarnodeData &value, ghidra::uintb &result) const {
+        const auto found = constants.find(storageOf(value));
+        if (!isConstant(value) && found == constants.end()) return false;
+        result = isConstant(value) ? value.offset : found->second;
+        return true;
+    }
+
+    // Follows the constants of one instruction, up to a branch in it: what comes after may be skipped.
+    void computeConstant(const RawOperation &op) {
+        using namespace ghidra;
+        if (!op.hasOutput || op.output.space->getType() != IPTR_INTERNAL) return;
+        uintb value = 0, shift = 0;
+        bool known = (op.code == CPUI_COPY || op.code == CPUI_INT_ZEXT || op.code == CPUI_INT_LEFT)
+            && constantValue(op.inputs[0], value);
+        if (known && op.code == CPUI_INT_LEFT) {
+            known = constantValue(op.inputs[1], shift) && shift < 64;
+            if (known) value <<= shift;
+        }
+        if (known) constants[storageOf(op.output)] = value & calc_mask(op.output.size);
+        else constants.erase(storageOf(op.output));
+    }
+
     // Copies and constant offsets of a known value are known; whatever else is written is not.
     void update(Frame &frame, const RawOperation &op) const {
         using namespace ghidra;
@@ -126,15 +149,15 @@ class FlowWalk {
         }
         if (!op.hasOutput) return;
         bool known = false;
-        uintb value = 0;
+        uintb value = 0, offset = 0;
         if (op.code == CPUI_COPY || op.code == CPUI_INT_ADD || op.code == CPUI_INT_SUB) {
-            const size_t base = op.code == CPUI_INT_ADD && isConstant(op.inputs[0]) ? 1 : 0;
+            const size_t base = op.code == CPUI_INT_ADD && constantValue(op.inputs[0], offset) ? 1 : 0;
             auto found = frame.find(storageOf(op.inputs[base]));
-            if (found != frame.end() && (op.code == CPUI_COPY || isConstant(op.inputs[1 - base]))) {
+            if (found != frame.end() && (op.code == CPUI_COPY || constantValue(op.inputs[1 - base], offset))) {
                 known = true;
                 value = found->second;
-                if (op.code == CPUI_INT_ADD) value += op.inputs[1 - base].offset;
-                else if (op.code == CPUI_INT_SUB) value -= op.inputs[1].offset;
+                if (op.code == CPUI_INT_ADD) value += offset;
+                else if (op.code == CPUI_INT_SUB) value -= offset;
                 value &= calc_mask(op.inputs[base].size);
             }
         }
@@ -188,9 +211,16 @@ class FlowWalk {
             now.push_back({{storageOf(stackPointer()), 0}});
         }
         const VarnodeData behind{next.getSpace(), next.getOffset(), uint4(next.getAddrSize())};
+        constants.clear();
+        bool branched = false;
         for (size_t i = 0; i < operations.size(); ++i) {
             RawOperation &op = operations[i];
             const bool conditional = op.code == CPUI_CBRANCH;
+            if (conditional || op.code == CPUI_BRANCH) {
+                constants.clear();
+                branched = true;
+            }
+            if (!branched) computeConstant(op);
             if (op.code == CPUI_BRANCHIND) {
                 if (const Address *found = entries.resolvedJump(data.getAddress(), address)) {
                     const uint4 size = uint4(found->getAddrSize());

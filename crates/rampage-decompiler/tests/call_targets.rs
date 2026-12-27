@@ -87,3 +87,44 @@ fn targets_out_of_order_or_out_of_the_code_space_are_refused() {
     }
     assert!(decompiler.set_call_targets(&[], &[(0x1000, 1 << 32)]).is_err());
 }
+
+/// A jump to a function after `add sp, sp, #n`, whose constant (shifted or not) the p-code computes in a temporary.
+#[test]
+fn a_jump_behind_a_frame_given_back_by_an_addition_is_a_call() {
+    let small = [
+        0xd100_83ff, // sub sp, sp, #0x20
+        0xf900_0ffe, // str x30, [sp, #0x18]
+        0xf900_03e0, // str x0, [sp]
+        0x9100_03e0, // mov x0, sp
+        0x9400_03fc, // bl 0x2000
+        0xf940_0ffe, // ldr x30, [sp, #0x18]
+        0x9100_83ff, // add sp, sp, #0x20
+        0x1400_03f9, // b 0x2000
+    ];
+    let large = [
+        0xd140_07ff, // sub sp, sp, #0x1, lsl #12
+        0xd100_83ff, // sub sp, sp, #0x20
+        0xf900_0ffe, // str x30, [sp, #0x18]
+        0x9100_03e0, // mov x0, sp
+        0x9400_03fc, // bl 0x2000
+        0xf940_0ffe, // ldr x30, [sp, #0x18]
+        0x9100_83ff, // add sp, sp, #0x20
+        0x9140_07ff, // add sp, sp, #0x1, lsl #12
+        0x1400_03f8, // b 0x2000
+    ];
+    let increment = [
+        0xf940_0008, // ldr x8, [x0]
+        0x9100_0508, // add x8, x8, #1
+        0xf900_0008, // str x8, [x0]
+        0xd65f_03c0, // ret
+    ];
+    let bytes = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+    for caller in [&small[..], &large[..]] {
+        let regions = [region(0x1000, bytes(caller)), region(0x2000, bytes(&increment))];
+        let mut decompiler = Decompiler::open_regions(Arch::Aarch64, false, &regions).unwrap();
+        decompiler.add_symbol(0x2000, "increment");
+        decompiler.set_called_functions(&[0x2000]).unwrap();
+        let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+        assert_eq!(code.matches("increment(").count(), 2, "{code}");
+    }
+}

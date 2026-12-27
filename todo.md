@@ -2052,8 +2052,11 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-27) 3 of those 8 ended with `Overlapping input varnodes` or, on the second try, with SIGSEGV
       (`pulldown_cmark`'s `Parser::new`): a stack slot split twice (`Heritage::refinement`, `placeMultiequals`). The
       same fault made the C of about 20 others wrong without a word.
-- [ ] The other 5: `hyper`'s `Lazy::poll` still takes more than 1 GiB, and 4 run into the time limit (`regex`'s
-      `ExecBuilder::build`).
+- [x] (2026-12-27) `hyper`'s `Lazy::poll`, which took more than 1 GiB: after `add sp, sp, #n` the walk through the
+      flow no longer knew the stack pointer, so an AArch64 tail call behind it was followed into the callee
+      (`FlowWalk`).
+- [ ] The other 4 need 50 to 116 s and less than 1 GiB, and the worker has 30 s. They have 3,000 to 6,000 instructions
+      and 250 to 500 calls (`regex`'s `ExecBuilder::build`), and a profile shows no hot spot. Raise the limit?
 - [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then
       `and x9, x9, #0xff` for the table) counts as one without a bound in discovery (`h2`'s `State::is_recv_headers`).
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
