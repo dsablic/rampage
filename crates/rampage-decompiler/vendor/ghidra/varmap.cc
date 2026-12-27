@@ -808,49 +808,20 @@ void AliasChecker::gatherAdditiveBase(Varnode *startvn,vector<AddBase> &addbase)
     vnqueue[i].base->clearMark();
 }
 
-/// \brief Return the constant added to the index of the given pointer, in address units, as far as nothing takes it back
+/// \brief Return a constant added to a pointer, without what the pointer's index has added already
 ///
-/// gatherOffset() leaves this constant out.  RulePtrArith puts one there to make up for an array starting before the
-/// address, and a negative constant added to the pointer cancels it before it reaches below that start.
-/// \param vn is the given pointer
-/// \return the constant, never negative
-intb AliasChecker::gatherIndexed(Varnode *vn)
-
-{
-  PcodeOp *def = vn->getDef();
-  if (def == (PcodeOp *)0) return 0;
-  intb step = 0;
-  switch(def->code()) {
-  case CPUI_COPY:
-    break;
-  case CPUI_INT_ADD:
-    if (def->getIn(1)->isConstant())
-      step = sign_extend(def->getIn(1)->getOffset(),8*vn->getSize()-1);
-    break;
-  case CPUI_PTRADD:
-    step = sign_extend(gatherOffset(def->getIn(1)),8*vn->getSize()-1) * (intb)def->getIn(2)->getOffset();
-    if (!def->getIn(1)->isConstant() && def->getIn(2)->getOffset() != 1)
-      return std::max(gatherIndexed(def->getIn(0)) + step,(intb)0);
-    break;
-  default:
-    return 0;
-  }
-  // gatherOffset() counts this step, and one back takes from what it leaves out.
-  return std::max(gatherIndexed(def->getIn(0)) + std::min(step,(intb)0),(intb)0);
-}
-
-/// \brief Return a constant added to a pointer, without what its index has added already (gatherIndexed())
-///
-/// \param vn is the pointer
+/// \param vn is the sum
 /// \param val is the constant in address units
+/// \param indexed is the constant that the index has added (see gatherOffset()): a step back takes from it
 /// \return the constant as gatherOffset() counts it
-uintb AliasChecker::gatherStep(Varnode *vn,uintb val)
+uintb AliasChecker::gatherStep(Varnode *vn,uintb val,intb &indexed)
 
 {
   intb step = sign_extend(val,8*vn->getSize()-1);
   if (step >= 0) return val;
-  step += gatherIndexed(vn);
-  return (step < 0) ? (uintb)step : 0;
+  step += indexed;
+  indexed = std::max(step,(intb)0);
+  return (uintb)std::min(step,(intb)0);
 }
 
 /// \brief If the given Varnode is a sum result, return the constant portion of this sum.
@@ -863,23 +834,42 @@ uintb AliasChecker::gatherStep(Varnode *vn,uintb val)
 uintb AliasChecker::gatherOffset(Varnode *vn)
 
 {
+  intb indexed;
+  return gatherOffset(vn,indexed);
+}
+
+/// \brief Return the constant portion of a sum and, apart, the constant in its index that this leaves out
+///
+/// RulePtrArith puts a constant in the index to make up for an array starting before the address.  A negative constant
+/// added to the pointer, on its own or with another index, cancels it before it reaches below that start.
+/// \param vn is the given Varnode to gather off of
+/// \param indexed passes back the constant in the index, in address units, as far as nothing takes it back
+/// \return the resulting sub-sum
+uintb AliasChecker::gatherOffset(Varnode *vn,intb &indexed)
+
+{
   uintb retval;
+  uintb other;
+  intb otherindexed;
   Varnode *othervn;
 
+  indexed = 0;
   if (vn->isConstant()) return vn->getOffset();
   PcodeOp *def = vn->getDef();
   if (def == (PcodeOp *)0) return 0;
   switch(def->code()) {
   case CPUI_COPY:
-    retval = gatherOffset(def->getIn(0));
+    retval = gatherOffset(def->getIn(0),indexed);
     break;
   case CPUI_PTRSUB:
   case CPUI_INT_ADD:
-    retval = gatherOffset(def->getIn(0));
-    if (def->getIn(1)->isConstant())
-      retval += gatherStep(def->getIn(0),def->getIn(1)->getOffset());
-    else
-      retval += gatherOffset(def->getIn(1));
+    retval = gatherOffset(def->getIn(0),indexed);
+    other = gatherOffset(def->getIn(1),otherindexed);
+    if (otherindexed > indexed) {	// The second input is the pointer
+      std::swap(retval,other);
+      std::swap(indexed,otherindexed);
+    }
+    retval += gatherStep(vn,other,indexed);
     break;
   case CPUI_INT_SUB:
     retval = gatherOffset(def->getIn(0));
@@ -887,15 +877,15 @@ uintb AliasChecker::gatherOffset(Varnode *vn)
     break;
   case CPUI_PTRADD:
     othervn = def->getIn(2);
-    retval = gatherOffset(def->getIn(0));
-    if (def->getIn(1)->isConstant())
-      retval = retval + gatherStep(def->getIn(0),def->getIn(1)->getOffset() * othervn->getOffset());
-    else if (othervn->getOffset()==1) {
+    retval = gatherOffset(def->getIn(0),indexed);
+    other = gatherOffset(def->getIn(1)) * othervn->getOffset();
+    if (def->getIn(1)->isConstant() || othervn->getOffset()==1)
       // We need to treat PTRADD exactly as if it were encoded as an ADD and MULT
       // Because a plain MULT truncates the ADD tree
       // We only follow getIn(1) if the PTRADD multiply is by 1
-     retval = retval + gatherOffset(def->getIn(1));
-    }
+      retval += gatherStep(vn,other,indexed);
+    else
+      indexed = std::max(indexed + sign_extend(other,8*vn->getSize()-1),(intb)0);
     break;
   case CPUI_SEGMENTOP:
     retval = gatherOffset(def->getIn(2));

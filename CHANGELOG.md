@@ -961,6 +961,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - `check_claim` on a run that stops at unmapped memory says how to give RAM (a `ram` region of the Raw project); it
   named `memory`, which writes only into memory that is mapped.
 
+- The sorting functions of Rust's standard library decompile (`sort_unstable`, small slices): each round of the
+  analysis moved a stack buffer lower where a loop steps back in the index and not in the pointer, until the time or
+  memory limit. In a small function the C had a buffer of 124,852 elements instead. In a Rust Python extension, 6 of
+  1,346 functions were lost to this, and decompiling all took about 5 minutes; it takes 8 seconds.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

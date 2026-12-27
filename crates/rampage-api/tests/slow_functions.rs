@@ -22,6 +22,14 @@ fn a_step_back_from_an_indexed_stack_buffer_ends() {
     assert!(function.contains("auStack_") && function.contains("while"), "{function}");
 }
 
+/// The same with the step back in the index: the buffer ended up at the end of the largest stack frame, with 124,852
+/// elements, or the decompiler ran out of time in a larger function.
+#[test]
+fn a_step_back_in_the_index_of_a_stack_buffer_ends() {
+    let function = code("shift_run");
+    assert!(function.contains("auStack_4a0 [9]") && !function.contains("WARNING"), "{function}");
+}
+
 #[test]
 fn a_jump_to_a_very_large_function_says_that_its_result_was_not_looked_for() {
     let function = code("pass_on");

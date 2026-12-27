@@ -2039,6 +2039,18 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
 - [x] (2026-12-26) `binary_info`: report the MIPS ISA revision (agent task 3): `mips`, with the ABI, floating point and
       extensions, from `e_flags` and the abiflags record.
 - [ ] Rerun agent task 6 to confirm the `diff_builds` hint leads to `diff_firmware`.
+- [x] (2026-12-27) Sorting functions of Rust's standard library ended at the time or memory limit: a step back in the
+      index of a stack buffer moved the buffer lower in every round (`AliasChecker::gatherOffset`).
+- [ ] Table jumps with no bounds check (Rust leaves it out for an enum: `movzx eax, byte [..]; lea; movsxd; add; jmp`).
+      Nothing in the code gives the table's size, so the decompiler reads on into the next table: 60 to 167 cases in
+      place of 6 in three `__richcmp__` of the `rpds` wheel, `Unavailable instruction at N` for four functions, no
+      switch at all for others ("Too many branches"). All 16 in `rpds` and `orjson` are affected, and discovery leaves
+      them unresolved. The function's extent and the next table's start bound them.
+- [ ] `<&str as Pattern>::is_contained_in` (Rust) does not decompile: `Unable to find unique hash for varnode`.
+- [ ] An ESP8266 image with the eboot loader first (Arduino, Tasmota): the hint of `binary_info` names offset 0x0 only,
+      the application image is at 0x1000.
+- [ ] Go string headers in externally linked ELF PIE images could use the addresses the loader writes (known limits).
+- [ ] A decompiler worker goes on, up to its own limits, when the process that started it is killed by a signal.
 - [x] (2026-12-27) `check_claim` on a Cortex-M function whose table lives in SRAM it fills lazily came back unknown
       (the table address is unmapped). The SRAM below the vector table's stack pointer has been mapped since; for other
       RAM the answer now names the `ram` region to give, and the docs say how. No RAM is assumed silently: the result

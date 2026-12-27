@@ -126,7 +126,7 @@
     "bin/relocated-tables-mips.so": "54b119b187afefaa951174623bb5af19eb539a405a194d5f703a02f514eb967d",
     "bin/relocated-tables-thumb-symbols.so": "e096f01ea06bdb89bfb746230e1365db4eaec8eac4f1ccc8a7529ed420cf64a3",
     "bin/relocated-tables-thumb.so": "9da0e9c781972b0de349e0bdb7508963b4e8097db101f07794ef97f049ef44b0",
-    "bin/slow-functions-x64.elf": "be2190a6e5afea7da9d1dd2885b6786c371b0efd5d0fda12391e096f71ae636e",
+    "bin/slow-functions-x64.elf": "9ca48eef87363429b3cc42aa065f91381eb6130ee00179150d5eff34f612e5ce",
     "bin/stack-args-arm.elf": "4716280b1d8141e523fdfba9235a03e707ba3290c1c8ff6f40e316faafb2a537",
     "bin/stack-args-mips.elf": "8602b000083dc82865da138a283443042ba414b773afc6fade84ca141262a79a",
     "bin/stack-args-thumb.elf": "a138a629e5975e16f40836d6a7e75c7a325e55602059460170bc91dc43e2091d",
