@@ -649,8 +649,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
 
 ## Annotations
 
-- The annotation log has no compaction. A log that reaches its size limits can only be read; see
-  [MCP edits](mcp.md#edits-and-session-state).
+- An annotation log holds at most about 7,000 current annotations (fewer where data types, patches or type libraries
+  are used), as its readers open at most 8,192 lines. Superseded edits do not count, as a full log is compacted; see
+  [persistence](cli-reference.md#persistence-and-shared-edits).
 
 ## Debugging
 

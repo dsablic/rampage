@@ -1073,6 +1073,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   sections are searched at their load addresses too, reported with `space: load`, run through the image's own routine,
   and fixed after the checks whose values they cover.
 
+- A full annotation log is compacted instead of taking no more edits: it keeps each annotation's current value, and the
+  edits it replaces move to `<log>.history`. Earlier 1.x versions read a compacted log. A log that once held patches or
+  typed data also no longer stops opening after some 2,000 names.
+- Imported peripherals of an annotation log that was replaced on disk are dropped with its other annotations, and a log
+  replaced by a longer one under the same file number is read from its start.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

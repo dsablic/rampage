@@ -126,6 +126,9 @@ one, such as every log 0.1.x wrote, is format 1.
 - **Backward:** every 1.x release opens every format-1 log, including those 0.1.x wrote. Committed logs in
   `tests/fixtures/annotation-logs/`, written by rampage's own writers (names, comments, a batch, ledger entries,
   a type-library declaration and a data type), pin this.
+- **Compaction** ([persistence](cli-reference.md#persistence-and-shared-edits)) rewrites a full log as an ordinary
+  format-1 log, which every 1.x release reads. It keeps edits of unknown fields and unknown keys on lone edits as
+  they are, and leaves alone a log with lines of an unknown kind. `<log>.history` is not part of the format.
 
 ## How the stable surface is checked
 

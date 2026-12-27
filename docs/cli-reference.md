@@ -193,13 +193,20 @@ append-only JSON Lines log. Ordinary files use
 `<file>@0x<offset>[+0x<length>].rampage-image`, separate from the outer file's annotations. CLI, MCP and UI
 clients opening the same view share its edits; the UI refreshes external annotations within about a second.
 
-Each edit records its replaced value; undo is another edit, leaving a full history. Every reader opens a log of at
+Each edit records its replaced value; undo is another edit. Every reader opens a log of at
 most 16 MiB and 8,192 lines. A log that holds or held checked state (patches, type hints, data or operand types,
 type libraries, debug types or layouts), or that a checked client writes, is read checked on every open, which
-also allows at most 65,536 JSON separators and 8,192 records and 8 MiB of edit text to replay. An edit that would
-take the log past the limits that apply to it is refused, so the log stays readable. There is no compaction:
-a log at its limits can still be read, but takes no more edits, including undo. Ledger writes stop earlier, at
-three quarters (see [the ledger's limits](mcp.md#edits-and-session-state)). A batch is stored under a header and
+also allows at most 65,536 JSON separators and 8,192 records and 8 MiB of edit text to replay.
+
+An edit that would take the log past a limit compacts it first: the log keeps the current value of each annotation
+and the image it was made on, and the log as it was is added to the end of `<log>.history`. That file, with the log
+after it, is the full history; rampage never reads it, so it can be moved or deleted. Undo still works in the
+sessions that have the log open, and they pick up the new log like any other edit. An edit is refused, and the log
+left as it is, when the current annotations alone would fill more than seven eighths of a limit, or when the log
+holds lines of a kind this rampage does not know. Ledger writes compact the log, or are refused, earlier: at
+three quarters (see [the ledger's limits](mcp.md#edits-and-session-state)).
+
+A batch is stored under a header and
 replayed only once all its edits are present. Typed edits participate in dependency-checked undo/redo.
 MCP and UI provide undo/redo; the CLI has no separate undo verb. See
 [MCP undo behavior](mcp.md#edits-and-session-state).

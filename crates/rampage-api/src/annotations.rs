@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ApiError;
 
+mod compact;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Field {
@@ -914,6 +916,10 @@ const CHECKED_READ_BYTES: usize = 16 * 1024 * 1024;
 const CHECKED_LINE_BYTES: usize = 2 * 1024 * 1024;
 /// Most JSON separators (`{ [ , :` outside strings) one checked read accepts.
 const CHECKED_SEPARATORS: usize = 65536;
+/// How much of each limit ledger writes may fill, in eighths, and how much of the share a write may fill compacting
+/// must leave free, so that a nearly full log is not compacted again for every edit.
+const LEDGER_EIGHTHS: usize = 6;
+const COMPACT_GAIN_EIGHTHS: usize = 1;
 const CHECKED_ERROR: &str = "checked annotation input is malformed, unstable, or exceeds its bounded ingestion budget";
 
 /// What edits cost the checked budget, counted as `CheckedBudget::edit` counts them but without refusing.
@@ -1031,38 +1037,33 @@ fn encode_append(image: Option<&str>, edits: &[Edit]) -> Result<Vec<u8>, String>
     Ok(lines)
 }
 
-/// Refuses a log that `load` describes when a reader could not open it again. Every reader, legacy included, refuses
-/// more than `CHECKED_READ_BYTES` bytes or `CHECKED_RECORDS` lines from the start. A `checked` log (it holds or held
-/// checked state, or a checked client writes it) is read checked, which also refuses more than `CHECKED_SEPARATORS`
-/// separators, or edits costing more than `CHECKED_RECORDS` records or `CHECKED_CACHE_BYTES` of text to replay.
-/// Writing past any of them would lose every edit in the log on the next open.
-fn ensure_reopenable(load: &LogLoad, checked: bool) -> Result<(), String> {
-    let refuse = |what: String| {
-        Err(format!(
-            "this edit would leave the annotation log {what}, which no reader opens; there is no compaction yet, so \
-             the log can now only be read. Its existing edits are untouched, and nothing was changed"
-        ))
-    };
-    if load.bytes > CHECKED_READ_BYTES {
-        return refuse(format!("{} bytes long, past {CHECKED_READ_BYTES}", load.bytes));
+/// How a log that `load` describes passes `eighths` of a limit its readers enforce, if it does. Every reader, legacy
+/// included, refuses more than `CHECKED_READ_BYTES` bytes or `CHECKED_RECORDS` lines from the start. A `checked` log
+/// (it holds or held checked state, or a checked client writes it) is read checked, which also refuses more than
+/// `CHECKED_SEPARATORS` separators, or edits costing more than `CHECKED_RECORDS` records or `CHECKED_CACHE_BYTES` of
+/// text to replay. Writing past any of them would lose every edit in the log on the next open.
+fn past_limit(load: &LogLoad, checked: bool, eighths: usize) -> Option<String> {
+    let past = |held: usize, limit: usize| held > limit / 8 * eighths;
+    if past(load.bytes, CHECKED_READ_BYTES) {
+        return Some(format!("{} bytes long, of the {CHECKED_READ_BYTES} a reader opens", load.bytes));
     }
-    if load.lines > CHECKED_RECORDS {
-        return refuse(format!("{} lines long, past {CHECKED_RECORDS}", load.lines));
+    if past(load.lines, CHECKED_RECORDS) {
+        return Some(format!("{} lines long, of the {CHECKED_RECORDS} a reader opens", load.lines));
     }
-    if checked && load.separators > CHECKED_SEPARATORS {
-        return refuse(format!(
-            "holding {} JSON separators, past the {CHECKED_SEPARATORS} a checked read accepts",
+    if checked && past(load.separators, CHECKED_SEPARATORS) {
+        return Some(format!(
+            "holding {} JSON separators, of the {CHECKED_SEPARATORS} a checked reader opens",
             load.separators
         ));
     }
-    if checked && (load.edits.records > CHECKED_RECORDS || load.edits.bytes > CHECKED_CACHE_BYTES) {
-        return refuse(format!(
-            "with edits costing {} records and {} bytes to replay, past the {CHECKED_RECORDS} and \
-             {CHECKED_CACHE_BYTES} of a checked read",
+    if checked && (past(load.edits.records, CHECKED_RECORDS) || past(load.edits.bytes, CHECKED_CACHE_BYTES)) {
+        return Some(format!(
+            "with edits costing {} records and {} bytes to replay, of the {CHECKED_RECORDS} and {CHECKED_CACHE_BYTES} \
+             a checked reader replays",
             load.edits.records, load.edits.bytes
         ));
     }
-    Ok(())
+    None
 }
 
 /// Tracks whether a JSON byte stream is inside a string, to find its structural bytes.
@@ -1152,16 +1153,42 @@ struct Log {
     /// What the file holds up to `read`, kept as it is read and written, so a writer checks that its append leaves
     /// the log openable without rescanning it. A replaced file is read from its start, which resets them.
     totals: LogLoad,
+    /// The last bytes before `read`. Logs only grow, so other bytes there mean that another file took the log's
+    /// place, even one that got its file number, as file systems give a deleted file's number to a new one.
+    tail: Vec<u8>,
 }
 
+/// How many bytes before the cursor a log remembers.
+const LOG_TAIL_BYTES: usize = 128;
+
 impl Log {
+    /// Takes note of `bytes`, just read or written, as the ones the cursor moved past.
+    fn remember(&mut self, bytes: &[u8]) {
+        self.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(LOG_TAIL_BYTES)..]);
+        self.tail.drain(..self.tail.len().saturating_sub(LOG_TAIL_BYTES));
+    }
+
+    /// Whether `file` still holds, before the cursor, what this log read there.
+    fn continues(&self, file: &mut File) -> std::io::Result<bool> {
+        let mut found = vec![0; self.tail.len()];
+        file.seek(SeekFrom::Start(self.read - self.tail.len() as u64))?;
+        file.read_exact(&mut found)?;
+        Ok(found == self.tail)
+    }
+
     /// Advances the cursor past a writer's own append, which `commit` already applies, so a fully refreshed writer
     /// does not replay its own bytes on refresh (which would manufacture a new authority nonce after the transition
     /// witness was returned). Only an append observed to land exactly at the read end of the same file is skipped:
     /// the cursor must equal the pre-write length, the file identity must match, and the post-write length must be
     /// exactly the pre-write length plus the bytes written. Anything else, such as a lock-ignoring appender racing
     /// the write, leaves the cursor in place so the next `refresh` reads the appended lines back.
-    fn adopt_own_append(&mut self, before: u64, identity: Option<(u64, u64)>, appended: &LogLoad, after: Option<u64>) {
+    fn adopt_own_append(
+        &mut self,
+        before: u64,
+        identity: Option<(u64, u64)>,
+        (lines, appended): (&[u8], &LogLoad),
+        after: Option<u64>,
+    ) {
         let written = appended.bytes as u64;
         if self.read == before
             && self.identity.is_none_or(|known| Some(known) == identity)
@@ -1170,6 +1197,7 @@ impl Log {
             self.read = before + written;
             self.identity = identity;
             self.totals.merge(appended);
+            self.remember(lines);
             self.attribute_edits();
         }
     }
@@ -1203,8 +1231,13 @@ impl Log {
             ));
         }
         let (own, total) = self.projected(len, appended, edits)?;
-        ensure_reopenable(&total, checked || total.checked)?;
-        Ok(own)
+        match past_limit(&total, checked || total.checked, 8) {
+            None => Ok(own),
+            Some(problem) => Err(format!(
+                "this edit would leave the annotation log {problem}, so it could not be opened again; its existing \
+                 edits are untouched, and nothing was changed"
+            )),
+        }
     }
 
     /// The file's length, or 0 when there is none yet.
@@ -1380,8 +1413,18 @@ impl Annotations {
     }
 
     fn preflight_checked_log(&self) -> Result<(), String> {
-        if let Some(log) = &self.log {
-            checked_full_log(log, &[])?;
+        if let Some(log) = &self.log
+            && let Err(problem) = checked_full_log(log, &[])
+        {
+            // Superseded edits count against the limits of a checked read too, so a compacted log may pass. A log
+            // refused for anything else, such as a malformed line, stays as it is. This instance reads the new log on
+            // its next refresh, as every other one does.
+            if past_limit(&log_load(&log.path)?, true, 8).is_none() {
+                return Err(problem);
+            }
+            let compacted = log.compacted().map_err(|_| problem.clone())?;
+            compacted.check(log, &[]).map_err(|_| problem)?;
+            compacted.install(log)?;
         }
         Ok(())
     }
@@ -1487,8 +1530,8 @@ impl Annotations {
     /// reader opening it from the start counts it (the strictest reader, which workspace saves and restores, and every
     /// project with patches or checked type edits use). When this instance reads its log checked, its cache and undo
     /// history are measured too, as `preflight_checked` counts them with the new step; ordinary sessions have no such
-    /// budget. Call it holding the log's lock, after refreshing.
-    pub(crate) fn ledger_headroom(&self, edit: &Edit) -> Result<(), String> {
+    /// budget. A log past that share is compacted first. Call it holding the log's lock, after refreshing.
+    pub(crate) fn ledger_headroom(&mut self, edit: &Edit) -> Result<(), String> {
         let share = |limit: usize| limit / 4 * 3;
         let full = |what: String| {
             Err(format!(
@@ -1497,28 +1540,11 @@ impl Annotations {
                  was recorded"
             ))
         };
-        if let Some(log) = &self.log {
-            let appended = encode_append(log.new_image().as_deref(), std::slice::from_ref(edit))?;
-            let (_, load) = log.projected(log.file_len()?, &appended, std::slice::from_ref(edit))?;
-            if load.bytes > share(CHECKED_READ_BYTES) {
-                return full(format!("it would hold {} bytes, of the {CHECKED_READ_BYTES} a reader opens", load.bytes));
-            }
-            if load.lines > share(CHECKED_RECORDS) {
-                return full(format!("it would hold {} lines, of the {CHECKED_RECORDS} a reader opens", load.lines));
-            }
-            if load.separators > share(CHECKED_SEPARATORS) {
-                return full(format!(
-                    "it would hold {} JSON separators, of the {CHECKED_SEPARATORS} a checked reader opens",
-                    load.separators
-                ));
-            }
-            if load.edits.records > share(CHECKED_RECORDS) || load.edits.bytes > share(CHECKED_CACHE_BYTES) {
-                return full(format!(
-                    "its edits would count {} records and {} bytes, of the {CHECKED_RECORDS} and \
-                     {CHECKED_CACHE_BYTES} a checked reader replays",
-                    load.edits.records, load.edits.bytes
-                ));
-            }
+        let step = std::slice::from_ref(edit);
+        if let Some(problem) =
+            self.make_room(step, true, LEDGER_EIGHTHS, |log| encode_append(log.new_image().as_deref(), step))?
+        {
+            return full(format!("this one would leave it {problem}"));
         }
         if !self.checked_client() {
             return Ok(());
@@ -1538,7 +1564,6 @@ impl Annotations {
             cache.bytes += text.len();
         }
         cache.records += candidate.name_owners.values().map(std::collections::BTreeSet::len).sum::<usize>();
-        let step = std::slice::from_ref(edit);
         for step in self.done.iter().chain(&self.undone).map(Vec::as_slice).chain([step]) {
             cache.records += 1;
             for edit in step {
@@ -1763,6 +1788,8 @@ impl Annotations {
             self.patches.clear();
             // `finding_high` survives: ids this process saw handed out stay retired even if the log was replaced.
             self.findings.clear();
+            self.peripherals.clear();
+            self.peripheral_map = Default::default();
             self.managed_layouts = 0;
         }
         for edit in &edits {
@@ -1890,6 +1917,7 @@ impl Annotations {
     /// tail must be completed by its writer before another edit can append; padding an interrupted object with a
     /// newline would publish a syntactically invalid physical record.
     fn record(&mut self, edits: &[Edit]) -> Result<(), String> {
+        self.ensure_room(edits, |log| encode_append(log.new_image().as_deref(), edits))?;
         if self.checked_reads
             || self.has_checked_annotations()
             || edits.iter().any(|edit| checked_annotation_field(edit.field))
@@ -1920,7 +1948,7 @@ impl Annotations {
         if new_image.is_some() {
             log.logged_image = new_image;
         }
-        log.adopt_own_append(len, file_identity(&before), &appended, Some(after));
+        log.adopt_own_append(len, file_identity(&before), (&lines, &appended), Some(after));
         Ok(())
     }
 
@@ -1986,7 +2014,7 @@ impl Annotations {
             log.logged_image = new_image;
         }
         let after = file.metadata().ok().map(|metadata| metadata.len());
-        log.adopt_own_append(before.len(), file_identity(&before), &appended, after);
+        log.adopt_own_append(before.len(), file_identity(&before), (&encoded.bytes, &appended), after);
         Ok(())
     }
 
@@ -2304,15 +2332,14 @@ impl Annotations {
         validate(&candidate)?;
         // Each signature is its own undo step and append, so check that the log has room for all of them first: the
         // import then commits whole, or not at all.
-        if let Some(log) = &self.log {
+        self.ensure_room(&edits, |log| {
             let mut image = log.new_image();
             let mut appended = Vec::new();
             for edit in &edits {
                 appended.extend(encode_append(image.take().as_deref(), std::slice::from_ref(edit))?);
             }
-            let checked = self.checked_client() || edits.iter().any(replays_checked);
-            log.ensure_append(log.file_len()?, &appended, &edits, checked)?;
-        }
+            Ok(appended)
+        })?;
         let mut applied = Vec::new();
         for edit in edits {
             self.commit(std::slice::from_ref(&edit))?;
@@ -2802,12 +2829,16 @@ mod type_hint_tests;
 
 /// A first checked transition must be readable from the beginning, not just from a legacy cursor that skipped lines.
 fn checked_full_log(log: &Log, extra: &[Edit]) -> Result<(), String> {
-    let mut full =
-        Log { read: 0, identity: None, logged_image: None, unattributed: false, other_image: None, ..log.clone() };
+    let mut full = Log { path: log.path.clone(), image: log.image.clone(), ..Log::default() };
     let (_, edits) = read_new_edits(&mut full, true)?;
+    checked_replay(full, edits.iter().chain(extra))
+}
+
+/// Whether a checked reader of `log` takes `edits`, all of its edits.
+fn checked_replay<'a>(log: Log, edits: impl Iterator<Item = &'a Edit>) -> Result<(), String> {
     let mut budget = CheckedBudget::default();
-    let mut candidate = Annotations { log: Some(full), checked_reads: true, ..Annotations::default() };
-    for edit in edits.iter().chain(extra) {
+    let mut candidate = Annotations { log: Some(log), checked_reads: true, ..Annotations::default() };
+    for edit in edits {
         budget.edit(edit)?;
         candidate.apply(edit);
     }
@@ -2832,7 +2863,9 @@ fn read_new_edits(log: &mut Log, checked: bool) -> Result<(bool, Vec<Edit>), Str
         return Err(CHECKED_ERROR.to_owned());
     }
     let identity = file_identity(&metadata);
-    let restart = metadata.len() < log.read || (log.identity.is_some() && log.identity != identity);
+    let restart = metadata.len() < log.read
+        || (log.identity.is_some() && log.identity != identity)
+        || !log.continues(&mut file).map_err(error)?;
     if restart {
         *log = Log { path: path.clone(), image: log.image.take(), ..Log::default() };
     }
@@ -2856,6 +2889,12 @@ fn read_new_edits(log: &mut Log, checked: bool) -> Result<(bool, Vec<Edit>), Str
             return Err(CHECKED_ERROR.to_owned());
         }
     }
+    Ok((restart, read_log_bytes(log, &bytes, checked)?))
+}
+
+/// Reads `bytes`, what the file at `log` holds from its cursor on, and advances the cursor past the complete lines.
+/// Returns their edits.
+fn read_log_bytes(log: &mut Log, bytes: &[u8], checked: bool) -> Result<Vec<Edit>, String> {
     // Only complete lines: the rest may still be being written.
     let complete = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
     let tail = &bytes[complete..];
@@ -2865,7 +2904,7 @@ fn read_new_edits(log: &mut Log, checked: bool) -> Result<(bool, Vec<Edit>), Str
     if crate::patches::patch_log_shape(tail).patch {
         return Err("unterminated patch record: patch records require a complete newline-terminated JSON line".into());
     }
-    let mut lines = Vec::new();
+    let mut lines: Vec<(usize, &[u8])> = Vec::new();
     let mut start = 0;
     for line in bytes[..complete].split_inclusive(|&byte| byte == b'\n') {
         crate::patches::validate_patch_log_line(line).map_err(shape_error)?;
@@ -2875,13 +2914,47 @@ fn read_new_edits(log: &mut Log, checked: bool) -> Result<(bool, Vec<Edit>), Str
     // A line declaring a newer format refuses the whole read before anything is applied.
     for (_, line) in &lines {
         if let Ok(kind) = serde_json::from_slice::<LineKind>(line) {
-            check_log_format(&path, kind.format)?;
+            check_log_format(&log.path, kind.format)?;
         }
     }
+    let (events, read) = log_events(&lines, complete, checked)?;
     let mut edits = Vec::new();
-    let mut read = complete;
+    for event in events {
+        match event {
+            LogEvent::Image(image) => log.read_image(image),
+            LogEvent::Edit(edit, _) => {
+                log.attribute_edits();
+                edits.push(edit);
+            }
+            LogEvent::Skipped(_) => {}
+        }
+    }
+    log.read += read as u64;
+    log.remember(&bytes[..read]);
+    log.totals.add_bytes(&bytes[..read]);
+    for edit in &edits {
+        log.totals.add_edit(edit);
+    }
+    Ok(edits)
+}
+
+/// What the lines of a log say, in order. The numbers index the lines.
+enum LogEvent {
+    /// An identity line: the image the edits after it were made on.
+    Image(String),
+    /// An edit to apply, alone or as part of a whole batch.
+    Edit(Edit, usize),
+    /// A line that is neither, which readers pass over: a cut-short batch, or a kind this build does not know.
+    Skipped(usize),
+}
+
+/// Reads complete log lines, each with its offset, which end at `complete`. Returns what they say, and up to where
+/// they are read: a batch still being written at the end stays for a later read.
+fn log_events(lines: &[(usize, &[u8])], complete: usize, checked: bool) -> Result<(Vec<LogEvent>, usize), String> {
+    let mut events = Vec::with_capacity(lines.len());
     let mut index = 0;
     while let Some(&(start, line)) = lines.get(index) {
+        let at = index;
         index += 1;
         match serde_json::from_slice::<LineKind>(line) {
             Ok(LineKind { batch: Some(batch), edits: Some(count), .. }) => {
@@ -2895,42 +2968,40 @@ fn read_new_edits(log: &mut Log, checked: bool) -> Result<(bool, Vec<Edit>), Str
                 {
                     return Err("incomplete or mismatched patch batch; no members were applied".into());
                 }
+                let first = index;
                 index += members.len();
                 if members.len() == count {
-                    log.attribute_edits();
-                    edits.extend(members);
+                    events.extend(members.into_iter().zip(first..).map(|(edit, line)| LogEvent::Edit(edit, line)));
                 } else if index == lines.len() {
-                    read = start;
-                    break;
+                    return Ok((events, start));
+                } else {
+                    events.extend((at..index).map(LogEvent::Skipped));
                 }
             }
             Ok(LineKind { batch: Some(_), edits: None, .. }) => {
                 if crate::patches::patch_log_shape(line).patch {
                     return Err("orphan patch batch member; no patch was applied".into());
                 }
+                events.push(LogEvent::Skipped(at));
             }
             Ok(LineKind { batch: None, edits: None, image: Some(image), .. }) => {
                 if checked && image.len() > 128 {
                     return Err(CHECKED_ERROR.to_owned());
                 }
-                log.read_image(image);
+                events.push(LogEvent::Image(image));
             }
             _ => {
                 if let Ok(edit) = serde_json::from_slice::<Edit>(line) {
-                    log.attribute_edits();
-                    edits.push(edit);
+                    events.push(LogEvent::Edit(edit, at));
                 } else if checked {
                     return Err(CHECKED_ERROR.to_owned());
+                } else {
+                    events.push(LogEvent::Skipped(at));
                 }
             }
         }
     }
-    log.read += read as u64;
-    log.totals.add_bytes(&bytes[..read]);
-    for edit in &edits {
-        log.totals.add_edit(edit);
-    }
-    Ok((restart, edits))
+    Ok((events, complete))
 }
 
 fn read_bounded_log(file: &mut File) -> Result<Vec<u8>, String> {
@@ -3203,7 +3274,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_writer_counts_pending_batch_bytes_before_appending_a_new_record() {
+    fn checked_writer_counts_pending_batch_bytes_and_compacts_them_away() {
         let files = CheckedLogFiles(temporary_log("checked-pending-byte-budget"));
         let mut file = File::create(&files.0).unwrap();
         serde_json::to_writer(&mut file, &BatchHeader { batch: "pending".to_owned(), edits: 3901 }).unwrap();
@@ -3220,11 +3291,14 @@ mod tests {
         assert!(annotations.comments.is_empty());
         assert_eq!(annotations.log.as_ref().unwrap().read, 0);
         let value = "\0".repeat(300 * 1024);
-        assert_eq!(annotations.set(Field::Comment, 10_000, Some(value)).unwrap_err(), CHECKED_ERROR);
-        assert_eq!(std::fs::metadata(&files.0).unwrap().len(), length);
-        assert!(annotations.comments.is_empty() && annotations.done.is_empty());
-        assert_eq!(annotations.log.as_ref().unwrap().read, 0);
-        Annotations::open_checked(files.0.clone()).unwrap();
+        // Its writer was cut short, as this one holds the lock, so the batch can never be completed: any edit after it
+        // would leave it dead. It moves to the history whole.
+        annotations.set(Field::Comment, 10_000, Some(value.clone())).unwrap();
+        let history = super::compact::history_path(&files.0);
+        assert_eq!(std::fs::metadata(&history).unwrap().len(), length);
+        std::fs::remove_file(history).unwrap();
+        let reopened = Annotations::open_checked(files.0.clone()).unwrap();
+        assert_eq!((reopened.comments.len(), reopened.comment(10_000)), (1, Some(value.as_str())));
     }
 
     #[test]
@@ -3409,6 +3483,7 @@ mod tests {
     }
 
     fn cleanup_lock(path: PathBuf) {
+        let _ = std::fs::remove_file(super::compact::history_path(&path));
         let mut lock = path.as_os_str().to_owned();
         lock.push(".lock");
         let _ = std::fs::remove_file(PathBuf::from(lock));
@@ -3645,7 +3720,7 @@ mod tests {
         annotations.set(Field::Comment, 0x100000, Some("fits".into())).unwrap();
         annotations.set(Field::Name, 0x100004, Some("fits_too".into())).unwrap();
         let error = annotations.set(Field::Comment, 0x100008, Some("refused".into())).unwrap_err();
-        assert!(error.contains("to replay") && error.contains("no compaction"), "{error}");
+        assert!(error.contains("to replay") && error.contains("compacting it does not help"), "{error}");
         let reopened = Annotations::open_checked(path.clone()).unwrap();
         assert_eq!(reopened.comments().len(), comments + 1);
         assert_eq!((reopened.name(0x100004), reopened.comment(0x100008)), (Some("fits_too"), None));
@@ -3664,7 +3739,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_edits_stop_where_a_checked_read_would_count_too_many_separators() {
+    fn a_log_is_compacted_before_a_checked_read_would_count_too_many_separators() {
         let path = temporary_log("checked-separators");
         // Batch members that clear nothing cost one replay record but ten separators each.
         let members = 6550;
@@ -3677,18 +3752,22 @@ mod tests {
                     .map(|address| serde_json::to_string(&BatchMember { edit: &empty(address), batch: "b" }).unwrap()),
             ),
         );
+        let before = std::fs::read(&path).unwrap();
+        let log = Log { path: path.clone(), ..Log::default() };
         let mut annotations = Annotations::open(path.clone()).unwrap();
         let mut written = 0;
-        let error = loop {
-            match annotations.set(Field::Comment, 0x200000 + written, Some("c".into())) {
-                Ok(_) => written += 1,
-                Err(error) => break error,
-            }
-            assert!(written < 10, "never refused");
-        };
-        assert!(written > 0 && error.contains("separators"), "{error}");
+        while !super::compact::history_path(&path).exists() {
+            let problem = past_limit(&annotations.log.as_ref().unwrap().totals, true, 8);
+            assert_eq!(problem, None, "written past what a checked reader opens");
+            assert!(written < 10, "never compacted");
+            annotations.set(Field::Comment, 0x200000 + written, Some("c".into())).unwrap();
+            written += 1;
+        }
+        assert!(written > 1 && std::fs::read(super::compact::history_path(&path)).unwrap().starts_with(&before));
+        // The clears are gone; the data type and the comments are all that is left.
+        assert_eq!(log_load(&log.path).unwrap().lines, 1 + written as usize);
         let reopened = Annotations::open_checked(path.clone()).unwrap();
-        assert_eq!(reopened.comments().len(), written as usize);
+        assert_eq!((reopened.comments().len(), reopened.data_types().len()), (written as usize, 1));
         cleanup(path);
     }
 
@@ -3721,34 +3800,34 @@ mod tests {
 
     #[test]
     fn ledger_writes_keep_a_quarter_of_each_log_budget() {
-        let refused = |annotations: &Annotations, what: &str| {
+        let refused = |mut annotations: Annotations, what: &str| {
             let error = annotations.ledger_headroom(&ledger(1)).unwrap_err();
             assert!(error.contains("no room left for ledger writes") && error.contains(what), "{error}");
         };
         let path = temporary_log("headroom-lines");
-        // Identity lines cost a line and two separators each, and nothing to replay.
-        write_lines(&path, (0..CHECKED_RECORDS / 4 * 3).map(|_| r#"{"image":"ab"}"#.to_owned()));
-        refused(&Annotations::open(path.clone()).unwrap(), "lines");
-        write_lines(&path, (0..CHECKED_RECORDS / 4 * 3 - 1).map(|_| r#"{"image":"ab"}"#.to_owned()));
+        let comments = |count: usize| (0..count as u64).map(|address| edit_line(&own_comment_edit(address, "c")));
+        write_lines(&path, comments(CHECKED_RECORDS / 4 * 3));
+        refused(Annotations::open(path.clone()).unwrap(), "lines");
+        // Comments cost two replay records each, so a checked reader's budget is the first to fill.
+        write_lines(&path, comments(CHECKED_RECORDS / 8 * 3));
+        refused(Annotations::open(path.clone()).unwrap(), "to replay");
+        write_lines(&path, comments(CHECKED_RECORDS / 8 * 3 - 1));
         Annotations::open(path.clone()).unwrap().ledger_headroom(&ledger(1)).unwrap();
+        assert!(!super::compact::history_path(&path).exists());
         cleanup(path);
 
         let path = temporary_log("headroom-bytes");
-        let image = "a".repeat(CHECKED_LINE_BYTES - 100);
-        write_lines(&path, (0..7).map(|_| format!(r#"{{"image":"{image}"}}"#)));
-        refused(&Annotations::open(path.clone()).unwrap(), "bytes");
+        let comment = "c".repeat(CHECKED_LINE_BYTES - 100);
+        write_lines(&path, (0..7).map(|address| edit_line(&own_comment_edit(address, &comment))));
+        refused(Annotations::open(path.clone()).unwrap(), "bytes");
         cleanup(path);
 
-        let path = temporary_log("headroom-separators");
-        let empty = |address| Edit { field: Field::Comment, address, value: None, previous: None };
-        write_lines(
-            &path,
-            std::iter::once(r#"{"batch":"b","edits":5000}"#.to_owned()).chain(
-                (0..5000)
-                    .map(|address| serde_json::to_string(&BatchMember { edit: &empty(address), batch: "b" }).unwrap()),
-            ),
-        );
-        refused(&Annotations::open(path.clone()).unwrap(), "separators");
+        // Superseded edits do not count: the log is compacted, and the entry fits.
+        let path = temporary_log("headroom-superseded");
+        write_lines(&path, (0..CHECKED_RECORDS / 4 * 3).map(|_| edit_line(&own_comment_edit(1, "c"))));
+        let mut annotations = Annotations::open(path.clone()).unwrap();
+        annotations.ledger_headroom(&ledger(1)).unwrap();
+        assert_eq!(log_load(&path).unwrap().lines, 1);
         cleanup(path);
     }
 
@@ -3791,7 +3870,7 @@ mod tests {
         // The last line a reader accepts can still be written; the one past it cannot.
         annotations.set(Field::Name, 0x10, Some("kept".into())).unwrap();
         let error = annotations.set(Field::Name, 0x20, Some("refused".into())).unwrap_err();
-        assert!(error.contains("which no reader opens"), "{error}");
+        assert!(error.contains("lines long") && error.contains("compacting it does not help"), "{error}");
         let reopened = Annotations::open(path.clone()).unwrap();
         assert_eq!((reopened.comments().len(), reopened.name(0x10)), (CHECKED_RECORDS - 1, Some("kept")));
         assert_eq!(reopened.name(0x20), None);

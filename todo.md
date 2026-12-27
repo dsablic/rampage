@@ -2612,10 +2612,11 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 
 Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.md#rea-gap-closing-wave-1-2026-10-29).
 
-- [ ] Annotation log compaction. Without it, a log at its limits can only be read: renames, undo and the ledger
-  are refused. Compaction would also close the remaining gap: a log whose checked state was cleared is still
-  replayed checked on open, but ordinary sessions don't apply the checked cache budget, so more than about 2,000
-  names there would make the checked open fail.
+- [x] (2026-12-27) Annotation log compaction: a write that would pass a limit compacts the log first and keeps the old
+  one in `<log>.history` (`annotations/compact.rs`). It also closes the gap of a log whose checked state was cleared.
+- [ ] A log still holds at most about 7,000 current annotations, as every 1.x reader stops at 8,192 lines. Library
+  names cost two each (name and identity), so a large firmware image can reach that. More needs a log format that
+  older readers refuse, or several edits to a line.
 - [ ] Ledger: deleting entries, clearing optional fields, appending evidence on update.
 
 - [ ] APK (JADX) and Electron unpacking are lower-priority follow-ons; carving is not archive extraction.

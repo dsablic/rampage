@@ -172,7 +172,7 @@ impl Project {
     pub(crate) fn batch_annotations_with_extra(
         &self,
         entries: &[AnnotationBatchEntry],
-        extra: impl FnOnce(&Annotations) -> Result<Vec<AnnotationChange>, ApiError>,
+        extra: impl FnOnce(&mut Annotations) -> Result<Vec<AnnotationChange>, ApiError>,
         preflight: impl FnOnce(&AnnotationBatchResult) -> Result<(), ApiError>,
     ) -> Result<AnnotationBatchResult, ApiError> {
         check_size(entries.len(), "entries")?;

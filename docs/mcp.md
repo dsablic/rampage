@@ -961,7 +961,8 @@ out. The feature guide linked for each tool is the full reference.
   size (and `triage` at each embedded executable), and `then`, what to do with the probe's `open_as_raw`. If the
   layout itself fails, the open error is returned as before. Nothing is decoded.
 - `record_finding`: the ledger holds at most 1024 entries and 2 MiB, and a write that would leave the shared
-  annotation log less than a quarter of its budget free is refused, so names and comments keep room.
+  annotation log less than a quarter of its budget free, even once compacted, is refused, so names and comments keep
+  room.
 - `discard_undo`: the annotation log is not rewritten; the dropped step's edits stay.
 - `class_evidence`: RTTI pages are also bounded to 16,000 JSON bytes (compact ones to 24,000) and vftable pages to
   24,000; a vftable lists at most 64 slot targets. `compact: true` drops every slot list and pages RTTI classes as
@@ -1496,15 +1497,15 @@ reused within the log, even after an undo; with `id` it changes only the fields 
 and ids are allocated under the log's cross-process lock. Restoring an older copy of the log forgets the ids its
 discarded tail used, so a process that opens the restored log can hand them out again.
 
-The ledger holds at most 1,024 entries and 2 MiB of entry JSON. The log is append-only, and each update logs the
-whole entry twice (new and replaced value), so updates spend the log's budget too. `record_finding` refuses, with
-a message saying which limit, any write that would leave the log past three quarters of what a reader opens or a
-checked edit allows: 16 MiB, 8,192 lines and 65,536 JSON separators read; 8,192 records and 8 MiB of edit text
-replayed; and, in a session that reads its log checked, 8 MiB of cached annotations and undo history and 1,024
-undo steps. The remaining quarter stays for names, comments and other edits, so a full ledger never makes the log
-unreadable. Separately, every edit refuses a write that would leave the log past the limits its readers enforce
-(see [persistence](cli-reference.md#persistence-and-shared-edits)). There is no compaction, so a log at its limits
-can only be read.
+The ledger holds at most 1,024 entries and 2 MiB of entry JSON. Each update logs the whole entry twice (new and
+replaced value), so updates spend the log's budget too. A write that would leave the log past three quarters of a
+limit compacts it first; if that does not free enough, `record_finding` refuses, with a message saying which limit.
+The limits are what a reader opens and a checked edit allows: 16 MiB, 8,192 lines and 65,536 JSON separators read;
+8,192 records and 8 MiB of edit text replayed; and, in a session that reads its log checked, 8 MiB of cached
+annotations and undo history and 1,024 undo steps. The remaining quarter stays for names, comments and other edits,
+so a full ledger never makes the log unreadable. Separately, every edit that would leave the log past the limits its
+readers enforce compacts it, or is refused when its current annotations alone are too many (see
+[persistence](cli-reference.md#persistence-and-shared-edits)).
 
 `list_findings` filters by `kind`, `status`, `address`, `function` and `contains`, pages with `offset`/`limit`
 (default 50, at most 100, and at most 48 KB of JSON), and reports open/resolved/rejected counts per kind over the

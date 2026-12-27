@@ -4,6 +4,9 @@
 # Annotation logs that tools save beside binaries.
 *.rampage
 *.rampage-image
+# The edits that compacting such a log moved out of it.
+*.rampage.history
+*.rampage-image.history
 # Their lock files, which stay beside them.
 *.rampage.lock
 *.rampage-image.lock

@@ -367,10 +367,10 @@ fn toggled(status: LedgerStatus) -> LedgerStatus {
     if status == LedgerStatus::Open { LedgerStatus::Resolved } else { LedgerStatus::Open }
 }
 
-/// The log is append-only, so every update of a large entry spends its replay budget for good. Ledger writes stop
-/// with a quarter of every budget left, and the log still opens, legacy and checked, with every name and comment.
+/// Every update of a large entry adds it to the log again. Past three quarters of a budget the log is compacted, so
+/// ledger writes go on, and the log still opens, legacy and checked, with every name and comment.
 #[test]
-fn ledger_writes_stop_with_headroom_and_the_log_opens_with_every_name_and_comment() {
+fn ledger_updates_compact_the_log_and_it_opens_with_every_name_and_comment() {
     let path = scratch_copy("headroom", "hello-arm64.macho");
     let log = log_of(&path);
     let project = Session::default().open(&path, None).unwrap();
@@ -394,20 +394,16 @@ fn ledger_writes_stop_with_headroom_and_the_log_opens_with_every_name_and_commen
         }),
     );
     let mut status = if updates.is_multiple_of(2) { LedgerStatus::Open } else { LedgerStatus::Resolved };
-    let mut recorded = 0;
-    let error = loop {
-        match project.record_finding(&LedgerRequest { status: Some(toggled(status)), ..update(id) }) {
-            Ok(record) => assert!(record.changed),
-            Err(error) => break error.to_string(),
-        }
+    let before = std::fs::read(&log).unwrap();
+    for _ in 0..20 {
+        assert!(
+            project.record_finding(&LedgerRequest { status: Some(toggled(status)), ..update(id) }).unwrap().changed
+        );
         status = toggled(status);
-        recorded += 1;
-        assert!(recorded < 20, "ledger writes never stopped");
-    };
-    assert!(recorded > 0);
-    assert!(error.contains("no room left for ledger writes") && error.contains("replays"), "{error}");
-    // The rest of the budget stays for the analyst's own edits.
-    project.comment(main + 64, Some("after the ledger stopped")).unwrap();
+    }
+    let history = std::fs::read(format!("{}.history", log.display())).unwrap();
+    assert!(history.starts_with(&before) && std::fs::metadata(&log).unwrap().len() < before.len() as u64 / 8);
+    project.comment(main + 64, Some("after the updates")).unwrap();
     project.rename(main, Some("entry_point_renamed")).unwrap();
 
     let reopened = Session::default().open(&path, None).unwrap();
@@ -415,7 +411,7 @@ fn ledger_writes_stop_with_headroom_and_the_log_opens_with_every_name_and_commen
     for index in 0..32 {
         assert_eq!(reopened.comment_at(main + index), Some(format!("note {index}")));
     }
-    assert_eq!(reopened.comment_at(main + 64).as_deref(), Some("after the ledger stopped"));
+    assert_eq!(reopened.comment_at(main + 64).as_deref(), Some("after the updates"));
     assert_eq!(all(&reopened).findings[0].status, status);
     let checked = Annotations::open_checked(log).unwrap();
     assert_eq!((checked.names().len(), checked.comments().len(), checked.findings().len()), (1, 33, 1));

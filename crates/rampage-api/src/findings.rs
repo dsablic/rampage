@@ -248,7 +248,7 @@ impl StoredFinding {
 /// A new open `finding` entry for `annotations`, as the change that records it, for a write that keeps its
 /// provenance in the ledger within its own batch. Checked like `record_finding`'s entries.
 pub(crate) fn provenance_entry(
-    annotations: &Annotations,
+    annotations: &mut Annotations,
     text: &str,
     evidence: &[LedgerEvidence],
 ) -> Result<(u64, crate::batch::AnnotationChange), ApiError> {
