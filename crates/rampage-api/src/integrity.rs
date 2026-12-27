@@ -30,6 +30,9 @@ pub use algorithms::{ALL as ALGORITHMS, Algorithm};
 
 /// Mapped blocks searched; further ones are reported, not searched.
 const MAX_BLOCKS: usize = 16;
+/// Longest gap between two sections at their load addresses read as erased flash (0xff) inside one block, such as the
+/// one before a checksum at the end of flash.
+const MAX_LOAD_GAP: u64 = 1 << 20;
 /// Shortest run of 0x00 or 0xff bytes treated as padding between parts of an image.
 const MIN_FILL_RUN: usize = 32;
 const MAX_FILL_RUNS: usize = 16;
@@ -88,7 +91,8 @@ pub struct IntegrityCheck {
     pub id: usize,
     pub algorithm: &'static str,
     pub parameters: Value,
-    /// `memory` (addresses) or `file` (file offsets: the PE header checksum).
+    /// `memory` (addresses), `load` (the load addresses of an ELF32 image, where a section's initial values lie in
+    /// flash: `stored.address` and `ranges`), or `file` (file offsets: the PE header checksum).
     pub space: &'static str,
     pub stored: StoredField,
     pub ranges: Vec<CoveredRange>,
@@ -133,6 +137,9 @@ pub struct RoutineRow {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchedBlock {
     pub name: String,
+    /// `load` for a part of the image at its load addresses; absent for run addresses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<&'static str>,
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub start: u64,
     #[serde(serialize_with = "rampage_arch::hex::address")]
@@ -159,6 +166,7 @@ pub struct SearchStats {
 #[derive(Debug, Clone, Serialize)]
 pub struct FixWrite {
     pub check: usize,
+    /// The address `patch_bytes` takes: the run address, also of a value a `load` check names by its load address.
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub address: u64,
     pub current_hex: String,
@@ -300,16 +308,153 @@ fn blocks(binary: &Binary) -> (Vec<Block<'_>>, usize) {
     (blocks, omitted)
 }
 
-/// The blocks' bytes as an owned copy that planned writes can change.
-fn owned_blocks(binary: &Binary) -> Vec<(String, u64, Vec<u8>)> {
-    blocks(binary).0.into_iter().map(|block| (block.name, block.start, block.bytes.to_vec())).collect()
-}
+type OwnedBlock = (String, u64, Vec<u8>);
 
-fn views(image: &[(String, u64, Vec<u8>)]) -> Vec<Block<'_>> {
+fn views(image: &[OwnedBlock]) -> Vec<Block<'_>> {
     image.iter().map(|(name, start, bytes)| Block::new(name.clone(), *start, bytes)).collect()
 }
 
-fn write_into(image: &mut [(String, u64, Vec<u8>)], address: u64, bytes: &[u8]) {
+/// An ELF32 image as it lies in flash: its sections at their load addresses, those that run elsewhere (`.data`)
+/// after the code. Every address a load block shares with a memory block holds the same byte in both.
+#[derive(Default)]
+struct LoadImage {
+    /// (run address, load address, length) of each section that runs elsewhere.
+    moved: Vec<(u64, u64, u64)>,
+    blocks: Vec<OwnedBlock>,
+}
+
+impl LoadImage {
+    /// The load image of `binary`, whose memory blocks are `memory`: empty when every section is loaded where it
+    /// runs, and refused when a load address is also the run address of something else.
+    fn new(binary: &Binary, memory: &[Block]) -> Result<Self, String> {
+        let moved = crate::image_export::moved_sections(binary);
+        let bytes = binary.file_bytes();
+        for section in &moved {
+            let end = section.load + section.file.len() as u64;
+            if let Some(block) = memory.iter().find(|block| block.start < end && section.load < block.end()) {
+                return Err(format!(
+                    "{} runs at {:#x} but is loaded at {:#x}, where {} runs: checks are searched at run addresses only",
+                    section.name, section.run, section.load, block.name
+                ));
+            }
+        }
+        if moved.is_empty() {
+            return Ok(Self::default());
+        }
+        let sections = crate::image_export::elf32_load_sections(bytes).and_then(Result::ok).unwrap_or_default();
+        let mut blocks: Vec<OwnedBlock> = Vec::new();
+        for section in sections {
+            let contents = &bytes[section.file];
+            if let Some((name, start, block)) = blocks.last_mut() {
+                let end = *start + block.len() as u64;
+                if section.load - end <= MAX_LOAD_GAP {
+                    match read(memory, end, section.load) {
+                        Some(gap) => block.extend_from_slice(gap),
+                        None => block.resize((section.load - *start) as usize, 0xff),
+                    }
+                    block.extend_from_slice(contents);
+                    let first = name.split(" to ").next().unwrap_or_default();
+                    *name = format!("{first} to {}", section.name);
+                    continue;
+                }
+            }
+            if blocks.len() == MAX_BLOCKS {
+                break;
+            }
+            blocks.push((section.name, section.load, contents.to_vec()));
+        }
+        let moved = moved.iter().map(|section| (section.run, section.load, section.file.len() as u64)).collect();
+        Ok(Self { moved, blocks })
+    }
+
+    /// Where the `width` bytes that run at `run` are loaded.
+    fn load_address(&self, run: u64, width: u64) -> Option<u64> {
+        if let Some((from, to, _)) = self.moved.iter().find(|(from, _, len)| *from <= run && run + width <= from + len)
+        {
+            return Some(to + (run - from));
+        }
+        let holds = |(_, start, bytes): &OwnedBlock| *start <= run && run + width <= start + bytes.len() as u64;
+        self.blocks.iter().any(holds).then_some(run)
+    }
+
+    /// Where the `width` bytes loaded at `load` run; `None` for bytes no section holds whole.
+    fn run_address(&self, load: u64, width: u64, memory: &[Block]) -> Option<u64> {
+        match self.moved.iter().find(|(_, to, len)| *to < load + width && load < to + len) {
+            Some((from, to, len)) => (*to <= load && load + width <= to + len).then(|| from + (load - to)),
+            None => read(memory, load, load + width).map(|_| load),
+        }
+    }
+}
+
+/// The image's blocks in both address spaces: `load` is empty unless a section is loaded where it does not run.
+struct Image<'a> {
+    memory: Vec<Block<'a>>,
+    load: Vec<Block<'a>>,
+}
+
+impl<'a> Image<'a> {
+    fn of(&self, load: bool) -> &[Block<'a>] {
+        if load { &self.load } else { &self.memory }
+    }
+
+    /// The bytes of `check`'s range that no memory block holds, by load address: the flash copy of initial values and
+    /// erased flash, which the device's routine reads.
+    fn unmapped(&self, check: &Found) -> Vec<(u64, Vec<u8>)> {
+        let mut parts = Vec::new();
+        let (mut at, end) = check.range;
+        if !check.load || end - at > MAX_EMULATED_RANGE {
+            return parts;
+        }
+        while at < end {
+            let mapped = self.memory.iter().find(|block| block.start <= at && at < block.end());
+            let next = match mapped {
+                Some(block) => block.end().min(end),
+                None => self
+                    .memory
+                    .iter()
+                    .map(|block| block.start)
+                    .filter(|&start| start > at)
+                    .min()
+                    .map_or(end, |start| start.min(end)),
+            };
+            if mapped.is_none()
+                && let Some(bytes) = read(&self.load, at, next)
+            {
+                parts.push((at, bytes.to_vec()));
+            }
+            at = next;
+        }
+        parts
+    }
+}
+
+/// An owned copy of the image that planned writes can change.
+struct Draft {
+    memory: Vec<OwnedBlock>,
+    load: Vec<OwnedBlock>,
+}
+
+impl Draft {
+    fn new(binary: &Binary) -> Self {
+        let (memory, _) = blocks(binary);
+        let load = LoadImage::new(binary, &memory).unwrap_or_default().blocks;
+        let memory = memory.into_iter().map(|block| (block.name, block.start, block.bytes.to_vec())).collect();
+        Self { memory, load }
+    }
+
+    fn view(&self) -> Image<'_> {
+        Image { memory: views(&self.memory), load: views(&self.load) }
+    }
+
+    fn write(&mut self, check: &Found, bytes: &[u8]) {
+        write_into(&mut self.memory, check.field, bytes);
+        if let Some(address) = check.field_load {
+            write_into(&mut self.load, address, bytes);
+        }
+    }
+}
+
+fn write_into(image: &mut [OwnedBlock], address: u64, bytes: &[u8]) {
     for (_, start, block) in image.iter_mut() {
         let Some(offset) = address.checked_sub(*start).and_then(|offset| usize::try_from(offset).ok()) else {
             continue;
@@ -647,7 +792,8 @@ fn mips_polynomial_sites(project: &Project) -> (Vec<PolynomialSite>, Vec<Polynom
     (wide, narrow)
 }
 
-fn code_evidence(project: &Project, blocks: &[Block], notes: &mut Vec<String>) -> CodeEvidence {
+fn code_evidence(project: &Project, image: &Image, notes: &mut Vec<String>) -> CodeEvidence {
+    let blocks = image.memory.as_slice();
     let mut evidence = CodeEvidence::default();
     if let Err(error) = project.analysis() {
         notes.push(format!("no code evidence: analysis unavailable ({error})"));
@@ -809,7 +955,8 @@ fn code_evidence(project: &Project, blocks: &[Block], notes: &mut Vec<String>) -
             routine.evidence.push(line);
         }
     }
-    let in_image = |address: u64| blocks.iter().any(|block| block.start <= address && address <= block.end());
+    let in_image =
+        |address: u64| blocks.iter().chain(&image.load).any(|block| block.start <= address && address <= block.end());
     for routine in routines.values_mut() {
         if let Ok(page) = project.xrefs(XrefQuery::To(routine.address), None, Some(64)) {
             for row in page.items.iter().filter(|row| row.kind == XrefKind::Call) {
@@ -898,7 +1045,12 @@ impl Endian {
 #[derive(Debug, Clone)]
 struct Match {
     algorithm: Algorithm,
+    /// The stored value's run address (in a search of load addresses, its load address until it is placed).
     field: u64,
+    /// The stored value's load address, in an image with a load layout.
+    field_load: Option<u64>,
+    /// The range is in load addresses.
+    load: bool,
     endian: Endian,
     range: (u64, u64),
     adjacent: bool,
@@ -906,6 +1058,8 @@ struct Match {
 
 struct Search<'a> {
     blocks: &'a [Block<'a>],
+    /// Blocks another search reads: a range inside one of them is left to it.
+    searched: &'a [Block<'a>],
     big_endian: bool,
     constants: &'a BTreeSet<u64>,
     stats: SearchStats,
@@ -1050,6 +1204,9 @@ impl Search<'_> {
             if !algorithm.strong() && (end - start < MIN_WEAK_RANGE || !(layout_start || layout_end)) {
                 continue;
             }
+            if read(self.searched, start, end).is_some() {
+                continue;
+            }
             if self.stats.lookups >= self.stats.lookup_budget {
                 self.stats.budget_exhausted = true;
                 self.stats.skipped_items += 1;
@@ -1073,6 +1230,8 @@ impl Search<'_> {
                 self.matches.push(Match {
                     algorithm,
                     field,
+                    field_load: None,
+                    load: false,
                     endian,
                     range: (start, end),
                     adjacent: field == end || field + width == start,
@@ -1096,6 +1255,8 @@ type ValueIndex = HashMap<Vec<u8>, Vec<(u64, Endian)>>;
 struct Found {
     algorithm: Option<Algorithm>,
     field: u64,
+    field_load: Option<u64>,
+    load: bool,
     endian: Endian,
     range: (u64, u64),
     score: f64,
@@ -1135,6 +1296,7 @@ fn confidence(score: f64) -> &'static str {
 fn code_addresses(found: &Match, code: &CodeEvidence, fields: &BTreeSet<u64>) -> Vec<u64> {
     let (start, end) = found.range;
     let mut addresses = vec![found.field];
+    addresses.extend(found.field_load);
     if found.algorithm.strong() {
         addresses.extend([start, end].into_iter().filter(|bound| !fields.contains(bound)));
     }
@@ -1147,8 +1309,9 @@ fn code_addresses(found: &Match, code: &CodeEvidence, fields: &BTreeSet<u64>) ->
 fn score_match(found: &Match, code: &CodeEvidence, fields: &BTreeSet<u64>) -> (f64, Vec<String>) {
     let (start, end) = found.range;
     let mut evidence = vec![format!(
-        "brute force: the {} of {start:#x}..{end:#x} in the original image equals the {} value stored at {:#x}",
+        "brute force: the {} of {start:#x}..{end:#x}{} in the original image equals the {} value stored at {:#x}",
         found.algorithm.name(),
+        if found.load { " (load addresses)" } else { "" },
         found.endian.name(),
         found.field
     )];
@@ -1182,7 +1345,8 @@ fn score_match(found: &Match, code: &CodeEvidence, fields: &BTreeSet<u64>) -> (f
 /// while they are stale.
 fn select(matches: Vec<Match>, code: &CodeEvidence) -> (Vec<Found>, Vec<Found>) {
     let mut by_field: BTreeMap<u64, Vec<(f64, Vec<String>, Match)>> = BTreeMap::new();
-    let fields: BTreeSet<u64> = matches.iter().map(|found| found.field).collect();
+    let fields: BTreeSet<u64> =
+        matches.iter().flat_map(|found| std::iter::once(found.field).chain(found.field_load)).collect();
     for found in matches {
         let (score, evidence) = score_match(&found, code, &fields);
         by_field.entry(found.field).or_default().push((score, evidence, found));
@@ -1200,6 +1364,8 @@ fn select(matches: Vec<Match>, code: &CodeEvidence) -> (Vec<Found>, Vec<Found>) 
         checks.push(Found {
             algorithm: Some(best.algorithm),
             field: best.field,
+            field_load: best.field_load,
+            load: best.load,
             endian: best.endian,
             range: best.range,
             score,
@@ -1216,8 +1382,10 @@ fn select(matches: Vec<Match>, code: &CodeEvidence) -> (Vec<Found>, Vec<Found>) 
     let mut kept: Vec<Found> = Vec::new();
     let mut dropped = Vec::new();
     for check in checks {
-        let covered =
-            kept.iter().any(|other| other.score > check.score && (other.range.0..other.range.1).contains(&check.field));
+        let covered = kept.iter().any(|other| {
+            let field = if other.load { check.field_load } else { Some(check.field) };
+            other.score > check.score && field.is_some_and(|field| (other.range.0..other.range.1).contains(&field))
+        });
         if !covered || check.code_bound {
             kept.push(check);
         } else {
@@ -1273,13 +1441,14 @@ fn chance_notes(omitted: &[Found], rates: [(u64, u64); 2], emulated: bool, notes
 
 /// Whether `inner`'s stored value lies in `outer`'s range.
 fn covers(outer: &Found, inner: &Found) -> bool {
-    inner.field < outer.range.1 && outer.range.0 < inner.field + width(inner) as u64
+    let field = if outer.load { inner.field_load } else { Some(inner.field) };
+    field.is_some_and(|field| field < outer.range.1 && outer.range.0 < field + width(inner) as u64)
 }
 
-/// Whether the value stored for `check` differs from its value computed over `blocks`.
-fn stale(check: &Found, blocks: &[Block], big_endian: bool) -> bool {
-    let stored = read(blocks, check.field, check.field + width(check) as u64);
-    let computed = compute(check, blocks, big_endian);
+/// Whether the value stored for `check` differs from its value computed over `image`.
+fn stale(check: &Found, image: &Image, big_endian: bool) -> bool {
+    let stored = read(&image.memory, check.field, check.field + width(check) as u64);
+    let computed = compute(check, image, big_endian);
     matches!((stored, computed), (Some(stored), Some(computed)) if stored != computed.as_slice())
 }
 
@@ -1293,8 +1462,8 @@ fn routine_value(algorithm: Algorithm, blocks: &[Block], range: (u64, u64), big_
     state.number()
 }
 
-/// Runs `routine(start, second)` over the image with `memory` written first: its returned value cut to the width of
-/// `algorithm`'s value, and the steps it took; or why it gave no value.
+/// Runs `routine(start, second)` over the image with `mapped` added and `memory` written first: its returned value cut
+/// to the width of `algorithm`'s value, and the steps it took; or why it gave no value.
 fn run_routine(
     project: &Project,
     routine: u64,
@@ -1302,6 +1471,7 @@ fn run_routine(
     second: u64,
     algorithm: Algorithm,
     memory: Vec<MemoryWrite>,
+    mapped: &[(u64, Vec<u8>)],
 ) -> Result<(u64, u64), String> {
     let request = EvaluateRequest {
         at: format!("{routine:#x}"),
@@ -1314,7 +1484,7 @@ fn run_routine(
         timeout_ms: Some(5_000),
         ..Default::default()
     };
-    let report = project.evaluate_function(&request).map_err(|error| format!("could not run: {error}"))?;
+    let report = project.evaluate_mapped(&request, mapped).map_err(|error| format!("could not run: {error}"))?;
     let mask = if algorithm.width() >= 8 { u64::MAX } else { (1u64 << (8 * algorithm.width())) - 1 };
     match report.result.as_ref().and_then(|result| result.unsigned.as_u64()) {
         Some(value) if report.stop == StopReason::Returned => Ok((value & mask, report.steps)),
@@ -1323,14 +1493,16 @@ fn run_routine(
 }
 
 /// Runs the image's CRC routine over each matched range it admits; a result equal to the computed value confirms.
-fn emulate(project: &Project, code: &CodeEvidence, blocks: &[Block], checks: &mut [Found], notes: &mut Vec<String>) {
+fn emulate(project: &Project, code: &CodeEvidence, image: &Image, checks: &mut [Found], notes: &mut Vec<String>) {
     let mut runs = 0;
     for check in checks.iter_mut() {
         let Some(algorithm) = check.algorithm else { continue };
         let (start, end) = check.range;
-        let Some(expected) = routine_value(algorithm, blocks, check.range, project.binary.big_endian) else {
+        let Some(expected) = routine_value(algorithm, image.of(check.load), check.range, project.binary.big_endian)
+        else {
             continue;
         };
+        let mapped = image.unmapped(check);
         'routines: for routine in code.routines.iter().filter(|routine| routine.admits(algorithm)) {
             for (second, label) in [(end - start, "length"), (end, "end")] {
                 if runs == MAX_EMULATIONS {
@@ -1338,7 +1510,8 @@ fn emulate(project: &Project, code: &CodeEvidence, blocks: &[Block], checks: &mu
                     return;
                 }
                 runs += 1;
-                let Ok((value, steps)) = run_routine(project, routine.address, check.range, second, algorithm, vec![])
+                let Ok((value, steps)) =
+                    run_routine(project, routine.address, check.range, second, algorithm, vec![], &mapped)
                 else {
                     continue;
                 };
@@ -1360,12 +1533,12 @@ fn emulate(project: &Project, code: &CodeEvidence, blocks: &[Block], checks: &mu
 
 /// Runs the routine that confirmed `check` over its range in `image` (the effective image with `written`, the
 /// fix's earlier values, over it): whether the device's own code computes the value a fix writes there.
-fn device_check(project: &Project, check: &Found, image: &[Block], written: &[(u64, Vec<u8>)]) -> DeviceCheck {
+fn device_check(project: &Project, check: &Found, image: &Image, written: &[(u64, Vec<u8>)]) -> DeviceCheck {
     let unconfirmed = |detail: String| DeviceCheck { status: "unconfirmed", detail };
     let (Some((routine, length)), Some(algorithm)) = (check.routine, check.algorithm) else {
         return unconfirmed("no routine of the image was confirmed to compute this check".into());
     };
-    let Some(expected) = routine_value(algorithm, image, check.range, project.binary.big_endian) else {
+    let Some(expected) = routine_value(algorithm, image.of(check.load), check.range, project.binary.big_endian) else {
         return unconfirmed("the range is not in the image or is longer than 64 KiB".into());
     };
     let (start, end) = check.range;
@@ -1375,7 +1548,7 @@ fn device_check(project: &Project, check: &Found, image: &[Block], written: &[(u
         .map(|(address, bytes)| MemoryWrite { address: format!("{address:#x}"), hex: hex(bytes) })
         .collect();
     let call = format!("evaluate_function({routine:#x}, {start:#x}, {second:#x})");
-    match run_routine(project, routine, check.range, second, algorithm, memory) {
+    match run_routine(project, routine, check.range, second, algorithm, memory, &image.unmapped(check)) {
         Ok((value, steps)) if value == expected => {
             // The run returns a number; the byte order it is stored in is the check's, which the run does not see.
             DeviceCheck {
@@ -1443,9 +1616,9 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 /// The check's value over the blocks of one image, in the stored byte order.
-fn compute(found: &Found, blocks: &[Block], big_endian: bool) -> Option<Vec<u8>> {
+fn compute(found: &Found, image: &Image, big_endian: bool) -> Option<Vec<u8>> {
     let algorithm = found.algorithm?;
-    let value = algorithm.compute(read(blocks, found.range.0, found.range.1)?, big_endian)?;
+    let value = algorithm.compute(read(image.of(found.load), found.range.0, found.range.1)?, big_endian)?;
     Some(found.endian.encode(&value))
 }
 
@@ -1460,13 +1633,9 @@ fn width(found: &Found) -> usize {
 /// Fixing order of the chosen checks: a check whose range covers another's stored value comes after it.
 fn fix_order(checks: &[Found], chosen: &[bool]) -> Result<Vec<usize>, String> {
     let depends = |index: usize| -> Vec<usize> {
-        let (start, end) = checks[index].range;
         (0..checks.len())
             .filter(|&other| other != index && chosen[other])
-            .filter(|&other| {
-                let field = checks[other].field;
-                field < end && start < field + width(&checks[other]) as u64
-            })
+            .filter(|&other| covers(&checks[index], &checks[other]))
             .collect()
     };
     let mut order = Vec::new();
@@ -1721,7 +1890,7 @@ pub(crate) fn crc_routine_addresses(project: &Project) -> BTreeSet<u64> {
     let (blocks, _) = blocks(&project.binary);
     let mut notes = Vec::new();
     // Only discovered functions: an inferred routine is no function lock_mechanisms can trace.
-    code_evidence(project, &blocks, &mut notes)
+    code_evidence(project, &Image { memory: blocks, load: Vec::new() }, &mut notes)
         .routines
         .iter()
         .filter(|routine| routine.inferred_end.is_none())
@@ -1742,50 +1911,91 @@ impl Project {
     pub fn integrity_checks(self: &Arc<Self>, request: &IntegrityRequest) -> Result<IntegrityOutcome, ApiError> {
         let source = self.patch_source();
         let mut notes = Vec::new();
-        let (original_blocks, blocks_omitted) = blocks(&source.binary);
-        let code = code_evidence(&source, &original_blocks, &mut notes);
-        // The search reads run addresses. An ELF32 section loaded elsewhere (firmware `.data` initial values in flash)
-        // also sits inside the flash image a check may cover, which this search cannot see.
-        if source.binary.format == Format::Elf
-            && let Some(Ok(sections)) = crate::image_export::elf32_load_sections(source.binary.file_bytes())
-            && let Some(moved) = sections.iter().find(|section| section.load != section.run)
-        {
+        let (memory, blocks_omitted) = blocks(&source.binary);
+        let load = LoadImage::new(&source.binary, &memory).unwrap_or_else(|reason| {
+            notes.push(reason);
+            LoadImage::default()
+        });
+        let original = Image { memory, load: views(&load.blocks) };
+        let code = code_evidence(&source, &original, &mut notes);
+        for section in crate::image_export::moved_sections(&source.binary).iter().filter(|_| !load.blocks.is_empty()) {
             notes.push(format!(
-                "{} runs at {:#x} but is loaded at {:#x}: checks are searched at run addresses, so a check over the \
-                 flash image that includes its initial values is not found, and patching them may leave one stale",
-                moved.name, moved.run, moved.load
+                "{} runs at {:#x} but is loaded at {:#x}: the image at its load addresses was searched too (space load, \
+                 gaps read as 0xff)",
+                section.name, section.run, section.load
             ));
         }
-        let mut search = Search {
-            blocks: &original_blocks,
-            big_endian: source.binary.big_endian,
-            constants: &code.constants,
-            stats: SearchStats {
-                blocks: original_blocks
-                    .iter()
-                    .map(|block| SearchedBlock { name: block.name.clone(), start: block.start, end: block.end() })
-                    .collect(),
-                blocks_omitted,
-                algorithms: ALGORITHMS.len(),
-                candidate_fields: 0,
-                range_starts: 0,
-                bytes_hashed: 0,
-                budget_bytes: SEARCH_BUDGET_BYTES,
-                lookups: 0,
-                lookup_budget: SEARCH_LOOKUP_BUDGET,
-                budget_exhausted: false,
-                skipped_items: 0,
-            },
-            matches: Vec::new(),
-            weak_lookups: [0; 2],
+        let mut stats = SearchStats {
+            blocks: Vec::new(),
+            blocks_omitted,
+            algorithms: ALGORITHMS.len(),
+            candidate_fields: 0,
+            range_starts: 0,
+            bytes_hashed: 0,
+            budget_bytes: 0,
+            lookups: 0,
+            lookup_budget: 0,
+            budget_exhausted: false,
+            skipped_items: 0,
         };
-        search.run(&ALGORITHMS);
-        if search.matches.len() >= MAX_MATCHES {
-            notes.push(format!("the search stopped at {MAX_MATCHES} matches"));
+        let mut matches = Vec::new();
+        let mut weak_lookups = [0; 2];
+        // Run addresses first. A section loaded elsewhere (firmware `.data` initial values, after the code in flash) is
+        // inside the flash image a check may cover, so ranges only that layout holds are searched in it.
+        for in_load in [false, true] {
+            let searched_blocks = original.of(in_load);
+            if in_load && searched_blocks.is_empty() {
+                continue;
+            }
+            let mut search = Search {
+                blocks: searched_blocks,
+                searched: if in_load { &original.memory } else { &[] },
+                big_endian: source.binary.big_endian,
+                constants: &code.constants,
+                stats: SearchStats {
+                    blocks: Vec::new(),
+                    budget_bytes: SEARCH_BUDGET_BYTES,
+                    lookup_budget: SEARCH_LOOKUP_BUDGET,
+                    ..stats.clone()
+                },
+                matches: Vec::new(),
+                weak_lookups: [0; 2],
+            };
+            (search.stats.bytes_hashed, search.stats.lookups) = (0, 0);
+            search.run(&ALGORITHMS);
+            if search.matches.len() >= MAX_MATCHES {
+                notes.push(format!("the search stopped at {MAX_MATCHES} matches"));
+            }
+            stats.blocks.extend(searched_blocks.iter().map(|block| SearchedBlock {
+                name: block.name.clone(),
+                space: in_load.then_some("load"),
+                start: block.start,
+                end: block.end(),
+            }));
+            stats.candidate_fields += search.stats.candidate_fields;
+            stats.range_starts += search.stats.range_starts;
+            stats.bytes_hashed += search.stats.bytes_hashed;
+            stats.budget_bytes += search.stats.budget_bytes;
+            stats.lookups += search.stats.lookups;
+            stats.lookup_budget += search.stats.lookup_budget;
+            stats.budget_exhausted |= search.stats.budget_exhausted;
+            stats.skipped_items = search.stats.skipped_items;
+            for (total, count) in weak_lookups.iter_mut().zip(search.weak_lookups) {
+                *total += count;
+            }
+            matches.extend(search.matches.into_iter().filter_map(|mut found| {
+                let width = found.algorithm.width() as u64;
+                if in_load {
+                    found.load = true;
+                    found.field_load = Some(found.field);
+                    found.field = load.run_address(found.field, width, &original.memory)?;
+                } else {
+                    found.field_load = load.load_address(found.field, width);
+                }
+                Some(found)
+            }));
         }
-        let stats = search.stats;
-        let weak_lookups = search.weak_lookups;
-        let (mut found, mut suspects) = select(search.matches, &code);
+        let (mut found, mut suspects) = select(matches, &code);
         let scan = source.container_scan();
         notes.extend(scan.notes.iter().cloned());
         let streams = scan.streams.clone();
@@ -1800,12 +2010,12 @@ impl Project {
         let mut chance = take_chance_matches(&mut found, rates);
         suspects.extend(found.split_off(found.len().min(MAX_CHECKS * 2)));
         if request.emulate {
-            emulate(&source, &code, &original_blocks, &mut found, &mut notes);
+            emulate(&source, &code, &original, &mut found, &mut notes);
             // A value dropped as a chance match inside another check's range is a check after all when the image's
             // own routine computes it.
-            emulate(&source, &code, &original_blocks, &mut suspects, &mut notes);
+            emulate(&source, &code, &original, &mut suspects, &mut notes);
             found.extend(suspects.extract_if(.., |suspect| suspect.emulated));
-            emulate(&source, &code, &original_blocks, &mut chance, &mut notes);
+            emulate(&source, &code, &original, &mut chance, &mut notes);
             found.extend(chance.extract_if(.., |check| check.emulated));
             found.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.field.cmp(&b.field)));
         }
@@ -1869,7 +2079,7 @@ impl Project {
         for &index in &order {
             let check = &found[index];
             let field_end = check.field + width(check) as u64;
-            let original = read(&original_blocks, check.field, field_end)
+            let stored = read(&original.memory, check.field, field_end)
                 .map(<[u8]>::to_vec)
                 .ok_or_else(|| ApiError::Invalid(format!("check {index}: its stored value is not in the image")))?;
             let previous = existing.iter().find(|patch| {
@@ -1900,7 +2110,7 @@ impl Project {
                 notes.push(message);
                 continue;
             }
-            planned.push((index, original, previous.cloned()));
+            planned.push((index, stored, previous.cloned()));
         }
         let new_records = planned.iter().filter(|(_, _, previous)| previous.is_none()).count();
         if request.fix && existing.len() + new_records > crate::MAX_ACTIVE_PATCHES {
@@ -1911,15 +2121,15 @@ impl Project {
         let mut failure = None;
         // The image as the planned writes leave it, whether or not they are committed: each later value is computed
         // over the earlier ones, so a preview shows what a fix would write.
-        let mut image = owned_blocks(&project.binary);
+        let mut image = Draft::new(&project.binary);
         let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
         for (index, original, previous) in planned {
             let check = &found[index];
-            let current_blocks = views(&image);
+            let current_image = image.view();
             let field_end = check.field + width(check) as u64;
             let (Some(current), Some(desired)) = (
-                read(&current_blocks, check.field, field_end).map(<[u8]>::to_vec),
-                compute(check, &current_blocks, project.binary.big_endian),
+                read(&current_image.memory, check.field, field_end).map(<[u8]>::to_vec),
+                compute(check, &current_image, project.binary.big_endian),
             ) else {
                 continue;
             };
@@ -1933,7 +2143,7 @@ impl Project {
                 .iter()
                 .enumerate()
                 .filter(|&(other, inner)| other != index && covers(check, inner))
-                .find(|(_, inner)| stale(inner, &current_blocks, big_endian));
+                .find(|(_, inner)| stale(inner, &current_image, big_endian));
             if let Some((other, inner)) = stale_inner {
                 let inner = format!("check {other} ({}) at {:#x}", algorithm_name(inner), inner.field);
                 notes.push(format!("check {index} at {:#x} was not fixed: its range covers {inner}", check.field));
@@ -1961,7 +2171,7 @@ impl Project {
             if let Some(inner) = suspects
                 .iter()
                 .filter(credible)
-                .find(|inner| covers(check, inner) && stale(inner, &current_blocks, big_endian))
+                .find(|inner| covers(check, inner) && stale(inner, &current_image, big_endian))
             {
                 notes.push(format!(
                     "check {index} at {:#x} covers a {} value at {:#x} over {:#x}..{:#x} that matched in the original \
@@ -1977,11 +2187,11 @@ impl Project {
             // The device's own routine over the range as the earlier writes leave it, run on this (unfixed) image.
             // Not for an image that takes no patches: nothing is written.
             let device =
-                (request.emulate && receipt.is_some()).then(|| device_check(self, check, &current_blocks, &written));
+                (request.emulate && receipt.is_some()).then(|| device_check(self, check, &current_image, &written));
             if let Some(DeviceCheck { status: "disagrees", detail }) = &device {
                 notes.push(format!("check {index} at {:#x}: the image's own routine disagrees: {detail}", check.field));
             }
-            write_into(&mut image, check.field, &desired);
+            image.write(check, &desired);
             written.push((check.field, desired.clone()));
             // The original bytes are correct again: remove the record at the value, which covers exactly its bytes
             // (anything else was refused above).
@@ -2053,13 +2263,12 @@ impl Project {
             let state = if restored { "earlier writes were undone" } else { "earlier writes could not all be undone" };
             return Err(ApiError::Invalid(format!("fix failed at {failure}; {state}")));
         }
-        let planned_blocks = views(&image);
+        let planned_image = image.view();
         for (index, check) in found.iter().enumerate().filter(|(index, _)| !chosen[*index]) {
-            let current_blocks = &planned_blocks;
             let field_end = check.field + width(check) as u64;
             let (Some(current), Some(desired)) = (
-                read(current_blocks, check.field, field_end).map(<[u8]>::to_vec),
-                compute(check, current_blocks, project.binary.big_endian),
+                read(&planned_image.memory, check.field, field_end).map(<[u8]>::to_vec),
+                compute(check, &planned_image, project.binary.big_endian),
             ) else {
                 continue;
             };
@@ -2085,26 +2294,28 @@ impl Project {
         }
 
         // Measure every check on the (possibly fixed) effective image.
-        let (effective_blocks, _) = blocks(&project.binary);
+        let effective = Draft::new(&project.binary);
+        let effective = effective.view();
         let mut checks = Vec::new();
         for (index, check) in found.iter().enumerate() {
             let Some(algorithm) = check.algorithm else { continue };
             let field_end = check.field + algorithm.width() as u64;
-            let stored = read(&effective_blocks, check.field, field_end).map(<[u8]>::to_vec).unwrap_or_default();
-            let computed = compute(check, &effective_blocks, project.binary.big_endian).unwrap_or_default();
+            let stored = read(&effective.memory, check.field, field_end).map(<[u8]>::to_vec).unwrap_or_default();
+            let computed = compute(check, &effective, project.binary.big_endian).unwrap_or_default();
             let depends_on = (0..found.len())
                 .filter(|&other| other != index)
-                .filter(|&other| {
-                    let field = found[other].field;
-                    field < check.range.1 && check.range.0 < field + width(&found[other]) as u64
-                })
+                .filter(|&other| covers(check, &found[other]))
                 .collect();
             checks.push(IntegrityCheck {
                 id: index,
                 algorithm: algorithm.name(),
                 parameters: algorithm.parameters(),
-                space: "memory",
-                stored: StoredField { address: check.field, size: algorithm.width(), endian: check.endian.name() },
+                space: if check.load { "load" } else { "memory" },
+                stored: StoredField {
+                    address: check.field_load.filter(|_| check.load).unwrap_or(check.field),
+                    size: algorithm.width(),
+                    endian: check.endian.name(),
+                },
                 ranges: vec![CoveredRange { start: check.range.0, end: check.range.1 }],
                 valid: stored == computed,
                 stored_hex: hex(&stored),

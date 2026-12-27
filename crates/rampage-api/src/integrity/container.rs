@@ -401,6 +401,8 @@ fn stream_report(
         Found {
             algorithm: Some(algorithm),
             field: memory(field.offset),
+            field_load: None,
+            load: false,
             endian: Endian::Little,
             range: (memory(stream), memory(stream + length)),
             score: 0.9,

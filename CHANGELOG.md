@@ -1069,6 +1069,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `decode` is no longer read and decoded again on every call. `inspect_data` reads the session's Raw project: names
   given with `rename` work in its `at`, and a selector over 16 KiB is no longer refused.
 
+- `integrity_checks` on ELF32 firmware finds checks over the flash image that cover the initial values of `.data`: the
+  sections are searched at their load addresses too, reported with `space: load`, run through the image's own routine,
+  and fixed after the checks whose values they cover.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

@@ -168,7 +168,8 @@ fn detected(
     };
     let covering = checks.iter().find(|check| {
         // A detected check counts only when its stored value still holds and the detection is not weak.
-        check.space == "memory"
+        // Every address a `load` range shares with memory holds the same byte there.
+        check.space != "file"
             && check.valid
             && matches!(check.confidence, "high" | "medium")
             && algorithm_matches(check.algorithm)

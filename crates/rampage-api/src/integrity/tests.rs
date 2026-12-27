@@ -84,6 +84,7 @@ fn block(start: u64, bytes: &[u8]) -> Block<'_> {
 fn search<'a>(blocks: &'a [Block<'a>], constants: &'a BTreeSet<u64>, budget: u64) -> Search<'a> {
     Search {
         blocks,
+        searched: &[],
         big_endian: false,
         constants,
         stats: SearchStats {
@@ -146,7 +147,15 @@ fn brute_force_finds_a_crc_after_padding_and_stops_at_its_budget() {
 /// it.
 #[test]
 fn values_inside_a_stronger_checks_range_are_dropped_unless_code_references_them() {
-    let found = |algorithm, field, range| Match { algorithm, field, endian: Endian::Little, range, adjacent: true };
+    let found = |algorithm, field, range| Match {
+        algorithm,
+        field,
+        field_load: None,
+        load: false,
+        endian: Endian::Little,
+        range,
+        adjacent: true,
+    };
     let strong = found(Algorithm::Crc32, 0x7fc, (0x400, 0x7fc));
     let weak = found(Algorithm::Sum8, 0x500, (0x440, 0x500));
     let (checks, dropped) = select(vec![strong.clone(), weak.clone()], &CodeEvidence::default());
@@ -169,6 +178,8 @@ fn a_crc_that_covers_another_checks_value_is_fixed_after_it() {
     let check = |field: u64, range: (u64, u64)| Found {
         algorithm: Some(Algorithm::Crc32),
         field,
+        field_load: None,
+        load: false,
         endian: Endian::Little,
         range,
         score: 0.9,
@@ -257,6 +268,8 @@ fn device_checks_agree_disagree_or_stay_unconfirmed() {
     let check = |routine: Option<(u64, bool)>| Found {
         algorithm: Some(Algorithm::Crc32),
         field: BASE + 0x7fc,
+        field_load: None,
+        load: false,
         endian: Endian::Little,
         range: (BASE + 0x400, BASE + 0x7fc),
         score: 0.98,
@@ -267,13 +280,13 @@ fn device_checks_agree_disagree_or_stay_unconfirmed() {
         alternatives: 0,
     };
     let located = check(Some((routine, true)));
-    let blocks = [block(BASE, &image)];
+    let blocks = Image { memory: vec![block(BASE, &image)], load: vec![] };
     let result = device_check(&project, &located, &blocks, &[]);
     assert_eq!(result.status, "agrees", "{result:?}");
 
     let mut changed = image.clone();
     changed[0x500] ^= 0xff;
-    let changed_blocks = [block(BASE, &changed)];
+    let changed_blocks = Image { memory: vec![block(BASE, &changed)], load: vec![] };
     let result = device_check(&project, &located, &changed_blocks, &[(BASE + 0x500, vec![changed[0x500]])]);
     assert_eq!(result.status, "agrees", "{result:?}");
     let result = device_check(&project, &located, &changed_blocks, &[]);
@@ -307,6 +320,8 @@ fn chance_matches_leave_unless_they_outnumber_chance() {
     let check = |field: u64, code_bound: bool| Found {
         algorithm: Some(Algorithm::Sum8),
         field,
+        field_load: None,
+        load: false,
         endian: Endian::Little,
         range: (0, field),
         score: 0.2,
@@ -341,4 +356,28 @@ fn literal_pool_loads_are_told_from_base_register_loads() {
     assert!(!literal_load("ldrh r1, [r1]"));
     assert!(!literal_load("ldr r0, [sl, r0]"));
     assert!(!literal_load("str r0, 0x1000"));
+}
+
+/// One number names one byte in a report: no load image when `.data` is loaded where something else runs. Otherwise
+/// the sections lie as in flash, with erased bytes between them.
+#[test]
+fn a_load_image_is_refused_where_its_addresses_already_run() {
+    const FIXTURE: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/elf-cortex-m-flashcrc.elf");
+    let binary = Binary::open(FIXTURE).unwrap();
+    let (mut memory, _) = blocks(&binary);
+    let image = LoadImage::new(&binary, &memory).unwrap();
+    let [(run, load, length)] = image.moved[..] else { panic!("{:x?}", image.moved) };
+    assert_eq!((run, length), (0x2000_0000, 0x44));
+    let [(name, start, bytes)] = &image.blocks[..] else { panic!("one block") };
+    assert_eq!((name.as_str(), *start, bytes.len()), (".text to .image_crc", 0x0800_0000, 0x400));
+    assert_eq!(bytes[0x3f8..0x3fc], [0xff; 4]);
+    assert_eq!(image.load_address(run + 4, 4), Some(load + 4));
+    assert_eq!(image.run_address(load + 4, 4, &memory), Some(run + 4));
+    assert_eq!(image.run_address(load + length - 2, 4, &memory), None, "half of it runs elsewhere");
+
+    let other = [0u8; 16];
+    memory.push(block(load + 0x40, &other));
+    let refusal = LoadImage::new(&binary, &memory).err().unwrap();
+    assert!(refusal.contains(".data runs at 0x20000000"), "{refusal}");
 }

@@ -216,6 +216,15 @@ fn load_sections(
     Some(Ok(sections))
 }
 
+/// The sections of `binary` that are loaded at another address than they run at (firmware `.data`, whose initial
+/// values follow the code in flash). Empty when there are none, or no load layout ([`elf32_load_sections`]).
+pub(crate) fn moved_sections(binary: &Binary) -> Vec<LoadSection> {
+    let sections = (binary.format == Format::Elf).then(|| elf32_load_sections(binary.file_bytes())).flatten();
+    let mut sections = sections.and_then(Result::ok).unwrap_or_default();
+    sections.retain(|section| section.load != section.run);
+    sections
+}
+
 /// The regions a flat binary lays out: a little-endian ELF32 image's allocated sections at their load addresses, as a
 /// flash programmer writes them (firmware `.data` initial values follow the code), else `regions`.
 fn load_regions(binary: &Binary) -> Result<Vec<Region<'_>>, ApiError> {

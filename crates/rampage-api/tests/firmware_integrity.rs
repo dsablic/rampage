@@ -763,3 +763,61 @@ fn a_crc_table_entry_is_no_polynomial_literal() {
     let routines = report["routines"].as_array().cloned().unwrap_or_default();
     assert!(routines.iter().all(|routine| routine.get("inferred_range").is_none()), "{report:#}");
 }
+
+/// A CRC over the whole flash image covers the initial values of `.data`, which run in SRAM: found and confirmed at load
+/// addresses, stale after a patch to an initial value, and fixed after the check inside the patched block, whose
+/// stored value it covers.
+#[test]
+fn a_crc_over_flash_that_covers_initial_values_is_found_and_fixed() {
+    const FLASH: u64 = 0x0800_0000;
+    const FIELD: u64 = 0x0800_03fc;
+    const FIXTURE: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/elf-cortex-m-flashcrc.elf");
+    let owned = Owned::new();
+    let path = owned.0.join("flash.elf");
+    std::fs::copy(FIXTURE, &path).unwrap();
+    let mut project = Session::default().open(&path, None).unwrap();
+    let report = call(&mut project, "integrity_checks", json!({}));
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{report:#}");
+    let at = |space: &str| checks.iter().find(|check| check["space"] == space).unwrap_or_else(|| panic!("{report:#}"));
+    let (flash, config) = (at("load"), at("memory"));
+    assert_eq!(flash["stored"]["address"], format!("{FIELD:#x}"), "{flash:#}");
+    assert_eq!(flash["ranges"], json!([{ "start": format!("{FLASH:#x}"), "end": format!("{FIELD:#x}") }]));
+    assert_eq!(config["stored"]["address"], "0x20000000", "{config:#}");
+    assert_eq!(config["ranges"], json!([{ "start": "0x20000004", "end": "0x20000044" }]));
+    for check in [flash, config] {
+        assert_eq!((&check["valid"], &check["confirmed_by_emulation"]), (&json!(true), &json!(true)), "{check:#}");
+    }
+    assert_eq!(flash["depends_on"], json!([config["id"]]), "the configuration's CRC lies in flash too");
+    assert!(report["search"]["blocks"].as_array().unwrap().iter().any(|block| block["space"] == "load"), "{report:#}");
+
+    let mut patch = tokens(&report);
+    patch["at"] = json!("0x20000008"); // config.words[1], the baud rate
+    patch["original_hex"] = json!("00c20100");
+    patch["replacement_hex"] = json!("80250000");
+    patch["allow_data"] = json!(true);
+    call(&mut project, "patch_bytes", patch);
+    let report = call(&mut project, "integrity_checks", json!({}));
+    assert_eq!(report["invalid"], 2, "{report:#}");
+    let mut fix = tokens(&report);
+    fix["fix"] = json!(true);
+    let fixed = call(&mut project, "integrity_checks", fix);
+    assert_eq!((&fixed["fix"]["applied"], &fixed["invalid"]), (&json!(true), &json!(0)), "{fixed:#}");
+    let writes = fixed["fix"]["writes"].as_array().unwrap();
+    let addresses: Vec<_> = writes.iter().map(|write| write["address"].as_str().unwrap()).collect();
+    assert_eq!(addresses, ["0x20000000", "0x80003fc"], "inner value first");
+    assert!(writes.iter().all(|write| write["device_check"]["status"] == "agrees"), "{fixed:#}");
+
+    // The flat binary, as the device's flash holds it, passes its own check.
+    let flat = owned.0.join("flash.bin");
+    let revision = fixed["receipt"]["revision_sha256"].clone();
+    call(
+        &mut project,
+        "export_image",
+        json!({ "destination": flat, "format": "binary", "expected_revision": revision }),
+    );
+    let flat = std::fs::read(&flat).unwrap();
+    assert_eq!(flat.len(), 0x400);
+    assert_eq!(flat[0x3fc..], crc32(&flat[..0x3fc]).to_le_bytes());
+}

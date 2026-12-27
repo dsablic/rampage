@@ -1152,7 +1152,16 @@ impl Project {
         request: &EvaluateRequest,
         probe: Option<Probe>,
     ) -> Result<(EvaluateReport, Probed), ApiError> {
-        self.evaluate_with(request, probe, None)
+        self.evaluate_with(request, probe, None, &[])
+    }
+
+    /// `evaluate_function` with `mapped` bytes, which the image does not map, at their addresses too.
+    pub(crate) fn evaluate_mapped(
+        &self,
+        request: &EvaluateRequest,
+        mapped: &[(u64, Vec<u8>)],
+    ) -> Result<EvaluateReport, ApiError> {
+        self.evaluate_with(request, None, None, mapped).map(|(report, _)| report)
     }
 
     /// `evaluate_function` starting from `state` (the image as an earlier stateful run left it, or the file's for a
@@ -1163,7 +1172,7 @@ impl Project {
         request: &EvaluateRequest,
         state: &ImageState,
     ) -> Result<(EvaluateReport, ImageState, DataReads), ApiError> {
-        let (report, probed) = self.evaluate_with(request, None, Some(state))?;
+        let (report, probed) = self.evaluate_with(request, None, Some(state), &[])?;
         Ok((report, probed.state.unwrap_or_default(), probed.reads))
     }
 
@@ -1172,6 +1181,7 @@ impl Project {
         request: &EvaluateRequest,
         probe: Option<Probe>,
         carried: Option<&ImageState>,
+        mapped: &[(u64, Vec<u8>)],
     ) -> Result<(EvaluateReport, Probed), ApiError> {
         let binary = &self.binary;
         let replay = probe.and_then(|probe| probe.replay);
@@ -1266,6 +1276,9 @@ impl Project {
         };
 
         let mut ram = ImageRam::new(binary, width);
+        for (address, bytes) in mapped {
+            ram.map(*address, bytes.clone());
+        }
         if let Some(state) = carried {
             ram.pages = state.pages.clone();
             ram.track = Some(Tracking { written: state.written.clone(), reads: DataReads::default() });

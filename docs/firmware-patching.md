@@ -122,16 +122,22 @@ regions.
   bytes outside sections are left out, and `region` names a load address. An ELF32 without section headers, and
   ELF64 and other native images, lay out file-backed segments at their run addresses.
 
-When an ELF32 section is loaded at another address than it runs at, `integrity_checks` says so in `notes`: checks are
-searched at run addresses, so a check over the flash image that covers `.data` initial values is not found, and
-patching those values can leave such a check stale.
+When an ELF32 section is loaded at another address than it runs at, `integrity_checks` searches the image twice: at run
+addresses, and as it lies in flash, with the sections at their load addresses. A check over the flash image that
+covers `.data` initial values is found in the second and reported with `space: load`: its `ranges` and
+`stored.address` are load addresses. Patches still take run addresses, so `fix.writes` gives those. A patch to an initial
+value makes such a check invalid like any other, and it is fixed after the checks whose values it covers. Gaps of up to
+1 MiB between sections read as erased flash (0xff), so a check computed over a flat binary padded with zeros is not
+found. When a load address is also the run address of something else, only run addresses are searched, and `notes`
+says so.
 
 An unpatched export is byte-identical to the input for HEX, S-record and binary files.
 
-Limits: the search is bounded to 16 regions, 256 MiB of hashing and 4,194,304 value lookups (candidate values are
-indexed by their bytes, so each computed value is one lookup; `search.budget_exhausted` and `skipped_items` say when
-it stopped), 32 reported checks and 8 CRC routines. Checks whose value is stored inside its own range, that
-skip the value's bytes, cover several discontiguous ranges, or use a keyed MAC or signature are not found;
+Limits: the search is bounded to 16 regions, 256 MiB of hashing and 4,194,304 value lookups for each address space
+(candidate values are indexed by their bytes, so each computed value is one lookup; `search.budget_exhausted` and
+`skipped_items` say when it stopped), 32 reported checks and 8 CRC routines. Checks whose value is stored inside its
+own range, that skip the value's bytes, cover several discontiguous ranges, or use a keyed MAC or signature are not
+found;
 hardware CRC units are found by their result, not their registers. Native patches cover only the
 [supported static ELF64 and ELF32 ARM profiles](patching.md); other native files export unpatched. Decoded Raw
 regions cannot be patched.

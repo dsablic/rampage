@@ -357,7 +357,8 @@ current algorithm stores more than 32 bits); digests (SHA-256, MD5) have no inte
 only for checks confirmed by emulation or referenced by code (others by `ids`).
 `export_image` writes the patched image to a new file in its original container (HEX/S-record records, the binary
 file, the native file with an optional PE CheckSum) or as a flat binary. Both take `raw`, as do the patch tools
-except `export_patched`. Limits: one contiguous range per check; 256 MiB of hashing per search. See
+except `export_patched`. An ELF32 image whose `.data` initial values lie in flash is searched at its load addresses
+too (`space: load`). Limits: one contiguous range per check; 256 MiB of hashing per search. See
 [firmware patching](firmware-patching.md).
 
 Xtensa code names a CRC routine by the polynomial literal its `l32r` loads.
