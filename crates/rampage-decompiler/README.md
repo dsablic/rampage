@@ -59,8 +59,8 @@ discovery's cases as an override. It does not get to follow such other targets f
 read past its end leads into other functions, and their tables further on, up to the memory limit.
 
 `src/flow_walk.hh` decides which jumps are calls and which calls do not return, for which `FlowInfo` has no virtual
-method, and simplifies stack probes. The translator hands it each instruction's p-code before Ghidra gets it (`rampage::followFlow` and
-`StartAnalysis` say for which function; use these, not `Funcdata::followFlow`):
+method, and simplifies stack probes. The translator hands it each instruction's p-code before Ghidra gets it
+(`rampage::followFlow` and `StartAnalysis` say for which function; use these, not `Funcdata::followFlow`):
 
 - Tail calls (`callJumpedFunctions`): a direct jump to an entry of which `jumpCallsFunction` says so becomes a CALL and
   a RETURN, a conditional one a branch over them. The walk follows the stack pointer from the entry (`frames`), and a
@@ -74,6 +74,8 @@ method, and simplifies stack probes. The translator hands it each instruction's 
   function certainly starts there.
 - Loops that probe the stack (`endProbeLoop`): the branch back becomes one subtraction from the stack pointer. The walk
   runs the loop on the known offsets until the branch is not taken, and leaves any loop alone that does more than probe.
+  A call that probes (`mov eax, N; call f; sub rsp, rax`) is dropped by the translator, which subtracts N
+  (`JumpSleigh::stackProbe`).
 
 C declarations (types, prototypes, globals) are read by `DeclarationParser` in `src/declarations.hh`, not by Ghidra's
 `grammar.cc`: it takes a type's name as the name of a member or parameter too, packs structures, gives enumerations the

@@ -312,15 +312,34 @@ constexpr size_t maximumSwitchCases = 4096;
 class JumpSleigh : public Sleigh {
     LoadImage *image;
 
+    // `mov eax, N; call f; sub rsp, rax`: a frame of N bytes, which f only touches page by page. The compiler
+    // specifications know a few such functions by name, which a stripped file lacks, and only those of Windows.
+    struct StackProbe {
+        bool found = false, atCall = false;  // whether the instruction is the call or the subtraction
+        const char *size = nullptr;          // the register that holds the size
+        uintb value = 0;                     // what it holds
+    };
+
     // Passes on one instruction's p-code with its CALL replaced.
     class JumpEmit : public PcodeEmit {
         const JumpSleigh &sleigh;
         PcodeEmit &next;
+        const StackProbe probe;
 
     public:
-        JumpEmit(const JumpSleigh &translator, PcodeEmit &emit) : sleigh(translator), next(emit) {}
+        JumpEmit(const JumpSleigh &translator, PcodeEmit &emit, const StackProbe &stackProbe)
+            : sleigh(translator), next(emit), probe(stackProbe) {}
         void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
             VarnodeData target;
+            std::vector<VarnodeData> known;
+            if (probe.found) {
+                if (probe.atCall) return;  // With what it pushes
+                const VarnodeData size = sleigh.getRegister(probe.size);
+                known.assign(vars, vars + isize);
+                for (VarnodeData &input : known)
+                    if (input == size) input = {sleigh.getConstantSpace(), probe.value, size.size};
+                vars = known.data();
+            }
             if ((opc == CPUI_CALLIND || opc == CPUI_BRANCHIND) && isize == 1) {
                 const auto known = sleigh.knownTargets.find(addr.getOffset());
                 if (known != sleigh.knownTargets.end()) {
@@ -352,6 +371,57 @@ class JumpSleigh : public Sleigh {
             next.dump(addr, opc, outvar, vars, isize);
         }
     };
+
+    bool matches(uintb address, std::initializer_list<int> wanted) const {
+        uint1 code[4];
+        try {
+            image->loadFill(code, int4(wanted.size()), Address(getDefaultCodeSpace(), address));
+        } catch (const LowlevelError &) {  // Not in the image
+            return false;
+        }
+        return std::equal(wanted.begin(), wanted.end(), code,
+                          [](int byte, uint1 found) { return byte < 0 || byte == found; });
+    }
+
+    // The probe the instruction at `site` is part of.
+    StackProbe stackProbe(uintb site) const {
+        StackProbe probe;
+        uint1 value[4];
+        if (probes == Probes::none) return probe;
+        if (probes == Probes::arm64) {  // mov x15, #N / 16; bl f; sub sp, sp, x15, lsl #4
+            probe.atCall = matches(site, {-1, -1, -1, 0x94}) || matches(site, {-1, -1, -1, 0x97});
+            const uintb call = probe.atCall ? site : site - 4;
+            if (!matches(call + 4, {0xff, 0x73, 0x2f, 0xcb}) || !matches(call - 4, {-1, -1, -1, 0xd2})
+                || !(matches(call, {-1, -1, -1, 0x94}) || matches(call, {-1, -1, -1, 0x97}))) return probe;
+            image->loadFill(value, 4, Address(getDefaultCodeSpace(), call - 4));
+            const uint4 word = value[0] | uint4(value[1]) << 8 | uint4(value[2]) << 16 | uint4(value[3]) << 24;
+            probe.size = "x15";
+            probe.value = word >> 5 & 0xffff;
+            probe.found = (word & 0xffe0001f) == 0xd280000f && probe.value >= 0x100;
+            return probe;
+        }
+        const bool wide = probes == Probes::x64;
+        const auto subtracts = [&](uintb address) {
+            return wide ? matches(address, {0x48, 0x29, 0xc4}) : matches(address, {0x29, 0xc4});
+        };
+        const auto callLength = [&](uintb address) {
+            return matches(address, {0xe8}) ? 5 : matches(address, {0xff, 0x15}) ? 6 : 0;
+        };
+        uintb call = site;
+        int length = callLength(site);
+        probe.atCall = length != 0;
+        if (!probe.atCall) {
+            if (!subtracts(site)) return probe;
+            length = matches(site - 11, {0xb8}) && callLength(site - 6) == 6 ? 6 : 5;
+            call = site - uintb(length);
+        }
+        if (callLength(call) != length || !matches(call - 5, {0xb8}) || !subtracts(call + uintb(length))) return probe;
+        image->loadFill(value, 4, Address(getDefaultCodeSpace(), call - 4));
+        probe.size = wide ? "RAX" : "EAX";
+        probe.value = value[0] | uint4(value[1]) << 8 | uint4(value[2]) << 16 | uint4(value[3]) << 24;
+        probe.found = probe.value >= 0x1000;
+        return probe;
+    }
 
     // `mov reg, [esp]; ret`, with which position-independent 32-bit x86 code asks for its own address: what a call at
     // `site` does if that is at `target`. The compiler specification has fixups for these by name, which a stripped
@@ -414,6 +484,8 @@ public:
     std::map<uintb, uint32_t> switchHelpers;
     // Whether the code is 32-bit x86, where a call may only ask for its own address.
     bool pcThunks = false;
+    // The code in which stackProbe looks for one.
+    enum class Probes { none, x86, x64, arm64 } probes = Probes::none;
     // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
     std::map<uintb, uintb> stubTargets, knownTargets;
     // A `__builtin_setjmp`: the instruction that puts the stack pointer aside, the call or branch behind it, and where
@@ -524,11 +596,13 @@ private:
     }
 
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
-        const bool none = !pcThunks && farJumps.empty() && switchHelpers.empty() && stubTargets.empty()
+        const StackProbe probe =
+            address.getSpace() == getDefaultCodeSpace() ? stackProbe(address.getOffset()) : StackProbe();
+        const bool none = !probe.found && !pcThunks && farJumps.empty() && switchHelpers.empty() && stubTargets.empty()
             && knownTargets.empty();
         if (none || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
-        JumpEmit jumps(*this, emit);
+        JumpEmit jumps(*this, emit, probe);
         return Sleigh::oneInstruction(jumps, address);
     }
 };
@@ -601,6 +675,9 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         // `jalr` clears the lowest bit of the address it goes to, which RISC-V's compiler specifications do not say.
         if (archid.compare(0, 6, "RISCV:") == 0) funcptr_align = 1;
         jumpSleigh().pcThunks = archid.compare(0, 10, "x86:LE:32:") == 0;
+        jumpSleigh().probes = jumpSleigh().pcThunks ? JumpSleigh::Probes::x86
+            : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64
+            : archid.compare(0, 11, "AARCH64:LE:") == 0 ? JumpSleigh::Probes::arm64 : JumpSleigh::Probes::none;
     }
 
 public:

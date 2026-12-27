@@ -654,3 +654,49 @@ fn the_frame_is_known_behind_a_loop_that_probes_the_stack() {
         code(Arch::Aarch64, "e9 17 40 d1 ff 07 40 d1 00 04 00 91 ff 63 29 eb a1 ff ff 54 ff 17 40 91 c0 03 5f d6");
     assert!(counts.contains("while"), "{counts}");
 }
+
+/// `mov eax, N; call f; sub rsp, rax`, where f touches every page of the frame (`__rust_probestack`, `__chkstk`,
+/// `___chkstk_darwin`) and may have no name, and then `*param_2 = param_1` through a slot of that frame.
+#[test]
+fn the_frame_is_known_behind_a_call_that_probes_the_stack() {
+    let code = |arch, hex: &str| {
+        let bytes: Vec<u8> = hex.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect();
+        let segment = Segment { base: 0x1000, bytes: &bytes, writable: false };
+        Decompiler::open(arch, false, &[segment]).unwrap().decompile(0x1000, "probed", false).unwrap()
+    };
+    for (arch, hex) in [
+        (
+            Arch::X86_64,
+            "b8 10 50 00 00 e8 00 01 00 00 48 29 c4 48 89 7c 24 08 48 8b 44 24 08 48 89 06 48 81 c4 10 50 00 \
+             00 c3",
+        ),
+        // `call qword ptr [rip + 0x100]`
+        (
+            Arch::X86_64,
+            "b8 10 50 00 00 ff 15 00 01 00 00 48 29 c4 48 89 7c 24 08 48 8b 44 24 08 48 89 06 48 81 c4 10 50 \
+             00 00 c3",
+        ),
+        (
+            Arch::X86,
+            "b8 0c 50 00 00 e8 00 01 00 00 29 c4 8b 84 24 10 50 00 00 89 44 24 08 8b 84 24 14 50 00 00 8b 54 \
+             24 08 89 10 81 c4 0c 50 00 00 c3",
+        ),
+        // Windows: `mov x15, #0x501; bl f; sub sp, sp, x15, lsl #4`
+        (
+            Arch::Aarch64,
+            "fe 0f 1f f8 2f a0 80 d2 3e 00 00 94 ff 73 2f cb e0 07 00 f9 e8 03 00 91 08 05 40 f9 28 00 00 f9 \
+             ff 43 00 91 ff 17 40 91 fe 07 41 f8 c0 03 5f d6",
+        ),
+    ] {
+        let code = code(arch, hex);
+        assert!(code.contains("  *param_2 = param_1;\n  return;"), "{code}");
+        assert!(!code.contains("0x1105") && !code.contains("0x100a"), "{code}");
+    }
+    // A frame of 16 bytes needs no probe: the call returns the size.
+    let sized = code(
+        Arch::X86_64,
+        "b8 10 00 00 00 e8 00 01 00 00 48 29 c4 48 89 7c 24 08 48 8b 44 24 08 48 89 06 48 81 c4 10 00 00 \
+         00 c3",
+    );
+    assert!(sized.contains("sub_110a()"), "{sized}");
+}

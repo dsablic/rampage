@@ -2062,7 +2062,9 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       instructions; `bat` 0x100248580).
 - [x] (2026-12-27) Behind a loop that probes the stack (`sub sp, sp, #4096; ldr xzr, [sp]; cmp sp, x9; b.ne`) Ghidra
       did not know the stack pointer: 32 functions in `bat`, `uv` and `rg`, mostly their largest (`FlowWalk`).
-- [ ] The same loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for
+- [x] (2026-12-27) The same behind a call that probes the stack, with the size in `rax` (`x15` for Windows on AArch64):
+      each function with a frame of 4 KiB or more in macOS programs for x86-64 (`JumpSleigh::stackProbe`).
+- [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for
       an over-aligned frame on AArch64, which only leaves a needless `while` in the C.
 - [ ] The other 4 need 50 to 116 s and less than 1 GiB, and the worker has 30 s. They have 3,000 to 6,000 instructions
       and 250 to 500 calls (`regex`'s `ExecBuilder::build`), and a profile shows no hot spot. Raise the limit?

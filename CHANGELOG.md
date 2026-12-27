@@ -1012,6 +1012,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   (`-fstack-clash-protection`), have their local variables on x86, x86-64 and AArch64. Behind the loop the C computed
   every stack address from an unknown pointer, and on x86 it stored the return address of every call.
 
+- The same for frames that a function of the compiler's runtime probes (`mov eax, N; call f; sub rsp, rax`), whether it
+  has a name (`__rust_probestack`, `___chkstk_darwin`, `__chkstk`) or not: 24 functions of the x86-64 `ssh` of macOS.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.
