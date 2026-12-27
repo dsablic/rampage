@@ -20,7 +20,7 @@ struct FunctionEntries {
     // Whether a direct jump to `entry` from another function whose frame is gone is a call to the function there
     // followed by a return (a tail call), rather than flow into more of the jumping function's own code.
     virtual bool jumpCallsFunction(const ghidra::Address &entry) const = 0;
-    // Whether jumpCallsFunction holds for any address. If not, nothing is changed.
+    // Whether jumpCallsFunction holds for any address. If not, no jump and no call is changed.
     virtual bool jumpsCallFunctions() const = 0;
     // Whether `entry` is certain to start a function of its own, which no code before it runs into on its frame: a call
     // right before it did not return.
@@ -67,6 +67,9 @@ public:
 // The path ends at a call, or at the nops behind it, when what follows is no code the call can return to: a literal the
 // function loads, or the start of another function while this one's frame is still there. The callee does not return,
 // though nothing else says so.
+//
+// The loop with which compilers touch each page of a large frame (`sub sp, sp, #4096; str xzr, [sp]; cmp sp, x9; b.ne`)
+// becomes its first round and one subtraction, or Ghidra would not know the stack pointer in the rest of the function.
 class FlowWalk {
     // Storage known to hold the stack pointer's value at the function's entry plus a constant.
     using Storage = std::pair<ghidra::Address, ghidra::int4>;
@@ -83,6 +86,14 @@ class FlowWalk {
     Frame constants;  // what the instruction at hand holds in temporaries: `add sp, sp, #n` on AArch64
     std::set<ghidra::Address> tables;  // the indirect jumps whose targets have their frames
     std::set<ghidra::Address> literals;  // constant addresses that instructions so far load from
+    // An instruction as the translator gave it, and the frames it was reached with.
+    struct Step {
+        ghidra::Address address;
+        std::vector<RawOperation> operations;
+        Frames before;
+    };
+    std::vector<Step> steps;  // the last few instructions, each right behind the one before
+    ghidra::Address behindSteps;
     ghidra::Address calledFrom;  // the last call instruction, while only nops have followed it
     ghidra::Address calledTo;  // the address after that call and the nops
     std::vector<ghidra::Address> halts;  // instructions given a RETURN that is none
@@ -93,6 +104,9 @@ class FlowWalk {
     }
     static Storage storageOf(const ghidra::VarnodeData &value) {
         return Storage(value.getAddr(), ghidra::int4(value.size));
+    }
+    static bool overlap(const Storage &a, const Storage &b) {
+        return a.first.overlap(0, b.first, b.second) >= 0 || b.first.overlap(0, a.first, a.second) >= 0;
     }
     const ghidra::VarnodeData &stackPointer() const { return arch.getStackSpace()->getSpacebase(0); }
 
@@ -163,12 +177,140 @@ class FlowWalk {
         }
         const Storage out = storageOf(op.output);
         for (auto iter = frame.begin(); iter != frame.end();) {
-            const Storage &held = iter->first;
-            const bool lost = out.first.overlap(0, held.first, held.second) >= 0
-                || held.first.overlap(0, out.first, out.second) >= 0;
-            iter = lost ? frame.erase(iter) : std::next(iter);
+            iter = overlap(out, iter->first) ? frame.erase(iter) : std::next(iter);
         }
         if (known) frame[out] = value;
+    }
+
+    // What a probe loop computes with: a constant, or the stack pointer's value at the function's entry plus one.
+    struct Value {
+        bool relative;
+        ghidra::uintb offset;
+    };
+    using Values = std::map<Storage, Value>;
+
+    static bool valueOf(const Values &values, const ghidra::VarnodeData &input, Value &result) {
+        if (isConstant(input)) {
+            result = {false, input.offset};
+            return true;
+        }
+        const auto found = values.find(storageOf(input));
+        if (found == values.end()) return false;
+        result = found->second;
+        return true;
+    }
+
+    static bool compute(const Values &values, const RawOperation &op, Value &result) {
+        using namespace ghidra;
+        Value a, b{false, 0};
+        if (op.inputs.empty() || op.inputs.size() > 2 || !valueOf(values, op.inputs[0], a)) return false;
+        if (op.inputs.size() == 2 && !valueOf(values, op.inputs[1], b)) return false;
+        const uintb mask = calc_mask(op.inputs[0].size);
+        switch (op.code) {
+        case CPUI_COPY: result = a; break;
+        case CPUI_INT_ZEXT:
+            if (a.relative) return false;
+            result = a;
+            break;
+        case CPUI_INT_LEFT:
+            if (a.relative || b.relative || b.offset >= 64) return false;
+            result = {false, a.offset << b.offset};
+            break;
+        case CPUI_INT_ADD:
+            if (a.relative && b.relative) return false;
+            result = {a.relative || b.relative, a.offset + b.offset};
+            break;
+        case CPUI_INT_SUB:
+            if (b.relative && !a.relative) return false;
+            result = {a.relative != b.relative, a.offset - b.offset};
+            break;
+        case CPUI_INT_EQUAL:
+        case CPUI_INT_NOTEQUAL:
+            if (a.relative != b.relative) return false;
+            result = {false, uintb(((a.offset & mask) == (b.offset & mask)) == (op.code == CPUI_INT_EQUAL))};
+            return true;
+        case CPUI_BOOL_NEGATE:
+            result = {false, a.offset ^ 1};
+            return true;
+        default: return false;
+        }
+        result.offset &= calc_mask(op.output.size);
+        return true;
+    }
+
+    // How far the stack pointer moves after the first round of the loop that starts at step `first` and ends with the
+    // branch at the end of the last one. False if that is no loop that only probes the stack.
+    bool probedSize(size_t first, const Frame &frame, ghidra::uintb &size) const {
+        using namespace ghidra;
+        const Storage pointer = storageOf(stackPointer());
+        const uintb mask = calc_mask(stackPointer().size);
+        Values values;
+        for (const auto &held : frame) values[held.first] = {true, held.second};
+        uintb start = 0;
+        for (int4 round = 0; round < 0x4000; ++round) {
+            for (size_t i = first; i < steps.size(); ++i) {
+                for (const RawOperation &op : steps[i].operations) {
+                    Value value;
+                    if (op.code == CPUI_CBRANCH) {
+                        if (i + 1 != steps.size() || &op != &steps[i].operations.back()
+                            || !valueOf(values, op.inputs[1], value) || value.relative) return false;
+                        const auto now = values.find(pointer);
+                        if (now == values.end() || !now->second.relative) return false;
+                        if (round == 0) start = now->second.offset;
+                        size = (start - now->second.offset) & mask;
+                        if (size > mask / 2) return false;  // It grows downwards
+                        if (value.offset == 0) return true;
+                        continue;
+                    }
+                    const bool memory = op.code == CPUI_LOAD || op.code == CPUI_STORE;
+                    if (memory ? !valueOf(values, op.inputs[1], value) || !value.relative
+                               : op.code >= CPUI_BRANCH && op.code <= CPUI_RETURN) return false;
+                    if (!op.hasOutput) continue;
+                    // Nothing but the stack pointer and flags may hold something else after each round.
+                    if (op.output.space->getType() != IPTR_INTERNAL && storageOf(op.output) != pointer
+                        && op.output.size != 1) return false;
+                    const bool known = !memory && compute(values, op, value);
+                    const Storage out = storageOf(op.output);
+                    for (auto iter = values.begin(); iter != values.end();)
+                        iter = overlap(out, iter->first) ? values.erase(iter) : std::next(iter);
+                    if (known) values[out] = value;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Leaves the instruction at hand, the last step, without its branch if that closes a probe loop.
+    bool endProbeLoop(std::vector<RawOperation> &operations, const ghidra::Address &address) const {
+        using namespace ghidra;
+        if (operations.empty() || operations.back().code != CPUI_CBRANCH) return false;
+        const Address head = operations.back().inputs[0].getAddr();
+        const auto first =
+            std::find_if(steps.begin(), steps.end(), [&](const Step &step) { return step.address == head; });
+        if (first == steps.end() || first->before.empty()) return false;
+        uintb size = 0;
+        for (size_t i = 0; i < first->before.size(); ++i) {
+            uintb other = 0;
+            if (!probedSize(size_t(first - steps.begin()), first->before[i], other) || (i != 0 && other != size))
+                return false;
+            size = other;
+        }
+        operations.pop_back();
+        const VarnodeData &pointer = stackPointer();
+        if (size != 0)
+            operations.push_back({address, CPUI_INT_SUB, true, pointer,
+                                  {pointer, {arch.getConstantSpace(), size, pointer.size}}});
+        return true;
+    }
+
+    // Remembers the instruction at hand.
+    void addStep(const std::vector<RawOperation> &operations, const ghidra::Address &address,
+                 const ghidra::Address &next) {
+        if (address != behindSteps) steps.clear();
+        else if (steps.size() >= 6) steps.erase(steps.begin());
+        const auto known = frames.find(address);
+        steps.push_back({address, operations, known != frames.end() ? known->second : Frames()});
+        behindSteps = next;
     }
 
     // A jump table's targets are reached with the frame of the jump.
@@ -222,7 +364,7 @@ class FlowWalk {
             }
             if (!branched) computeConstant(op);
             if (op.code == CPUI_BRANCHIND) {
-                if (const Address *found = entries.resolvedJump(data.getAddress(), address)) {
+                if (const Address *found = wanted ? entries.resolvedJump(data.getAddress(), address) : nullptr) {
                     const uint4 size = uint4(found->getAddrSize());
                     callAndReturn(result, address, {found->getSpace(), found->getOffset(), size});
                     continue;
@@ -242,7 +384,7 @@ class FlowWalk {
                 continue;
             }
             // What follows in the instruction runs only where the jump is not made.
-            if (entry == data.getAddress() || !entries.jumpCallsFunction(entry) || !isFrameGone(now)
+            if (!wanted || entry == data.getAddress() || !entries.jumpCallsFunction(entry) || !isFrameGone(now)
                 || (conditional && i + 1 != operations.size())) {
                 if (visited.count(entry) == 0) frames.emplace(entry, now);
                 result.push_back(std::move(op));
@@ -304,7 +446,11 @@ public:
     FlowWalk(const FlowWalk &) = delete;
     FlowWalk &operator=(const FlowWalk &) = delete;
 
-    bool changes() const { return wanted; }
+    // It follows the stack pointer, so there must be one.
+    bool changes() const {
+        const ghidra::AddrSpace *stack = arch.getStackSpace();
+        return stack != nullptr && stack->numSpacebase() == 1;
+    }
 
     // Ends the walk before it follows a table with a target that is none of the switch's known cases. A table read past
     // its end leads into other functions, whose tables lead further on, up to the memory limit.
@@ -322,8 +468,10 @@ public:
         const Override &overrides = data.getOverride();
         if (!operations.empty() && overrides.hasFlowOverride()
             && overrides.getFlowOverride(address) != Override::NONE) return;
+        addStep(operations, address, next);
+        if (endProbeLoop(operations, address)) steps.clear();
         operations = callJumpedFunctions(operations, address, next);
-        if (!endsAfterCall(operations, address, next)) return;
+        if (!wanted || !endsAfterCall(operations, address, next)) return;
         // Ghidra drops it where it knows itself that the callee does not return.
         operations.push_back({address, CPUI_RETURN, false, VarnodeData(), {{arch.getConstantSpace(), 1, 4}}});
         halts.push_back(address);

@@ -2057,8 +2057,13 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       (`FlowWalk`).
 - [x] (2026-12-27) Of 64,000 functions in eight more AArch64 programs, 5 did not decompile. One (`libqpdf`) ended with
       `Overlapping input varnodes`: a stack slot that is never set, read in three passes (`Heritage::entryValue`).
-- [ ] Two of these 5 take more than 1 GiB (`libqpdf`'s `Handlers::initHandlers`, `bat` 0x10001bfdc), and two run into
-      the time limit (`_mono_method_to_ir`, 27,000 instructions; `bat` 0x100248580).
+- [ ] Two of these 5 take more than 1 GiB (`libqpdf`'s `Handlers::initHandlers`, 7,600 instructions; `bat`
+      0x10001bfdc, 20,000 instructions, 5.2 GB), and two run into the time limit (`_mono_method_to_ir`, 27,000
+      instructions; `bat` 0x100248580).
+- [x] (2026-12-27) Behind a loop that probes the stack (`sub sp, sp, #4096; ldr xzr, [sp]; cmp sp, x9; b.ne`) Ghidra
+      did not know the stack pointer: 32 functions in `bat`, `uv` and `rg`, mostly their largest (`FlowWalk`).
+- [ ] The same loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for
+      an over-aligned frame on AArch64, which only leaves a needless `while` in the C.
 - [ ] The other 4 need 50 to 116 s and less than 1 GiB, and the worker has 30 s. They have 3,000 to 6,000 instructions
       and 250 to 500 calls (`regex`'s `ExecBuilder::build`), and a profile shows no hot spot. Raise the limit?
 - [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then

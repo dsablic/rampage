@@ -1008,6 +1008,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Functions that read a stack slot they never set in several ways, some of them through pointers that are on the stack
   themselves, no longer end with `Overlapping input varnodes`.
 
+- Functions with a large frame that probe the stack in a loop, as Rust and Linux distributions compile them
+  (`-fstack-clash-protection`), have their local variables on x86, x86-64 and AArch64. Behind the loop the C computed
+  every stack address from an unknown pointer, and on x86 it stored the return address of every call.
+
 - AArch64 functions that give their frame back with `add sp, sp, #n` and end in a jump to another function show the
   call. The C went on with the code of that function instead. In `ripgrep`, 272 of 8,232 functions change, and
   `Buffer::set_color` of `termcolor` has 116 lines, down from 8,527.

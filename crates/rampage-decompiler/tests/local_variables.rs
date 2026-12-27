@@ -611,3 +611,46 @@ fn a_stack_slot_that_is_never_set_is_read_in_three_passes() {
     let across = code(0xb940_17e8, [0xb940_0568, 0xb840_1168], 0xb840_1188);
     assert!(across.contains("axStack_4f._0_4_"), "{across}");
 }
+
+/// `sub x9, sp, #0x5000; loop: sub sp, sp, #0x1000; str xzr, [sp]; cmp sp, x9; b.ne loop`, with which compilers touch
+/// every page of a large frame, and then `*param_2 = param_1` through a slot of that frame.
+#[test]
+fn the_frame_is_known_behind_a_loop_that_probes_the_stack() {
+    let code = |arch, hex: &str| {
+        let bytes: Vec<u8> = hex.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect();
+        let segment = Segment { base: 0x1000, bytes: &bytes, writable: false };
+        Decompiler::open(arch, false, &[segment]).unwrap().decompile(0x1000, "probed", false).unwrap()
+    };
+    for (arch, hex) in [
+        (
+            Arch::Aarch64,
+            "e9 17 40 d1 ff 07 40 d1 ff 03 00 f9 ff 63 29 eb a1 ff ff 54 ff 43 00 d1 e0 07 00 f9 e8 03 00 91 \
+             08 05 40 f9 28 00 00 f9 ff 43 00 91 ff 17 40 91 c0 03 5f d6",
+        ),
+        // Clang: `mov qword ptr [rsp], 0`
+        (
+            Arch::X86_64,
+            "49 89 e3 49 81 eb 00 50 00 00 48 81 ec 00 10 00 00 48 c7 04 24 00 00 00 00 4c 39 dc 75 ec 48 83 \
+             ec 10 48 89 7c 24 08 48 8b 44 24 08 48 89 06 48 81 c4 10 50 00 00 c3",
+        ),
+        // GCC: `lea r11, [rsp - 0x5000]`, `or qword ptr [rsp], 0`
+        (
+            Arch::X86_64,
+            "4c 8d 9c 24 00 b0 ff ff 48 81 ec 00 10 00 00 48 83 0c 24 00 4c 39 dc 75 ef 48 83 ec 10 48 89 7c \
+             24 08 48 8b 44 24 08 48 89 06 48 81 c4 10 50 00 00 c3",
+        ),
+        (
+            Arch::X86,
+            "89 e0 2d 00 50 00 00 81 ec 00 10 00 00 c7 04 24 00 00 00 00 39 c4 75 ef 83 ec 0c 8b 84 24 10 50 \
+             00 00 89 44 24 08 8b 84 24 14 50 00 00 8b 54 24 08 89 10 81 c4 0c 50 00 00 c3",
+        ),
+    ] {
+        let code = code(arch, hex);
+        assert!(code.contains("  *param_2 = param_1;\n  return;"), "{code}");
+        assert!(!code.contains("while"), "{code}");
+    }
+    // One that adds to x0 in each round does more than that.
+    let counts =
+        code(Arch::Aarch64, "e9 17 40 d1 ff 07 40 d1 00 04 00 91 ff 63 29 eb a1 ff ff 54 ff 17 40 91 c0 03 5f d6");
+    assert!(counts.contains("while"), "{counts}");
+}
