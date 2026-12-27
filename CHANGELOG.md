@@ -1096,6 +1096,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - A database built from a static library names functions whose bodies differ only in what they call, by the names of
   their callees. Its pattern records matched both, and so neither was named.
 
+- Objective-C methods of Swift classes read with the Swift name of the class: `-[Calculator.AppDelegate init]` for
+  `-[_TtC10Calculator11AppDelegate init]`, in function lists, `xrefs`, `objc_sends` and decompiled-C comments. Either
+  name finds the function. `language_metadata` gives classes a `swift_name`, `objc_sends` a `receiver_swift_class`.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

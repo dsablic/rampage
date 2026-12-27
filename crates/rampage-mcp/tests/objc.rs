@@ -141,3 +141,33 @@ async fn a_brief_keeps_an_indirect_send_a_call_of_objc_msg_send() {
         "{brief}"
     );
 }
+
+/// A Swift class's methods read with its Swift name wherever functions are named, and either name finds them.
+#[tokio::test]
+async fn methods_of_swift_classes_have_readable_names() {
+    let client = connect().await;
+    let path = fixture("objc-swift-names-stripped.macho");
+    let twice = call(&client, "objc_sends", json!({ "path": path, "at": "-[Demo.Bird twice]" })).await;
+    let send = &twice["sends"]["items"][0];
+    assert_eq!(send["receiver"]["class"], "_TtC4Demo4Bird");
+    assert_eq!(send["receiver_swift_class"], "Demo.Bird");
+    assert_eq!(names(&send["targets"], "name"), ["-[Demo.Bird ping]"]);
+    let mangled = call(&client, "objc_sends", json!({ "path": path, "at": "-[_TtC4Demo4Bird twice]" })).await;
+    assert_eq!(mangled, twice);
+
+    // Two private classes of one name: their file discriminators stay, so that each name is of one function.
+    let help = call(&client, "objc_sends", json!({ "path": path, "selector": "help" })).await;
+    let targets: Vec<String> =
+        help["sends"]["items"].as_array().unwrap().iter().flat_map(|send| names(&send["targets"], "name")).collect();
+    assert_eq!(
+        targets,
+        [
+            "-[Demo.(Helper in _0123456789ABCDEF0123456789ABCDEF) help]",
+            "-[Demo.(Helper in _FEDCBA9876543210FEDCBA9876543210) help]",
+        ]
+    );
+    let hunt = call(&client, "decompile", json!({ "path": path, "at": "-[Demo.Hawk hunt]" })).await;
+    let code = hunt["code"].as_str().unwrap();
+    assert!(code.contains("/* objc: [(Demo.Hawk *) twice] -> -[Demo.Bird twice] */"), "{code}");
+    assert!(code.contains("/* objc: [Demo.Bird.Nest eggs] -> +[Demo.Bird.Nest eggs] */"), "{code}");
+}

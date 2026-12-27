@@ -62,6 +62,10 @@ strip -o bin/objc-arm64-stripped.macho bin/objc-arm64.macho
 strip -o bin/objc-arm64e-stripped.macho objc-arm64e.tmp
 strip -o bin/objc-x64-stripped.macho objc-x64.tmp
 rm objc-arm64e.tmp objc-x64.tmp
+# Objective-C classes with the runtime names of Swift ones, for reading those names (no Swift code).
+clang -arch arm64 "${objc[@]}" -Wl,-no_objc_category_merging -o objc-swift-names.tmp src/objc-swift-names.m
+strip -o bin/objc-swift-names-stripped.macho objc-swift-names.tmp
+rm objc-swift-names.tmp
 clang -arch x86_64 -O1 -c -o bin/hello-x64.o "$src"
 zcc -target x86_64-linux-gnu -O1 -g0 -c -o bin/hello-x64-elf.o "$src"
 scrub bin/hello-x64-elf.o

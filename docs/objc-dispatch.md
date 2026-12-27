@@ -68,6 +68,12 @@ blocks has no sends resolved at all, rather than sends resolved from values some
 - `decompile`: the C line holding the send ends with `/* objc: … */` (a `comment` token with the send's address).
 - Method implementations are named `-[Class selector]` / `+[Class selector]` from the runtime metadata even when
   stripped (see `language_metadata`).
+- A Swift class has a mangled name in the Objective-C runtime (`_TtC10Calculator11AppDelegate`) unless its source gives
+  it another. Its methods, and the receivers above, read with the Swift name, `-[Calculator.AppDelegate init]`, as
+  `swift-demangle` prints it; a private class goes without its file's discriminator unless two methods would then
+  share a name, and a local class is named with its function (`Watcher #1 in main.run() -> ()`). A method is found by
+  either name. `objc_sends` keeps the runtime's name as `receiver.class` beside `receiver_swift_class`, and
+  `language_metadata` lists it as the class's `name` beside `swift_name`.
 
 Images that are not Mach-O, or carry no selector references, skip all of this; their output is unchanged. In an
 Objective-C image, sends are resolved for the whole binary at once, the first time a query can involve one: an

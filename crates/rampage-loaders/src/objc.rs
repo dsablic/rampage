@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rampage_arch::bytes::read_uint;
+use rampage_swift_demangle::{DemangleOptions, demangle_runtime_name};
 use serde::Serialize;
 
 use crate::model::{Symbol, SymbolKind};
@@ -44,7 +45,11 @@ pub struct ObjcReport {
 pub struct ObjcClass {
     #[serde(serialize_with = "rampage_arch::hex::address")]
     pub address: u64,
+    /// The runtime's name for the class; a Swift class not given one has a mangled name (`_TtC4main3Foo`).
     pub name: String,
+    /// The Swift class a mangled `name` is for (`main.Foo`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swift_name: Option<String>,
     /// The direct superclass: a class in this image, or an imported one (`NSObject`). `None` for a root class.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superclass: Option<String>,
@@ -235,6 +240,22 @@ impl Binary {
     }
 }
 
+/// The Swift class or protocol a runtime name such as `_TtC4main3Foo` is for, qualified with its module (`main.Foo`)
+/// as the runtime prints it. A type private to a file is named without the file's discriminator, a local one with
+/// the function it is in. `None` for any other name.
+pub fn swift_runtime_name(name: &str) -> Option<String> {
+    demangle_runtime_name(name, &DemangleOptions { show_private_discriminators: false, ..DemangleOptions::full() })
+}
+
+/// The Objective-C method name `method` (`-[_TtC4main3Foo bar:]`) with its class as `class_name` prints it, and a
+/// category unchanged. `None` for a name in any other form, or a class `class_name` does not print.
+pub fn method_name_with(method: &str, class_name: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    let body = method.strip_prefix("-[").or_else(|| method.strip_prefix("+["))?;
+    let end = body.find([' ', '('])?;
+    let class = class_name(&body[..end])?;
+    Some(format!("{}{class}{}", &method[..2], &body[end..]))
+}
+
 struct Parser<'a> {
     binary: &'a Binary,
     size: u64,
@@ -323,6 +344,7 @@ impl<'a> Parser<'a> {
         let superclasses = self.superclasses(address, &name);
         Some(ObjcClass {
             address,
+            swift_name: swift_runtime_name(&name),
             name,
             superclass,
             superclasses,

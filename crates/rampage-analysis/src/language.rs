@@ -1,4 +1,5 @@
-use rampage_loaders::Binary;
+use rampage_loaders::{Binary, objc};
+use rampage_swift_demangle::{DemangleOptions, demangle_runtime_name};
 use serde::Serialize;
 use std::fmt::{self, Write};
 
@@ -28,6 +29,10 @@ pub fn demangle(name: &str) -> Option<String> {
     if rampage_swift_demangle::is_swift_symbol(name.as_bytes()) {
         return rampage_swift_demangle::demangle(name);
     }
+    // A Swift class's Objective-C methods: `-[_TtC4main3Foo bar:]` reads `-[main.Foo bar:]`.
+    if let Some(method) = objc::method_name_with(name, objc::swift_runtime_name) {
+        return Some(method).filter(|method| method.len() <= 4096);
+    }
     let normalized = name.strip_prefix("__Z").map(|tail| format!("_Z{tail}"));
     let name = normalized.as_deref().unwrap_or(name);
     // The Itanium demangler also parses bare type encodings, so a C function named `f`, `i` or `v` would read as
@@ -45,10 +50,16 @@ pub fn demangle(name: &str) -> Option<String> {
 }
 
 /// The full Swift demangling (modules, types, argument types; what `swift-demangle` prints) of a Swift name, for
-/// where the simplified form [`demangle`] gives is ambiguous. `None` for any other name.
+/// where the simplified form [`demangle`] gives is ambiguous; also of the Objective-C method name of a Swift class.
+/// `None` for any other name.
 pub fn demangle_swift_full(name: &str) -> Option<String> {
-    if name.len() > 4096 || !rampage_swift_demangle::is_swift_symbol(name.as_bytes()) {
+    if name.len() > 4096 {
         return None;
+    }
+    if !rampage_swift_demangle::is_swift_symbol(name.as_bytes()) {
+        // With the file discriminators `demangle` leaves out, which tell two private classes of a name apart.
+        let full = |class: &str| demangle_runtime_name(class, &DemangleOptions::full());
+        return objc::method_name_with(name, full).filter(|method| method.len() <= 4096);
     }
     rampage_swift_demangle::demangle_full(name)
 }
@@ -260,6 +271,30 @@ mod tests {
         assert_eq!(demangle("$sSS@plt"), None);
         // The old Swift mangling is not demangled, and is not misread as Itanium or Rust.
         assert_eq!(demangle("_TtSi"), None);
+    }
+
+    #[test]
+    fn objective_c_methods_name_their_swift_class() {
+        assert_eq!(demangle("-[_TtC4Demo4Bird ping]").as_deref(), Some("-[Demo.Bird ping]"));
+        assert_eq!(
+            demangle("+[_TtCC4Demo4Bird4Nest(Eggs) hatch:in:]").as_deref(),
+            Some("+[Demo.Bird.Nest(Eggs) hatch:in:]")
+        );
+        let private = "-[_TtC4DemoP33_0123456789ABCDEF0123456789ABCDEF6Helper run]";
+        assert_eq!(demangle(private).as_deref(), Some("-[Demo.Helper run]"));
+        assert_eq!(
+            demangle_swift_full(private).as_deref(),
+            Some("-[Demo.(Helper in _0123456789ABCDEF0123456789ABCDEF) run]")
+        );
+        // A class local to a function is named with it, as `swift-demangle` does.
+        assert_eq!(
+            demangle("-[_TtCF4test3runFT_T_L_7Watcher init]").as_deref(),
+            Some("-[Watcher #1 in test.run() -> () init]")
+        );
+        for name in ["-[Bird ping]", "-[_TtC4Demo9Bird ping]", "-[_TtC4Demo4Bird", "-[", "[_TtC4Demo4Bird ping]"] {
+            assert_eq!(demangle(name), None, "{name}");
+            assert_eq!(demangle_swift_full(name), None, "{name}");
+        }
         assert_eq!(demangle("_TF4main3fooFT_T_"), None);
         assert_eq!(demangle("_ZN3Foo3barEi").as_deref(), Some("Foo::bar(int)"));
         assert_eq!(demangle("_RNvC3foo3bar").as_deref(), Some("foo::bar"));

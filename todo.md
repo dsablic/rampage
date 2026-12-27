@@ -1862,9 +1862,10 @@ fixture for each item. Start with 0.1 and 0.2.
    no name wrong; dev `math` 105/108 accessors and 716/720 witnesses named, acceptance `yamlcheck` 196/199 and
    1,760/1,779; every own type and conformance listed; positional witness indices checked against `Tq` symbols or
    the unstripped witness tables. Next (on demand): slice 3, class vtables and `swift_` runtime calls.
-   - [ ] Objective-C method names of Swift classes keep the mangled runtime class name (`-[_TtC1a4Bird ping]`);
-     print the demangled class (`-[a.Bird ping]`) once the ObjC reader can demangle `_TtC`/`_TtGC` names, checked
-     against symbol truth.
+   - [x] (2026-12-27) Objective-C method names of Swift classes keep the mangled runtime class name
+     (`-[_TtC1a4Bird ping]`); print the demangled class (`-[a.Bird ping]`) once the ObjC reader can demangle
+     `_TtC`/`_TtGC` names, checked against symbol truth. The demangler port reads old type manglings (`_Tt`): all
+     1,760 names in ten Apple applications and Xcode's libraries equal `swift-demangle`'s, in both forms.
    - [ ] The types eval grows to 15-31 GB per process on the LZ4 O0 builds (one in-process engine for every
      function; raw path too): find what accumulates, so several O0 runs fit on a 32 GB machine.
 7. **Windows:** the flywheel's Windows corpus, then a Windows host build. Started 2026-12-06

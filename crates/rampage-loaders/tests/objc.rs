@@ -203,6 +203,21 @@ fn a_misaligned_list_is_skipped() {
 }
 
 #[test]
+fn classes_with_mangled_runtime_names_carry_their_swift_name() {
+    let binary = Binary::open(fixture("objc-swift-names-stripped.macho")).unwrap();
+    let report = parse(&binary);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let swift: Vec<_> = report.classes.iter().map(|class| class.swift_name.as_deref().unwrap()).collect();
+    assert_eq!(swift, ["Demo.Bird", "Demo.Hawk", "Demo.Bird.Nest", "Demo.Helper", "Demo.Helper"]);
+    // The runtime's own names stay as they are, so they match what other tools and the binary's strings show.
+    let hawk = class(&report, "_TtC4Demo4Hawk");
+    assert_eq!(hawk.superclass.as_deref(), Some("_TtC4Demo4Bird"));
+    assert_eq!(hawk.methods[0].name, "-[_TtC4Demo4Hawk hunt]");
+    let plain = parse(&Binary::open(fixture("objc-arm64-stripped.macho")).unwrap());
+    assert!(plain.classes.iter().all(|class| class.swift_name.is_none()));
+}
+
+#[test]
 fn corrupted_metadata_never_panics() {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = move || {
@@ -211,7 +226,7 @@ fn corrupted_metadata_never_panics() {
         state ^= state << 17;
         state
     };
-    for name in ["objc-arm64-stripped.macho", "objc-x64-stripped.macho"] {
+    for name in ["objc-arm64-stripped.macho", "objc-x64-stripped.macho", "objc-swift-names-stripped.macho"] {
         let original = Binary::open(fixture(name)).unwrap();
         let ranges: Vec<(usize, usize)> = original
             .sections

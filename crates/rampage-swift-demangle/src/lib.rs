@@ -4,8 +4,9 @@
 // Ported to Rust and modified by the Rampage Authors.
 
 //! Demangles Swift symbol names: the current mangling (`$s`, `_$s`, `$e`, `_$e`) and the Swift 4.0/4.1 (`_T0`,
-//! on Mach-O `__T0`) and 4.2 (`$S`, `_$S`) forms. The old Swift 1-3 mangling (`_T` without `0`, `_Tt`) is not
-//! supported.
+//! on Mach-O `__T0`) and 4.2 (`$S`, `_$S`) forms. Of the old Swift 1-3 mangling it reads types (`_Tt`), which is how
+//! every Swift version names its classes and protocols to the Objective-C runtime ([`demangle_runtime_name`]); the
+//! symbols of those compilers (`_T` without `0`) are not supported.
 //!
 //! The parser and printer are a port of the Swift project's `Demangler.cpp` and `NodePrinter.cpp`. Every entry
 //! point returns `None` for a name that does not fully demangle, and none of them panics: recursion depth, node
@@ -19,6 +20,7 @@
 mod demangler;
 mod node;
 mod node_kinds;
+mod old_demangler;
 mod printer;
 mod punycode;
 
@@ -71,6 +73,17 @@ pub fn demangle_symbol(
 ) -> Option<String> {
     let bytes = demangle_symbol_bytes(name, options, resolver, 0)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Demangles the name a Swift class or protocol has in the Objective-C runtime, such as `_TtC4main3Foo`
+/// (`main.Foo` in full). `None` for a name in any other form, or one that is not a whole type mangling.
+pub fn demangle_runtime_name(name: &str, options: &DemangleOptions) -> Option<String> {
+    if name.len() > MAX_INPUT {
+        return None;
+    }
+    let mut demangler = old_demangler::OldDemangler::new(name.as_bytes());
+    let root = demangler.demangle_top_level()?;
+    print_node(&demangler.f, root, options)
 }
 
 /// Demangles a bare type mangling (no prefix), such as `Si` or the type strings of Swift reflection metadata.

@@ -2,6 +2,7 @@
 //! disassembly, and the comments decompiled C gains at send sites.
 
 use rampage_analysis::objc_dispatch::{Confidence, Send};
+use rampage_loaders::objc::swift_runtime_name;
 use serde::Serialize;
 
 use crate::decompile::DecompiledToken;
@@ -43,6 +44,9 @@ pub struct ObjcSendRow {
     pub selector: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receiver: Option<rampage_analysis::objc_dispatch::Receiver>,
+    /// The Swift class the receiver's mangled runtime name is for (`main.Foo` for `_TtC4main3Foo`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_swift_class: Option<String>,
     pub confidence: &'static str,
     pub targets: Vec<ObjcTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +121,7 @@ impl Project {
                 via: send.via,
                 selector: send.selector.clone(),
                 receiver: send.receiver.clone(),
+                receiver_swift_class: send.receiver.as_ref().and_then(|receiver| swift_runtime_name(&receiver.class)),
                 confidence: send.confidence.as_str(),
                 targets: send
                     .targets
@@ -140,8 +145,10 @@ impl Project {
     pub(crate) fn objc_send_comment(&self, send: &Send) -> Option<String> {
         let selector = send.selector.as_deref()?;
         let receiver = match &send.receiver {
-            Some(receiver) if receiver.class_object => receiver.class.clone(),
-            Some(receiver) => format!("({} *)", receiver.class),
+            Some(receiver) => {
+                let class = swift_runtime_name(&receiver.class).unwrap_or_else(|| receiver.class.clone());
+                if receiver.class_object { class } else { format!("({class} *)") }
+            }
             None => "?".to_owned(),
         };
         let names = || send.targets.iter().map(|&target| self.function_name(target)).collect::<Vec<_>>().join(" | ");

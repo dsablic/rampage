@@ -621,18 +621,20 @@ pub fn metadata(out: &mut impl Write, path: &Path, options: &Options) -> Result<
     for selector in metadata.selectors {
         writeln!(out, "{:#x} selector {}", selector.address, selector.name)?;
     }
+    let readable = |class: &str| rampage_loaders::objc::swift_runtime_name(class).unwrap_or_else(|| class.to_owned());
     for class in &metadata.objc.classes {
-        let superclass = class.superclass.as_deref().map(|name| format!(" : {name}")).unwrap_or_default();
-        writeln!(out, "{:#x} objc_class {}{superclass}", class.address, class.name)?;
+        let superclass = class.superclass.as_deref().map(|name| format!(" : {}", readable(name))).unwrap_or_default();
+        writeln!(out, "{:#x} objc_class {}{superclass}", class.address, readable(&class.name))?;
     }
     for category in &metadata.objc.categories {
-        let class = category.class.as_deref().unwrap_or("?");
+        let class = category.class.as_deref().map_or_else(|| "?".to_owned(), readable);
         writeln!(out, "{:#x} objc_category {class}({})", category.address, category.name)?;
     }
     let classes = metadata.objc.classes.iter().map(|class| &class.methods);
     for method in classes.chain(metadata.objc.categories.iter().map(|category| &category.methods)).flatten() {
         if let Some(address) = method.implementation {
-            writeln!(out, "{address:#x} objc_method {}", method.name)?;
+            let name = rampage_analysis::language::demangle(&method.name);
+            writeln!(out, "{address:#x} objc_method {}", name.as_ref().unwrap_or(&method.name))?;
         }
     }
     for warning in &metadata.objc.warnings {
@@ -2577,10 +2579,10 @@ pub fn objc_sends(out: &mut impl Write, args: &crate::args::ObjcSendsArgs, optio
         summary["unknown_selector"]
     )?;
     for send in result["sends"]["items"].as_array().into_iter().flatten() {
+        let class = send["receiver_swift_class"].as_str().or(send["receiver"]["class"].as_str()).unwrap_or("?");
         let receiver = match &send["receiver"] {
-            serde_json::Value::Null => "?".to_owned(),
-            receiver if receiver["class_object"] == true => receiver["class"].as_str().unwrap_or("?").to_owned(),
-            receiver => format!("({} *)", receiver["class"].as_str().unwrap_or("?")),
+            receiver if receiver.is_null() || receiver["class_object"] == true => class.to_owned(),
+            _ => format!("({class} *)"),
         };
         let targets: Vec<&str> =
             send["targets"].as_array().into_iter().flatten().filter_map(|target| target["name"].as_str()).collect();

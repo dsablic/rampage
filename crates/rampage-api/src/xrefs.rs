@@ -82,7 +82,9 @@ impl ObjcEdge {
         ObjcEdge {
             selector: send.selector.clone(),
             receiver: send.receiver.as_ref().map(|receiver| {
-                if receiver.class_object { format!("+{}", receiver.class) } else { receiver.class.clone() }
+                let class = rampage_loaders::objc::swift_runtime_name(&receiver.class);
+                let class = class.as_deref().unwrap_or(&receiver.class);
+                if receiver.class_object { format!("+{class}") } else { class.to_owned() }
             }),
             confidence: send.confidence.as_str(),
             alternatives: send.targets.len(),

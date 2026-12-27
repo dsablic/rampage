@@ -6,7 +6,7 @@
 // Ported to Rust and modified by the Rampage Authors.
 //
 // Modifications: functions keep their C++ names in snake_case so this file can be read side by side with
-// Demangler.cpp. The old (`_T`, `_Tt`) mangling is not supported. Hostile input is bounded: the node count, the
+// Demangler.cpp. The old (`_T`, `_Tt`) mangling is not read here (see old_demangler.rs). Hostile input is bounded: the node count, the
 // node stack, the number of operators and the recursion of `demangle_bound_generic_args` are capped, numbers
 // that overflow fail instead of wrapping, and a null node where the C++ would dereference it fails the
 // demangling. The parent recorded for opaque return types (`OpaqueReturnTypeParent`) is left empty instead of
@@ -19,7 +19,7 @@ use crate::punycode;
 type NodePointer = Option<NodeId>;
 
 /// The most nodes one demangling may create.
-const MAX_NODES: usize = 1 << 18;
+pub(crate) const MAX_NODES: usize = 1 << 18;
 /// The deepest the node stack may grow (substitution repeat counts push up to 2048 nodes per operator).
 const MAX_NODE_STACK: usize = 1 << 16;
 /// The deepest chain of contexts `demangle_bound_generic_args` walks.
@@ -32,9 +32,9 @@ const MAX_NUM_WORDS: usize = 26;
 /// The longest identifier (`crate::printer::MAX_OUTPUT`): a longer one could never be printed.
 const MAX_IDENTIFIER: usize = crate::printer::MAX_OUTPUT;
 
-const STDLIB_NAME: &[u8] = b"Swift";
-const MANGLING_MODULE_OBJC: &[u8] = b"__C";
-const MANGLING_MODULE_CLANG_IMPORTER: &[u8] = b"__C_Synthesized";
+pub(crate) const STDLIB_NAME: &[u8] = b"Swift";
+pub(crate) const MANGLING_MODULE_OBJC: &[u8] = b"__C";
+pub(crate) const MANGLING_MODULE_CLANG_IMPORTER: &[u8] = b"__C_Synthesized";
 const BUILTIN_TYPE_NAME_PREFIX: &[u8] = b"Builtin.";
 
 /// What a symbolic reference refers to (`SymbolicReferenceKind`).
@@ -425,7 +425,7 @@ impl<'t, 'r> Demangler<'t, 'r> {
     /// `Demangler::demangleSymbol`.
     pub(crate) fn demangle_symbol(&mut self, mangled_name: &'t [u8]) -> NodePointer {
         self.init(mangled_name);
-        // Old-style class and protocol names (`_Tt`) are not supported.
+        // Old-style class and protocol names (`_Tt`) are `OldDemangler`'s.
         if mangled_name.starts_with(b"_Tt") {
             return None;
         }

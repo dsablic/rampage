@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p rampage-eval --example swift_demangle_check -- [--full] TRUTH.tsv...`
 //!
-//! Each TRUTH.tsv line is `mangled<TAB>swift-demangle --simplified output`. Without `--full` the simplified form is
+//! Each TRUTH.tsv line is `mangled<TAB>swift-demangle --simplified output`; names are symbols or the runtime names of
+//! classes and protocols (`_Tt...`). Without `--full` the simplified form is
 //! compared with the second column; with `--full` the full form is compared with what `xcrun swift-demangle
 //! --compact` prints for the same names, run once per file (macOS with Xcode only). Prints JSON counts per file and
 //! in total, and the first differences on stderr.
@@ -10,6 +11,7 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+use rampage_swift_demangle::DemangleOptions;
 use serde_json::{Value, json};
 
 const SHOWN_DIFFERENCES: usize = 20;
@@ -99,8 +101,17 @@ fn main() -> Result<(), String> {
         let mut counts = Counts::default();
         for (name, expected) in names.iter().zip(&truth) {
             counts.names += 1;
-            let got =
-                if full { rampage_swift_demangle::demangle_full(name) } else { rampage_swift_demangle::demangle(name) };
+            let options = if full { DemangleOptions::full() } else { DemangleOptions::simplified() };
+            let got = if name.starts_with("_Tt") {
+                rampage_swift_demangle::demangle_runtime_name(name, &options)
+            } else {
+                rampage_swift_demangle::demangle_symbol(name.as_bytes(), &options, None)
+            };
+            // `swift-demangle` prints a name it cannot demangle unchanged.
+            if got.is_none() && expected == name {
+                counts.equal += 1;
+                continue;
+            }
             match got {
                 None => counts.left_mangled += 1,
                 Some(got) => {

@@ -7,7 +7,7 @@
 
 use rampage_swift_demangle::{
     DemangleOptions, Kind, NodeFactory, NodeId, SymbolicReference, SymbolicReferenceKind, SymbolicReferenceResolver,
-    demangle, demangle_full, demangle_symbol, demangle_type,
+    demangle, demangle_full, demangle_runtime_name, demangle_symbol, demangle_type,
 };
 
 /// Test lines that do not demangle to the expected text, with the reason.
@@ -36,13 +36,18 @@ fn check_data(file: &str, options: &DemangleOptions) -> DataResult {
             Some((_, rest)) => rest,
             None => expected,
         };
-        // The old Swift 1-3 mangling is out of scope.
-        if mangled.starts_with("_T") && !mangled.starts_with("_T0") {
+        // Of the old Swift 1-3 mangling, only types are in scope.
+        let runtime_name = mangled.starts_with("_Tt");
+        if mangled.starts_with("_T") && !mangled.starts_with("_T0") && !runtime_name {
             result.skipped_old_mangling += 1;
             continue;
         }
         result.checked += 1;
-        let mut got = demangle_symbol(mangled.as_bytes(), options, None);
+        let mut got = if runtime_name {
+            demangle_runtime_name(mangled, options)
+        } else {
+            demangle_symbol(mangled.as_bytes(), options, None)
+        };
         // `swift-demangle` prints a name that does not demangle unchanged; so do the expectations.
         if got.is_none() && expected == mangled {
             got = Some(mangled.to_string());
@@ -431,4 +436,69 @@ fn fuzz_never_panics() {
     // Mutated names still exercise the whole grammar: many of them demangle (16,186 from the committed manglings
     // alone, as CI runs it; more with a local target/swift-corpus).
     assert!(demangled > iterations / 50, "{demangled}");
+}
+
+/// Runtime names are read from untrusted metadata: nesting, repeats and damage must fail, and soon.
+#[test]
+fn hostile_runtime_names_fail_in_bounded_time() {
+    let options = DemangleOptions::full();
+    let started = std::time::Instant::now();
+    // Contexts nested through substitutions, which the parser never recursed for, then bound again and again.
+    let nested: String =
+        (0..1500).map(|index| if index == 0 { "S0_1a".into() } else { format!("S{index}_1a") }).collect();
+    let deep = [
+        "Q".repeat(16_000),
+        "Es".repeat(8_000),
+        "C".repeat(16_000),
+        "GSa".repeat(5_000),
+        "M".repeat(16_000),
+        "R".repeat(16_000),
+        "e1aR".repeat(4_000),
+        format!("T{}{nested}{}_", "C1a1a", "GS50_________".repeat(500)),
+        "u4444444444444444444444_".repeat(600),
+        "Bv99999999999999999999999999Bi8_".repeat(400),
+    ];
+    for body in deep {
+        let name = format!("_Tt{body}");
+        assert_eq!(demangle_runtime_name(&name, &options), None, "{}", &name[..40]);
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let alphabet = b"CVOPGSsEeFvIiZgUuLTtx_0123456789qQwWXKMRabdDhzyYB";
+    let data = include_str!("data/manglings.txt");
+    let names: Vec<&str> =
+        data.lines().filter_map(|line| line.split(' ').next()).filter(|n| n.starts_with("_Tt")).collect();
+    for _ in 0..20_000 {
+        let mut name = names[next(names.len())].as_bytes().to_vec();
+        for _ in 0..1 + next(4) {
+            let at = 3.min(name.len() - 1) + next(name.len().saturating_sub(3).max(1));
+            let c = alphabet[next(alphabet.len())];
+            match next(3) {
+                0 => name[at] = c,
+                1 => name.insert(at, c),
+                _ if name.len() > 4 => drop(name.remove(at)),
+                _ => {}
+            }
+        }
+        let name = String::from_utf8_lossy(&name);
+        assert!(demangle_runtime_name(&name, &options).is_none_or(|text| !text.is_empty()), "{name}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// As `xcrun swift-demangle` prints them (Swift 6.4.2); what it prints as an unmangled suffix is refused here.
+#[test]
+fn runtime_names() {
+    let full = |name: &str| demangle_runtime_name(name, &DemangleOptions::full());
+    assert_eq!(full("_TtC4main3Foo").as_deref(), Some("main.Foo"));
+    assert_eq!(full("_TtGC4main3BoxSi_").as_deref(), Some("main.Box<Swift.Int>"));
+    assert_eq!(full("_TtCFC4main3Foo3runFT_T_L_7Watcher").as_deref(), Some("Watcher #1 in main.Foo.run() -> ()"));
+    for name in ["_TtC4main3Foox", "_TtC4main9Foo", "_TtC4main", "_TtC", "_Tt", "main.Foo", "$s4main3FooC", ""] {
+        assert_eq!(full(name), None, "{name}");
+    }
 }
