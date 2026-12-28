@@ -49,7 +49,7 @@
     "bin/float-args-arm.elf": "55029d23123c84e38fe0ffbc5f9caeb3ea33cbc95a8ec98f3960ab910b992694",
     "bin/float-results-arm.elf": "596a3c6636cfd1a43c3e75e20993edfe8764755f63c469d48f0decb3eb7d4b80",
     "bin/float-results-thumb.elf": "85378031586d704a17c7113dfa10a71db9457f93639f4f455c588708d05557f9",
-    "bin/format-args-arm64.macho": "51e8b3fc0a8c60a22d12d3ae43511beff9f6b4e9e295a88f4584b9ad5e94b4da",
+    "bin/format-args-arm64.macho": "0a318ec0c7ce0b5257c5bed05cdb8e495c6aeb2a63de42ed9c051488e4363d53",
     "bin/frame-args-arm.elf": "fcf176ef59f2671edd0d21e57c3107e7337d856a7b912f32c2e22fb2b32f15fc",
     "bin/frame-args-arm64.elf": "49d799f0d69c4cc3939c83430d16d650807a988fb89f2f04406881aa1ba0bd4a",
     "bin/frame-args-mips.elf": "f988a3a3c3e34a2d83506961ec8c6491ff2482d237df0397952d5d3d4fe626c2",

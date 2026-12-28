@@ -27,10 +27,19 @@ __attribute__((noinline)) void none(long value) {
   sink = kept[0] + kept[1];
 }
 
+int sscanf(const char *text, const char *format, ...);
+
+// Pointers, and none for the number skipped.
+__attribute__((noinline)) int scan(const char *text) {
+  int first, second;
+  if (sscanf(text, "%d %*d %3[]x] %d", &first, (char *)&sink, &second) != 3) return -1;
+  return first + second;
+}
+
 int main(int count, char **names) {
   one(names[0]);
   several(count, sink, (double)sink, names[1]);
   plural(count);
   none(sink);
-  return 0;
+  return scan(names[0]);
 }

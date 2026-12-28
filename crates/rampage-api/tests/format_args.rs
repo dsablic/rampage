@@ -21,6 +21,11 @@ fn a_call_passes_what_its_format_string_asks_for() {
     assert!(several.contains("xunknown4 param_2"), "{several}");
     let plural = code(&project, "_plural");
     assert!(plural.contains("_plural(int4 param_1)") && plural.contains("_report(3,pcVar1,param_1);"), "{plural}");
+    // `sscanf` takes pointers.
+    let scan = code(&project, "_scan");
+    let call = scan.split_once("_sscanf(param_1,\"%d %*d %3[]x] %d\",").unwrap_or_else(|| panic!("{scan}")).1;
+    assert_eq!(call.split_once(");").unwrap_or_else(|| panic!("{scan}")).0.matches(',').count(), 2, "{scan}");
+    assert!(!call.contains("(int4)&"), "{scan}");
     let none = code(&project, "_none");
     assert!(none.contains("_report(4,\"100%%\\n\");"), "{none}");
 }

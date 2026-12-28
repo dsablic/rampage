@@ -836,7 +836,7 @@ public:
     int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const override;
     bool formatArguments(const ghidra::FuncCallSpecs &call, const Varnode *format,
                          std::vector<int4> &sizes) const override;
-    bool readFormat(uintb address, std::vector<int4> &sizes) const;
+    bool readFormat(uintb address, bool scans, std::vector<int4> &sizes) const;
 
     // Where the default convention returns a value one register holds.
     std::vector<VarnodeData> resultRegisters;
@@ -1063,14 +1063,36 @@ bool parseFormat(const std::string &text, std::vector<int4> &sizes) {
     return found;
 }
 
-bool MemArchitecture::readFormat(uintb address, std::vector<int4> &sizes) const {
+// The same for one that `scanf` reads by.
+bool parseScan(const std::string &text, std::vector<int4> &sizes) {
+    bool found = false;
+    for (size_t at = 0; (at = text.find('%', at)) != std::string::npos; ++at) {
+        found = true;
+        at = text.find_first_not_of("0123456789", at + 1);
+        const bool skipped = at != std::string::npos && text[at] == '*';
+        if (skipped) at += 1;
+        at = text.find_first_not_of("0123456789hlLqjzt", at);
+        if (at == std::string::npos) return false;
+        if (text[at] == '%') continue;
+        if (std::strchr("diouxXDOUeEfFgGaAcCsSpn[", text[at]) == nullptr) return false;
+        if (text[at] == '[') {  // `[^]a]`: the first `]` may be one of the set
+            at = text.find_first_not_of('^', at + 1);
+            at = at == std::string::npos ? at : text.find(']', at + 1);
+            if (at == std::string::npos) return false;
+        }
+        if (!skipped) sizes.push_back(8);
+    }
+    return found;
+}
+
+bool MemArchitecture::readFormat(uintb address, bool scans, std::vector<int4> &sizes) const {
     std::string text;
     try {
         for (Address at(getDefaultDataSpace(), address); text.size() < 4096; at = at + 1) {
             if ((symboltab->getProperty(at) & Varnode::readonly) == 0) return false;
             uint1 byte = 0;
             loader->loadFill(&byte, 1, at);
-            if (byte == 0) return parseFormat(text, sizes);
+            if (byte == 0) return scans ? parseScan(text, sizes) : parseFormat(text, sizes);
             text += char(byte);
         }
     } catch (const LowlevelError &) {  // Not mapped
@@ -1080,6 +1102,8 @@ bool MemArchitecture::readFormat(uintb address, std::vector<int4> &sizes) const 
 
 bool MemArchitecture::formatArguments(const ghidra::FuncCallSpecs &call, const Varnode *format,
                                       std::vector<int4> &sizes) const {
+    // Those that read by a format string take pointers, and none for what `*` says to skip.
+    const bool scans = call.getName().find("scanf") != std::string::npos;
     // Those that translate a format string take nothing else.
     if (call.getName().find("gettext") != std::string::npos) return false;
     // `n == 1 ? "%s file" : "%s files"`: all have to ask for the same.
@@ -1092,7 +1116,7 @@ bool MemArchitecture::formatArguments(const ghidra::FuncCallSpecs &call, const V
         if (visited.size() > 16) return false;
         if (value->isConstant()) {
             std::vector<int4> found;
-            if (!readFormat(value->getOffset(), found) || (!first && found != sizes)) return false;
+            if (!readFormat(value->getOffset(), scans, found) || (!first && found != sizes)) return false;
             sizes = found;
             first = false;
             continue;
