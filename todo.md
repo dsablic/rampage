@@ -2658,6 +2658,17 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   in unoptimised code that writes `al` before its last call.
 - [x] (2026-12-28) MIPS: `$zero` as a base reads as 0, and the offset table of a statically linked program is constant.
   Left: a switch whose table's page is kept on the stack (`printf_core` of musl for MIPS64 at -O2).
+- [x] (2026-12-28) Apple ARM64 calls with a format string: their arguments on the stack (`deriveFormatInputs`). Left:
+  variadic functions without a format string (`open`'s mode, `execl`, `objc_msgSend` with a list), a format from
+  `gettext`, doubles typed as such, and calls in code the compiler moved into a shared `OUTLINED_FUNCTION`.
+- [ ] Format strings elsewhere: 28 of 36 such calls in programs for Linux show what the format asks for. Doubles on MIPS
+  and ARM go in aligned pairs of core registers and on the stack, and `printf("%g %ld %s")` of an OpenWrt program shows
+  none; x86 and ARM ones show one too many now and then. The format says the layout there as well.
+- [ ] Decide: a function that ends with a call through a pointer (`object->table->destroy(object)`) says "Could not
+  recover jumptable" and "Treating indirect jump as call", as about 13% of the functions of a C++ program do, and hides
+  the switches that are lost in truth. Where the target is a plain load and the frame is gone it is a call; the tests
+  `a_jump_to_an_unknown_address_keeps_its_warning` and `unresolved_wrapper_jump_remains_a_recovery_warning` ask for the
+  warning.
 - [ ] PowerPC64 leftovers: ELFv1 function descriptors (`.opd`; no sample yet), images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%

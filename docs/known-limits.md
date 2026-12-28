@@ -209,6 +209,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   32-bit ARM lists VFP argument registers only for an ELF whose header flags the hard-float ABI (not from
   `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or store followed by a return;
   `calls_slots` reads the first 12 instructions of each slot.
+- Apple's ARM64 convention passes a variadic call's optional arguments on the stack. They are shown where the last argument
+  register holds a format string known to the analysis; a call without one (`open` with a mode, `execl`), or whose format
+  comes from `gettext`, shows the arguments in registers only.
 - What a function returns, where its own code does not say, comes from its callers. A function that stores its result
   too reads as `void` if no caller reads it, or if only pointers lead to it. A second register (`rdx`, `x1`, `r1`) that
   only holds what some computation left there still reads as half of a wider result in that case, and the real second

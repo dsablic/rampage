@@ -124,6 +124,13 @@ public:
     // How many arguments a variadic call passes at most after the fixed ones, whose trials `active` holds, or -1 for
     // any number.
     virtual ghidra::int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const = 0;
+    // The sizes of the arguments that the format string asks for that `format`, the last argument register set for a
+    // call, points to; false where it is none.
+    virtual bool formatArguments(const ghidra::FuncCallSpecs &call, const ghidra::Varnode *format,
+                                 std::vector<ghidra::int4> &sizes) const = 0;
+    // The core registers for arguments, where the convention passes optional ones on the stack though registers are left
+    // (Apple's on ARM64); else none.
+    std::vector<ghidra::VarnodeData> formatRegisters;
     // Whether a function returns a value of one register in the given storage.
     virtual bool isResultRegister(const ghidra::Address &loc, ghidra::int4 size) const = 0;
     // The registers callers of the function at `entry` read as its result, where that is known.
@@ -931,6 +938,61 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         }
     }
 
+    // Derives the inputs of a call whose last argument register holds a format string, where what it asks for is on the
+    // stack: the model takes nothing there while registers are left. Each has a slot of 8 bytes.
+    static bool deriveFormatInputs(const ExtendedArchitecture &arch, const ghidra::FuncCallSpecs *call,
+                                   ghidra::ParamActive *active) {
+        using namespace ghidra;
+        if (arch.formatRegisters.empty() || (call->isInputLocked() && !call->isDotdotdot())) return false;
+        const auto onStack = [](const ParamTrial &trial) {
+            return trial.getAddress().getSpace()->getType() == IPTR_SPACEBASE;
+        };
+        // Its place among the registers; -1 for a float or stack one.
+        const auto place = [&](const ParamTrial &trial) {
+            const auto &registers = arch.formatRegisters;
+            const auto found = std::find_if(registers.begin(), registers.end(), [&](const VarnodeData &item) {
+                return item.getAddr() == trial.getAddress();
+            });
+            return found == registers.end() ? -1 : int4(found - registers.begin());
+        };
+        const std::vector<Address> seen = activeTrials(active);
+        const auto wasSeen = [&](const ParamTrial &trial) {
+            return std::find(seen.begin(), seen.end(), trial.getAddress()) != seen.end();
+        };
+        int4 last = -1;
+        const Varnode *format = nullptr;
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            const ParamTrial &trial = active->getTrial(i);
+            if (place(trial) <= last || !(call->isInputLocked() ? isFixed(call, trial) : trial.isActive())) continue;
+            last = place(trial);
+            format = call->getOp()->getIn(trial.getSlot());
+        }
+        // Behind the last register the model takes what is on the stack itself.
+        if (format == nullptr || last + 1 == int4(arch.formatRegisters.size())) return false;
+        std::vector<int4> sizes;
+        if (!arch.formatArguments(*call, format, sizes)) return false;
+        deriveInputMap(*call, *active);  // Sorts them: the stack in order
+        uintb next = 0;
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            ParamTrial &trial = active->getTrial(i);
+            if (!onStack(trial)) {
+                // Registers after the format, which were filled in for what is on the stack
+                if (trial.isUsed() && place(trial) > last) trial.markNoUse();
+                continue;
+            }
+            const uintb offset = trial.getAddress().getOffset();
+            if (wasSeen(trial) && offset == next && offset < 8 * sizes.size()) {
+                trial.markUsed();
+                next = (offset + uintb(trial.getSize()) + 7) & ~uintb(7);
+                // An `int` is stored with whatever the rest of its register holds.
+                if (trial.getSize() == 8 && sizes[size_t(offset / 8)] == 4) trial.setAddress(trial.getAddress(), 4);
+            } else {
+                trial.markNoUse();
+            }
+        }
+        return true;
+    }
+
     // Derives the inputs from the trials as the model does. A callee that takes only so many arguments after its fixed
     // ones (optionalArguments) then keeps no more, none that is a float, and none at all where the first was filled in
     // for the sake of a later one. An unlocked call keeps the arguments on the stack up to the first one
@@ -938,6 +1000,7 @@ class RecoverArguments : public ghidra::ActionActiveParam {
     static void deriveInputs(const ExtendedArchitecture &arch, const ghidra::FuncCallSpecs *call,
                              ghidra::ParamActive *active) {
         using namespace ghidra;
+        if (deriveFormatInputs(arch, call, active)) return;
         int4 most = call->isDotdotdot() && call->isInputLocked() ? arch.optionalArguments(*call, *active) : -1;
         const std::vector<Address> seen = activeTrials(active);
         deriveInputMap(*call, *active);

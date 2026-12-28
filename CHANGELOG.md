@@ -1233,6 +1233,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - A named constant that holds an address, musl's `FILE *const stdout`, reads by its name where read-only data folds (ARM,
   MIPS, Cortex-M firmware and object files) rather than as that address.
 
+- Calls with a format string show their arguments in ARM64 programs for macOS and iOS: `printf("%s: %d\n", name, n)`
+  read as `printf("%s: %d\n")`, as Apple's convention passes them on the stack. The format string says how many there
+  are and which are 32 bits wide. None of 446 such calls in `xz`, `tmux` and `zstd` had them all, nearly all do now, and
+  functions that only pass a parameter on to such a call have that parameter.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

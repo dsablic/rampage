@@ -760,6 +760,10 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64
             : archid.compare(0, 11, "AARCH64:LE:") == 0 ? JumpSleigh::Probes::arm64 : JumpSleigh::Probes::none;
         if (archid.compare(0, 5, "MIPS:") == 0) jumpSleigh().zeroRegister = translate->getRegister("zero");
+        if (archid.compare(0, 8, "AARCH64:") == 0 && archid.substr(archid.rfind(':') + 1) == "apple") {
+            for (const char *name : {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"})
+                formatRegisters.push_back(translate->getRegister(name));
+        }
     }
 
 public:
@@ -830,6 +834,9 @@ public:
     }
     bool libraryPrototype(const Address &callee) const override { return runtimePrototypes.count(callee) != 0; }
     int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const override;
+    bool formatArguments(const ghidra::FuncCallSpecs &call, const Varnode *format,
+                         std::vector<int4> &sizes) const override;
+    bool readFormat(uintb address, std::vector<int4> &sizes) const;
 
     // Where the default convention returns a value one register holds.
     std::vector<VarnodeData> resultRegisters;
@@ -1024,6 +1031,80 @@ struct FlowFacts {
     // (flowOperations), `reads` has every byte: it may read any.
     bool undecoded = true;
 };
+
+// The sizes of the arguments a format string asks for; false where it is none.
+bool parseFormat(const std::string &text, std::vector<int4> &sizes) {
+    bool found = false;
+    for (size_t at = 0; (at = text.find('%', at)) != std::string::npos; ++at) {
+        found = true;
+        const auto skip = [&](const char *set) {
+            const size_t end = text.find_first_not_of(set, at + 1);
+            const size_t first = at + 1;
+            at = (end == std::string::npos ? text.size() : end) - 1;
+            return text.substr(first, at + 1 - first);
+        };
+        const auto width = [&]() {  // `*` is an int of its own
+            if (skip("*0123456789").find('*') != std::string::npos) sizes.push_back(4);
+        };
+        skip("-+ #0'");
+        width();
+        if (at + 1 < text.size() && text[at + 1] == '.') {
+            at += 1;
+            width();
+        }
+        const std::string length = skip("hlLqjzt");
+        at += 1;
+        if (at >= text.size()) return false;
+        if (text[at] == '%' || text[at] == 'm') continue;
+        if (std::strchr("diouxXDOUeEfFgGaAcCsSpn@", text[at]) == nullptr) return false;
+        const bool narrow = std::strchr("diouxXc", text[at]) != nullptr && (length.empty() || length[0] == 'h');
+        sizes.push_back(narrow ? 4 : 8);
+    }
+    return found;
+}
+
+bool MemArchitecture::readFormat(uintb address, std::vector<int4> &sizes) const {
+    std::string text;
+    try {
+        for (Address at(getDefaultDataSpace(), address); text.size() < 4096; at = at + 1) {
+            if ((symboltab->getProperty(at) & Varnode::readonly) == 0) return false;
+            uint1 byte = 0;
+            loader->loadFill(&byte, 1, at);
+            if (byte == 0) return parseFormat(text, sizes);
+            text += char(byte);
+        }
+    } catch (const LowlevelError &) {  // Not mapped
+    }
+    return false;
+}
+
+bool MemArchitecture::formatArguments(const ghidra::FuncCallSpecs &call, const Varnode *format,
+                                      std::vector<int4> &sizes) const {
+    // Those that translate a format string take nothing else.
+    if (call.getName().find("gettext") != std::string::npos) return false;
+    // `n == 1 ? "%s file" : "%s files"`: all have to ask for the same.
+    std::set<const Varnode *> visited{format};
+    std::vector<const Varnode *> pending{format};
+    bool first = true;
+    while (!pending.empty()) {
+        const Varnode *value = pending.back();
+        pending.pop_back();
+        if (visited.size() > 16) return false;
+        if (value->isConstant()) {
+            std::vector<int4> found;
+            if (!readFormat(value->getOffset(), found) || (!first && found != sizes)) return false;
+            sizes = found;
+            first = false;
+            continue;
+        }
+        if (!value->isWritten()) return false;
+        const PcodeOp *def = value->getDef();
+        if (def->code() != CPUI_COPY && def->code() != CPUI_MULTIEQUAL) return false;
+        for (int4 i = 0; i < def->numInput(); ++i)
+            if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+    }
+    return !first;
+}
 
 int4 MemArchitecture::optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const {
     // C library functions declared variadic for one argument, by their fixed ones.
@@ -2578,6 +2659,26 @@ bool onlySaved(const Varnode *input) {
     return saved(input, 0);
 }
 
+// Whether a function takes something on the stack though argument registers are left, where the convention passes only a
+// variadic function's unnamed arguments so.
+bool readsOptionalArguments(const MemArchitecture *arch, const Funcdata *function) {
+    const auto &registers = arch->formatRegisters;
+    if (registers.empty() || function->getFuncProto().numParams() >= int4(registers.size())) return false;
+    const AddrSpace *stack = arch->getStackSpace();
+    const auto above = [&](uintb offset) { return offset <= stack->getHighest() / 2; };
+    for (auto iter = function->beginDef(Varnode::input); iter != function->endDef(Varnode::input); ++iter) {
+        const Varnode *input = *iter;
+        if (input->getSpace() == stack && above(input->getOffset()) && !input->hasNoDescend()) return true;
+        if (!input->isSpacebase()) continue;
+        for (auto use = input->beginDescend(); use != input->endDescend(); ++use) {  // `va_start`
+            const PcodeOp *op = *use;
+            if ((op->code() == CPUI_PTRSUB || op->code() == CPUI_INT_ADD) && op->getIn(1)->isConstant()
+                && above(op->getIn(1)->getOffset())) return true;
+        }
+    }
+    return false;
+}
+
 // Decompiles `function` (whose callees are all locked), then locks its inputs to the prototype that recovers,
 // keeping the prototype it had before to put back. Returns the locked pieces.
 PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
@@ -2639,7 +2740,7 @@ PrototypePieces lockDerivedPrototype(Handle *handle, Funcdata *function) {
         bool stored = onlySaved(input);
         if (stored) ++savedOnly;
     }
-    if (savedOnly >= 2) {
+    if (savedOnly >= 2 || readsOptionalArguments(handle->arch, function)) {
         arch->clearAnalysis(function);
         throw LowlevelError("Derived prototype of a variadic function");
     }
