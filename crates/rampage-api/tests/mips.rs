@@ -427,6 +427,56 @@ fn find_main_flags_a_candidate_that_runs_into_undecodable_bytes() {
     assert!(candidate["evidence"].to_string().contains("do not decode at 0xbfc00508"), "{candidate:#}");
 }
 
+/// `$zero` as the base of a store reads as 0, as musl's `sb $zero, 0($zero)`, there to crash, does. It read as a pointer
+/// that the function's caller set.
+#[test]
+fn a_store_at_the_zero_register_is_one_at_address_zero() {
+    let mut image = vec![0u8; 0x200];
+    let mut word = |offset: usize, value: u32| image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    word(0x000, 0x1000_003f); // b 0xbfc00100
+    word(0x100, 0x27bd_fff8); // addiu $sp, $sp, -8
+    word(0x104, 0xafbf_0004); // sw $ra, 4($sp)
+    word(0x108, 0x0ff0_0050); // jal 0xbfc00140
+    word(0x110, 0xa000_0000); // sb $zero, 0($zero), after a call
+    word(0x114, 0x8fbf_0004); // lw $ra, 4($sp)
+    word(0x118, 0x03e0_0008); // jr $ra
+    word(0x11c, 0x27bd_0008); // addiu $sp, $sp, 8
+    word(0x140, 0x03e0_0008); // jr $ra
+    let options = rampage_loaders::RawCodeOptions {
+        profile: rampage_loaders::RawProfile::Mips32Be,
+        base: 0xbfc0_0000,
+        entry: None,
+        seeds: vec![0xbfc0_0100],
+        vector_table: None,
+        pointer_tables: false,
+        vector_table_search: false,
+    };
+    let project = Project::new(Binary::from_raw_code(image, options).unwrap());
+    let code = project.decompile(0xbfc0_0100).unwrap().code;
+    assert!(!code.contains("in_zero") && !code.contains("extraout"), "{code}");
+    assert!(code.contains("Ram00000000 = 0;"), "{code}");
+}
+
+/// No dynamic linker fills the offset table of a statically linked program, so what it holds is known: functions,
+/// strings and the place of a jump table. A named constant keeps its name.
+#[test]
+fn a_static_programs_offset_table_is_constant() {
+    for target in ["mips", "mips64el"] {
+        let path = format!("{}/../../tests/fixtures/bin/static-got-{target}.elf", env!("CARGO_MANIFEST_DIR"));
+        let project = Project::new(Binary::open(path).unwrap());
+        let code = |name: &str| {
+            let address = project.binary.symbol_by_name(name).unwrap().address;
+            project.decompile(address).unwrap().code
+        };
+        assert!(code("start_record").contains("apply(record,"), "{target}: {}", code("start_record"));
+        let greet = code("greet");
+        assert!(greet.contains("record(output,\"greeting\")"), "{target}: {greet}");
+        let choose = code("choose");
+        assert!(choose.contains("case 6:") && choose.contains("\"four\""), "{target}: {choose}");
+        assert!(!choose.contains("WARNING"), "{target}: {choose}");
+    }
+}
+
 /// Thirteenth field run: on a stripped MIPS PIC executable `function_summary` of main counted 2 calls and no
 /// imports while `find_main` listed 39 calls: the brief read only direct calls, not the calls the analysis resolves
 /// through the GOT (`lw $t9, ...($gp); jalr $t9`), and without section headers the lazy-binding stubs those calls

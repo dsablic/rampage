@@ -2656,6 +2656,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   with the first and the second result register after the call. 33 of 1,200 functions of `tmux`, 15 of 150 of an OpenWrt
   program and 30 of 250 of an ARM C++ one read as `void` and return a value. Left: Windows x64; and a width of 4 bytes
   in unoptimised code that writes `al` before its last call.
+- [x] (2026-12-28) MIPS: `$zero` as a base reads as 0, and the offset table of a statically linked program is constant.
+  Left: a switch whose table's page is kept on the stack (`printf_core` of musl for MIPS64 at -O2).
 - [ ] PowerPC64 leftovers: ELFv1 function descriptors (`.opd`; no sample yet), images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%

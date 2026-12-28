@@ -331,7 +331,30 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.extend(virtual_tables(project, annotations));
     operations.extend(known_strings(project, &analysis.program));
     operations.extend(pointer_table_names(project, annotations));
+    if operations.iter().any(|operation| matches!(operation, WorkerOperation::FoldReadOnly { enabled: true })) {
+        // Before the symbols, which take the property of their range when they are added.
+        operations.splice(0..0, named_pointers(binary));
+    }
     Ok(operations)
+}
+
+/// Named constants that hold an address, `FILE *const stdout = &file;`, read by their names where other read-only data
+/// folds: the address says less.
+fn named_pointers(binary: &rampage_loaders::Binary) -> Vec<WorkerOperation> {
+    let Some(width) = binary.stored_pointer_size() else { return Vec::new() };
+    let read_only = |address| binary.segment_containing(address).is_some_and(|segment| !segment.perms.write);
+    let pointers = binary.symbols.iter().filter(|symbol| {
+        symbol.kind == rampage_loaders::SymbolKind::Data
+            && symbol.size == u64::from(width)
+            && read_only(symbol.address)
+            && binary.stored_word(symbol.address, width).is_some_and(|to| binary.segment_containing(to).is_some())
+    });
+    let range = |symbol: &rampage_loaders::Symbol| WorkerOperation::ReadOnlyRange {
+        first: symbol.address,
+        last: symbol.address.saturating_add(symbol.size - 1),
+        read_only: false,
+    };
+    pointers.take(MAX_LITERAL_RANGES).map(range).collect()
 }
 
 /// Shortest string (in characters) code may point at to read as a literal: a short tag (`"LED"`) is still text

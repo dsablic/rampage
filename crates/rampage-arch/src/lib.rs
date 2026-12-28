@@ -274,7 +274,7 @@ pub struct Got {
     pub entries: std::sync::Arc<[u64]>,
     /// MIPS only: the local entries, indices `2..local_entries` after the two the dynamic linker reserves. Their
     /// stored values are link-time addresses even when zero (the first 64 KiB page of a PIE), where an import's
-    /// entry holds zero or a lazy-binding stub. Zero elsewhere.
+    /// entry holds zero or a lazy-binding stub. All entries of a statically linked program. Zero elsewhere.
     pub local_entries: usize,
 }
 

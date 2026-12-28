@@ -1601,8 +1601,16 @@ impl Binary {
         }
     }
 
+    /// Whether this is a MIPS ELF program without a dynamic section.
+    fn is_static_mips(&self) -> bool {
+        matches!(self.arch, Arch::Mips | Arch::Mips64)
+            && self.format == Format::Elf
+            && self.relocated.is_none()
+            && !self.has_dynamic_section()
+    }
+
     /// The `.got` section's entries, in the image's byte order; for a dynamically linked MIPS ELF, the GOT its
-    /// dynamic section describes, with its local entries marked.
+    /// dynamic section describes, with its local entries marked. All are local in a statically linked one.
     fn read_got(&self) -> Option<rampage_arch::Got> {
         let size = usize::from(self.arch.default_pointer_size().filter(|width| matches!(width, 4 | 8))?);
         let section = self.sections.iter().find(|section| section.name == ".got");
@@ -1615,6 +1623,10 @@ impl Binary {
         });
         let (address, length, local_entries) = match (mips, section) {
             (Some(layout), _) => layout,
+            // Nothing fills or moves the entries of a program that no dynamic linker loads.
+            (None, Some(section)) if self.is_static_mips() => {
+                (section.address, section.size, usize::try_from(section.size).ok()? / size)
+            }
             (None, Some(section)) => (section.address, section.size, 0),
             (None, None) => return None,
         };

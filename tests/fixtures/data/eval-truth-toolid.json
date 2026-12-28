@@ -670,6 +670,8 @@
     "../bin/used-results-arm.elf": "ARM C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-mips.elf": "MIPS C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-x86_64.elf": "x86-64 C whose callers show what it returns (build-used-results.sh)",
+    "../bin/static-got-mips.elf": "MIPS C linked statically, reaching its data through an offset table (build-static-got.sh)",
+    "../bin/static-got-mips64el.elf": "MIPS64 C linked statically, reaching its data through an offset table (build-static-got.sh)",
     "../bin/system-calls-x86_64.elf": "an x86-64 C executable that makes Linux system calls itself, built with clang and lld without a libc (build-system-calls.sh)",
     "../bin/system-calls-x86.elf": "an i386 C executable that makes Linux system calls itself, built with clang and lld without a libc (build-system-calls.sh)",
     "../bin/system-calls-aarch64.elf": "an AArch64 C executable that makes Linux system calls itself, built with clang and lld without a libc (build-system-calls.sh)",

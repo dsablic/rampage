@@ -1223,6 +1223,16 @@ see the [stability policy](docs/stability.md) for what the version promises.
   registers. One that only leaves something in the second register (`rdx`, `x1`) read as returning twice as much; where
   its callers use the first register alone, it no longer does.
 
+- A MIPS load or store with `$zero` as its base is one at a fixed address (`xRam00000000 = 0`, how musl crashes on a
+  corrupted heap). It read as one through a pointer from the caller, `*in_zero = 0`.
+
+- Statically linked MIPS programs of position-independent code (any that links a `libc.a` built so): what their global
+  offset table holds is known, as no dynamic linker changes it. Functions called through it, `__stack_chk_fail()` for
+  one, read by name rather than as `(*pcRam00234910)()`, strings as strings, constants as their values, and the switches
+  of `sysconf` and `nl_langinfo` are recovered.
+- A named constant that holds an address, musl's `FILE *const stdout`, reads by its name where read-only data folds (ARM,
+  MIPS, Cortex-M firmware and object files) rather than as that address.
+
 ## 1.22.1 (2026-12-05)
 
 ### Fixes

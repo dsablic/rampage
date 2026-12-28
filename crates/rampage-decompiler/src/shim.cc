@@ -537,6 +537,8 @@ public:
     VarnodeData systemCallError{nullptr, 0, 0};
     // PowerPC64: r2 and the address of the table of contents it holds, if that is known.
     VarnodeData tableRegister{nullptr, 0, 0};
+    // The register that always reads as 0, where the specification reads it as any other.
+    VarnodeData zeroRegister{nullptr, 0, 0};
     uintb table = 0;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
@@ -573,6 +575,29 @@ private:
         VarnodeData branch[] = {{getDefaultCodeSpace(), target, getDefaultCodeSpace()->getAddrSize()}, resumed};
         emit.dump(site, CPUI_CBRANCH, nullptr, branch, 2);
     }
+
+    // Passes on p-code with every read of MIPS's `$zero` replaced by what it reads, 0. The specification does so for
+    // most operands, but not for the base of a load or store: `sb $zero, 0($zero)`, which is there to crash.
+    class ZeroEmit : public PcodeEmit {
+        const VarnodeData &zero;
+        AddrSpace *constants;
+        PcodeEmit &next;
+
+    public:
+        ZeroEmit(const JumpSleigh &sleigh, PcodeEmit &to)
+            : zero(sleigh.zeroRegister), constants(sleigh.getConstantSpace()), next(to) {}
+        void dump(const Address &address, OpCode code, VarnodeData *output, VarnodeData *inputs,
+                  int4 count) override {
+            // Where a jump goes is no constant to Ghidra.
+            const bool jumps = code >= CPUI_BRANCH && code <= CPUI_RETURN && code != CPUI_CALLOTHER;
+            for (int4 i = 0; i < count && !jumps; ++i) {
+                if (inputs[i].space == zero.space && inputs[i].offset >= zero.offset
+                    && inputs[i].offset + inputs[i].size <= zero.offset + zero.size)
+                    inputs[i] = VarnodeData{constants, 0, inputs[i].size};
+            }
+            next.dump(address, code, output, inputs, count);
+        }
+    };
 
     using Operations = std::vector<rampage::RawOperation>;
 
@@ -639,6 +664,12 @@ private:
     }
 
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
+        if (zeroRegister.space == nullptr) return replaceKnown(emit, address);
+        ZeroEmit zeros(*this, emit);
+        return replaceKnown(zeros, address);
+    }
+
+    int4 replaceKnown(PcodeEmit &emit, const Address &address) const {
         if (tableRegister.space != nullptr && address.getSpace() == getDefaultCodeSpace()
             && reloadsTable(address.getOffset())) {
             const VarnodeData value{getConstantSpace(), table, tableRegister.size};
@@ -728,6 +759,7 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         jumpSleigh().probes = jumpSleigh().pcThunks ? JumpSleigh::Probes::x86
             : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64
             : archid.compare(0, 11, "AARCH64:LE:") == 0 ? JumpSleigh::Probes::arm64 : JumpSleigh::Probes::none;
+        if (archid.compare(0, 5, "MIPS:") == 0) jumpSleigh().zeroRegister = translate->getRegister("zero");
     }
 
 public:
