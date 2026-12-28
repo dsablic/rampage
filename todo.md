@@ -2326,7 +2326,8 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
 
 - [x] Encrypted/packed code regions detected per window; discovery skips them; PACE protector signature; real
   UPX-packed fixtures in `tests/fixtures/packed/`.
-- [ ] List the named entry points inside a skipped stretch as stubs instead of only counting them.
+- [x] (2026-12-28) List the named entry points inside a skipped stretch instead of only counting them: `list_functions`
+  gives 32 of them, those its filters select, under `unexplored_code`.
 - [ ] The x86 decode-share margin is thin (random bytes decode ~95% against the 97% threshold); entropy carries x86.
 
 ## Build diffing and annotation transfer (roadmap Phase 7, 2026-11-13)
@@ -2630,6 +2631,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   read MIPS32, and the Thumb far-`bl` rule no longer takes a `jal` for a jump. 3-14 missed of about 250 in six
   programs, 9-20 of 2,061 in OpenWrt's `libc.so`, no false start inside a function. Left: a leaf behind its caller's
   own return (`wctomb`/`wcrtomb`), chains that jump backwards to one nobody has found (`strtod`/`strtox`).
+- [ ] AArch64 and x86-64 programs without unwind tables (musl built without them, boot loaders): 10 to 18% of the
+  functions of four small static programs are not found once `.eh_frame` is removed, none with it. `tail_starts` and
+  `gap_starts` need an `EntryFrame` for them.
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
 - [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6): PDB types; virtual

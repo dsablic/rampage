@@ -1652,6 +1652,9 @@ pub fn funcs(
     }
     for unexplored in &page.unexplored_code {
         writeln!(out, "note: {} ({} known entry points inside)", unexplored.note, unexplored.known_entry_points)?;
+        for entry in &unexplored.entry_points {
+            writeln!(out, "  {:#018x}  {}", entry.address, entry.name)?;
+        }
     }
     if let Some(next) = &page.next {
         writeln!(out, "next: {next}")?;

@@ -19,7 +19,11 @@ fn noise(len: usize) -> Vec<u8> {
 
 /// The static musl fixture with `.text` replaced by noise, so its entry point lies in encrypted code.
 fn encrypted_project() -> Project {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/musl-static-x86_64.elf");
+    encrypted("musl-static-x86_64.elf")
+}
+
+fn encrypted(name: &str) -> Project {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin").join(name);
     let binary = Binary::open(&path).unwrap();
     let text = binary.sections.iter().find(|section| section.name == ".text").unwrap();
     let (offset, len) = (text.file_offset.unwrap() as usize, text.file_size as usize);
@@ -61,6 +65,28 @@ fn encrypted_code_is_reported_skipped_and_refused() {
     if let Err(error) = project.decompile_encrypted(inside) {
         assert!(!error.to_string().contains("judged encrypted"), "{error}");
     }
+}
+
+#[test]
+fn entry_points_in_encrypted_code_are_listed_as_the_query_selects_them() {
+    let project = encrypted("eval-target-sym-x86_64.elf");
+    let page = |query: FunctionsQuery| project.functions_page(&query).unwrap().unexplored_code;
+    let all = page(FunctionsQuery::default());
+    let known: usize = all.iter().map(|code| code.known_entry_points).sum();
+    assert!(known > 30, "{known}");
+    for code in &all {
+        assert_eq!(code.entry_points.len(), code.known_entry_points.min(32));
+        assert!(code.entry_points.iter().all(|entry| code.region.contains(entry.address)));
+        assert!(code.entry_points.is_sorted_by_key(|entry| entry.address));
+    }
+    let named = page(FunctionsQuery { name_contains: Some("stdio".into()), ..Default::default() });
+    let entries: Vec<_> = named.iter().flat_map(|code| &code.entry_points).collect();
+    assert!(!entries.is_empty() && entries.iter().all(|entry| entry.name.contains("stdio")), "{entries:?}");
+    assert_eq!(named.iter().map(|code| code.known_entry_points).sum::<usize>(), known);
+    let at = entries[0].address;
+    let (from, to) = (Some(format!("{at:#x}")), Some(format!("{:#x}", at + 1)));
+    let one = page(FunctionsQuery { from, to, ..Default::default() });
+    assert_eq!(one.iter().flat_map(|code| &code.entry_points).map(|entry| entry.address).collect::<Vec<_>>(), [at]);
 }
 
 #[test]

@@ -1191,6 +1191,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   32-bit ARM, and a `jal` into code the function also jumps to is a call (`frexp` calls itself). In six statically
   linked musl programs 3 to 14 of some 250 functions are missed now, 27 to 65 before; the found ones no longer span
   their neighbours.
+- `list_functions` lists entry points inside encrypted or packed code by address and name (`unexplored_code`, up to 32
+  of those the filters select) instead of only counting them.
 
 ## 1.22.1 (2026-12-05)
 

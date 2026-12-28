@@ -4376,7 +4376,8 @@ pub fn tools() -> Vec<Tool> {
             Group::Core,
             "list_functions",
             "Discovered functions by address with size, blocks and instructions. Filter with name_contains or \
-             from..to; page with offset/limit (default 100). unexplored_code: regions judged encrypted or packed.",
+             from..to; page with offset/limit (default 100). unexplored_code: regions judged encrypted or packed, \
+             with entry points in them.",
             |project, mut query: FunctionsQuery| {
                 query.limit = page_limit(query.limit);
                 project.functions_page(&query)

@@ -1226,7 +1226,10 @@ impl Project {
 
     /// [`Self::functions`], with the code regions discovery left unexplored and the metadata entry points in each.
     pub fn functions_page(&self, query: &FunctionsQuery) -> Result<crate::rows::FunctionsPage, ApiError> {
+        /// Most entry points listed of one region; a name or a range in the query selects others.
+        const MAX_ENTRY_POINTS: usize = 32;
         let page = self.functions(query)?;
+        let selects = self.function_selector(query)?;
         let starts: Vec<u64> = functions::from_symbols(&self.binary)
             .iter()
             .map(|function| function.address)
@@ -1239,6 +1242,12 @@ impl Project {
             .map(|region| crate::rows::UnexploredCode {
                 region: region.clone(),
                 known_entry_points: starts.iter().filter(|&&start| region.contains(start)).count(),
+                entry_points: starts
+                    .iter()
+                    .filter(|&&start| region.contains(start) && selects(start))
+                    .take(MAX_ENTRY_POINTS)
+                    .map(|&address| crate::rows::UnexploredEntry { address, name: self.function_name(address) })
+                    .collect(),
                 note: format!(
                     "not explored for functions: {}. Its symbols, exports and function starts are real entry points \
                      whose bytes only become code at run time; decompiling there is refused",
@@ -1555,17 +1564,9 @@ impl Project {
 
     pub fn functions(&self, query: &FunctionsQuery) -> Result<Page<FunctionRow>, ApiError> {
         let analysis = self.analysis()?;
+        let selects = self.function_selector(query)?;
         let annotations = self.annotations();
-        let matcher = Matcher::new(query.name_contains.as_deref());
-        let from = query.from.as_deref().map(|at| self.resolve(at)).transpose()?.unwrap_or(0);
-        let to = query.to.as_deref().map(|at| self.resolve(at)).transpose()?.unwrap_or(u64::MAX);
-        if from >= to {
-            return Err(ApiError::Invalid(format!("`from` {from:#x} must be below `to` {to:#x}; `to` is excluded")));
-        }
-        let selected = analysis.program.functions.iter().filter(|function| {
-            (from..to).contains(&function.address)
-                && (matcher.is_everything() || matcher.matches(&self.function_name_in(&annotations, function.address)))
-        });
+        let selected = analysis.program.functions.iter().filter(|function| selects(function.address));
         Ok(Page::of(selected, query.offset, query.limit).map(|function| FunctionRow {
             address: function.address,
             name: self.function_name_in(&annotations, function.address),
@@ -1578,6 +1579,21 @@ impl Project {
     /// The start of the function whose block contains `address`, preferring the latest-starting block.
     pub fn function_containing(&self, address: u64) -> Result<Option<u64>, ApiError> {
         Ok(self.analysis()?.function_containing(address))
+    }
+
+    /// Whether `query` selects the function at an address, by its place and its name.
+    fn function_selector(&self, query: &FunctionsQuery) -> Result<impl Fn(u64) -> bool, ApiError> {
+        let matcher = Matcher::new(query.name_contains.as_deref());
+        let from = query.from.as_deref().map(|at| self.resolve(at)).transpose()?.unwrap_or(0);
+        let to = query.to.as_deref().map(|at| self.resolve(at)).transpose()?.unwrap_or(u64::MAX);
+        if from >= to {
+            return Err(ApiError::Invalid(format!("`from` {from:#x} must be below `to` {to:#x}; `to` is excluded")));
+        }
+        let annotations = self.annotations();
+        Ok(move |address: u64| {
+            (from..to).contains(&address)
+                && (matcher.is_everything() || matcher.matches(&self.function_name_in(&annotations, address)))
+        })
     }
 
     /// Hashes, entropy, format details and hints, computed once per project.

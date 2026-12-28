@@ -292,29 +292,30 @@ components headers describe, `carve`'s first candidates, and ready-to-run `probe
 payload. Nothing is decoded. A filesystem image, DEX file or Intel HEX or S-record file gets its own pointer to
 the tool that reads it instead.
 
-Hints identify likely packing and missing hardening. Code is also judged for encrypted or packed stretches: every
-code section, every executable PE section, or the executable segments of an image without sections, in 4 KiB
-windows. Adjacent windows of at least 7.6 bits per byte form a run; its edges are trimmed in 512-byte blocks below
-7.0 bits, and the block holding the entry point is cut out, since the entry runs before anything could decrypt
-it. A run of at least 8 KiB of which at most 97% decodes as valid instructions (a sweep of up to 64 windows of
-1 KiB with the binary's own decoder) is reported as `likely_encrypted_or_packed` with those numbers in `triage`,
-`triage_report` and `binary_info` (`encrypted_or_packed_code`). A packer's clear stub or a firmware loader beside
-the payload stays code. Function discovery does not explore a judged run (it follows clear code up to it),
-`list_functions` names it under `unexplored_code` with the count of metadata entry points inside it, and `decompile`
-refuses addresses in it unless given `explore_encrypted=true`. On every fixture in the repository the highest
-window entropy is 6.88 bits per byte and the lowest decoded share 99.8%; random bytes decode at about 95% on
-x86-64, 93% on Thumb and 40% on ARM64. Permissive default databases are bundled; additional
-databases are supplied at runtime. Detection databases name likely packers, compilers,
-protectors, cryptors, installers, SFX stubs, joiners, linkers and runtimes. Besides rampage's own rules, the
-bundled database carries several hundred signatures converted from the [Detect It Easy](https://github.com/horsicq/Detect-It-Easy)
-database (MIT, pinned commit), limited to the conditions rampage tests exactly as DIE does (entry-point code,
-following relative jumps; bytes at a file offset or the overlay start; section, library, import and export names;
-pointer width). Each detection lists its `sources` (`rampage`, `detect_it_easy`) and the `versions` its rules
-name, and DIE-derived evidence names the DIE script and its authors. `tools/die_signatures.py` regenerates the
-data and reports every script it skipped and why. User PeID `userdb.txt` files are accepted, with warnings for
-malformed entries that are skipped. YARA runs through embedded yara-x, while Mandiant capa rules use imports,
-exports and strings only: file-scope features, not instruction/function-level capa analysis. Built-in
-[capability rules](capabilities.md) use corroborated evidence. Every hit is a triage signal, not proof.
+Hints identify likely packing and missing hardening. Code is also judged for encrypted or packed stretches: every code
+section, every executable PE section, or the executable segments of an image without sections, in 4 KiB windows.
+Adjacent windows of at least 7.6 bits per byte form a run; its edges are trimmed in 512-byte blocks below 7.0 bits,
+and the block holding the entry point is cut out, since the entry runs before anything could decrypt it. A run of at
+least 8 KiB of which at most 97% decodes as valid instructions (a sweep of up to 64 windows of 1 KiB with the binary's
+own decoder) is reported as `likely_encrypted_or_packed` with those numbers in `triage`, `triage_report` and
+`binary_info` (`encrypted_or_packed_code`). A packer's clear stub or a firmware loader beside the payload stays code.
+Function discovery does not explore a judged run (it follows clear code up to it), `list_functions` names it under
+`unexplored_code` with the count of metadata entry points inside it and the first 32 that `name_contains`, `from` and
+`to` select (`entry_points`: address and name), and `decompile` refuses addresses in it unless given
+`explore_encrypted=true`. On every fixture in the repository the highest window entropy is 6.88 bits per byte and the
+lowest decoded share 99.8%; random bytes decode at about 95% on x86-64, 93% on Thumb and 40% on ARM64. Permissive
+default databases are bundled; additional databases are supplied at runtime. Detection databases name likely packers,
+compilers, protectors, cryptors, installers, SFX stubs, joiners, linkers and runtimes. Besides rampage's own rules,
+the bundled database carries several hundred signatures converted from the [Detect It
+Easy](https://github.com/horsicq/Detect-It-Easy) database (MIT, pinned commit), limited to the conditions rampage
+tests exactly as DIE does (entry-point code, following relative jumps; bytes at a file offset or the overlay start;
+section, library, import and export names; pointer width). Each detection lists its `sources` (`rampage`,
+`detect_it_easy`) and the `versions` its rules name, and DIE-derived evidence names the DIE script and its authors.
+`tools/die_signatures.py` regenerates the data and reports every script it skipped and why. User PeID `userdb.txt`
+files are accepted, with warnings for malformed entries that are skipped. YARA runs through embedded yara-x, while
+Mandiant capa rules use imports, exports and strings only: file-scope features, not instruction/function-level capa
+analysis. Built-in [capability rules](capabilities.md) use corroborated evidence. Every hit is a triage signal, not
+proof.
 
 The corresponding MCP tools are `detect_tools`, `yara_scan`, `capa_detect` and `capabilities`. A spec-derived
 constant database finds AES, DES, Blowfish, SHA/MD5, ChaCha, CRC, Deflate, Base64 and curve-parameter tables.

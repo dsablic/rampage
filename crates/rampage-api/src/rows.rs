@@ -403,8 +403,20 @@ pub struct FunctionsPage {
 pub struct UnexploredCode {
     #[serde(flatten)]
     pub region: rampage_analysis::code_integrity::CodeRegion,
+    /// How many lie in the region.
     pub known_entry_points: usize,
+    /// The first of those the query selects, by address.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entry_points: Vec<UnexploredEntry>,
     pub note: String,
+}
+
+/// An entry point whose code cannot be read yet.
+#[derive(Debug, Serialize)]
+pub struct UnexploredEntry {
+    #[serde(serialize_with = "rampage_arch::hex::address")]
+    pub address: u64,
+    pub name: String,
 }
 
 #[derive(Debug, Serialize)]
