@@ -522,6 +522,10 @@
     "../firmware/embedded-libs-picolibc.elf": {
       "toolchain": "arm-none-eabi-gcc",
       "built": "tools/embedded-signatures/build.py fixture, Cortex-M33 -O2, picolibc 1.8.10 of Zephyr SDK 1.0.1 (arm-zephyr-eabi-gcc 14.3.0), FreeRTOS; stripped twin"
+    },
+    "../firmware/embedded-libs-mcux.elf": {
+      "toolchain": "arm-none-eabi-gcc",
+      "built": "tools/embedded-signatures/build.py fixture, MK64F12 (Cortex-M4F) -O2, newlib-nano, MCUXpresso SDK 2.13.0; stripped twin"
     }
   },
   "excluded": {

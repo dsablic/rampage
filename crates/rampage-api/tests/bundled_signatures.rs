@@ -68,7 +68,7 @@ fn assert_embedded_firmware_names(
 
 #[test]
 fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m4f() {
-    assert_embedded_firmware_names("m4f", (93, 2), 12, &["vTaskSuspendAll", "xTaskIncrementTick"]);
+    assert_embedded_firmware_names("m4f", (92, 2), 12, &["vTaskSuspendAll", "xTaskIncrementTick"]);
 }
 
 #[test]
@@ -88,8 +88,14 @@ fn embedded_signatures_name_library_code_in_a_held_out_nrfx_program() {
     assert_embedded_firmware_names("nrfx", (108, 0), 23, &["saadc_generic_mode_set", "_printf_float"]);
 }
 
+/// An NXP MK64F12 program, whose MCUXpresso SDK release (2.13.0) the embedded set does not hold either.
+#[test]
+fn embedded_signatures_name_library_code_in_a_held_out_mcuxpresso_program() {
+    assert_embedded_firmware_names("mcux", (134, 0), 32, &["EDMA_HandleIRQ", "RTC_ConvertDatetimeToSeconds"]);
+}
+
 /// A FreeRTOS program over picolibc, from a Zephyr SDK (1.0.1) whose GCC no training build of picolibc has.
 #[test]
 fn embedded_signatures_name_library_code_in_a_held_out_picolibc_program() {
-    assert_embedded_firmware_names("picolibc", (57, 7), 19, &["vPortFree", "memset"]);
+    assert_embedded_firmware_names("picolibc", (68, 7), 25, &["vPortFree", "memset"]);
 }

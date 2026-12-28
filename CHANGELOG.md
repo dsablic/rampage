@@ -1161,9 +1161,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   wrong. A function the SDK puts in the place of a C library one has the name it replaces (`printf`).
 - Nordic's nrfx peripheral drivers are recognised in nRF51, nRF52, nRF53 and nRF91 firmware (nrfx 1.8.6, 2.11.0 and
   3.5.0). In four test programs built with other nrfx releases, 665 of 889 library functions are named (483 before).
-- picolibc, the C library of Zephyr and nRF Connect firmware, is recognised as Zephyr SDK 0.16 and 0.17 ship it. In
-  three test programs built with SDK 0.17.0, 524 of 660 library functions are named (326 before). The GCC 14 build of
-  SDK 1.0 gains almost nothing yet.
+- picolibc, the C library of Zephyr and nRF Connect firmware, is recognised, as Zephyr's SDK ships it and as other GCC
+  releases compile it. In three test programs built with Zephyr SDK 0.17.0, 525 of 660 library functions are named
+  (326 before); in two with GCC 13, 337 of 432.
+- NXP's MCUXpresso peripheral drivers (SDK 2.11 and 2.16) are recognised in Kinetis, LPC and i.MX RT firmware. In
+  three test programs built with SDK 2.13, 636 of 766 library functions are named (376 before), none wrong.
 - More library functions of Cortex-M firmware are named from their callers, where training holds several versions of
   the caller and what its callees do tells them apart.
 - `query_debugger` and `runtime debugger query` list the call stack of a thread in a stopped LLDB session

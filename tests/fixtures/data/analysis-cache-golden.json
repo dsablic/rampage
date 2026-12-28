@@ -177,6 +177,7 @@
     "firmware/elf-cortex-m-flashcrc.elf": "563bd9e5b7a7039d4f7656e1825f77105237bf5e70846ce83d06d99dd2dd8486",
     "firmware/embedded-libs-m0.elf": "3b60df4cfdab48a1f93e33eff4caec74da445f4d3f0fb314d96b657995670649",
     "firmware/embedded-libs-m4f.elf": "5d79c62fa6e76e1670b3b3de6dd583a8b7dd9396d0ab1e322927afae927cdbf9",
+    "firmware/embedded-libs-mcux.elf": "f304b83776562ca1152437497d4fb2fda4325c2b6b5fa749e276f1626017c81e",
     "firmware/embedded-libs-nrfx.elf": "963dbbc421ba20827c5c0dc41fde0ddb28bba10b94e7172405a136e352b8645a",
     "firmware/embedded-libs-pico.elf": "ced3f4932a83ec72df409ee568835db150ea7a4db07c2972908c631e141f2bf5",
     "firmware/embedded-libs-picolibc.elf": "0b6edb66b2fbd46f4f58321200a2d64be04a5e2663e23db1d4d205d97289919b",

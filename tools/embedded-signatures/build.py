@@ -6,9 +6,10 @@ Subcommands:
   fetch        download the pinned toolchains and source archives into WORK/dl, check their SHA-256 and unpack them
                into WORK/tc/<release> and WORK/src/<name>
   refs         link symbolized reference ELFs (WORK/refs/*.elf) from the training toolchains' newlib, newlib-nano,
-               libm and libgcc archives, from Zephyr's picolibc, and from FreeRTOS, STM32F4 HAL/LL, Pico SDK and
-               nrfx sources compiled at several optimisation levels; `--config hooks` links the kernels with every application hook on
-               (WORK/refs-hooks), which the operand tier and the call graph also train on
+               libm and libgcc archives, from Zephyr's picolibc, and from FreeRTOS, STM32F4 HAL/LL, Pico SDK, nrfx,
+               MCUXpresso and picolibc sources compiled at several optimisation levels; `--config hooks` links the
+               kernels with every application hook on (WORK/refs-hooks), which the operand tier and the call graph
+               also train on
   compiler-rt  build LLVM compiler-rt builtins references with clang (--clang, default Homebrew llvm@22; LLVM's own
                22.1.8 release does as well)
   fixture      build the held-out firmware fixtures with a toolchain not used for training (14.3.rel1); with --eval,
@@ -119,6 +120,14 @@ SOURCES = {
         "https://github.com/STMicroelectronics/cmsis-device-f4/archive/refs/tags/v2.6.10.tar.gz",
         "b0566d2e07f6f38d69f3ba78ffa8bbac6f393c5b0fa31dd9e84f2ab42994fe7b",
     ),
+    "mcux-2.11.0": (
+        "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.11.0.tar.gz",
+        "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+    ),
+    "mcux-2.16.000": (
+        "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.16.000.tar.gz",
+        "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
+    ),
     "cmsis5": (
         "https://github.com/ARM-software/CMSIS_5/archive/refs/tags/5.9.0.tar.gz",
         "9ce693dd15c41f02506adda79323c077912b3211303ca0d9b28b8ebe735a7031",
@@ -156,6 +165,20 @@ PICOLIBC_VERSIONS = {
     "zephyr-1.0.1": "1.8.10",
 }
 PICOLIBC_TRAINING = ["zephyr-0.16.8", "zephyr-0.17.4"]
+# Compiled from source too, as its SDK configures it, at the levels Zephyr's SDK builds it (-Os in 0.16 and 0.17, both
+# in 1.0). The older release and the older training compilers add 700 KB of data for 12 names on the dev split.
+PICOLIBC_SOURCE = "zephyr-0.17.4"
+PICOLIBC_COMPILERS = ["12.3.rel1", "13.3.rel1", "15.2.rel1"]
+PICOLIBC_OPTIMISATIONS = ["Os", "O2"]
+PICOLIBC_URL = "https://github.com/picolibc/picolibc/archive/refs/tags/{v}.tar.gz"
+PICOLIBC_SHA256 = {
+    "1.8.8": "b7acd0094b3c2c265e0f41bfa9d29ab85a47e1a02d65cf4929b1886158e8c261",
+    "1.8.10": "d1fc2a20f217472f8d9da084a519a25678e8d91852a41c7f3f1840d3508f7163",
+}
+# What picolibc's meson.build passes to GCC.
+PICOLIBC_FLAGS = ["-std=c18", "-nostdlib", "-D_LIBC", "-U_FORTIFY_SOURCE", "-fno-common", "-frounding-math",
+                  "-fsignaling-nans", "-fno-builtin-copysignl", "-fno-stack-protector", "-ffunction-sections",
+                  "-fdata-sections", "-ftls-model=local-exec", "-w"]
 PICOLIBC_DEV, PICOLIBC_HELD_OUT = "zephyr-0.17.0", "zephyr-1.0.1"
 
 # Library releases training does not use, for the dev split.
@@ -167,6 +190,10 @@ DEV_SOURCES = {
     "nrfx-v2.5.0": (
         "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v2.5.0.tar.gz",
         "be1fc4e904cfdb071f0f86d5c0303c888d96635df2a7e7dcbb1093cacca9dafa",
+    ),
+    "mcux-2.13.0": (
+        "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.13.0.tar.gz",
+        "8cd0cea681b0f10263e69eb13b8db2a8b06d8a0259fe066fbd94967c7e907b96",
     ),
     "nrfx-v3.9.0": (
         "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.9.0.tar.gz",
@@ -239,6 +266,12 @@ def zephyr_sdk(work, release):
     return f"{release}.tar.xz", url, digest, work / "tc" / release, 1
 
 
+def picolibc_archive(work, version):
+    """What `fetch` needs of picolibc's source."""
+    name = f"picolibc-{version}"
+    return f"{name}.tar.gz", PICOLIBC_URL.format(v=version), PICOLIBC_SHA256[version], work / "src" / name, 1
+
+
 def fetch(work, dev=False):
     """The pinned training and held-out inputs; with `dev`, instead the dev toolchains, the 13.3 toolchain the dev
     split's configuration cells use and the negative libraries' sources."""
@@ -247,7 +280,7 @@ def fetch(work, dev=False):
     if dev:
         items = [(f"{release}.tar.{url.rsplit('.', 1)[1]}", url, digest, work / "tc" / release, 1)
                  for release, (url, digest) in DEV_TOOLCHAINS.items()]
-        items.append(zephyr_sdk(work, PICOLIBC_DEV))
+        items += [zephyr_sdk(work, PICOLIBC_DEV), picolibc_archive(work, PICOLIBC_VERSIONS[PICOLIBC_DEV])]
         items.append(("arm-13.3.rel1.tar.xz", ARM_URL.format(v="13.3.rel1"), TOOLCHAINS["13.3.rel1"],
                       work / "tc" / "13.3.rel1", 1))
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1)
@@ -258,6 +291,7 @@ def fetch(work, dev=False):
                  for v, digest in TOOLCHAINS.items()]
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1) for name, (url, digest) in SOURCES.items()]
         items += [zephyr_sdk(work, release) for release in [*PICOLIBC_TRAINING, PICOLIBC_HELD_OUT]]
+        items.append(picolibc_archive(work, PICOLIBC_VERSIONS[PICOLIBC_SOURCE]))
         # Only compiler-rt's directory of the LLVM monorepo archive is unpacked.
         items.append(("llvm-project-22.1.8.src.tar.xz", COMPILER_RT_URL, COMPILER_RT_SHA256,
                       work / "src" / "compiler-rt-22.1.8", 2))
@@ -278,8 +312,9 @@ def fetch(work, dev=False):
 
 
 def unpack(archive, destination, strip):
-    """Extracts `archive` without its first `strip` path components (2: only the LLVM monorepo's compiler-rt) into a
-    temporary sibling directory, then renames it into place, so an interrupted run leaves no partial tree."""
+    """Extracts `archive` without its first `strip` path components (2: only the LLVM monorepo's compiler-rt; of an
+    MCUXpresso SDK, only MCUX_UNPACK) into a temporary sibling directory, then renames it into place, so an
+    interrupted run leaves no partial tree."""
     staging = destination.with_name(destination.name + ".partial")
     if staging.exists():
         shutil.rmtree(staging)
@@ -290,6 +325,8 @@ def unpack(archive, destination, strip):
         if strip == 2 and (len(parts) < 2 or parts[1] != "compiler-rt"):
             return None
         parts = parts[strip:]
+        if destination.name.startswith("mcux-") and not MCUX_UNPACK.match("/".join(parts)):
+            return None
         return str(Path(*parts)) if parts else None
 
     with tarfile.open(archive) as tar:
@@ -411,6 +448,39 @@ def size_functions(path):
     path.write_bytes(data)
 
 
+def unsize_assertions(path):
+    """Takes the size from each function GCC splits off (`X.part.0`) in the ELF object at `path` that only reports a
+    failed assertion. Such functions differ in nothing but a line number, which another release's function can share,
+    so no signature may learn them; the call graph still names them after their callers."""
+    data = bytearray(path.read_bytes())
+    sections_at, = struct.unpack_from("<I", data, 32)
+    entry_size, count = struct.unpack_from("<HH", data, 46)
+    # Of each section header: type, address, offset, size, link, info.
+    sections = [struct.unpack_from("<IIIIIIII", data, sections_at + entry_size * index)[1:] for index in range(count)]
+    table = next(section for section in sections if section[0] == 2)  # SHT_SYMTAB
+    strings = sections[table[5]][3]
+
+    def symbol(index):
+        at = table[3] + 16 * index
+        name, value, size, info, _, section = struct.unpack_from("<IIIBBH", data, at)
+        return at, data[strings + name:data.index(b"\0", strings + name)].decode(), value & ~1, size, info & 15, section
+
+    calls = {}
+    for kind, _, _, offset, size, _, target in sections:
+        if kind == 9:  # SHT_REL
+            for at in range(offset, offset + size, 8):
+                where, info = struct.unpack_from("<II", data, at)
+                if info & 0xFF in (10, 30):  # R_ARM_THM_CALL, R_ARM_THM_JUMP24
+                    calls.setdefault(target, []).append((where, symbol(info >> 8)[1]))
+    for index in range(table[4] // 16):
+        at, name, start, size, kind, section = symbol(index)
+        if kind == 2 and ".part." in name and size <= 32:  # STT_FUNC
+            called = [callee for where, callee in calls.get(section, []) if start <= where < start + size]
+            if called == ["__assert_func"]:
+                struct.pack_into("<I", data, at + 8, 0)
+    path.write_bytes(data)
+
+
 def library_refs(toolchain, out):
     jobs = []
     for core in CORES:
@@ -437,6 +507,78 @@ def picolibc_refs(toolchain, out):
         jobs.append((out / f"picolibc-{name}.elf", ["--whole-archive", archive, "--no-whole-archive", libgcc]))
         jobs.append((out / f"libgcc-picolibc-{name}.elf", ["--whole-archive", libgcc, "--no-whole-archive", archive]))
     return jobs
+
+
+def picolibc_source(root, member):
+    """The source file of an archive member: meson names an object after its path, with underscores for slashes, or
+    (the malloc and string functions built apart) after the file alone."""
+    def walk(directory, name):
+        if (directory / name).is_file():
+            return directory / name
+        for at in [index for index, letter in enumerate(name) if letter == "_"]:
+            if (directory / name[:at]).is_dir():
+                if found := walk(directory / name[:at], name[at + 1:]):
+                    return found
+        return None
+
+    name = member.removesuffix(".o")
+    newlib = root / "newlib"
+    places = [newlib, *(newlib / "libc" / place for place in ("machine/arm", "stdlib", "string"))]
+    return next((found for place in places if (found := walk(place, name))), None)
+
+
+def picolibc_configuration(toolchain, headers, directory):
+    """The include flags of the picolibc.h `toolchain` gets, before those of `headers`: a copy in `directory` without
+    thread-local storage if the compiler only emulates it (Arm's), as picolibc's meson.build decides."""
+    if toolchain.release in ZEPHYR_SDKS:
+        return []
+    text = (headers / "picolibc.h").read_text()
+    text = re.sub(r"^#define (\w*(?:PICOLIBC_TLS|NEWLIB_TLS|THREAD_LOCAL_STORAGE)\w*)$", r"#undef \1", text, flags=re.M)
+    (directory / "picolibc.h").write_text(text)
+    return [f"-I{directory}"]
+
+
+def build_picolibc(work, toolchain, release, core, optimisation, archive, skip=None):
+    """Compiles picolibc from source with `toolchain` into `archive`, as `release` of Zephyr's SDK configures it: the
+    files its archive holds, its generated picolibc.h and the architecture flags of the core's multilib (not a CPU's,
+    which schedule differently), without the members `skip` matches. With the SDK's own compiler nearly every function
+    is the archive's."""
+    sdk = Toolchain(work, release)
+    headers, prebuilt = sdk.picolibc(core)
+    root = work / "src" / f"picolibc-{PICOLIBC_VERSIONS[release]}"
+    multilib = prebuilt.relative_to(headers.parent / sdk.triple / "lib").as_posix()
+    listing = run([toolchain.gcc, "-print-multi-lib"]).stdout.split()
+    flags = next(line.split(";")[1] for line in listing if line.split(";")[0] == multilib)
+    flags = [f"-{flag}" for flag in flags.split("@") if flag]
+    build = archive.with_suffix(".obj")
+    build.mkdir(parents=True, exist_ok=True)
+    configuration = picolibc_configuration(toolchain, headers, build)
+    flags += [f"-{optimisation}", *PICOLIBC_FLAGS, *configuration, f"-I{headers}"]
+    places = ["libc/include", "libm/common", "libc/locale", "libc/tinystdio", "libc/stdlib", "libc/string", "libc/time",
+              "libc/ctype"]
+    flags += [f"-I{root / 'newlib' / place}" for place in places]
+    objects = []
+    for member in dict.fromkeys(run([sdk.tool("ar"), "t", prebuilt / "libc.a"]).stdout.split()):
+        if skip and skip.match(member):
+            continue
+        source = picolibc_source(root, member)
+        if source is None:
+            raise RuntimeError(f"{root}: no source file for {member}")
+        objects.append(build / member)
+        run([toolchain.gcc, *flags, f"-I{source.parent}", "-c", source, "-o", objects[-1]])
+    archive.unlink(missing_ok=True)
+    run([toolchain.tool("ar"), "rcs", archive, *objects])
+    shutil.rmtree(build)
+
+
+def picolibc_source_ref(work, toolchain, release, core, optimisation, out):
+    name = f"picolibc-{PICOLIBC_VERSIONS[release]}-source-{optimisation}-gcc{toolchain.version}-{core}"
+    archive = work / "build" / f"{name}.a"
+    # XDR's functions for types of one size are the same code, and firmware has no use for them.
+    build_picolibc(work, toolchain, release, core, optimisation, archive, re.compile("libc_xdr_"))
+    _, libgcc = toolchain.libraries(core)
+    link_reference(toolchain, out / f"{name}.elf", ["--whole-archive", archive, "--no-whole-archive", libgcc])
+    archive.unlink()
 
 
 def configuration_flags(core):
@@ -622,6 +764,26 @@ def build_pico(work, toolchain, sdk, chip, optimisation, out):
 
 
 # nrfx chip -> (core, definitions, the names its template configuration and its system file go by).
+# NXP's MCUXpresso SDK: chip -> (the core its flags are for, the part number its headers need, what its files' names
+# add for the core). MK22F51212 is the dev split's.
+MCUX_CHIPS = {
+    "LPC845": ("m0", "LPC845M301JBD64", ""),
+    "MK64F12": ("m4f", "MK64FN1M0VLL12", ""),
+    "MIMXRT1062": ("m7d", "MIMXRT1062DVL6A", ""),
+    "LPC55S69": ("m33", "LPC55S69JBD100_cm33_core0", "_cm33_core0"),
+    "MK22F51212": ("m4f", "MK22FN512VLH12", ""),
+}
+MCUX_RELEASES = {
+    "mcux-2.11.0": ["LPC845", "MK64F12", "MIMXRT1062", "LPC55S69"],
+    "mcux-2.16.000": ["LPC845", "MK64F12", "MIMXRT1062", "LPC55S69"],
+}
+MCUX_OPTIMISATIONS = ["Os", "O2"]
+# With the drivers' assertions, as projects without NDEBUG build them, and without.
+MCUX_VARIANTS = {"assert": [], "ndebug": ["-DNDEBUG"]}
+# Drivers over CMSIS-DSP, and one that needs the project's cache choice.
+MCUX_SKIP = {"fsl_powerquad_cmsis.c", "fsl_dcp.c", "fsl_prince.c"}
+# What `fetch` unpacks of an SDK archive: the drivers and these chips' directories.
+MCUX_UNPACK = re.compile(rf"(drivers|devices/({'|'.join(MCUX_CHIPS)}))/|COPYING")
 NRFX_CHIPS = {
     "nrf51822": ("m0", ["NRF51", "NRF51822_XXAA"], ["nrf51"]),
     "nrf52832": ("m4f", ["NRF52832_XXAA"], ["nrf52832", "nrf52"]),
@@ -684,6 +846,45 @@ def build_nrfx(work, toolchain, release, chip, glue, optimisation, out):
     name = f"{release}-{chip}-{glue}-gcc{toolchain.version}-{core}-{optimisation}"
     build = work / "build" / name
     objects, _ = compile_nrfx(work, toolchain, release, chip, HERE / "nrfx" / glue, optimisation, build)
+    link_reference(toolchain, out / f"{name}.elf", objects)
+    shutil.rmtree(build)
+
+
+def compile_mcux(work, toolchain, release, chip, variant, optimisation, build):
+    """Compiles the MCUXpresso drivers the SDK lists for `chip` (its all_lib_device CMake file), with their FreeRTOS
+    and DMA layers, and the chip's system file. Returns the objects and the flags."""
+    source = (work / "src" / release).resolve()
+    core, part, suffix = MCUX_CHIPS[chip]
+    device = source / "devices" / chip
+    listing = (device / f"all_lib_device_{chip}{suffix}.cmake").read_text()
+    listed = set(re.findall(r"include\((driver_[\w-]+)\)", listing))
+    here = r"\$\{CMAKE_CURRENT_LIST_DIR\}/"
+    directories = [source / path for path in re.findall(here + r"\.\./\.\./(drivers/[\w/]+)", listing)]
+    directories.append(device / "drivers")
+    sources = []
+    for script in [path for directory in directories for path in sorted(directory.glob("driver_*.cmake"))]:
+        if script.stem in listed:
+            names = re.findall(here + r"(\S+\.c)\b", script.read_text())
+            sources += [(script.parent / name).resolve() for name in names]
+    sources = [path for path in dict.fromkeys(sources) if path.name not in MCUX_SKIP]
+    kernel = work / "src" / "freertos-V10.6.2"
+    port = kernel / "portable" / "GCC" / FREERTOS_PORTS[core]
+    flags = [*CORES[core], f"-{optimisation}", "-ffunction-sections", "-fdata-sections", "-g0", "-w", f"-DCPU_{part}"]
+    flags += [*configuration_flags(core), *variant]
+    includes = [device, *directories, work / "src" / "cmsis5" / "CMSIS" / "Core" / "Include"]
+    includes += [HERE / "freertos-full", kernel / "include", port]
+    flags += [f"-I{path}" for path in includes]
+    objects = compile_objects(toolchain, flags, [*sources, device / f"system_{chip}{suffix}.c"], build)
+    return objects, flags
+
+
+def build_mcux(work, toolchain, release, chip, variant, optimisation, out):
+    core = MCUX_CHIPS[chip][0]
+    name = f"{release}-{chip}-{variant}-gcc{toolchain.version}-{core}-{optimisation}"
+    build = work / "build" / name
+    objects, _ = compile_mcux(work, toolchain, release, chip, MCUX_VARIANTS[variant], optimisation, build)
+    for path in objects:
+        unsize_assertions(path)
     link_reference(toolchain, out / f"{name}.elf", objects)
     shutil.rmtree(build)
 
@@ -755,6 +956,10 @@ def refs(work, releases, out, configs=None):
             toolchain = Toolchain(work, release)
             if configs is None:
                 zephyr = release in ZEPHYR_SDKS
+                if release in PICOLIBC_COMPILERS:
+                    for core, optimisation in itertools.product(CORES, PICOLIBC_OPTIMISATIONS):
+                        tasks.append(pool.submit(picolibc_source_ref, work, toolchain, PICOLIBC_SOURCE, core,
+                                                 optimisation, out))
                 for output, inputs in (picolibc_refs if zephyr else library_refs)(toolchain, out):
                     tasks.append(pool.submit(link_reference, toolchain, output, inputs))
                 for optimisation in OPTIMISATIONS:
@@ -767,6 +972,9 @@ def refs(work, releases, out, configs=None):
                 for name, chips in ({} if zephyr else NRFX_RELEASES).items():
                     for chip, glue, optimisation in itertools.product(chips, NRFX_GLUES, NRFX_OPTIMISATIONS):
                         tasks.append(pool.submit(build_nrfx, work, toolchain, name, chip, glue, optimisation, out))
+                for name, chips in ({} if zephyr else MCUX_RELEASES).items():
+                    for chip, variant, optimisation in itertools.product(chips, MCUX_VARIANTS, MCUX_OPTIMISATIONS):
+                        tasks.append(pool.submit(build_mcux, work, toolchain, name, chip, variant, optimisation, out))
             for kernel, own in FREERTOS_CONFIGS.items():
                 if configs == ["hooks"] and "cube" in own:
                     continue
@@ -790,6 +998,8 @@ FIXTURES = {
 PICO_FIXTURE = ("embedded-libs-pico", "rp2040", "O2")
 # The nrfx fixture, dev-nrfx likewise.
 NRFX_FIXTURE = ("embedded-libs-nrfx", "nrf52840", "nrfx-v3.9.0", "O2")
+# The MCUXpresso program of the dev split, on a chip training has: chip, SDK release, optimisation.
+MCUX_FIXTURE = ("embedded-libs-mcux", "MK64F12", "mcux-2.13.0", "O2")
 # The dev split's FreeRTOS program over the picolibc of the held-out Zephyr SDK release (GCC 14.3): core, optimisation.
 PICOLIBC_FIXTURE = ("embedded-libs-picolibc", "m33", "O2")
 
@@ -842,6 +1052,10 @@ def fixture(work, release, destination, evaluator=None):
     name, chip, sources, optimisation = NRFX_FIXTURE
     elf = destination / name / f"{name}.elf"
     program, library = build_nrfx_firmware(work, toolchain, chip, sources, optimisation, "nano", elf)
+    commit_program(work, evaluator, name, elf, library, program)
+    name, chip, sources, optimisation = MCUX_FIXTURE
+    elf = destination / name / f"{name}.elf"
+    program, library = build_mcux_firmware(work, toolchain, chip, sources, optimisation, "nano", elf)
     commit_program(work, evaluator, name, elf, library, program)
     name, core, optimisation = PICOLIBC_FIXTURE
     elf = destination / name / f"{name}.elf"
@@ -920,20 +1134,33 @@ DEV_CELLS.update({
     "dev-nrfx-gcc13.2-nrf5340-O2": ("13.2.rel1", "nrf5340", "O2", "nano", False, "nrfx-v3.9.0"),
     "dev-nrfx-gcc13.3-nrf52832-O3": ("13.3.rel1", "nrf52832", "O3", "nano", False, "nrfx-v2.5.0"),
     "dev-nrfx-gcc12.2-nrf51822-Os": ("12.2.rel1", "nrf51822", "Os", "nano", False, "nrfx-v2.5.0"),
+    "dev-mcux-gcc12.2-MK22F51212-Os": ("12.2.rel1", "MK22F51212", "Os", "nano", False, "mcux-2.13.0"),
+    "dev-mcux-gcc13.2-LPC55S69-O2": ("13.2.rel1", "LPC55S69", "O2", "nano", False, "mcux-2.13.0"),
+    "dev-mcux-gcc13.2-LPC845-Os": ("13.2.rel1", "LPC845", "Os", "nano", False, "mcux-2.13.0"),
     "dev-picolibc-nrf5340-Os": (PICOLIBC_DEV, "nrf5340", "Os", "picolibc", False, "nrfx-v3.9.0"),
     "dev-picolibc-m0-Os": (PICOLIBC_DEV, "m0", "Os", "picolibc", False, "dev-app"),
     "dev-picolibc-m4f-O2": (PICOLIBC_DEV, "m4f", "O2", "picolibc", True, "dev-app"),
+    "dev-picolibc-gcc13.2-m4f-O2": ("13.2.rel1", "m4f", "O2", "picolibc-O2", False, "dev-app"),
+    "dev-picolibc-gcc13.2-m0-Os": ("13.2.rel1", "m0", "Os", "picolibc-Os", False, "dev-app"),
 })
 DEV_HAL_MODULES = ["", "_cortex", "_rcc", "_gpio", "_spi", "_i2c", "_adc", "_adc_ex", "_crc", "_dma", "_pwr"]
 
 
-def libc_flags(toolchain, core, libc):
+def libc_flags(work, toolchain, core, libc):
     """The compiler flags, sources and linker flags of a program over `libc`: "nano" and "full" newlib as Arm's
-    toolchain ships them, or a Zephyr SDK's "picolibc" with dev-picolibc for a platform."""
-    if libc == "picolibc":
-        headers, archive = toolchain.picolibc(core)
-        link = ["-nostdlib", f"-L{archive}", "-lm", "-lc", "-lgcc"]
-        return [f"-isystem{headers}"], [HERE / "dev-picolibc" / "platform.c"], link
+    toolchain ships them, or with dev-picolibc for a platform "picolibc" as a Zephyr SDK ships it, or "picolibc-O2"
+    (or another level), the dev release compiled with an Arm toolchain."""
+    if libc.startswith("picolibc"):
+        if libc == "picolibc":
+            headers, directory = toolchain.picolibc(core)
+            configuration = []
+        else:
+            headers, _ = Toolchain(work, PICOLIBC_DEV).picolibc(core)
+            directory = work / "build" / f"{libc}-gcc{toolchain.version}-{core}"
+            build_picolibc(work, toolchain, PICOLIBC_DEV, core, libc.split("-")[1], directory / "libc.a")
+            configuration = picolibc_configuration(toolchain, headers, directory)
+        link = ["-nostdlib", f"-L{directory}", "-lc", "-lgcc"]
+        return [*configuration, f"-isystem{headers}"], [HERE / "dev-picolibc" / "platform.c"], link
     return [], [], [*(["--specs=nano.specs"] if libc == "nano" else []), "--specs=nosys.specs", "-nostartfiles", "-lm"]
 
 
@@ -961,7 +1188,7 @@ def build_firmware(work, toolchain, core, optimisation, libc, hal, app, output):
         hal_source = work / "src" / "f4hal-v1.8.3" / "Src"
         sources += [hal_source / f"stm32f4xx_hal{module}.c" for module in DEV_HAL_MODULES]
         sources += [work / "src" / "cmsis-device-f4-v2.6.10" / "Source" / "Templates" / "system_stm32f4xx.c"]
-    headers, platform, libraries = libc_flags(toolchain, core, libc)
+    headers, platform, libraries = libc_flags(work, toolchain, core, libc)
     flags += [*headers, *(f"-I{path}" for path in includes)]
     sources = [*sources[:2], *platform, *sources[2:]]
     objects = compile_objects(toolchain, flags, sources, build / "obj")
@@ -1025,18 +1252,35 @@ def build_nrfx_firmware(work, toolchain, chip, release, optimisation, libc, outp
     else:
         drivers += ["UARTE", "UARTE0", "TWIM", "TWIM1", "SPIM", "SPIM2", "SAADC", "PWM", "PWM0"]
     objects, flags = compile_nrfx(work, toolchain, release, chip, HERE / "dev-nrfx", optimisation, build, drivers)
+    core = NRFX_CHIPS[chip][0]
+    return link_drivers(work, toolchain, core, libc, HERE / "dev-nrfx" / "main.c", objects, flags, build, output)
+
+
+def build_mcux_firmware(work, toolchain, chip, release, optimisation, libc, output):
+    """Links dev-mcux over `release`'s drivers for `chip`, as build_nrfx_firmware does dev-nrfx."""
+    build = work / "build" / output.stem
+    if build.exists():
+        shutil.rmtree(build)
+    objects, flags = compile_mcux(work, toolchain, release, chip, [], optimisation, build)
+    family = "KINETIS" if chip.startswith("MK") else "LPC55" if chip.startswith("LPC55") else "LPC8"
+    flags = [*flags, f"-DMETER_{family}"]
+    main = HERE / "dev-mcux" / "main.c"
+    return link_drivers(work, toolchain, MCUX_CHIPS[chip][0], libc, main, objects, flags, build, output)
+
+
+def link_drivers(work, toolchain, core, libc, main, objects, flags, build, output):
+    """Links the program `main` over a vendor's drivers (`objects`, compiled in `build`, which it removes) for a chip
+    with its flash at 0. Returns the program's own objects and a reference of the drivers', kept beside `output`."""
     program = output.parent / "program"
     program.mkdir(parents=True, exist_ok=True)
-    core = NRFX_CHIPS[chip][0]
-    headers, platform, libraries = libc_flags(toolchain, core, libc)
-    own = compile_objects(toolchain, [*headers, *flags], [HERE / "dev-nrfx" / "main.c", *platform], program)
-    # Nordic's chips have their flash at 0.
+    headers, platform, libraries = libc_flags(work, toolchain, core, libc)
+    own = compile_objects(toolchain, [*headers, *flags], [main, *platform], program)
     script = build / "dev.ld"
     script.write_text((HERE / "dev-app" / "dev.ld").read_text().replace("0x08000000", "0x00000000"))
     link = [toolchain.gcc, *CORES[core], *(["-u", "_printf_float"] if libc == "nano" else [])]
     link += ["-Wl,--gc-sections", "-Wl,--build-id=none", f"-Wl,-T,{script}", "-Wl,-e,Reset_Handler"]
     run([*link, *own, *objects, *libraries, "-o", output])
-    library = program / "nrfx.elf"
+    library = program / f"{main.parent.name.removeprefix('dev-')}.elf"
     link_reference(toolchain, library, objects)
     shutil.rmtree(build)
     return own, library
@@ -1071,8 +1315,17 @@ def dev(work, evaluator, cells):
         elif app.startswith("nrfx-"):
             program, library = build_nrfx_firmware(work, toolchain, core, app, optimisation, libc, elf)
             libraries = [library, *libraries]
+        elif app.startswith("mcux-"):
+            program, library = build_mcux_firmware(work, toolchain, core, app, optimisation, libc, elf)
+            libraries = [library, *libraries]
         else:
             program = build_firmware(work, toolchain, core, optimisation, libc, hal, HERE / app, elf)
+        if libc.startswith("picolibc-"):  # No reference of the toolchain holds the library built for this program.
+            reference = cell / "picolibc.ref.elf"
+            archive = work / "build" / f"{libc}-gcc{toolchain.version}-{core}" / "libc.a"
+            link_reference(toolchain, reference, ["--whole-archive", archive, "--no-whole-archive",
+                                                  toolchain.libraries(core)[1]])
+            libraries = [reference, *libraries]
         stripped = cell / f"{name}.stripped.elf"
         run([evaluator, "strip", elf, stripped])
         truth = library_truth(evaluator, elf, stripped, libraries, program)
@@ -1235,6 +1488,44 @@ def profiles(releases, operands=False):
                 "source_recipe": recipe.format(step="refs: every driver of the chip's template configuration, with "
                                                "the glue headers under tools/embedded-signatures/nrfx"),
                 "archive_sha256": digest,
+                "archive_identity_unavailable": None,
+            })
+        for name, chips in MCUX_RELEASES.items():
+            url, digest = SOURCES[name]
+            targets = {
+                "LPC845": "LPC845 (cortex-m0plus)",
+                "MK64F12": "MK64F12 (cortex-m4 hard float)",
+                "MIMXRT1062": "MIMXRT1062 (cortex-m7 hard float)",
+                "LPC55S69": "LPC55S69 core 0 (cortex-m33 hard float)",
+            }
+            rows.append({
+                "id": f"{name}-gcc{gcc}-{'-'.join(chip.lower() for chip in chips)}",
+                "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+                "version": name.removeprefix("mcux-"),
+                "target": f"arm-none-eabi {', '.join(targets[chip] for chip in chips)}",
+                "compiler": compiler,
+                "optimization": " ".join(f"-{level}" for level in MCUX_OPTIMISATIONS),
+                "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+                "source": url,
+                "source_recipe": recipe.format(step="refs: every driver the SDK lists for the chip, with assertions "
+                                               "and with NDEBUG"),
+                "archive_sha256": digest,
+                "archive_identity_unavailable": None,
+            })
+        if release in PICOLIBC_COMPILERS:
+            version = PICOLIBC_VERSIONS[PICOLIBC_SOURCE]
+            rows.append({
+                "id": f"picolibc-{version}-source-gcc{gcc}-armv6m-armv7m",
+                "library": "picolibc",
+                "version": version,
+                "target": f"arm-none-eabi {multilibs}",
+                "compiler": compiler,
+                "optimization": " ".join(f"-{level}" for level in PICOLIBC_OPTIMISATIONS),
+                "license": "BSD-style (COPYING.picolibc)",
+                "source": PICOLIBC_URL.format(v=version),
+                "source_recipe": recipe.format(step="refs: the sources of Zephyr SDK 0.17.4's archive with its "
+                                               "picolibc.h, without thread-local storage"),
+                "archive_sha256": PICOLIBC_SHA256[version],
                 "archive_identity_unavailable": None,
             })
         url, digest = SOURCES["f4hal-v1.8.3"]

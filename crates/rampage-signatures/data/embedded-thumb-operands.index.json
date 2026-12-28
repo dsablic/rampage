@@ -3,11 +3,11 @@
   "arch": "arm",
   "scheme": 4,
   "asset": "embedded-thumb-operands.json.gz",
-  "gzip_sha256": "e15c161df9a55ef42005c7421a60bab45d2ac77b4cfc7ef7359c9fb2cc3fac1c",
-  "compressed_bytes": 3847040,
-  "json_bytes": 7283370,
-  "signatures": 71680,
-  "callee_keys": 7542,
+  "gzip_sha256": "83f24333723a96cda949ea81c65d4d51486eda59d74cdaf3322445fec90233c5",
+  "compressed_bytes": 5281729,
+  "json_bytes": 9934085,
+  "signatures": 98856,
+  "callee_keys": 8589,
   "recognition": "same_build",
   "profiles": [
     {
@@ -164,6 +164,32 @@
       "source": "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.5.0.tar.gz",
       "source_recipe": "tools/embedded-signatures/build.py refs: every driver of the chip's template configuration, with the glue headers under tools/embedded-signatures/nrfx; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
       "archive_sha256": "6791e032d120476691a8c99985d93e5e970716d95e10c328d62d8d5f2d48bf77",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.11.0-gcc10.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.11.0",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 10.3-2021.10 (GCC 10.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.11.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.16.000-gcc10.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.16.000",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 10.3-2021.10 (GCC 10.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.16.000.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
       "archive_identity_unavailable": null
     },
     {
@@ -336,6 +362,32 @@
       "archive_identity_unavailable": null
     },
     {
+      "id": "mcux-2.11.0-gcc11.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.11.0",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 11.3.rel1 (GCC 11.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.11.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.16.000-gcc11.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.16.000",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 11.3.rel1 (GCC 11.3.1), darwin-x86_64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.16.000.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
+      "archive_identity_unavailable": null
+    },
+    {
       "id": "stm32f4xx-hal-driver-1.8.3-gcc11.3.1-cm4f",
       "library": "stm32f4xx-hal-driver (HAL and LL, with cmsis-device-f4 2.6.10 system file, CMSIS 5.9.0 core)",
       "version": "1.8.3",
@@ -502,6 +554,45 @@
       "source": "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.5.0.tar.gz",
       "source_recipe": "tools/embedded-signatures/build.py refs: every driver of the chip's template configuration, with the glue headers under tools/embedded-signatures/nrfx; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
       "archive_sha256": "6791e032d120476691a8c99985d93e5e970716d95e10c328d62d8d5f2d48bf77",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.11.0-gcc12.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.11.0",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 12.3.rel1 (GCC 12.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.11.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.16.000-gcc12.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.16.000",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 12.3.rel1 (GCC 12.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.16.000.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "picolibc-1.8.10-source-gcc12.3.1-armv6m-armv7m",
+      "library": "picolibc",
+      "version": "1.8.10",
+      "target": "arm-none-eabi thumb v6-m/nofp, v7-m/nofp, v7e-m/nofp, v7e-m+fp/hard, v7e-m+dp/hard, v8-m.main+fp/hard",
+      "compiler": "Arm GNU Toolchain 12.3.rel1 (GCC 12.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-style (COPYING.picolibc)",
+      "source": "https://github.com/picolibc/picolibc/archive/refs/tags/1.8.10.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the sources of Zephyr SDK 0.17.4's archive with its picolibc.h, without thread-local storage; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "d1fc2a20f217472f8d9da084a519a25678e8d91852a41c7f3f1840d3508f7163",
       "archive_identity_unavailable": null
     },
     {
@@ -674,6 +765,45 @@
       "archive_identity_unavailable": null
     },
     {
+      "id": "mcux-2.11.0-gcc13.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.11.0",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 13.3.rel1 (GCC 13.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.11.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.16.000-gcc13.3.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.16.000",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 13.3.rel1 (GCC 13.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.16.000.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "picolibc-1.8.10-source-gcc13.3.1-armv6m-armv7m",
+      "library": "picolibc",
+      "version": "1.8.10",
+      "target": "arm-none-eabi thumb v6-m/nofp, v7-m/nofp, v7e-m/nofp, v7e-m+fp/hard, v7e-m+dp/hard, v8-m.main+fp/hard",
+      "compiler": "Arm GNU Toolchain 13.3.rel1 (GCC 13.3.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-style (COPYING.picolibc)",
+      "source": "https://github.com/picolibc/picolibc/archive/refs/tags/1.8.10.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the sources of Zephyr SDK 0.17.4's archive with its picolibc.h, without thread-local storage; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "d1fc2a20f217472f8d9da084a519a25678e8d91852a41c7f3f1840d3508f7163",
+      "archive_identity_unavailable": null
+    },
+    {
       "id": "stm32f4xx-hal-driver-1.8.3-gcc13.3.1-cm4f",
       "library": "stm32f4xx-hal-driver (HAL and LL, with cmsis-device-f4 2.6.10 system file, CMSIS 5.9.0 core)",
       "version": "1.8.3",
@@ -840,6 +970,45 @@
       "source": "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.5.0.tar.gz",
       "source_recipe": "tools/embedded-signatures/build.py refs: every driver of the chip's template configuration, with the glue headers under tools/embedded-signatures/nrfx; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
       "archive_sha256": "6791e032d120476691a8c99985d93e5e970716d95e10c328d62d8d5f2d48bf77",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.11.0-gcc15.2.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.11.0",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 15.2.rel1 (GCC 15.2.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.11.0.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "mcux-2.16.000-gcc15.2.1-lpc845-mk64f12-mimxrt1062-lpc55s69",
+      "library": "mcux-sdk (NXP's MCUXpresso peripheral drivers and system files)",
+      "version": "2.16.000",
+      "target": "arm-none-eabi LPC845 (cortex-m0plus), MK64F12 (cortex-m4 hard float), MIMXRT1062 (cortex-m7 hard float), LPC55S69 core 0 (cortex-m33 hard float)",
+      "compiler": "Arm GNU Toolchain 15.2.rel1 (GCC 15.2.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+      "source": "https://github.com/nxp-mcuxpresso/legacy-mcux-sdk/archive/refs/tags/MCUX_2.16.000.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: every driver the SDK lists for the chip, with assertions and with NDEBUG; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
+      "archive_identity_unavailable": null
+    },
+    {
+      "id": "picolibc-1.8.10-source-gcc15.2.1-armv6m-armv7m",
+      "library": "picolibc",
+      "version": "1.8.10",
+      "target": "arm-none-eabi thumb v6-m/nofp, v7-m/nofp, v7e-m/nofp, v7e-m+fp/hard, v7e-m+dp/hard, v8-m.main+fp/hard",
+      "compiler": "Arm GNU Toolchain 15.2.rel1 (GCC 15.2.1), darwin-arm64 binary release",
+      "optimization": "-Os -O2",
+      "license": "BSD-style (COPYING.picolibc)",
+      "source": "https://github.com/picolibc/picolibc/archive/refs/tags/1.8.10.tar.gz",
+      "source_recipe": "tools/embedded-signatures/build.py refs: the sources of Zephyr SDK 0.17.4's archive with its picolibc.h, without thread-local storage; hashed by crates/rampage-eval/examples/embedded_operands.rs (scheme 4: scheme 3 with Thumb load/store offsets and stack adjustments masked; collision-safe union, the negative split as tombstones)",
+      "archive_sha256": "d1fc2a20f217472f8d9da084a519a25678e8d91852a41c7f3f1840d3508f7163",
       "archive_identity_unavailable": null
     },
     {

@@ -382,17 +382,17 @@ Cortex-M Raw project, or a statically linked Thumb ELF executable with no interp
 the [embedded firmware set](signature-corpus.md#embedded-firmware-set), source `rampage-builtin embedded` (and
 `rampage-builtin embedded operands` for its coarser operand tier): newlib and newlib-nano, picolibc, libgcc,
 compiler-rt builtins, the FreeRTOS kernel (also as STM32CubeMX projects carry it, with the CMSIS-RTOS2 wrapper), the
-STM32F4 HAL/LL, the Raspberry Pi Pico SDK and Nordic's nrfx drivers, from GCC 10 to 15 (not 14), cores and
-optimisation levels. It hashes literal pools as data, masking address-like words, and leaves short accessors unnamed.
-`identify_functions` takes a Cortex-M Raw project's `raw` selector, so a headerless flash image gets the same names as
-its ELF. An embedded call graph built from the same references then names the callees of named library functions
-(source `rampage-builtin call graph`). Limits: on owned firmware built with a held-out GCC the two name 42–68% of
-library functions with no wrong name; FreeRTOS matches only configurations laid out like a trained one. Build an
-overlay database from a binary with named functions using `function build-signatures` (legacy `signatures`), or from a
-static library (`.a`, `.lib`), which adds patterns that leave out exactly the bytes relocations patch ([signatures
-from a library](object-files.md#signatures-from-a-library)). A database hashes each function over both its symbol size
-and discovered extent. A function cut short at an unresolved jump table can match when discovery stops at the same
-place in the target.
+STM32F4 HAL/LL, the Raspberry Pi Pico SDK, Nordic's nrfx and NXP's MCUXpresso drivers, from GCC 10 to 15 (not 14),
+cores and optimisation levels. It hashes literal pools as data, masking address-like words, and leaves short accessors
+unnamed. `identify_functions` takes a Cortex-M Raw project's `raw` selector, so a headerless flash image gets the same
+names as its ELF. An embedded call graph built from the same references then names the callees of named library
+functions (source `rampage-builtin call graph`). Limits: on owned firmware built with a held-out GCC the two name
+51–70% of library functions with no wrong name; FreeRTOS matches only configurations laid out like a trained one.
+Build an overlay database from a binary with named functions using `function build-signatures` (legacy `signatures`),
+or from a static library (`.a`, `.lib`), which adds patterns that leave out exactly the bytes relocations patch
+([signatures from a library](object-files.md#signatures-from-a-library)). A database hashes each function over both
+its symbol size and discovered extent. A function cut short at an unresolved jump table can match when discovery stops
+at the same place in the target.
 
 MCP identification pages complete match/warning/candidate rows within 60000 JSON bytes, keeping whole-result match/apply
 totals. Its default window is 100 rows; offsets never select which names apply. Oversized receipts refuse before

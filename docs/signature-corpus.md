@@ -77,19 +77,20 @@ are harness labels only; native runtime optimization is not inferred. Zig runtim
 
 ## Embedded firmware set
 
-A second bundled ARM database, `data/embedded-thumb.json.gz` (4.09 MB gzip, 7.74 MB JSON; 77,364 masked entries and
-7,757 callee keys over 70 recorded profiles in `embedded-thumb.index.json`), names the library code microcontroller
+A second bundled ARM database, `data/embedded-thumb.json.gz` (5.61 MB gzip, 10.54 MB JSON; 106,449 masked entries and
+8,703 callee keys over 83 recorded profiles in `embedded-thumb.index.json`), names the library code microcontroller
 firmware links: newlib and newlib-nano (libc and libm), picolibc, libgcc, LLVM compiler-rt builtins, the FreeRTOS
-kernel, the STM32F4 HAL/LL drivers, the Raspberry Pi Pico SDK and Nordic's nrfx drivers. Identification consults it
-after the ARM corpus, with source `rampage-builtin embedded`, for firmware only: a [Cortex-M Raw
-project](sleigh-decoding.md#cortex-m-profile), or an ELF executable (`ET_EXEC`) with no interpreter and no dynamic
-section. Linux PIE, shared and dynamically linked armhf programs never meet its names
+kernel, the STM32F4 HAL/LL drivers, the Raspberry Pi Pico SDK, Nordic's nrfx drivers and NXP's MCUXpresso drivers.
+Identification consults it after the ARM corpus, with source `rampage-builtin embedded`, for firmware only: a
+[Cortex-M Raw project](sleigh-decoding.md#cortex-m-profile), or an ELF executable (`ET_EXEC`) with no interpreter and
+no dynamic section. Linux PIE, shared and dynamically linked armhf programs never meet its names
 (`rampage_signatures::firmware_like`).
 
 | Library | Versions | Built with | Cores and options |
 | --- | --- | --- | --- |
 | newlib, newlib-nano, libm | 4.1.0 to 4.5.0 | prebuilt in Arm GNU Toolchain 10.3-2021.10, 11.3.rel1, 12.3.rel1, 13.3.rel1, 15.2.rel1 | Thumb multilibs v6-m, v7-m, v7e-m, v7e-m+fp hard, v7e-m+dp hard, v8-m.main+fp hard |
 | picolibc, and its libgcc | 1.8.6, 1.8.10; GCC 12.2.0 | prebuilt in Zephyr SDK 0.16.8 and 0.17.4 | the same multilibs |
+| picolibc, from source | 1.8.10 | GCC 12.3.1, 13.3.1, 15.2.1 | the same multilibs, as Zephyr's SDK configures it but without thread-local storage or XDR; -Os, -O2 |
 | libgcc | GCC 10.3.1, 11.3.1, 12.3.1, 13.3.1, 15.2.1 | the Arm toolchains | the same multilibs |
 | compiler-rt builtins | LLVM 22.1.8 | clang 22.1.8 | thumbv6m, thumbv7m, thumbv7em, thumbv7em hard float; -O2, -Os, -O3 |
 | FreeRTOS kernel (with `heap_4`) | 10.6.2, 11.1.0 | the same GCC releases | ARM_CM0, ARM_CM3, ARM_CM4F, ARM_CM7 and ARM_CM33_NTZ ports; two configurations; -Os, -O2, -O3, -Og, -O0 |
@@ -97,6 +98,7 @@ section. Linux PIE, shared and dynamically linked armhf programs never meet its 
 | STM32F4 HAL/LL, CMSIS core | HAL 1.8.3, cmsis-device-f4 2.6.10, CMSIS 5.9.0 | the same | Cortex-M4F, STM32F407xx, every module; -Os, -O2, -O3, -Og, -O0 |
 | Raspberry Pi Pico SDK | 1.5.1, 2.2.0 | the same | RP2040 (Cortex-M0+; both releases) and RP2350 (Cortex-M33, softfp; 2.2.0): the libraries a default program can link, in the SDK's default configuration; -Os, -O2, -O3, -Og, -O0 |
 | Nordic nrfx | 1.8.6, 2.11.0, 3.5.0 | the same | nRF51822, nRF52832, nRF52840, nRF5340 application core (not 1.8.6) and nRF9160: every driver of the chip's template configuration, with two styles of project glue; -Os, -O2, -O3 |
+| NXP MCUXpresso SDK | 2.11.0, 2.16.000 | the same | LPC845, MK64F12, MIMXRT1062, LPC55S69 (core 0): every driver the SDK lists for the chip, with its FreeRTOS and DMA layers, with assertions and with `NDEBUG`; -Os, -O2 |
 
 It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere except Thumb code:
 
@@ -129,7 +131,7 @@ hashes them. Downloads and build trees stay outside the repository:
 
 ```sh
 python3 -I tools/embedded-signatures/build.py fetch            # WORK defaults to /private/var/tmp/rampage-embsig-work
-python3 -I tools/embedded-signatures/build.py refs             # 1,414 references from the training toolchains
+python3 -I tools/embedded-signatures/build.py refs             # 1,610 references from the training toolchains
 python3 -I tools/embedded-signatures/build.py compiler-rt      # 12 more with clang 22.1.8 (--clang)
 cargo build -p rampage-eval --example embedded_signatures --example signature_bundle_index
 target/debug/examples/embedded_signatures --output WORK/db.json --gzip WORK/db.json.gz WORK/refs/*.elf
@@ -151,7 +153,7 @@ target/debug/examples/signature_bundle_index --database WORK/operands.json.gz \
   --output crates/rampage-signatures/data/embedded-thumb-operands.index.json
 ```
 
-**Embedded call graph.** `data/embedded-callgraph.json.gz` (147 KB gzip; 6,891 caller names, 16,524 distinct call
+**Embedded call graph.** `data/embedded-callgraph.json.gz` (191 KB gzip; 8,998 caller names, 22,903 distinct call
 sequences) holds the same training references' call sequences, plus the kernels built with every application hook on
 (`build.py refs --config hooks`, 250 references): each reference function's direct calls and tail jumps in call-site
 order, as the callees' symbol names. Firmware that gets the embedded set propagates names with it after the
@@ -174,7 +176,7 @@ links, and `__aeabi_idiv0`) and `__aeabi_idiv0` on M0. The hooks kernels exist f
 training sequence holding it there propagation named the hook after the library function that held that position in
 another configuration (`prvInsertBlockIntoFreeList`, on dev).
 
-**Operand tier.** `data/embedded-thumb-operands.json.gz` (3.85 MB gzip, 7.28 MB JSON; 71,680 masked entries and 7,542
+**Operand tier.** `data/embedded-thumb-operands.json.gz` (5.28 MB gzip, 9.93 MB JSON; 98,856 masked entries and 8,589
 callee keys, `embedded-thumb-operands.index.json`) hashes the same references, and the hooks kernels, under hash
 scheme 4 (`THUMB_OPERAND_SCHEME`): scheme 3 with the offset of every Thumb load and store (`LDR`/`STR` of any size
 `[Rn, #imm]`, `[SP, #imm]`, `LDRD`/`STRD`, `VLDR`/`VSTR`, with `Rn` not the PC) and the stack adjustments (`ADD Rd,
@@ -197,7 +199,7 @@ toolchains. A stricter instruction gate (8 to 12) or requiring callee keys of ev
 removing those collisions.
 
 **Splits.** Training is the references above (GCC 10.3, 11.3, 12.3, 13.3, 15.2; clang 22 for compiler-rt). The final
-split is the five GCC 14.3 fixtures below; it is read only to report a change, never to choose one. The dev split, the
+split is the six GCC 14.3 fixtures below; it is read only to report a change, never to choose one. The dev split, the
 one to iterate on, is `build.py dev`: an owned application (`tools/embedded-signatures/dev-app`), unlike the fixture's
 program, built with the dev kernel configuration (unlike the training ones and the fixture's), scored against the
 library functions of the same toolchain's references. Every cell keeps GCC and changes what training has not seen:
@@ -211,9 +213,11 @@ library functions of the same toolchain's references. Every cell keeps GCC and c
 | `dev-pico-*` | 13.2.rel1, 12.2.rel1; 13.3.rel1 (training) | RP2040 -O3, RP2350 -Os; RP2350 -O3 | the SDK release (2.1.1); another program (`dev-pico`) |
 | `dev-nrfx-*` | 12.2.rel1, 13.2.rel1; 13.3.rel1 (training) | nRF52840 and nRF51822 -Os, nRF5340 -O2; nRF52832 -O3, all nano | the nrfx release (3.9.0; 2.5.0 on nRF52832 and nRF51822) and the interrupt glue; another program (`dev-nrfx`) |
 | `dev-picolibc-*` | Zephyr SDK 0.17.0 | M4F -O2 + HAL, M0 -Os, nRF5340 -Os | the picolibc release (1.8.8); its GCC (12.2.0) trains, and the 12.2.rel1 cells above are of the same series |
+| `dev-picolibc-gcc13.2-*` | 13.2.rel1 | M4F -O2, M0 -Os | the picolibc release (1.8.8, compiled from source at the program's level) and the GCC release |
+| `dev-mcux-*` | 12.2.rel1; 13.2.rel1 | MK22F51212 -Os; LPC55S69 -O2, LPC845 -Os, all nano | the SDK release (2.13.0), one of the chips; another program (`dev-mcux`) |
 | `dev-gcc13.3-*` | Arm GNU Toolchain 13.3.rel1 (training) | M4F -O1 nano + HAL, M0 -Os full | options and kernel configuration only |
 
-The 27 dev images hold 7,319 library functions (the 11 of the table below, 3,562). The gate is the host arms' (see the
+The 32 dev images hold 8,517 library functions (the 11 of the table below, 3,562). The gate is the host arms' (see the
 [flywheel](flywheel.md#the-gate)): training, each GCC release left out in turn, may gain no false positive and lose F1
 on no reference; dev must gain, with at most one more false positive per 100 names gained and F1 lost on no image; the
 12 held-out negatives may get no name they did not have. Dev's baseline is main's identification (the scheme-3 set and
@@ -295,12 +299,23 @@ they had.
 
 **picolibc (2026-12-28).** Zephyr, and Nordic's nRF Connect SDK on top of it, link picolibc from the archives Zephyr's
 SDK ships. The training set holds two SDK releases' archives, which one compiler (GCC 12.2.0) built. In the three dev
-images, with the picolibc release between those two, 524 of 660 library functions are named (326 before, from
-FreeRTOS, nrfx, the HAL and libgcc), and no other dev image changes. The evaluator counts one false name, there before
-too. The gain does not carry over to another compiler: the fixture below links the archives of SDK 1.0.1, built with
-GCC 14.3, and has 83 names, one more than without picolibc in training. Training it also takes names away from code
-that is not newlib's: without it, `printf` was the name of picolibc's `xdr_warnx`. Zephyr's own kernel and drivers are
-not in the set.
+images, with the picolibc release between those two, 525 of 660 library functions are named (326 before, from
+FreeRTOS, nrfx, the HAL and libgcc). The archives alone do not carry over to another compiler: the fixture below links
+those of SDK 1.0.1, built with GCC 14.3, and gained one name. So `build.py` also compiles picolibc from source with
+three training compilers, taking the file list and `picolibc.h` from the SDK. With the SDK's own compiler this gives
+the archive's code for all but one function (`free`). It lifts picolibc built with GCC 13.2 from 278 to 337 of 432
+names in two dev images, and the fixture from 83 to 100. Training picolibc also takes names away from code that is not
+newlib's: without it, `printf` was the name of picolibc's `xdr_warnx`. Zephyr's own kernel and drivers are not in the
+set.
+
+**MCUXpresso (2026-12-28).** The drivers of NXP's SDK depend on the project only through assertions and the chip's
+headers. In the three dev images 636 of 766 library functions are named (376 before, two of them wrong), none wrong,
+among them 216 of 260 on a chip training does not have. A driver built with assertions often has its failure path
+split off (`GPIO_GetInstance.part.0`). Such functions differ only in a line number, which another release's function
+can share, and one was named wrongly, so no signature learns them; the call graph names them after their callers. The
+M4F fixture loses `HAL_NVIC_EnableIRQ`, which is now the same code as an NXP function; no dev image loses a name. With
+each training release left out in turn, the signatures and the operand tier give no more false names than the
+signatures alone.
 
 **Held-out measurement.** Arm GNU Toolchain 14.3.rel1 (GCC 14.3.1, newlib 4.5.0 as that release built it) is not used
 for training. `build.py fixture` builds two owned FreeRTOS applications with it
@@ -309,19 +324,20 @@ STM32F4 HAL, and Cortex-M0 at -O1 (an optimisation level not trained either) wit
 a FreeRTOS configuration unlike the two training ones. A third is the Pico program of the dev split, built with this
 toolchain and SDK 2.1.1 at -O2, and a fourth its nrfx program (nRF52840, nrfx 3.9.0, -O2). A fifth, the FreeRTOS
 program of the dev split on Cortex-M33 at -O2, links picolibc 1.8.10 with Zephyr SDK 1.0.1 (GCC 14.3.0), which is held
-out as well. The committed stripped ELFs and their flash images are scored against the library functions of the
-symbolized builds (`--library` the 14.3 references, `--program` the fixture's own objects), so any name on the
-fixture's own code counts as spurious:
+out as well. A sixth is the MCUXpresso program (MK64F12, SDK 2.13.0, -O2). The committed stripped ELFs and their flash
+images are scored against the library functions of the symbolized builds (`--library` the 14.3 references, `--program`
+the fixture's own objects), so any name on the fixture's own code counts as spurious:
 
 | Fixture | Library functions | Signatures and operand tier | With the call graph | Wrong or spurious | Precision | Recall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `embedded-libs-m4f` (ELF) | 158 | 95 | 107 | 0 | 100% | 67.7% (was 60.1%) |
-| `embedded-libs-m4f` (Raw, vector table) | 158 | 95 | 107 | 0 | 100% | 67.7% (was 60.1%) |
+| `embedded-libs-m4f` (ELF) | 158 | 94 | 106 | 0 | 100% | 67.1% (was 60.1%) |
+| `embedded-libs-m4f` (Raw, vector table) | 158 | 94 | 106 | 0 | 100% | 67.1% (was 60.1%) |
 | `embedded-libs-m0` (ELF) | 227 | 79 | 116 | 0 | 100% | 51.1% (was 45.4%) |
 | `embedded-libs-m0` (Raw, vector table) | 227 | 79 | 116 | 0 | 100% | 51.1% (was 45.4%) |
 | `embedded-libs-pico` (ELF) | 274 | 138 | 169 | 0 | 100% | 61.7% |
 | `embedded-libs-nrfx` (ELF) | 220 | 108 | 131 | 0 | 100% | 59.5% |
-| `embedded-libs-picolibc` (ELF) | 196 | 64 | 83 | 0 | 100% | 42.3% |
+| `embedded-libs-picolibc` (ELF) | 196 | 75 | 100 | 0 | 100% | 51.0% |
+| `embedded-libs-mcux` (ELF) | 237 | 134 | 166 | 0 | 100% | 70.0% |
 
 The operand tier and the hooks call graph were measured on these fixtures once, after both were chosen and gated on
 dev (final read 1 of this split; rebuilding the tier with the split negatives and wide stack adjustments later changed
@@ -333,9 +349,9 @@ four names the call graph gave before; the call graph change alone changes neith
 dev's: the fixtures' misses are mostly code GCC 14.3 laid out differently (other lengths), which no operand mask
 reaches. Before the call graph (2026-11-21) the signatures alone recalled 51.3% and 31.3%.
 
-The `libid-embedded-m4f`, `libid-embedded-m0`, `libid-embedded-pico`, `libid-embedded-nrfx` and
-`libid-embedded-picolibc` slices of `tests/fixtures/data/eval-manifest.json` gate the scheme-3 database alone on the
-ELF rows (93, 79, 137, 108 and 57); `crates/rampage-api/tests/bundled_signatures.rs` gates identification as the
+The `libid-embedded-m4f`, `libid-embedded-m0`, `libid-embedded-pico`, `libid-embedded-nrfx`, `libid-embedded-picolibc`
+and `libid-embedded-mcux` slices of `tests/fixtures/data/eval-manifest.json` gate the scheme-3 database alone on the
+ELF rows (92, 79, 137, 108, 68 and 134); `crates/rampage-api/tests/bundled_signatures.rs` gates identification as the
 product runs it (signatures, the operand tier, then the call graph) on the ELFs, and the MCP Raw-project tests
 (`crates/rampage-mcp/tests/raw_project.rs`) on the Raw rows, each requiring exactly those counts with every name
 matching the truth. The fixtures also join the toolid truth as `arm-none-eabi-gcc` builds. Misses are mostly code a
@@ -347,14 +363,13 @@ out instead (training 12.3, 13.3 and 14.3, firmware built with 15.2) the signatu
 precision and 65–68% recall per core. The same toolchain's own build is recognised far better: newlib and libgcc
 archive code is byte-identical within a toolchain release.
 
-Limits: three vendor libraries (STM32F4 HAL, Pico SDK, nrfx), GCC-built newlib, picolibc (only as Zephyr SDK 0.16 and
-0.17 build it) and FreeRTOS only (no IAR, Keil/armcc, Zephyr kernel or other vendor SDKs), little-endian Thumb only,
-and FreeRTOS signatures match only configurations whose code agrees with a trained one up to structure offsets and
-stack slots (the operand tier); a configuration that changes a function's length or instructions is not reached. A
-firmware's own copy of a library function with identical code is named after the library, and through the operand tier
-so is its own code that is identical up to load/store offsets and stack slots (a list insertion shaped like
-`vListInsert` over a structure with other field offsets, say); such names carry the source `rampage-builtin embedded
-operands`.
+Limits: four vendor libraries (STM32F4 HAL, Pico SDK, nrfx, MCUXpresso), GCC-built newlib, picolibc and FreeRTOS only
+(no IAR, Keil/armcc, Zephyr kernel or other vendor SDKs), little-endian Thumb only, and FreeRTOS signatures match only
+configurations whose code agrees with a trained one up to structure offsets and stack slots (the operand tier); a
+configuration that changes a function's length or instructions is not reached. A firmware's own copy of a library
+function with identical code is named after the library, and through the operand tier so is its own code that is
+identical up to load/store offsets and stack slots (a list insertion shaped like `vListInsert` over a structure with
+other field offsets, say); such names carry the source `rampage-builtin embedded operands`.
 
 ## Recognition policy
 

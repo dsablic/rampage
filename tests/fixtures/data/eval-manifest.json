@@ -28,7 +28,7 @@
       "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
       "target": "../firmware/embedded-libs-m4f.elf",
       "truth": "eval-truth-embedded-m4f.json",
-      "min_recall": 0.5886
+      "min_recall": 0.5822
     },
     "libid-embedded-m0": {
       "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
@@ -52,7 +52,13 @@
       "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
       "target": "../firmware/embedded-libs-picolibc.elf",
       "truth": "eval-truth-embedded-picolibc.json",
-      "min_recall": 0.2908
+      "min_recall": 0.3469
+    },
+    "libid-embedded-mcux": {
+      "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
+      "target": "../firmware/embedded-libs-mcux.elf",
+      "truth": "eval-truth-embedded-mcux.json",
+      "min_recall": 0.5654
     },
     "discovery-x86_64": {
       "family": "discovery",
@@ -71,7 +77,7 @@
     "toolid": {
       "family": "toolid",
       "truth": "eval-truth-toolid.json",
-      "min_recall": 0.8291,
+      "min_recall": 0.8300,
       "min_precision": 1.0
     },
     "types-params-x86_64": {

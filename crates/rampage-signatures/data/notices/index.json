@@ -679,6 +679,26 @@
       "scope": "complete upstream notice file, as the toolchain archive ships it; its GPL-2 and AGPL-3 entries cover a test and a build script, neither of them in libc.a"
     },
     {
+      "profile": "embedded-mcux-2.11.0",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "8b108d2437a21d46045f6bef7fe58502fde4f87011a20ec8fccb28e9f3d35dd2",
+      "source_notice_path": "COPYING-BSD-3",
+      "source_notice_sha256": "85fe643c33c6ea5d81a6c5db68cbb2fdcc811a63233febf367a2574eb1c5d9b3",
+      "notice": "mcux-2.11.0-COPYING-BSD-3.txt",
+      "notice_sha256": "85fe643c33c6ea5d81a6c5db68cbb2fdcc811a63233febf367a2574eb1c5d9b3",
+      "scope": "complete upstream notice file"
+    },
+    {
+      "profile": "embedded-mcux-2.16.000",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "9d301d9b1c7bc0c1c12d4552de69277b7aeb9a5ab9f6a553b9ea30df5379f032",
+      "source_notice_path": "COPYING-BSD-3",
+      "source_notice_sha256": "38e5f362f6141e65856fbfd9f3e0a1b75c897e58f08050186c6af0f6b23f6a3f",
+      "notice": "mcux-2.16.000-COPYING-BSD-3.txt",
+      "notice_sha256": "38e5f362f6141e65856fbfd9f3e0a1b75c897e58f08050186c6af0f6b23f6a3f",
+      "scope": "complete upstream notice file"
+    },
+    {
       "profile": "embedded-compiler-rt-builtins-22.1.8",
       "license_declaration": "Apache-2.0 WITH LLVM-exception",
       "source_archive_sha256": "922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888",
