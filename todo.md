@@ -2307,11 +2307,10 @@ immediates in `inspect_raw_code`, one-line argument errors and unknown-argument 
   the globals an earlier analysis discovered. A third one too: pairs of registers take their place in the join space, and
   variables their order, when an analysis first needs them (`registerJoins`). In 14 fixtures and 9 other programs, some
   10,000 functions compared in two orders, only the third showed (6 functions in `zsh`).
-- [ ] Return-type contexts can refuse a decompilation: on `embedded-libs-m0`, giving `0x8000058` the signature
-  `int4 sub_8000058(xunknown4 param_1)` makes its decompilation fail with "unlocked result type was not retained"
-  (its last call's context, `0x800150e`), on main too. Not reproduced on 2026-12-27: these steps decompile today and at
-  `c78575c7`, which recorded this, so the condition is missing here. A test comment there says other functions of the
-  image were refused too (`cortex_m_return_contexts_do_not_depend_on_history`): start from those.
+- [x] (2026-12-28) Return-type contexts can refuse a decompilation: on `embedded-libs-m0`, giving a function a signature
+  could make its own decompilation fail (6 of 80 void functions given an `int4` result). The signature gives the
+  functions around it type hints, and only three of the 23 ways the decompiler refuses one dropped the hint; the
+  others failed the decompilation. All 23 do now, and the 141 functions tried in two firmware images decompile.
 
 ## Objective-C dispatch (2026-11-13)
 

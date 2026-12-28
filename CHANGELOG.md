@@ -1170,6 +1170,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   the caller and what its callees do tells them apart.
 - `query_debugger` and `runtime debugger query` list the call stack of a thread in a stopped LLDB session
   (`list_frames`), each frame with its module's UUID and the address in that module's image.
+- Giving a function a signature (`set_signature`) no longer makes it fail to decompile with "Unsupported native callee
+  hint" or "Unsupported native hint": a type that a neighbouring function does not take is left out, with a limitation
+  in the result. Of 80 functions given a result type in a Cortex-M0 image, 6 failed. A signature naming a structure the
+  decompiler made up (`astruct_…`) is still refused, and the error now says what to use instead.
 
 ## 1.22.1 (2026-12-05)
 

@@ -65,19 +65,42 @@ pub(crate) struct NativeDecompileContext<'a> {
     pub cancellation: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
+/// What `type_hints.hh` says when a function's analysis does not take a type hint: optional hints are then left out.
+const HINT_REFUSALS: [&str; 23] = [
+    "Duplicate native hint owning symbol",
+    "Native callee hint call edges exceed 256",
+    "Native parameter hint index was not recovered",
+    "Native type hint width differs from recovered whole symbol mapping",
+    "Unsupported aggregate, hidden or indirect native hint parameter",
+    "Unsupported ambiguous or split native hint symbol",
+    "Unsupported native callee hint ABI classification",
+    "Unsupported native callee hint hidden or indirect ABI classification",
+    "Unsupported native callee hint return storage",
+    "Unsupported native callee hint shape",
+    "Unsupported native callee hint: ABI classification introduces hidden storage",
+    "Unsupported native callee hint: calling-convention mismatch",
+    "Unsupported native callee hint: existing call input trials",
+    "Unsupported native callee hint: hinted type changes the recovered ABI storage class",
+    "Unsupported native callee hint: parameter needs one complete register mapping",
+    "Unsupported native callee hint: unlocked argument type was not retained",
+    "Unsupported native callee hint: unlocked call shape was not retained",
+    "Unsupported native callee hint: unlocked result type was not retained",
+    "Unsupported native hint: whole symbol mapping did not survive",
+    "Unsupported native parameter hint mapping",
+    "Unsupported native return hint width or storage",
+    "Unsupported native soft hint: unlocked type was not retained by analysis",
+    "Unsupported variadic or malformed native hint prototype",
+];
+
+/// The typed refusal of a type hint in a decompiler error `message`; none for any other error.
 pub(crate) fn hint_context_error(message: &str) -> Option<ApiError> {
     let message = message.strip_prefix("decompiler: ").unwrap_or(message);
-    let retention_refusal = "Unsupported native soft hint: unlocked type was not retained by analysis";
-    if message == retention_refusal {
-        return Some(ApiError::NativeTypeHintUnsupported(message.to_owned()));
-    }
-    let reason = message.strip_prefix("Unsupported native callee hint context: ")?;
-    let known_refusal = matches!(
-        reason,
-        "Unsupported native hint: whole symbol mapping did not survive"
-            | "Local variable storage selector did not match a recovered symbol"
-    );
-    (known_refusal || reason == retention_refusal).then(|| ApiError::NativeTypeHintUnsupported(message.to_owned()))
+    let refused = match message.strip_prefix("Unsupported native callee hint context: ") {
+        // In a callee's analysis; in the function's own, it is the analyst's variable that does not fit.
+        Some("Local variable storage selector did not match a recovered symbol") => true,
+        reason => HINT_REFUSALS.contains(&reason.unwrap_or(message)),
+    };
+    refused.then(|| ApiError::NativeTypeHintUnsupported(message.to_owned()))
 }
 
 fn native_decompile_error(error: rampage_decompiler::Error) -> ApiError {

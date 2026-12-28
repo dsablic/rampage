@@ -436,6 +436,30 @@ fn optional_context_rejection_is_typed_and_never_masks_original_or_transport_err
     assert!(crate::decompile::hint_context_error("Unsupported native soft hint: handle corrupted").is_none());
 }
 
+/// Every refusal the decompiler's hint code can throw while it applies hints is one that drops optional hints. The
+/// messages of `readTypeHints`, before `collectCalleeTypeShape`, are about a malformed request instead.
+#[test]
+fn every_refusal_of_a_hint_is_recognised() {
+    let source = include_str!("../../rampage-decompiler/src/type_hints.hh");
+    let (_, applying) = source.split_once("inline CalleeTypeShape collectCalleeTypeShape(").unwrap();
+    let refusals: Vec<&str> = applying
+        .split("LowlevelError(\"")
+        .skip(1)
+        .map(|rest| rest.split_once('"').unwrap().0)
+        .filter(|message| message.to_ascii_lowercase().contains("hint"))
+        .collect();
+    assert!(refusals.len() >= 20, "{refusals:?}");
+    for refusal in refusals {
+        for prefix in ["", "decompiler: ", "decompiler: Unsupported native callee hint context: "] {
+            let message = format!("{prefix}{refusal}");
+            assert!(
+                matches!(crate::decompile::hint_context_error(&message), Some(ApiError::NativeTypeHintUnsupported(_))),
+                "{message}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ordinary_wrapper_survives_unsupported_ephemeral_context_and_keeps_hard_types() {
     let project = new_project(Annotations::in_memory());

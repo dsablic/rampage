@@ -185,6 +185,9 @@ class DeclarationParser {
                 break;
             }
         }
+        if (result.base == nullptr && next == first && tokens[next].text.compare(0, 8, "astruct_") == 0)
+            fail("Expected a known type (this one stands in decompiled C for what one function accesses: use `void *`, "
+                 "or define a type with declare_types)");
         if (result.base == nullptr) fail(next == first ? "Expected a known type" : "Expected a type");
         if (qualifiers.size() > 1) fail("Multiple type qualifiers");
         return result;

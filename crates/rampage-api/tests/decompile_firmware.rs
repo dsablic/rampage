@@ -406,8 +406,7 @@ fn cortex_m_return_contexts_do_not_depend_on_history() {
     let graph = call_graph(&open());
     let scan = open();
     // A void function whose last statement before its return is a call: given a signature with an int return, its
-    // decompilation takes that callee's return type from a context decompilation of the callee. Some such contexts
-    // are refused as unsupported (on main too); the first that decompiles is taken.
+    // decompilation takes that callee's return type from a context decompilation of the callee.
     let signed = |function: u64, declaration: &str| {
         let project = open();
         project.set_signature(function, Some(&format!("{declaration};"))).unwrap();
@@ -424,23 +423,50 @@ fn cortex_m_return_contexts_do_not_depend_on_history() {
             let declaration = lines.iter().find(|line| line.starts_with(&format!("void sub_{function:x}(")))?;
             Some((function, callee, declaration.replacen("void ", "int4 ", 1)))
         })
-        .take(16)
-        .find_map(|(function, callee, declaration)| {
-            let fresh = signed(function, &declaration).decompile(function).ok()?.code;
-            Some((function, callee, declaration, fresh))
+        .next()
+        .map(|(function, callee, declaration)| {
+            let fresh = signed(function, &declaration).decompile(function).unwrap().code;
+            (function, callee, declaration, fresh)
         })
-        .expect("a void function ending in a call that decompiles with an int return");
+        .expect("a void function ending in a call");
     let code = |project: &Project, address: u64| project.decompile(address).unwrap().code;
     let project = signed(function, &declaration);
-    // Warming only: a caller's own decompilation may refuse a context as unsupported too.
-    let _ = project.decompile(callee);
+    code(&project, callee);
     for (&caller, callees) in &graph {
         if callees.contains(&function) {
-            let _ = project.decompile(caller);
+            code(&project, caller);
         }
     }
     assert_eq!(code(&project, function), fresh, "{function:#x} after its callee and callers");
     assert_eq!(code(&project, function), fresh, "{function:#x} after itself");
+}
+
+/// A function given a signature gives its callers and callees type hints. One the decompiler refuses is dropped with a
+/// limitation, whatever the reason; it never fails the decompilation of the function that has the signature.
+#[test]
+fn cortex_m_functions_decompile_whatever_their_signature_hints_at() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/embedded-libs-m0.elf");
+    for (function, declaration) in [
+        (0x800_d12c, "int4 sub_800d12c(int4 *param_1)"),
+        (0x800_37dc, "int4 sub_80037dc(xunknown4 param_1,int4 param_2)"),
+        (0x800_d060, "int4 sub_800d060(int4 *param_1)"),
+        (0x800_1d0c, "int4 sub_8001d0c(void)"),
+        (0x800_ea6c, "int4 sub_800ea6c(int4 param_1)"),
+    ] {
+        let project = Project::new(Binary::open(path).unwrap());
+        project.set_signature(function, Some(&format!("{declaration};"))).unwrap();
+        let code = project.decompile(function).unwrap_or_else(|error| panic!("{function:#x}: {error}")).code;
+        assert!(code.contains(declaration), "{code}");
+    }
+
+    // A structure decompiled C makes up from a function's accesses is no type a signature can name; the error says so.
+    let project = Project::new(Binary::open(path).unwrap());
+    let code = project.decompile(0x800_19de).unwrap().code;
+    assert!(code.contains("void sub_80019de(astruct_80019de_r0 *param_1,"), "{code}");
+    let signature = |parameter: &str| format!("int4 sub_80019de({parameter} *param_1);");
+    let error = project.set_signature(0x800_19de, Some(&signature("astruct_80019de_r0"))).unwrap_err().to_string();
+    assert!(error.contains("use `void *`, or define a type with declare_types"), "{error}");
+    project.set_signature(0x800_19de, Some(&signature("void"))).unwrap();
 }
 
 /// A callee without a symbol, discovered or not, is named `sub_<hex>` in decompiled C, as listings, xrefs and the
