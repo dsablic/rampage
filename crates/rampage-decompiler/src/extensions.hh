@@ -126,11 +126,16 @@ public:
     virtual ghidra::int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const = 0;
     // Whether a function returns a value of one register in the given storage.
     virtual bool isResultRegister(const ghidra::Address &loc, ghidra::int4 size) const = 0;
-    // The register callers of the function at `entry` read as its result, where that is known.
-    virtual const ghidra::VarnodeData *callersResult(const ghidra::Address &entry) const = 0;
+    // The registers callers of the function at `entry` read as its result, where that is known.
+    virtual const std::vector<ghidra::VarnodeData> &callersResults(const ghidra::Address &entry) const = 0;
     bool callersReadResult(const ghidra::Address &entry, const ghidra::Address &loc, ghidra::int4 size) const {
-        const ghidra::VarnodeData *result = callersResult(entry);
-        return result != nullptr && result->getAddr() == loc && result->size == ghidra::uint4(size);
+        const std::vector<ghidra::VarnodeData> &results = callersResults(entry);
+        return std::any_of(results.begin(), results.end(), [&](const ghidra::VarnodeData &result) {
+            // A part of a core register counts too; a half of `d0` is another register.
+            return result.getAddr() == loc
+                && (result.size == ghidra::uint4(size)
+                    || (ghidra::uint4(size) < result.size && !(floatRegisterTyping && result.size == 8)));
+        });
     }
     // The first of each two float registers the function at `entry` reads as the double it was entered with.
     virtual std::vector<ghidra::Address> readsDoubles(const ghidra::Address &entry) const = 0;
@@ -1164,15 +1169,17 @@ public:
         if (start != nullptr && start->beginOp() != start->endOp() && !data.getFuncProto().isInputLocked())
             for (const Address &low : extended(data.getArch()).readsDoubles(data.getAddress()))
                 if (passesDouble(data.getFuncProto(), low)) name(data, low, 8, *start->beginOp());
-        const VarnodeData *storage = extended(data.getArch()).callersResult(data.getAddress());
-        if (storage == nullptr || data.getFuncProto().isOutputLocked()) return result;
-        for (auto iter = data.beginLoc(storage->space); iter != data.endLoc(storage->space); ++iter)
-            if ((*iter)->getOffset() < storage->offset + storage->size
-                && storage->offset < (*iter)->getOffset() + (*iter)->getSize()) return result;
-        for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
-            PcodeOp *ret = *iter;
-            if (ret->isDead() || ret->getHaltType() != 0) continue;
-            name(data, storage->getAddr(), int4(storage->size), ret);
+        if (data.getFuncProto().isOutputLocked()) return result;
+        for (const VarnodeData &storage : extended(data.getArch()).callersResults(data.getAddress())) {
+            const bool named = std::any_of(data.beginLoc(storage.space), data.endLoc(storage.space), [&](const Varnode *vn) {
+                return vn->getOffset() < storage.offset + storage.size && storage.offset < vn->getOffset() + vn->getSize();
+            });
+            if (named) continue;
+            for (auto iter = data.beginOp(CPUI_RETURN); iter != data.endOp(CPUI_RETURN); ++iter) {
+                PcodeOp *ret = *iter;
+                if (ret->isDead() || ret->getHaltType() != 0) continue;
+                name(data, storage.getAddr(), int4(storage.size), ret);
+            }
         }
         return result;
     }
@@ -1681,7 +1688,8 @@ protected:
         ParamActive *active = data.getActiveOutput();
         // Callers that read a double settle it, also where a path returns the function's own first parameter.
         const auto isRead = [&](const ParamTrial &result) {
-            return result.getSize() == 8 && arch.callersReadResult(data.getAddress(), result.getAddress(), 8);
+            return arch.floatRegisterTyping && result.getSize() == 8
+                && arch.callersReadResult(data.getAddress(), result.getAddress(), 8);
         };
         if (isRead(trial)) {
             trial.markActive();
@@ -1690,6 +1698,9 @@ protected:
         for (int4 i = 0; i < active->getNumTrials(); ++i)
             if (isRead(active->getTrial(i))) return true;
         if (returnedElsewhere(active, ret, trial)) return true;
+        // The second register of a result, which the callers leave unread.
+        if (!isFloatRegisterInput(data.getFuncProto(), trial.getAddress(), 4)
+            && arch.callersIgnoreResult(data.getAddress(), trial.getAddress(), trial.getSize())) return true;
         if (passedToSystem(data, ret, trial)
             && !arch.callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())) return true;
         const bool jumps = returnsJumpResult(data, ret, trial);
@@ -1704,7 +1715,11 @@ protected:
         if (!arch.callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
             && !movedToReturn(active, ret, trial)) return false;
         AncestorRealistic ancestors;
-        if (ancestors.execute(ret, trial.getSlot(), &trial, false)) trial.markActive();
+        // It marks a trial that holds what a call left, which Ghidra takes in the first register only. What callers read
+        // is a result in the second one too.
+        ParamTrial read(trial);
+        const bool core = !isFloatRegisterInput(data.getFuncProto(), trial.getAddress(), 4);
+        if (ancestors.execute(ret, trial.getSlot(), core ? &read : &trial, false)) trial.markActive();
         return true;
     }
     void deriveResult(ghidra::Funcdata &data, ghidra::ParamActive *active) override {

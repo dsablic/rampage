@@ -1,5 +1,5 @@
 {
-  "version": 48,
+  "version": 49,
   "digests": {
     "macos": {
       "bin/eval-types-x86_64.elf@0x1001830": "34fd643cb4941d0e06534d10d3d867bdd3d2a86004d07882bc7bca57d4bdc0d0",
@@ -30,7 +30,7 @@
       "bin/vcall-classes-arm.elf@0x2031c": "59e4faac672e7da8b00bb0a736f54ff96925770ca0e46ccbf0a0c7916d19b342",
       "bin/vcall-classes-arm.elf@0x20358": "b6f03662960ed1c4154cad5669cdab771e3ae78a59c973db5140681573031113",
       "bin/vcall-classes-arm.elf@0x20434": "823f8c91fe61f64279367d4a68ed892fa3e604c9a6fd7f4b7f594099ae6e81e4",
-      "bin/vcall-classes-arm.elf@0x20438": "c0a9eec2216f2742c03c28b63bfcde19944dea49c9b392d0f835bb9b26bac686",
+      "bin/vcall-classes-arm.elf@0x20438": "e8d84630f9cc819b44b825bbe9eada2d7910533c387e5193074fa077b67b72e1",
       "bin/vcall-classes-arm.elf@0x204b4": "e8263723c4e756484a06b15dace0f6dfb5ce58d7088ce42e84d55f57106cf58b",
       "bin/vcall-classes-arm.elf@0x20528": "780fe78665efd8a9f414463bb999171bba2256fdeacbfd8f955504e2b471bc37",
       "bin/vcall-classes-arm.elf@0x205b0": "3136f61b8fba48e33c8c5810626dc6d3bfc8fae3802bcc7e5c79ea13bcaad1ce",

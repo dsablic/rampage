@@ -80,7 +80,7 @@ pub(super) fn plan(project: &Project, functions: &[u64]) -> Vec<WorkerOperation>
 }
 
 /// The start of the discovered block holding `site`, where its instruction mode is known.
-fn mode_start(project: &Project, site: u64) -> u64 {
+pub(super) fn mode_start(project: &Project, site: u64) -> u64 {
     let Ok(analysis) = project.analysis() else { return site };
     analysis
         .function_containing(site)

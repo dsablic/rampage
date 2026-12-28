@@ -6,9 +6,7 @@ use rampage_decompiler::worker::{
     run_supervised,
 };
 
-use super::{
-    Decompilation, DecompiledToken, NativeDecompileContext, context, float_results, go_abi, image, symbols, types,
-};
+use super::{Decompilation, DecompiledToken, NativeDecompileContext, context, go_abi, image, symbols, types};
 use crate::{ApiError, Project, annotations::Annotations};
 
 struct TypeInspection<'a> {
@@ -278,7 +276,7 @@ fn run(
         None if single => vec![address],
         None => Vec::new(),
     };
-    operations.extend(float_results::plan(project, &decompiled));
+    operations.extend(super::result_operations(project, &decompiled));
     operations.extend_from_slice(extra_operations);
     operations.extend(declarations.iter().map(|(declarations, packing)| {
         rampage_decompiler::worker::WorkerOperation::TypeLibrary {

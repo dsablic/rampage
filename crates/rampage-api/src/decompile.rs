@@ -22,6 +22,7 @@ mod symbols;
 mod system_calls;
 mod tail_calls;
 mod types;
+mod used_results;
 
 use rampage_decompiler::{Decompiler, DecompilerOptions, Platform};
 use serde::Serialize;
@@ -272,6 +273,13 @@ pub(crate) fn validate_cached_layout_source(project: &Project, state: &Decompile
         crate::debug_layout_import::check_backing(project)?;
     }
     Ok(())
+}
+
+/// What the callers of `functions` say of their results.
+fn result_operations(project: &Project, functions: &[u64]) -> Vec<rampage_decompiler::worker::WorkerOperation> {
+    let mut operations = float_results::plan(project, functions);
+    operations.extend(used_results::plan(project, functions));
+    operations
 }
 
 impl Project {
@@ -571,7 +579,7 @@ impl Project {
             }
             return Ok(out);
         }
-        let results = float_results::plan(self, functions);
+        let results = result_operations(self, functions);
         let mut engine = self.build_decompiler(&options, &annotations)?;
         symbols::apply(results.clone(), &mut engine)?;
         let program = &self.analysis()?.program;
@@ -745,7 +753,7 @@ impl Project {
         if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ApiError::Unavailable("decompilation cancelled".to_owned()));
         }
-        symbols::apply(float_results::plan(self, &[start]), decompiler)?;
+        symbols::apply(result_operations(self, &[start]), decompiler)?;
         let code = decompiler.decompile(start, &name, thumb).map_err(native_decompile_error)?;
         crate::debug_layout_import::validate_replay_source(self, &annotations)?;
         crate::debug_type_import::validate_replay_source(self, &annotations)?;
@@ -991,7 +999,7 @@ impl Project {
         )?;
         let thumb = self.binary.has_code_modes()
             && context::mode_at(&self.binary.target(), &self.analysis()?.program.code_modes, address);
-        symbols::apply(float_results::plan(self, &[address]), &mut engine)?;
+        symbols::apply(result_operations(self, &[address]), &mut engine)?;
         let code = engine.decompile(address, &name, thumb).map_err(native_decompile_error)?;
         if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ApiError::Unavailable("decompilation cancelled".into()));

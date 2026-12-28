@@ -810,25 +810,28 @@ public:
         });
     }
 
-    // The register callers read a function's result from after the call, by entry, for the function asked for only:
+    // The registers callers read a function's result from after the call, by entry, for the function asked for only:
     // what an analysis of another function on its behalf finds never depends on which functions were asked for.
-    std::map<uintb, VarnodeData> results;
+    std::map<uintb, std::vector<VarnodeData>> results;
     uintb resultEntry = 0;
     bool resultWanted = false;
-    const VarnodeData *callersResult(const Address &entry) const override {
-        if (!resultWanted || entry.getOffset() != resultEntry) return nullptr;
+    const std::vector<VarnodeData> &callersResults(const Address &entry) const override {
+        static const std::vector<VarnodeData> none;
+        if (!resultWanted || entry.getOffset() != resultEntry) return none;
         auto found = results.find(resultEntry);
-        return found == results.end() ? nullptr : &found->second;
+        return found == results.end() ? none : found->second;
     }
 
     // The registers every known caller leaves unread after the call, by entry; likewise for that function only.
-    std::map<uintb, VarnodeData> ignored;
+    std::map<uintb, std::vector<VarnodeData>> ignored;
     bool callersIgnoreResult(const Address &entry, const Address &loc, int4 size) const override {
         if (!resultWanted || entry.getOffset() != resultEntry) return false;
         auto found = ignored.find(resultEntry);
-        if (found == ignored.end() || found->second.space != loc.getSpace()) return false;
-        const VarnodeData &result = found->second;
-        return loc.getOffset() >= result.offset && loc.getOffset() + size <= result.offset + result.size;
+        if (found == ignored.end()) return false;
+        return std::any_of(found->second.begin(), found->second.end(), [&](const VarnodeData &result) {
+            return result.space == loc.getSpace() && loc.getOffset() >= result.offset
+                && loc.getOffset() + size <= result.offset + result.size;
+        });
     }
 
     // The functions that leave no wider value than its own in their first float register, among the one asked for and
@@ -4900,6 +4903,11 @@ const char *rampage_decomp_float_registers(void *h, uint8_t enabled) noexcept {
     return mutate(handle, [&](bool &) { handle->arch->floatRegisterTyping = enabled != 0; });
 }
 
+// An engine that decompiles a function again is told the same again.
+void addOnce(std::vector<VarnodeData> &registers, const VarnodeData &storage) {
+    if (std::find(registers.begin(), registers.end(), storage) == registers.end()) registers.push_back(storage);
+}
+
 // Records that callers of the function at `entry` read `name` after the call before anything writes it: it holds the
 // function's result, also where the function's own code stores the same value (RecoverResult).
 // Only the function's own decompilation sees it, so what callee inference keeps stays (`mutate` would reset it).
@@ -4908,7 +4916,7 @@ const char *rampage_decomp_result_register(void *h, uint64_t entry, const char *
     if (handle->arch == nullptr || handle->poisoned) return "Decompiler handle is unavailable";
     try {
         VarnodeData storage = handle->arch->translate->getRegister(name);
-        handle->arch->results[entry] = storage;
+        addOnce(handle->arch->results[entry], storage);
         return nullptr;
     } catch (const LowlevelError &error) {
         return setError(handle, error.explain.c_str());
@@ -4925,7 +4933,7 @@ const char *rampage_decomp_ignored_result(void *h, uint64_t entry, const char *n
     if (handle->arch == nullptr || handle->poisoned) return "Decompiler handle is unavailable";
     try {
         VarnodeData storage = handle->arch->translate->getRegister(name);
-        handle->arch->ignored[entry] = storage;
+        addOnce(handle->arch->ignored[entry], storage);
         return nullptr;
     } catch (const LowlevelError &error) {
         return setError(handle, error.explain.c_str());

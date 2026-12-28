@@ -1217,6 +1217,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   were split so. The decompiler knows r2 and r12 at entry, and r2 behind calls of imports: strings, data and imports
   have their names, `puts@plt("none")`, where offsets from `in_r12` or a stack variable stood, in stripped shared
   libraries too.
+- Functions return what their callers read, on x86, x86-64, AArch64, ARM, MIPS, PowerPC and RISC-V. One that also
+  stores its result read as `void` (`new->items = p; return new;`), as 33 of 1,200 functions of `tmux`, 15 of 150 of an
+  OpenWrt program and 30 of 250 of an ARM C++ one did, and so did one that ends with a jump to a function returning two
+  registers. One that only leaves something in the second register (`rdx`, `x1`) read as returning twice as much; where
+  its callers use the first register alone, it no longer does.
 
 ## 1.22.1 (2026-12-05)
 

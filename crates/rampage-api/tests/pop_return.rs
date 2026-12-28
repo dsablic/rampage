@@ -20,7 +20,8 @@ fn a_popped_return_address_is_a_return() {
         let project = open(target);
         for function in ["count_down", "copy_words", "find_zero", "call_on_one_path"] {
             let code = code(&project, function);
-            assert!(code.contains("return;"), "{target}: {code}");
+            // `_start` calls them in turn and sets no registers, so what each leaves in r0 goes to the next.
+            assert!(code.contains("return"), "{target}: {code}");
             for wrong in ["UNRECOVERED_JUMPTABLE", "(*", "WARNING"] {
                 assert!(!code.contains(wrong), "{target}: {code}");
             }

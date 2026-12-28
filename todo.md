@@ -2652,6 +2652,10 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-28) PowerPC64 (ELFv2): calls go to a function's local entry, 8 bytes in, which was listed as a function
   of its own. `ppc64.rs` finds the first entries, `Target::local_entries` maps calls to them, and the decompiler gets r2
   and r12 at entry, r2 after `ld r2, 24(r1)`, and the names of the linker's import stubs (`ppc64_stub_names`).
+- [x] (2026-12-28) Results that a function's own code does not show: `decompile/used_results.rs` reads what callers do
+  with the first and the second result register after the call. 33 of 1,200 functions of `tmux`, 15 of 150 of an OpenWrt
+  program and 30 of 250 of an ARM C++ one read as `void` and return a value. Left: Windows x64; and a width of 4 bytes
+  in unoptimised code that writes `al` before its last call.
 - [ ] PowerPC64 leftovers: ELFv1 function descriptors (`.opd`; no sample yet), images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%

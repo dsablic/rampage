@@ -209,6 +209,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   32-bit ARM lists VFP argument registers only for an ELF whose header flags the hard-float ABI (not from
   `.ARM.attributes`). `class_evidence` `getters` and `setters` match one load or store followed by a return;
   `calls_slots` reads the first 12 instructions of each slot.
+- What a function returns, where its own code does not say, comes from its callers. A function that stores its result
+  too reads as `void` if no caller reads it, or if only pointers lead to it. A second register (`rdx`, `x1`, `r1`) that
+  only holds what some computation left there still reads as half of a wider result in that case, and the real second
+  half of a result is not shown where every caller uses the first alone. Not on Windows x64.
 - Decompiled 32-bit ARM prototypes Ghidra recovers (not set by a signature) list core-register parameters before VFP
   ones (`this, name, block, float, float`). The true order of mixed integer and float parameters is not in the code, so
   a function taking a float before an integer shows the float later. ELFs whose floats travel in core registers get

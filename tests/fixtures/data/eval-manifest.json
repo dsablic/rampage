@@ -93,7 +93,7 @@
       "metric": "return",
       "target": "../bin/eval-types-x86_64.elf",
       "truth": "eval-truth-types-x86_64.json",
-      "min_recall": 0.9411,
+      "min_recall": 0.9705,
       "min_precision": 1.0
     },
     "types-classes-x86_64": {
