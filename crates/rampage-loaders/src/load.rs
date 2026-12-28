@@ -451,36 +451,43 @@ impl Binary {
 
     /// musl's MIPS `_start` (`crt_arch.h`): `bal 1f; move $fp, $0`, then two words, the address of the first and
     /// of `_start_c`, each less the same base (`_gp` in a static build, nothing in a dynamic one); at `1:` it subtracts
-    /// the first from the link register to get that base, and calls `_start_c` through `$t9`. Returns `_start_c`
-    /// when it lies in code.
+    /// the first from the link register to get that base, and calls `_start_c` through `$t9`. The words of a 64-bit
+    /// (n64) one have 8 bytes. Returns `_start_c` when it lies in code.
     pub fn musl_mips_start_c(&self) -> Option<u64> {
         self.musl_mips_start_c_pointer().map(|pointer| pointer & !1)
     }
 
     /// [`Binary::musl_mips_start_c`] as the word gives it: odd when `_start_c` is MIPS16e code.
     fn musl_mips_start_c_pointer(&self) -> Option<u64> {
-        if self.arch != Arch::Mips || self.format != Format::Elf {
+        // `lw $gp, 0($ra)` and `ld $gp, 0($ra)`.
+        let (size, load) = match self.arch {
+            Arch::Mips => (4, 0x8ffc_0000),
+            Arch::Mips64 => (8, 0xdffc_0000),
+            _ => return None,
+        };
+        if self.format != Format::Elf {
             return None;
         }
         let entry = self.entry?;
-        let word = |address: u64| {
-            let bytes: [u8; 4] = self.read(address, 4)?.try_into().ok()?;
-            Some(if self.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+        let word = |address: u64, size: u64| {
+            let bytes = self.read(address, size)?;
+            let join = |value: u64, byte: &u8| value << 8 | u64::from(*byte);
+            Some(if self.big_endian { bytes.iter().fold(0, join) } else { bytes.iter().rev().fold(0, join) })
         };
         // `bal` is `bgezal $zero, offset`; its link register then holds the address after its delay slot, where the
-        // words are, and it branches past them to `lw $gp, 0($ra)` (0x8ffc0000).
-        let bal = word(entry)?;
+        // words are, and it branches past them to the load of the first.
+        let bal = word(entry, 4)?;
         if bal & 0xffff_0000 != 0x0411_0000 {
             return None;
         }
         let link = entry.checked_add(8)?;
-        let target = entry.checked_add(4)?.checked_add(u64::from(bal & 0xffff) << 2)?;
-        if word(target)? != 0x8ffc_0000 {
+        let target = entry.checked_add(4)?.checked_add((bal & 0xffff) << 2)?;
+        if word(target, 4)? != load {
             return None;
         }
-        let base = (link as u32).wrapping_sub(word(link)?);
-        let start_c = u64::from(word(link.checked_add(4)?)?.wrapping_add(base));
-        // A MIPS16e `_start_c` is an odd address in a MIPS16e image; MIPS32 code is 4-byte aligned.
+        let start_c = link.wrapping_sub(word(link, size)?).wrapping_add(word(link.checked_add(size)?, size)?);
+        let start_c = if size == 4 { start_c & 0xffff_ffff } else { start_c };
+        // A MIPS16e `_start_c` is an odd address in a MIPS16e image; other MIPS code is 4-byte aligned.
         let aligned = start_c & 3 == 0 || (self.mips16 && start_c & 1 == 1);
         (aligned && self.is_code(start_c & !1)).then_some(start_c)
     }

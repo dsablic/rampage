@@ -438,9 +438,9 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   through a register when its pointer lies in an unbroken run with a computed `goto`'s labels. An image that is not
   position-independent has no relocations to say which of its words are pointers.
 - Without `.eh_frame`, functions nothing refers to are looked for in the gaps between the others on ARM, AArch64,
-  MIPS32, x86 and x86-64 only, and not past the first piece of code there that cannot be read as a whole: a `switch`
-  rampage does not follow in a function without a frame, or a function that ends in a call that never returns. C++
-  programs stripped of the table, which their exceptions need, lose the most: a tenth to half of the functions of one
+  MIPS, x86, x86-64, RISC-V and 32-bit PowerPC only, and not past the first piece of code there that cannot be read as a
+  whole: a `switch` rampage does not follow in a function without a frame, or a function that ends in a call rampage
+  does not know never to return. C++ programs stripped of the table, which their exceptions need, lose the most: a tenth to half of the functions of one
   compiled without optimisation.
 - In a 32-bit Windows program without symbols, functions only relocated words name are found too. Not found are those
   nothing refers to (code the linker kept with its object file, 2% of the functions of a program with the static C

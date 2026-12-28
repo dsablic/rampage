@@ -1,5 +1,5 @@
-//! Functions of ARM, AArch64, MIPS32 and x86 code that nothing discovery follows leads to, in the gaps between the functions it found: the
-//! parts of a library a linker takes along with the ones a program calls, handlers only a computed address reaches.
+//! Functions that nothing discovery follows leads to, in the gaps between the functions it found: the parts of a library
+//! a linker takes along with the ones a program calls, handlers only a computed address reaches.
 //!
 //! A gap is read from its start, where the code before it ends, past literals and padding. What follows is a function
 //! when it does nothing an entry may not (see [`EntryFrame`]) and all of its code is what a function holds: every
@@ -19,10 +19,14 @@ use rampage_loaders::{Binary, exidx_allows, unwind_allows};
 use crate::discover::{Program, XrefKind};
 use crate::relocated_pointers::{Judge, Verdict};
 use crate::table_pointers::SymbolExtents;
-use crate::vtable_writers::Covered;
+use crate::vtable_writers::{Covered, ends_flow};
 
 /// Instructions of one function the pass reads.
 const MAX_INSTRUCTIONS: usize = 1 << 14;
+/// Bytes of the longest call instruction, and its delay slot.
+const MAX_CALL: u64 = 16;
+/// Instructions left over behind a call that never returns the pass reads past.
+const MAX_LEFT_OVER: usize = 64;
 
 /// The starts, with whether each is Thumb, of functions in the gaps `program` leaves.
 pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disassembler) -> Vec<(u64, bool)> {
@@ -36,6 +40,7 @@ pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disass
         pools,
         loaded: program.xrefs.iter().filter(|xref| pools && xref.kind == XrefKind::Data).map(|xref| xref.to).collect(),
         noreturn: &program.noreturn,
+        noreturn_calls: &program.noreturn_calls,
     };
     let unfollowed = unfollowed_jumps(&mut reader.judge, program);
     let mut found = Vec::new();
@@ -51,14 +56,28 @@ pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disass
             if at >= limit || refused || reader.judge.is_stub(at) {
                 break;
             }
-            let verdict = reader.judge.verdict(at, thumb);
+            let mut verdict = reader.judge.verdict(at, thumb);
+            // Position-independent 32-bit PowerPC code keeps the distance to its global offset table just before it.
+            if binary.arch == Arch::PowerPc
+                && matches!(verdict, Verdict::Inside | Verdict::Unsure)
+                && at + 4 < limit
+                && reader.judge.verdict(at + 4, thumb) == Verdict::Proven
+            {
+                at += 4;
+                verdict = Verdict::Proven;
+            }
             let enters = match verdict {
                 Verdict::Proven => true,
                 Verdict::Entry | Verdict::Leaf => !unfollowed.contains(&from),
                 Verdict::Unsure | Verdict::Inside => false,
             };
             if !enters {
-                break;
+                // What a compiler that did not know that the call before the gap never returns wrote behind it.
+                match reader.after_last_call(from, limit, thumb).filter(|_| at == from) {
+                    Some(next) => at = next,
+                    None => break,
+                }
+                continue;
             }
             let Some(body) = reader.body(at, limit, thumb) else { break };
             // Hand-written code leaves lone returns behind that nothing uses.
@@ -85,7 +104,7 @@ fn unfollowed_jumps(judge: &mut Judge, program: &Program) -> BTreeSet<u64> {
     for function in &program.functions {
         let followed = |at: u64| function.switches.binary_search_by_key(&at, |switch| switch.jump).is_ok();
         for block in &function.blocks {
-            if let Arch::X86 | Arch::X86_64 = judge.binary.arch {
+            if let Arch::X86 | Arch::X86_64 | Arch::Riscv32 | Arch::Riscv64 = judge.binary.arch {
                 if let Some((at, Flow::IndirectJump)) = judge.last_instruction(block.start, block.end)
                     && !followed(at)
                 {
@@ -176,6 +195,7 @@ struct Reader<'a> {
     /// The addresses discovered code reads.
     loaded: BTreeSet<u64>,
     noreturn: &'a [u64],
+    noreturn_calls: &'a [u64],
 }
 
 impl Reader<'_> {
@@ -191,6 +211,26 @@ impl Reader<'_> {
             }
         }
         at
+    }
+
+    /// The end of the code from `from` to the first return or jump, if a call that never returns comes just before it.
+    fn after_last_call(&mut self, from: u64, limit: u64, thumb: bool) -> Option<u64> {
+        let slot = self.judge.delay_slot();
+        let first = self.noreturn_calls.partition_point(|&call| call < from.saturating_sub(MAX_CALL));
+        let mut calls = self.noreturn_calls[first..].iter().take_while(|&&call| call < from);
+        calls.find(|&&call| self.judge.decode(call, thumb).is_some_and(|(.., len)| call + len + slot == from))?;
+        let mut at = from;
+        for _ in 0..MAX_LEFT_OVER {
+            let (flow, conditional, len) = self.judge.decode(at, thumb).filter(|&(flow, ..)| flow != Flow::Invalid)?;
+            at += len + if flow == Flow::Next { 0 } else { slot };
+            if at > limit || len == 0 {
+                return None;
+            }
+            if ends_flow(flow, conditional) {
+                return Some(at);
+            }
+        }
+        None
     }
 
     /// Whether code may leave for `to`: a function, or code nothing has read yet.

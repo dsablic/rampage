@@ -1,4 +1,5 @@
-use rampage_loaders::Binary;
+use rampage_arch::Arch;
+use rampage_loaders::{Binary, Format};
 
 /// The view of a program's address space that analysis needs.
 pub trait Memory: Sync {
@@ -22,6 +23,10 @@ pub trait Memory: Sync {
     /// region. Only images whose code is all Thumb can tell: their code pointers have the low bit set.
     fn may_point_to_code(&self, _address: u64) -> bool {
         true
+    }
+    /// Whether the instruction at `_address`, in Thumb code or not, calls the kernel of an operating system.
+    fn calls_system(&self, _address: u64, _thumb: bool) -> bool {
+        false
     }
     /// The instruction-set mode a code pointer to `address` names, when its low bit says (MIPS16e code pointers are
     /// odd); `None` leaves the mode to what discovery otherwise knows.
@@ -120,13 +125,13 @@ impl Memory for Binary {
     }
 
     fn code_address(&self, address: u64) -> u64 {
-        if self.arch == rampage_arch::Arch::Arm || self.mips16() { address & !1 } else { address }
+        if self.arch == Arch::Arm || self.mips16() { address & !1 } else { address }
     }
 
     /// In a MIPS16e image every code pointer names its mode: odd is MIPS16e, 4-byte aligned MIPS32. An odd ARM code
     /// pointer names Thumb code (`ldr r0, =main` for a Thumb main); an even one may still be data, so says nothing.
     fn code_pointer_mode(&self, address: u64) -> Option<bool> {
-        if self.arch == rampage_arch::Arch::Arm && address & 1 == 1 {
+        if self.arch == Arch::Arm && address & 1 == 1 {
             return Some(true);
         }
         // In A/R-profile Thumb-2 code an even code pointer is ARM interworking's A32 address.
@@ -148,10 +153,28 @@ impl Memory for Binary {
     /// or an interior label (`movw`/`movt` of a constant that happens to land in code), not a function start. So is a
     /// value strictly inside the code of one `.pdata` entry of an x64 or ARM64 PE, such as the address a catch funclet
     /// returns for its parent to resume at.
+    fn calls_system(&self, address: u64, thumb: bool) -> bool {
+        // `svc` calls the firmware's own handler on a Cortex-M.
+        self.format == Format::Elf
+            && !self.m_profile()
+            && Memory::code_from(self, address).is_some_and(|code| {
+                rampage_arch::system_call::calls_system(self.arch, code, self.target().big_endian, thumb)
+            })
+    }
+
     fn may_point_to_code(&self, address: u64) -> bool {
         if !rampage_loaders::exidx_allows(&self.arm_exidx_ranges, Memory::code_address(self, address))
             || !rampage_loaders::unwind_allows(&self.unwind_ranges, address)
         {
+            return false;
+        }
+        // A constant such as 0x01010101 may lie in the code by its value.
+        let aligned = match self.arch {
+            Arch::Riscv32 | Arch::Riscv64 => address.is_multiple_of(2),
+            Arch::Aarch64 | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64 => address.is_multiple_of(4),
+            _ => true,
+        };
+        if !aligned {
             return false;
         }
         // MIPS32 functions are 4-byte aligned and MIPS16e code pointers odd. Strings share the executable segment of
@@ -160,10 +183,10 @@ impl Memory for Binary {
         if self.mips16() {
             return (address & 1 == 1 || address & 3 == 0) && !starts_text(self, address);
         }
-        if matches!(self.arch, rampage_arch::Arch::Mips | rampage_arch::Arch::Mips64) {
+        if matches!(self.arch, Arch::Mips | Arch::Mips64) {
             return !starts_text(self, address);
         }
-        if self.arch == rampage_arch::Arch::Xtensa {
+        if self.arch == Arch::Xtensa {
             if !address.is_multiple_of(4) || starts_text(self, address) && crate::xtensa_starts::is_text(self, address)
             {
                 return false;
@@ -219,7 +242,7 @@ impl Memory for Binary {
 /// data (a switch's table), or to an A32 function no symbol tells from the Thumb ones around it.
 fn even_in_thumb(binary: &Binary, address: u64) -> bool {
     let index = binary.thumb.partition_point(|range| range.start <= address);
-    binary.arch == rampage_arch::Arch::Arm && address & 1 == 0 && index > 0 && address < binary.thumb[index - 1].end
+    binary.arch == Arch::Arm && address & 1 == 0 && index > 0 && address < binary.thumb[index - 1].end
 }
 
 /// Whether `bytes` open with two A32 instructions as compiled code has them: each unconditional (cond AL, top byte
@@ -227,7 +250,7 @@ fn even_in_thumb(binary: &Binary, address: u64) -> bool {
 /// barriers 0xF5-0xF7, `srs`/`rfe` 0xF8/0xF9, `blx` 0xFA/0xFB; never 0xFF fill), and each decoding as A32.
 fn opens_a32(bytes: &[u8]) -> bool {
     let shaped = |word: u32| matches!(word >> 24, 0xe0..=0xef | 0xf1 | 0xf5..=0xfb);
-    let Ok(mut decoder) = rampage_arch::decoder(&rampage_arch::Target::new(rampage_arch::Arch::Arm)) else {
+    let Ok(mut decoder) = rampage_arch::decoder(&rampage_arch::Target::new(Arch::Arm)) else {
         return false;
     };
     (0..2).all(|index| {

@@ -205,14 +205,24 @@ fn opening(frame: &EntryFrame) -> Option<Verdict> {
 }
 
 impl Judge<'_> {
+    fn mips(&self) -> bool {
+        matches!(self.binary.arch, Arch::Mips | Arch::Mips64)
+    }
+
+    fn riscv(&self) -> bool {
+        matches!(self.binary.arch, Arch::Riscv32 | Arch::Riscv64)
+    }
+
     pub(crate) fn verdict(&mut self, target: u64, thumb: bool) -> Verdict {
-        let mips = self.binary.arch == Arch::Mips;
+        let mips = self.mips();
         if matches!(self.binary.arch, Arch::X86 | Arch::X86_64) {
             return self.x86_verdict(target);
         }
         let mut frame = match (self.binary.arch, thumb) {
-            (Arch::Mips, _) => EntryFrame::mips(),
+            (Arch::Mips | Arch::Mips64, _) => EntryFrame::mips(),
             (Arch::Aarch64, _) => EntryFrame::a64(),
+            (arch @ (Arch::Riscv32 | Arch::Riscv64), _) => EntryFrame::riscv(arch == Arch::Riscv64),
+            (arch @ (Arch::PowerPc | Arch::PowerPc64), _) => EntryFrame::ppc(arch == Arch::PowerPc64),
             (_, true) => EntryFrame::thumb(),
             (_, false) => EntryFrame::a32(),
         };
@@ -220,7 +230,9 @@ impl Judge<'_> {
         let mut at = target;
         for _ in 0..MAX_WALK {
             let from = at;
-            let Some((flow, conditional, len)) = self.decode(at, thumb) else { return Verdict::Inside };
+            // RISC-V calls and jumps far away by two instructions, the second through a register the first sets.
+            let decoded = if at != target && self.riscv() { self.decode_next(at) } else { self.decode(at, thumb) };
+            let Some((flow, conditional, len)) = decoded else { return Verdict::Inside };
             if flow == Flow::Invalid || len == 0 || !self.step(&mut frame, at, thumb, len) {
                 return Verdict::Inside;
             }
@@ -334,10 +346,15 @@ impl Judge<'_> {
     }
 
     pub(crate) fn decode(&mut self, at: u64, thumb: bool) -> Option<(Flow, bool, u64)> {
-        let bytes = self.binary.code_from(at)?;
-        let bytes = &bytes[..bytes.len().min(16)];
         self.decoder.set_code_modes(&[(at, thumb)]);
         self.decoder.begin_run();
+        self.decode_next(at)
+    }
+
+    /// Reads the instruction at `at`, which runs after the last one read.
+    fn decode_next(&mut self, at: u64) -> Option<(Flow, bool, u64)> {
+        let bytes = self.binary.code_from(at)?;
+        let bytes = &bytes[..bytes.len().min(16)];
         let insn = self.decoder.decode(bytes, at);
         Some((insn.flow, insn.conditional, u64::from(insn.len)))
     }
@@ -356,10 +373,11 @@ impl Judge<'_> {
         let unit = match self.binary.arch {
             // Instructions of any length cannot be read backwards.
             Arch::X86 | Arch::X86_64 => return false,
+            Arch::Riscv32 | Arch::Riscv64 => 2,
             _ if thumb => 2,
             _ => 4,
         };
-        let mips = self.binary.arch == Arch::Mips;
+        let mips = self.mips();
         let mut end = at;
         while let Some(previous) = end.checked_sub(unit).filter(|&at| self.padding(at, thumb) == Some(unit)) {
             end = previous;
@@ -375,13 +393,19 @@ impl Judge<'_> {
 
     /// The bytes behind a jump that run with it.
     pub(crate) fn delay_slot(&self) -> u64 {
-        if self.binary.arch == Arch::Mips { 4 } else { 0 }
+        if self.mips() { 4 } else { 0 }
     }
 
     fn step(&self, frame: &mut EntryFrame, at: u64, thumb: bool, len: u64) -> bool {
         if thumb {
             let Some(first) = self.halfword(at) else { return false };
             return frame.step(u32::from(first), if len == 4 { self.halfword(at + 2) } else { None });
+        }
+        // The bits that say an instruction of RISC-V code has 4 bytes.
+        if self.riscv()
+            && let Some(half) = self.halfword(at).filter(|half| half & 3 != 3)
+        {
+            return frame.step(u32::from(half), None);
         }
         self.word(at).is_some_and(|word| frame.step(word, None))
     }
@@ -392,13 +416,23 @@ impl Judge<'_> {
             let code = self.binary.code_from(at)?;
             return x86_padding(&code[..code.len().min(16)], self.binary.arch == Arch::X86_64).map(|len| len as u64);
         }
+        if self.riscv() {
+            // `c.nop`, and `nop`.
+            return match self.halfword(at)? {
+                0 | 1 => Some(2),
+                0x13 if self.halfword(at + 2) == Some(0) => Some(4),
+                _ => None,
+            };
+        }
         if !thumb {
             let arch = self.binary.arch;
             // LLD fills the gaps of MIPS code with `sigrie 1`.
             let filler = |word: &u32| match *word {
                 0 => true,
-                0x0417_0001 => arch == Arch::Mips,
+                0x0417_0001 => self.mips(),
                 0xE320_F000 | 0xE1A0_0000 => arch == Arch::Arm,
+                // `nop`, and the `trap` LLD fills gaps with.
+                0x6000_0000 | 0x7FE0_0008 => matches!(arch, Arch::PowerPc | Arch::PowerPc64),
                 // Before an `adr` it is what LLD made of an `adrp`, and code.
                 0xD503_201F => {
                     arch == Arch::Aarch64 && self.word(at + 4).is_none_or(|next| next & 0x9F00_0000 != 0x1000_0000)

@@ -1,6 +1,9 @@
-//! What A32, AArch64 and MIPS32 code may do with registers from a function's entry on, which tells an entry from code in the
-//! middle of a function: only the latter uses callee-saved registers nothing has saved, or reloads what it never
-//! stored, writes to a frame it never opened or closes one. [`ThumbFrame`] is the same for Thumb.
+//! What A32, AArch64, MIPS, RISC-V and PowerPC code may do with registers from a function's entry on, which tells an
+//! entry from code in the middle of a function: only the latter uses callee-saved registers nothing has saved, or
+//! reloads what it never stored, writes to a frame it never opened or closes one. [`ThumbFrame`] is the same for Thumb.
+
+mod ppc;
+mod riscv;
 
 use rampage_loaders::thumb_frame::ThumbFrame;
 
@@ -10,6 +13,8 @@ pub(crate) enum EntryFrame {
     A32(Saved),
     Mips(Saved),
     A64(SavedA64),
+    Riscv(riscv::Frame),
+    Ppc(ppc::Frame),
 }
 
 /// The same as [`Saved`] for AArch64, by the bits of [`rampage_arch::registers::RegisterAccess`].
@@ -54,6 +59,15 @@ const A64_CALLEE_SAVED: u64 = 0x3FF8_0000 | 0xFF00 << 32;
 const A64_LINK: u64 = 1 << 30;
 
 impl EntryFrame {
+    /// `wide` when registers have 64 bits.
+    pub(crate) fn riscv(wide: bool) -> Self {
+        Self::Riscv(riscv::Frame::new(wide))
+    }
+
+    pub(crate) fn ppc(wide: bool) -> Self {
+        Self::Ppc(ppc::Frame::new(wide))
+    }
+
     pub(crate) fn a64() -> Self {
         Self::A64(SavedA64::default())
     }
@@ -76,17 +90,21 @@ impl EntryFrame {
             Self::Thumb { opened, .. } => *opened,
             Self::A32(saved) | Self::Mips(saved) => saved.opened,
             Self::A64(saved) => saved.opened,
+            Self::Riscv(frame) => frame.opened,
+            Self::Ppc(frame) => frame.opened,
         }
     }
 
     /// Whether the code has done what none but an entry does, whatever seems to run into it: pushed the return address,
-    /// or computed `$gp` from its own address in `$t9`.
+    /// or computed `$gp` (PowerPC64's r2) from its own address.
     pub(crate) fn proven(&self) -> bool {
         match self {
             Self::Thumb { link, .. } => *link,
             Self::A32(saved) => saved.opened && saved.saved & ARM_LINK != 0,
             Self::Mips(saved) => saved.based,
             Self::A64(saved) => saved.signed || saved.opened && saved.saved & A64_LINK != 0,
+            Self::Riscv(frame) => frame.opened && frame.links(),
+            Self::Ppc(frame) => frame.proven(),
         }
     }
 
@@ -97,6 +115,8 @@ impl EntryFrame {
             Self::A32(saved) => saved.saved & ARM_LINK != 0,
             Self::Mips(saved) => saved.saved & MIPS_LINK != 0,
             Self::A64(saved) => saved.saved & A64_LINK != 0,
+            Self::Riscv(frame) => frame.links(),
+            Self::Ppc(frame) => frame.link_saved,
         }
     }
 
@@ -134,6 +154,8 @@ impl EntryFrame {
             Self::A32(saved) => a32(saved, first),
             Self::Mips(saved) => mips(saved, first),
             Self::A64(saved) => a64(saved, first),
+            Self::Riscv(frame) => frame.step(first),
+            Self::Ppc(frame) => frame.step(first),
         }
     }
 }
@@ -272,11 +294,11 @@ fn a64(saved: &mut SavedA64, word: u32) -> bool {
     (access.reads | access.writes) & A64_CALLEE_SAVED & !saved.saved == 0
 }
 
-/// `addu $gp, $gp, $t9`.
-const MIPS_BASE: u32 = 0x0399_E021;
+/// `addu $gp, $gp, $t9` and `daddu $gp, $gp, $t9`.
+const MIPS_BASE: [u32; 2] = [0x0399_E021, 0x0399_E02D];
 
 fn mips(saved: &mut Saved, word: u32) -> bool {
-    saved.based |= word == MIPS_BASE;
+    saved.based |= MIPS_BASE.contains(&word);
     let number = |shift: u32| word >> shift & 31;
     let (rs, rt, rd) = (1u32 << number(21), 1u32 << number(16), 1u32 << number(11));
     let stack = number(21) == MIPS_STACK;

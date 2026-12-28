@@ -14,6 +14,7 @@ pub mod moves;
 mod mrs;
 mod operand;
 pub mod registers;
+pub mod system_call;
 mod track;
 mod x86;
 mod xtensa;

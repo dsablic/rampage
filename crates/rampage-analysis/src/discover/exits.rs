@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Exits {
     /// Some path returns, or leaves through something unknown that may.
     pub returns: bool,
-    /// Some path ends in a noreturn call or a trap, or tail-calls a function known never to return.
+    /// Some path ends in a noreturn call, a trap or an endless loop around a system call, or tail-calls a function known
+    /// never to return.
     pub stops: bool,
     /// Functions some path tail-calls or runs into that were not known never to return.
     pub tail_calls: BTreeSet<u64>,

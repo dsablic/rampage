@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use rampage_analysis::discover::DiscoveredFunction;
 use rampage_arch::Arch;
+use rampage_arch::system_call::calls_system;
 use rampage_decompiler::worker::WorkerOperation;
 use rampage_decompiler::{SystemCall, SystemCallRegisters};
 use rampage_loaders::{Binary, Details};
@@ -21,8 +22,6 @@ const MAX_FUNCTION_INSTRUCTIONS: usize = 100_000;
 struct Convention {
     /// Its column in [`TABLE`].
     column: &'static str,
-    /// The bytes of the instructions that do.
-    instructions: &'static [&'static [u8]],
     /// Alignment of instructions; 1 where a match may lie in the middle of one.
     alignment: u64,
     number: &'static str,
@@ -37,7 +36,6 @@ struct Convention {
 
 const X86_64: Convention = Convention {
     column: "x86_64",
-    instructions: &[&[0x0f, 0x05]],
     alignment: 1,
     number: "RAX",
     arguments: "RDI RSI RDX R10 R8 R9",
@@ -50,7 +48,6 @@ const X86_64: Convention = Convention {
 
 const MIPS: Convention = Convention {
     column: "mips",
-    instructions: &[&[0x00, 0x00, 0x00, 0x0c]],
     alignment: 4,
     number: "v0",
     arguments: "a0 a1 a2 a3",
@@ -63,7 +60,6 @@ const MIPS: Convention = Convention {
 
 const POWERPC: Convention = Convention {
     column: "powerpc",
-    instructions: &[&[0x44, 0x00, 0x00, 0x02]],
     alignment: 4,
     number: "r0",
     arguments: "r3 r4 r5 r6 r7 r8",
@@ -77,7 +73,6 @@ const POWERPC: Convention = Convention {
 
 const RISCV: Convention = Convention {
     column: "riscv64",
-    instructions: &[&[0x00, 0x00, 0x00, 0x73]],
     alignment: 2,
     number: "a7",
     arguments: "a0 a1 a2 a3 a4 a5",
@@ -88,18 +83,8 @@ const RISCV: Convention = Convention {
     even_pairs: true,
 };
 
-const ARM: Convention = Convention {
-    column: "arm",
-    instructions: &[&[0xef, 0x00, 0x00, 0x00]],
-    alignment: 2,
-    number: "r7",
-    arguments: "r0 r1 r2 r3 r4 r5",
-    result: "r0",
-    ..RISCV
-};
-
-/// `svc 0` in Thumb code.
-const THUMB_CALLS: &[&[u8]] = &[&[0xdf, 0x00]];
+const ARM: Convention =
+    Convention { column: "arm", alignment: 2, number: "r7", arguments: "r0 r1 r2 r3 r4 r5", result: "r0", ..RISCV };
 
 impl Convention {
     fn of(arch: Arch) -> Option<Self> {
@@ -107,8 +92,6 @@ impl Convention {
             Arch::X86_64 => X86_64,
             Arch::X86 => Self {
                 column: "i386",
-                // `int 0x80`, or `call gs:[0x10]`, where the C library keeps the kernel's own way in.
-                instructions: &[&[0xcd, 0x80], &[0x65, 0xff, 0x15, 0x10, 0x00, 0x00, 0x00]],
                 number: "EAX",
                 arguments: "EBX ECX EDX ESI EDI EBP",
                 result: "EAX",
@@ -118,7 +101,6 @@ impl Convention {
             Arch::Arm => ARM,
             Arch::Aarch64 => Self {
                 column: "aarch64",
-                instructions: &[&[0xd4, 0x00, 0x00, 0x01]],
                 alignment: 4,
                 number: "x8",
                 arguments: "x0 x1 x2 x3 x4 x5",
@@ -151,22 +133,6 @@ impl Convention {
             clobbered: self.clobbered.to_owned(),
             stack: self.stack,
         }
-    }
-
-    /// Where `code`, mapped at `start`, may have such instructions.
-    fn matches(&self, code: &[u8], start: u64, big_endian: bool, thumb: bool) -> Vec<u64> {
-        let instructions = if thumb { THUMB_CALLS } else { self.instructions };
-        let mut found = Vec::new();
-        for instruction in instructions {
-            let mut wanted = instruction.to_vec();
-            // Written as the instruction's words are read, apart from x86's.
-            if self.alignment != 1 && !big_endian {
-                wanted.reverse();
-            }
-            let places = code.windows(wanted.len()).enumerate().filter(|(_, bytes)| *bytes == wanted);
-            found.extend(places.map(|(at, _)| start + at as u64).filter(|at| at.is_multiple_of(self.alignment)));
-        }
-        found
     }
 }
 
@@ -330,7 +296,13 @@ fn find(project: &Project) -> Result<Option<WorkerOperation>, ApiError> {
             let length = usize::try_from(block.end - block.start).unwrap_or(usize::MAX).min(code.len());
             let thumb =
                 binary.arch == Arch::Arm && crate::peripherals::thumb_at(binary, &program.code_modes, block.start);
-            candidates.extend(convention.matches(&code[..length], block.start, target.big_endian, thumb));
+            let calls = |at: &u64| {
+                let code = &code[(at - block.start) as usize..length];
+                calls_system(binary.arch, code, target.big_endian, thumb)
+            };
+            let first = block.start.next_multiple_of(convention.alignment);
+            let places = (first..block.start + length as u64).step_by(convention.alignment as usize);
+            candidates.extend(places.filter(calls));
         }
         if !candidates.is_empty() {
             functions.insert(function.address, (function, candidates.into_iter().collect()));

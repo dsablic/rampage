@@ -334,6 +334,10 @@ impl<M: Memory> Memory for ExcludingMemory<'_, M> {
         self.inner.code_address(address)
     }
 
+    fn calls_system(&self, address: u64, thumb: bool) -> bool {
+        self.inner.calls_system(address, thumb)
+    }
+
     fn may_point_to_code(&self, address: u64) -> bool {
         self.inner.may_point_to_code(address)
     }

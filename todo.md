@@ -2645,9 +2645,15 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-28) x86-64 and i386 ELF programs without unwind tables: `X86Entry` reads 64-bit code (System V: aligned
   calls, saved registers) and serves `tail_starts` and `gap_starts`. A static musl program: 98 of 98 and 95 of 100, 92
   and 12 before. Every function it adds to the repository's fixtures was checked by eye.
-- [ ] The same for 64-bit MIPS (105 of 116 missed even with the table, since calls go through the GOT), RISC-V (21 of
-  175), and for Windows programs, where jump tables and exception handlers lie among the code (nothing refers to 2% of
-  the functions of an x86 one).
+- [x] (2026-12-28) The same for 64-bit MIPS, RISC-V and 32-bit PowerPC (`entry_frame/{riscv,ppc}.rs`): 114 of 116, 170
+  of 175 and 101 of 101 functions of static musl programs, 0, 153 and 14 before. musl's 64-bit MIPS `_start` leads to
+  `_start_c`; a function that loops on a system call never returns (`loops_on_system_call`); and `gap_starts` reads
+  past what a compiler left behind a call that never returns.
+- [ ] PowerPC64 (ELFv2): calls go to a function's local entry, 8 bytes in, which is listed as a function of its own.
+- [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%
+  of the functions of an x86 one).
+- [ ] 32-bit PowerPC compiled without optimisation: a `bl` to the next instruction whose `mflr` comes more than four
+  instructions later counts as a call (`LINK_READ_WINDOW`), which makes one false start in musl's `printf_core`.
 - [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
   s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
   (0x80000).

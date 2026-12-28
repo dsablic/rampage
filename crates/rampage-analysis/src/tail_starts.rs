@@ -1,4 +1,4 @@
-//! Functions of ARM, AArch64, MIPS32 and x86 code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
+//! Functions of ARM, AArch64, MIPS and x86 code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
 //! a function, so discovery takes its code for part of each function that jumps to it.
 //!
 //! A jump leads to a function of its own when every way there is an unconditional jump, no code runs on into the
@@ -31,9 +31,9 @@ const SHORT: u64 = 512;
 /// Whether the passes read `binary`. A Go program lists all its functions itself, and so does a Mach-O one.
 pub(crate) fn applies(binary: &Binary) -> bool {
     let read = match binary.arch {
-        Arch::Arm | Arch::Mips => true,
+        Arch::Arm | Arch::Mips | Arch::Mips64 => true,
         Arch::Aarch64 => !matches!(binary.format, Format::MachO | Format::Pe),
-        Arch::X86 | Arch::X86_64 => binary.format == Format::Elf,
+        Arch::X86 | Arch::X86_64 | Arch::Riscv32 | Arch::Riscv64 | Arch::PowerPc => binary.format == Format::Elf,
         _ => false,
     };
     read && !binary.is_sleigh_raw() && binary.go_table.is_none()
@@ -90,6 +90,8 @@ pub(crate) fn round(
         sources.iter().all(|&from| leads(&mut judge, from))
             && sources.iter().all(|&from| match judge.decode(from, thumb(from)) {
                 Some((Flow::Jump(target), false, _)) => target == to,
+                // The second instruction of a RISC-V jump far away, whose target discovery has read from both.
+                Some((Flow::IndirectJump, false, _)) => matches!(binary.arch, Arch::Riscv32 | Arch::Riscv64),
                 // Discovery takes a call to what the same function jumps to for a far branch.
                 Some((Flow::Call(target), false, _)) => target == to && verdict == Verdict::Proven,
                 _ => false,

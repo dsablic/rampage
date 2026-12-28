@@ -1200,9 +1200,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `__syscall_failed()` is the kernel's error flag.
 - RISC-V: calls through `auipc` and `jalr`, as code linked without relaxation makes them, no longer lose arguments
   that are another call's result.
-- Stripped AArch64, x86 and x86-64 ELF images without unwind tables: functions that others only ever tail-call, and
-  those nothing refers to, are found, as on 32-bit ARM. In a statically linked musl program 109 of 110 functions are
-  found on AArch64, 12 before; 95 of 100 on x86, 12 before; and all 98 on x86-64, 92 before.
+- Stripped AArch64, x86, x86-64, RISC-V, 32-bit PowerPC and 64-bit MIPS ELF images: functions that others only ever
+  tail-call, and those nothing refers to, are found, as on 32-bit ARM, also without unwind tables. In a statically
+  linked musl program 109 of 110 functions are found on AArch64, 12 before; all 100 on x86, 12 before; all 98 on
+  x86-64, 92 before; 170 of 175 on RISC-V, 153 before; all 101 on PowerPC, 14 before; and 114 of 116 on MIPS64, where
+  the code behind musl's entry point was not found at all.
+- A function whose only way on is an endless loop around a system call, as `exit` ends in musl, is known never to
+  return, so code that calls it no longer runs on into the next function.
 - Fewer places inside functions are listed as functions of their own. The `.eh_frame` table of an ELF image now says
   where none can start, as `.pdata` does for Windows; a constant that position-independent ARM or MIPS code adds to
   its own address no longer counts as a code pointer; nor do constants among ARM code that it loads into vector

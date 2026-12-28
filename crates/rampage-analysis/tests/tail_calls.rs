@@ -78,7 +78,7 @@ fn functions_first_reached_by_a_tail_call_are_not_split_at_their_joins() {
 #[test]
 fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
     let fixture = |name: &str| fixture("../bin").join(name);
-    for mode in ["arm", "thumb", "mips", "aarch64", "x86", "x86_64"] {
+    for mode in ["arm", "thumb", "mips", "mips64", "aarch64", "x86", "x86_64", "riscv32", "riscv64", "ppc"] {
         let truth = truth(&fixture(&format!("lone-tail-calls-{mode}.elf")));
         assert_eq!(truth.len(), 19, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("lone-tail-calls-{mode}-stripped.elf"))).unwrap());
@@ -91,7 +91,7 @@ fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
 #[test]
 fn the_blocks_of_unoptimised_code_are_no_functions() {
     let fixture = |name: &str| fixture("../bin").join(name);
-    for mode in ["aarch64", "arm", "mips", "x86", "x86_64"] {
+    for mode in ["aarch64", "arm", "mips", "mips64", "x86", "x86_64", "riscv64", "ppc"] {
         let truth = truth(&fixture(&format!("unoptimised-{mode}.elf")));
         assert_eq!(truth.len(), 8, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("unoptimised-{mode}-stripped.elf"))).unwrap());

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild bin/lone-tail-calls-{arm,thumb,mips,aarch64,x86,x86_64}.elf, functions one tail call or nothing reaches, and stripped copies.
+# Rebuild bin/lone-tail-calls-{arm,thumb,mips,mips64,aarch64,x86,x86_64,riscv32,riscv64,ppc}.elf, functions one tail call or nothing reaches, and stripped copies.
 # Needs arm-none-eabi-gcc (GCC 8 or later) and binutils, and for the other pairs LLVM's clang, llvm-strip and ld.lld.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -28,6 +28,10 @@ build() {
   "$llvm/llvm-strip" -s -o "bin/lone-tail-calls-$1-stripped.elf" "bin/lone-tail-calls-$1.elf"
 }
 build mips --target=mips-linux-gnu -mips32r2 -msoft-float -mno-abicalls -fno-pic -G0 -mllvm -mips-tail-calls=1
+build mips64 --target=mips64-linux-gnuabi64 -mips64r2 -msoft-float -mno-abicalls -fno-pic -G0 -mllvm -mips-tail-calls=1
 build aarch64 --target=aarch64-linux-gnu -fno-pic
 build x86 --target=i686-linux-gnu -fno-pic
 build x86_64 --target=x86_64-linux-gnu -fno-pic
+build riscv32 --target=riscv32-linux-gnu -march=rv32imac -mabi=ilp32 -fno-pic
+build riscv64 --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d -fno-pic
+build ppc --target=powerpc-linux-gnu -fno-pic -Wl,--image-base=0x400000

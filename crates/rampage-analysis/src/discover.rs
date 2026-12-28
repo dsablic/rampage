@@ -334,7 +334,8 @@ pub struct ReturnFacts {
 
 /// [`discover`], where a call to an address in `facts.noreturn` (a function, or the import slot an indirect call
 /// goes through) ends its block with no fall-through. A function is inferred not to return when no path through it
-/// returns and at least one ends in a noreturn call or a trap; a tail call counts as neither until the callee is
+/// returns and at least one ends in a noreturn call, a trap or an endless loop around a system call; a tail call counts as
+/// none of them until the callee is
 /// inferred, so functions that only tail-call each other are inferred together (see [`exits::never_returning`],
 /// which also explains why tail-call cycles with no such evidence, infinite loops, are not). Anything unknown on a
 /// path (an unresolved indirect jump, undecodable bytes, a tail call to a function that may return) counts as
@@ -1562,6 +1563,12 @@ fn explore(
         }
     }
 
+    if !exits.returns && !exits.stops {
+        let mode =
+            |address: u64| instruction_modes.iter().find(|&&(at, _)| at == address).is_some_and(|&(_, thumb)| thumb);
+        exits.stops =
+            jump_targets.iter().any(|&(from, to)| loops_on_system_call(memory, decoder, &instructions, mode, from, to));
+    }
     jump_targets.retain(|&(_, target)| target != start);
     jump_targets.sort_unstable();
     jump_targets.dedup();
@@ -1617,6 +1624,40 @@ fn explore(
         unresolved_jumps,
         switch_tables,
     }
+}
+
+/// Bytes of the endless loop around the system call that ends a program or a thread.
+const MAX_EXIT_LOOP: u64 = 128;
+
+/// Whether the jump at `from` closes an endless loop to `to` that calls the kernel and no function: the C library's
+/// `_exit` calls it again should it ever return. Nothing else than such a call leaves the loop, so its function never
+/// returns.
+fn loops_on_system_call(
+    memory: &impl Memory,
+    decoder: &mut dyn Disassembler,
+    instructions: &BTreeSet<u64>,
+    mode: impl Fn(u64) -> bool,
+    from: u64,
+    to: u64,
+) -> bool {
+    if to > from || from - to > MAX_EXIT_LOOP {
+        return false;
+    }
+    let mut calls = false;
+    for &at in instructions.range(to..=from) {
+        let thumb = mode(at);
+        if memory.calls_system(at, thumb) {
+            calls = true;
+            continue;
+        }
+        let Some(bytes) = memory.code_from(at) else { return false };
+        match decoder.decode_with_mode(bytes, at, thumb).flow {
+            Flow::Next => {}
+            Flow::Jump(target) | Flow::ConditionalJump(target) if (to..=from).contains(&target) => {}
+            _ => return false,
+        }
+    }
+    calls
 }
 
 /// Whether `insn`, at the start of `bytes`, puts the stack pointer aside.
@@ -2374,6 +2415,56 @@ mod tests {
         assert_eq!(program.noreturn, [0x40]);
         assert_eq!(blocks(&program, 0), [(0, 8)]);
         assert_eq!(program.noreturn_calls, [0x14]);
+    }
+
+    /// A program whose `syscall` calls a kernel.
+    struct Hosted(FlatMemory);
+
+    impl Memory for Hosted {
+        fn code_from(&self, address: u64) -> Option<&[u8]> {
+            self.0.code_from(address)
+        }
+        fn is_mapped(&self, address: u64) -> bool {
+            self.0.is_mapped(address)
+        }
+        fn is_executable(&self, address: u64) -> bool {
+            self.0.is_executable(address)
+        }
+        fn immediates_may_be_addresses(&self) -> bool {
+            false
+        }
+        fn calls_system(&self, address: u64, thumb: bool) -> bool {
+            let code = self.0.code_from(address);
+            code.is_some_and(|code| rampage_arch::system_call::calls_system(Arch::X86_64, code, false, thumb))
+        }
+    }
+
+    #[test]
+    fn a_function_that_loops_on_a_system_call_is_noreturn() {
+        let inferred = |body: &[u8]| {
+            // 0: call 0x10; 5: xor eax, eax; 7: ret
+            let mut bytes = vec![0xcc; 0x40];
+            put_call(&mut bytes, 0, 0x10);
+            bytes[5..8].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+            bytes[0x10..0x10 + body.len()].copy_from_slice(body);
+            bytes[0x30] = 0xc3;
+            let memory = Hosted(FlatMemory { base: 0, bytes });
+            let decoder = || decoder_for(Arch::X86_64).unwrap();
+            discover_with_noreturn(&memory, decoder, &[0], &ReturnFacts::default()).noreturn
+        };
+        // 10: mov edx, edi; 12: mov edi, edx; 14: mov eax, 60; 19: syscall; 1b: jmp 0x12
+        let exit = [0x89, 0xfa, 0x89, 0xd7, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05, 0xeb, 0xf5];
+        assert_eq!(inferred(&exit), [0, 0x10]);
+        // The loop is the whole function: jmp 0x10.
+        assert_eq!(inferred(&[0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05, 0xeb, 0xf7]), [0, 0x10]);
+        // A loop without a system call may be left in ways the code does not show, as may one that calls a function
+        // (18: call 0x30).
+        assert!(inferred(&[0x89, 0xfa, 0xeb, 0xfc]).is_empty());
+        assert!(
+            inferred(&[0x89, 0xfa, 0x0f, 0x05, 0x90, 0x90, 0x90, 0x90, 0xe8, 0x13, 0, 0, 0, 0xeb, 0xf1]).is_empty()
+        );
+        // Nor does one a path returns from: test eax, eax; je 0x18; jmp 0x10; ret.
+        assert!(inferred(&[0x0f, 0x05, 0x85, 0xc0, 0x74, 0x02, 0xeb, 0xf8, 0xc3]).is_empty());
     }
 
     #[test]

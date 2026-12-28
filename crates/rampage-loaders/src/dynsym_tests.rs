@@ -336,6 +336,27 @@ fn an_odd_arm_constructor_is_thumb_code() {
     assert!(binary.target().is_thumb(0x20370), "{:x?}", binary.thumb);
 }
 
+/// The words after the `bal` of a 64-bit musl `_start` have 8 bytes. The fixture is unoptimised-mips64.elf with its
+/// entry rewritten as musl's `_start`.
+#[test]
+fn a_64_bit_musl_start_c_is_found() {
+    let mut data = fixture("bin/unoptimised-mips64.elf");
+    let original = load(data.clone());
+    let entry = original.entry.unwrap();
+    let start_c = original.symbol_by_name("unused").unwrap().address;
+    let segment = original.segments.iter().find(|segment| segment.contains(entry)).unwrap();
+    let at = (entry - segment.address + segment.file_offset) as usize;
+    // bal entry+0x20; nop; .quad entry+8, _start_c, 0 (no base); ld $gp, 0($ra)
+    let halves = |value: u64| [(value >> 32) as u32, value as u32];
+    let words = [[0x0411_0007, 0], halves(entry + 8), halves(start_c), [0, 0], [0xdffc_0000, 0]].concat();
+    for (index, word) in words.into_iter().enumerate() {
+        data[at + index * 4..at + index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    let binary = load(data);
+    assert_eq!(binary.musl_mips_start_c(), Some(start_c));
+    assert!(binary.function_starts.contains(&start_c), "{:x?}", binary.function_starts);
+}
+
 /// Review: musl's `_start` in a MIPS16e image may name a MIPS16e `_start_c` (an odd word); it is seeded at the even
 /// address as MIPS16e code. The fixture is router16-gnu-mips.elf with its entry rewritten as musl's `_start`.
 #[test]
