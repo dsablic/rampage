@@ -21,7 +21,7 @@ mod xtensa;
 use serde::{Deserialize, Serialize};
 
 pub use operand::{MemoryOperand, OperandEvidence, OperandKind};
-pub use x86::entry::{EntryStep, X86Entry};
+pub use x86::entry::{EntryStep, X86Entry, x86_padding};
 pub use xtensa::XtensaDisassembler;
 pub use xtensa::entry::XtensaEntry;
 

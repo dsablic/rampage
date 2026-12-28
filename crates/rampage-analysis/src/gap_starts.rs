@@ -1,4 +1,4 @@
-//! Functions of ARM, AArch64 and MIPS32 code that nothing discovery follows leads to, in the gaps between the functions it found: the
+//! Functions of ARM, AArch64, MIPS32 and x86 code that nothing discovery follows leads to, in the gaps between the functions it found: the
 //! parts of a library a linker takes along with the ones a program calls, handlers only a computed address reaches.
 //!
 //! A gap is read from its start, where the code before it ends, past literals and padding. What follows is a function
@@ -83,7 +83,16 @@ fn unfollowed_jumps(judge: &mut Judge, program: &Program) -> BTreeSet<u64> {
     let modes: BTreeMap<u64, bool> = program.code_modes.iter().copied().collect();
     let target = judge.binary.target();
     for function in &program.functions {
+        let followed = |at: u64| function.switches.binary_search_by_key(&at, |switch| switch.jump).is_ok();
         for block in &function.blocks {
+            if let Arch::X86 | Arch::X86_64 = judge.binary.arch {
+                if let Some((at, Flow::IndirectJump)) = judge.last_instruction(block.start, block.end)
+                    && !followed(at)
+                {
+                    ends.insert(block.end);
+                }
+                continue;
+            }
             let thumb = modes
                 .get(&block.start)
                 .copied()
@@ -98,7 +107,7 @@ fn unfollowed_jumps(judge: &mut Judge, program: &Program) -> BTreeSet<u64> {
                 if let Some((Flow::IndirectJump, _, len)) = judge.decode(at, thumb)
                     && at + len == last
                     && !judge.exchanges(at, thumb)
-                    && function.switches.binary_search_by_key(&at, |switch| switch.jump).is_err()
+                    && !followed(at)
                 {
                     ends.insert(block.end);
                 }
@@ -208,7 +217,7 @@ impl Reader<'_> {
                     return None;
                 }
                 let bytes = self.judge.binary.code_from(at)?;
-                let insn = self.judge.decoder.decode(&bytes[..bytes.len().min(4)], at);
+                let insn = self.judge.decoder.decode(&bytes[..bytes.len().min(16)], at);
                 let len = u64::from(insn.len);
                 if insn.flow == Flow::Invalid || len == 0 {
                     return None;

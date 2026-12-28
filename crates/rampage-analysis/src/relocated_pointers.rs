@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rampage_arch::{Arch, Disassembler, EntryStep, Flow, X86Entry};
+use rampage_arch::{Arch, Disassembler, EntryStep, Flow, X86Entry, x86_padding};
 use rampage_loaders::{Binary, Format, exidx_allows};
 
 use crate::discover::{Block, Program, XrefKind};
@@ -207,7 +207,7 @@ fn opening(frame: &EntryFrame) -> Option<Verdict> {
 impl Judge<'_> {
     pub(crate) fn verdict(&mut self, target: u64, thumb: bool) -> Verdict {
         let mips = self.binary.arch == Arch::Mips;
-        if self.binary.arch == Arch::X86 {
+        if matches!(self.binary.arch, Arch::X86 | Arch::X86_64) {
             return self.x86_verdict(target);
         }
         let mut frame = match (self.binary.arch, thumb) {
@@ -294,10 +294,10 @@ impl Judge<'_> {
         true
     }
 
-    /// [`Self::verdict`] of 32-bit x86 code.
+    /// [`Self::verdict`] of x86 code.
     fn x86_verdict(&mut self, target: u64) -> Verdict {
         let binary = self.binary;
-        let mut entry = X86Entry::default();
+        let mut entry = X86Entry::new(binary.arch == Arch::X86_64, binary.format == Format::Elf);
         let mut jumped = false;
         let mut at = target;
         for _ in 0..MAX_WALK {
@@ -325,6 +325,7 @@ impl Judge<'_> {
                     at = to;
                     jumped = true;
                 }
+                Flow::IndirectJump if entry.may_leave() => return Verdict::Leaf,
                 Flow::Jump(_) | Flow::IndirectJump | Flow::Halt => return Verdict::Unsure,
                 _ => {}
             }
@@ -352,7 +353,12 @@ impl Judge<'_> {
     /// Whether a call and then padding come just before `at`: code a call that never returns ends, and the filler up to
     /// the next function.
     pub(crate) fn padded_after_call(&mut self, at: u64, thumb: bool) -> bool {
-        let unit = if thumb { 2 } else { 4 };
+        let unit = match self.binary.arch {
+            // Instructions of any length cannot be read backwards.
+            Arch::X86 | Arch::X86_64 => return false,
+            _ if thumb => 2,
+            _ => 4,
+        };
         let mips = self.binary.arch == Arch::Mips;
         let mut end = at;
         while let Some(previous) = end.checked_sub(unit).filter(|&at| self.padding(at, thumb) == Some(unit)) {
@@ -382,6 +388,10 @@ impl Judge<'_> {
 
     /// The bytes of the zero or `nop` at `at`, as between functions; `None` where there is something else.
     pub(crate) fn padding(&self, at: u64, thumb: bool) -> Option<u64> {
+        if let Arch::X86 | Arch::X86_64 = self.binary.arch {
+            let code = self.binary.code_from(at)?;
+            return x86_padding(&code[..code.len().min(16)], self.binary.arch == Arch::X86_64).map(|len| len as u64);
+        }
         if !thumb {
             let arch = self.binary.arch;
             // LLD fills the gaps of MIPS code with `sigrie 1`.
@@ -401,6 +411,18 @@ impl Judge<'_> {
             0 | 0xBF00 | 0x46C0 => Some(2),
             0xF3AF if self.halfword(at + 2) == Some(0x8000) => Some(4),
             _ => None,
+        }
+    }
+
+    /// The last instruction of the code from `start` to `end`: its address, and where it leads.
+    pub(crate) fn last_instruction(&mut self, start: u64, end: u64) -> Option<(u64, Flow)> {
+        let mut at = start;
+        loop {
+            let (flow, _, len) = self.decode(at, false).filter(|&(.., len)| len != 0)?;
+            if at + len >= end {
+                return (at + len == end).then_some((at, flow));
+            }
+            at += len;
         }
     }
 

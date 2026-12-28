@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild bin/unoptimised-{aarch64,arm,mips}.elf, C compiled at -O0, and stripped copies. Needs LLVM's clang, llvm-strip
+# Rebuild bin/unoptimised-{aarch64,arm,mips,x86,x86_64}.elf, C compiled at -O0, and stripped copies. Needs LLVM's clang, llvm-strip
 # and ld.lld.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,3 +14,5 @@ build() {
 build aarch64 --target=aarch64-linux-gnu
 build arm --target=armv7a-linux-gnueabi -marm -mfloat-abi=soft
 build mips --target=mips-linux-gnu -mips32r2 -msoft-float
+build x86 --target=i686-linux-gnu
+build x86_64 --target=x86_64-linux-gnu

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rampage_analysis::functions;
+use rampage_arch::Arch;
 use rampage_loaders::{Binary, RawCodeOptions, RawProfile, SymbolKind};
 
 const BASE: u64 = 0x0800_0000;
@@ -17,7 +18,10 @@ fn fixture(name: &str) -> PathBuf {
 
 fn truth(elf: &Path) -> BTreeSet<u64> {
     let elf = Binary::open(elf).unwrap();
-    elf.symbols.iter().filter(|symbol| symbol.kind == SymbolKind::Function).map(|symbol| symbol.address & !1).collect()
+    // The lowest bit of an ARM function's address says that it is Thumb code.
+    let mode = u64::from(elf.arch == Arch::Arm);
+    let functions = elf.symbols.iter().filter(|symbol| symbol.kind == SymbolKind::Function);
+    functions.map(|symbol| symbol.address & !mode).collect()
 }
 
 fn vector_table_only(elf: &Path) -> u64 {
@@ -74,7 +78,7 @@ fn functions_first_reached_by_a_tail_call_are_not_split_at_their_joins() {
 #[test]
 fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
     let fixture = |name: &str| fixture("../bin").join(name);
-    for mode in ["arm", "thumb", "mips", "aarch64"] {
+    for mode in ["arm", "thumb", "mips", "aarch64", "x86", "x86_64"] {
         let truth = truth(&fixture(&format!("lone-tail-calls-{mode}.elf")));
         assert_eq!(truth.len(), 19, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("lone-tail-calls-{mode}-stripped.elf"))).unwrap());
@@ -87,7 +91,7 @@ fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
 #[test]
 fn the_blocks_of_unoptimised_code_are_no_functions() {
     let fixture = |name: &str| fixture("../bin").join(name);
-    for mode in ["aarch64", "arm", "mips"] {
+    for mode in ["aarch64", "arm", "mips", "x86", "x86_64"] {
         let truth = truth(&fixture(&format!("unoptimised-{mode}.elf")));
         assert_eq!(truth.len(), 8, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("unoptimised-{mode}-stripped.elf"))).unwrap());

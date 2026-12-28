@@ -2642,9 +2642,12 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   showed 1,230 (ARM) and 3,620 (MIPS) false starts in a C++ program, from offsets taken for code pointers, and some 60
   of these passes, from jumps to the next instruction. Fixed: `offset_site`, `loaded_base`, `.eh_frame` ranges in
   `unwind_ranges`, and entries that close or write to a frame they have not opened are none.
-- [ ] x86-64 programs without unwind tables (6 of 98 functions of a static musl program missed) and i386 ones (88 of
-  100) need an `EntryFrame` too; `X86Entry` has the rules for i386. Fewer in need: 64-bit MIPS (nearly all missed even
-  with the table, since calls go through the GOT), and RISC-V (21 of 175).
+- [x] (2026-12-28) x86-64 and i386 ELF programs without unwind tables: `X86Entry` reads 64-bit code (System V: aligned
+  calls, saved registers) and serves `tail_starts` and `gap_starts`. A static musl program: 98 of 98 and 95 of 100, 92
+  and 12 before. Every function it adds to the repository's fixtures was checked by eye.
+- [ ] The same for 64-bit MIPS (105 of 116 missed even with the table, since calls go through the GOT), RISC-V (21 of
+  175), and for Windows programs, where jump tables and exception handlers lie among the code (nothing refers to 2% of
+  the functions of an x86 one).
 - [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
   s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
   (0x80000).

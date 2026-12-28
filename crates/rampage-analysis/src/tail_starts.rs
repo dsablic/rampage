@@ -1,4 +1,4 @@
-//! Functions of ARM, AArch64 and MIPS32 code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
+//! Functions of ARM, AArch64, MIPS32 and x86 code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
 //! a function, so discovery takes its code for part of each function that jumps to it.
 //!
 //! A jump leads to a function of its own when every way there is an unconditional jump, no code runs on into the
@@ -33,6 +33,7 @@ pub(crate) fn applies(binary: &Binary) -> bool {
     let read = match binary.arch {
         Arch::Arm | Arch::Mips => true,
         Arch::Aarch64 => !matches!(binary.format, Format::MachO | Format::Pe),
+        Arch::X86 | Arch::X86_64 => binary.format == Format::Elf,
         _ => false,
     };
     read && !binary.is_sleigh_raw() && binary.go_table.is_none()

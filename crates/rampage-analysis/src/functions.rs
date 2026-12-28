@@ -278,8 +278,7 @@ where
             program = extend_or_discover(&seeds, &added, &facts)?;
         }
     }
-    // 32-bit ARM and MIPS: functions others only tail-call, then those nothing refers to, a few rounds while each finds
-    // more.
+    // Functions others only tail-call, then those nothing refers to, a few rounds while each finds more.
     if tail_starts::applies(binary) {
         let mut decoder = new_decoder()?;
         let bounds: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
