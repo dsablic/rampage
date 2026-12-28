@@ -32,6 +32,7 @@ pub use slots::GotFunction;
 pub mod snapshot;
 mod starts;
 pub use starts::{ARM_EHABI_WARNING_PREFIX, ExidxRange, exidx_allows, unwind_allows};
+mod ppc64;
 pub mod sysex;
 mod text;
 mod thumb1;

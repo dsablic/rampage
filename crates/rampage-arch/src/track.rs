@@ -127,6 +127,9 @@ pub(crate) fn register_named(engine: &Capstone, name: &str) -> Option<u16> {
     (1..1024u16).find(|&id| engine.reg_name(RegId(id)).as_deref() == Some(name))
 }
 
+/// Where a PowerPC64 function's frame keeps r2, in the ELFv2 and in the ELFv1 ABI.
+const PPC64_TABLE_SLOTS: [i64; 2] = [24, 40];
+
 impl Tracker {
     pub(crate) fn new(arch: Arch, engine: &Capstone, global_pointer: Option<u64>, got: Option<Got>) -> Self {
         let register = match arch {
@@ -144,11 +147,12 @@ impl Tracker {
         } else {
             Vec::new()
         };
-        let stack_registers = if mips {
-            ["sp", "fp"].into_iter().filter_map(|name| register_named(engine, name)).collect()
-        } else {
-            Vec::new()
+        let stack_registers: &[&str] = match arch {
+            _ if mips => &["sp", "fp"],
+            Arch::PowerPc64 => &["r1"],
+            _ => &[],
         };
+        let stack_registers = stack_registers.iter().filter_map(|name| register_named(engine, name)).collect();
         Self {
             arch,
             register_width: native_register_width(arch),
@@ -438,9 +442,18 @@ impl Tracker {
     /// Follows the global pointer through the stack in a MIPS function: a pointer-sized store of it records its
     /// slot, and a pointer-sized load from a recorded slot reloads it. A store through the same base that overlaps a
     /// slot forgets it; one through the other of `$sp` and `$fp`, which may alias it, does for the rest of the run.
+    /// PowerPC64 code reloads it from the place its ABI sets aside for it after every call that may have changed it.
     fn global_pointer_spill(&mut self, mnemonic: &str, operands: &[Operand]) -> Option<(u16, Value)> {
-        self.entry_register?;
         let &[Operand::Register(register), Operand::Memory { base, index: 0, disp }] = operands else { return None };
+        if self.arch == Arch::PowerPc64 {
+            let (pointer, value) = self.global_pointer?;
+            let reloads = mnemonic == "ld"
+                && register == pointer
+                && self.stack_registers.contains(&base)
+                && PPC64_TABLE_SLOTS.contains(&disp);
+            return reloads.then_some((register, Value { value: self.wrap(value)?, address: true, site: None }));
+        }
+        self.entry_register?;
         let pointer = i64::from(self.arch.default_pointer_size()?);
         if let Some(size) = mips_store_size(mnemonic) {
             let stack = &self.stack_registers;

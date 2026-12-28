@@ -383,6 +383,7 @@ impl<'a> Judge<'a> {
                 thumb: Arc::from(std::iter::once(base..end).collect::<Vec<_>>()),
                 m_profile: isa == Isa::Thumb,
                 mips16: false,
+                local_entries: std::sync::Arc::new([]),
                 ..Target::new(Arch::Arm)
             },
             Isa::A32 => Target::new(Arch::Arm),

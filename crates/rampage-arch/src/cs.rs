@@ -506,6 +506,13 @@ impl Disassembler for CapstoneDisassembler {
             (Flow::IndirectJump, Some(target)) => Flow::Jump(target),
             (flow, _) => flow,
         };
+        let first = |target| self.target.first_entry(target);
+        let flow = match flow {
+            Flow::Call(target) => Flow::Call(first(target)),
+            Flow::Jump(target) => Flow::Jump(first(target)),
+            Flow::ConditionalJump(target) => Flow::ConditionalJump(first(target)),
+            flow => flow,
+        };
         Decoded {
             address,
             len: insn.len() as u8,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild bin/lone-tail-calls-{arm,thumb,mips,mips64,aarch64,x86,x86_64,riscv32,riscv64,ppc}.elf, functions one tail call or nothing reaches, and stripped copies.
+# Rebuild bin/lone-tail-calls-{arm,thumb,mips,mips64,aarch64,x86,x86_64,riscv32,riscv64,ppc,ppc64le}.elf, functions one
+# tail call or nothing reaches, and stripped copies.
 # Needs arm-none-eabi-gcc (GCC 8 or later) and binutils, and for the other pairs LLVM's clang, llvm-strip and ld.lld.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -34,4 +35,5 @@ build x86 --target=i686-linux-gnu -fno-pic
 build x86_64 --target=x86_64-linux-gnu -fno-pic
 build riscv32 --target=riscv32-linux-gnu -march=rv32imac -mabi=ilp32 -fno-pic
 build riscv64 --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d -fno-pic
+build ppc64le --target=powerpc64le-linux-gnu -fno-pic -Wl,--image-base=0x400000
 build ppc --target=powerpc-linux-gnu -fno-pic -Wl,--image-base=0x400000

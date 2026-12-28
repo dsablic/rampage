@@ -178,6 +178,8 @@ pub struct Binary {
     /// ARM only: the far jumps and switch helpers of Thumb-1 code.
     #[serde(skip)]
     thumb1: crate::thumb1::Thumb1,
+    #[serde(skip)]
+    local_entries: crate::ppc64::Entries,
     /// An Xtensa image built for the call0 ABI ([`Binary::xtensa_call0`]).
     #[serde(skip)]
     xtensa_call0: bool,
@@ -374,6 +376,7 @@ impl Binary {
             relocated_segments: std::sync::OnceLock::new(),
             elf_m_profile: false,
             thumb1: Default::default(),
+            local_entries: Default::default(),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -673,6 +676,7 @@ impl Binary {
             relocated_segments: std::sync::OnceLock::new(),
             elf_m_profile: false,
             thumb1: Default::default(),
+            local_entries: Default::default(),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -1455,6 +1459,7 @@ impl Binary {
             relocated_segments: std::sync::OnceLock::new(),
             elf_m_profile,
             thumb1: Default::default(),
+            local_entries: Default::default(),
             xtensa_call0,
             undecoded_isa,
             mips16,
@@ -1509,6 +1514,9 @@ impl Binary {
         let msvc = crate::msvc::read(&binary);
         function_starts.extend(crate::msvc::code_targets(&msvc));
         binary.msvc = (binary.format == Format::Pe).then_some(msvc);
+        binary.local_entries = crate::ppc64::find(&binary);
+        binary.global_pointer = binary.local_entries.table.or(binary.global_pointer);
+        function_starts.extend(binary.local_entries.starts.iter());
         // musl's MIPS `_start` reaches `_start_c` only through a word after its `bal`, which discovery cannot follow.
         if let Some(pointer) = binary.musl_mips_start_c_pointer() {
             function_starts.push(pointer & !1);
@@ -1571,6 +1579,7 @@ impl Binary {
             far_jumps: self.thumb1.far_jumps.clone(),
             switch_helpers: self.thumb1.switch_helpers.clone(),
             mips16: self.mips16,
+            local_entries: self.local_entries.starts.clone(),
         }
     }
 

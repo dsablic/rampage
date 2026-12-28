@@ -307,6 +307,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.extend(got_functions);
     operations.extend(cortex_m_operations(project));
     operations.extend(mips_pic_operations(&project.binary));
+    operations.extend(ppc64_operations(&project.binary));
     if let Some((value, entries)) = rampage_analysis::functions::i386_pic_stubs(binary, stubs.keys().copied()) {
         operations.push(WorkerOperation::StubRegister {
             register: "EBX".to_owned(),
@@ -580,6 +581,18 @@ fn pointer_table_names(project: &Project, annotations: &Annotations) -> Vec<Work
             })
         })
         .collect()
+}
+
+/// PowerPC64 code that reaches its data through the table of contents in r2: every function's entry gets the table's
+/// address there, and its own in r12, from which the ELFv2 prologues compute the other.
+fn ppc64_operations(binary: &rampage_loaders::Binary) -> Option<WorkerOperation> {
+    let target = binary.target();
+    let table = target.global_pointer.filter(|_| target.arch == rampage_arch::Arch::PowerPc64)?;
+    let registers = rampage_decompiler::EntryRegisters {
+        address: Some("r12".to_owned()),
+        constant: Some(("r2".to_owned(), table)),
+    };
+    Some(WorkerOperation::EntryRegisters { registers })
 }
 
 /// MIPS code that reaches its GOT through `$gp` (position-independent Linux userland, built with `-mabicalls`):

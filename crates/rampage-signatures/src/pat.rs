@@ -777,6 +777,7 @@ mod tests {
             far_jumps: std::sync::Arc::new([]),
             switch_helpers: std::sync::Arc::new([]),
             mips16: false,
+            local_entries: std::sync::Arc::new([]),
         }
     }
 

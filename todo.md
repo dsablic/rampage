@@ -2649,7 +2649,11 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   of 175 and 101 of 101 functions of static musl programs, 0, 153 and 14 before. musl's 64-bit MIPS `_start` leads to
   `_start_c`; a function that loops on a system call never returns (`loops_on_system_call`); and `gap_starts` reads
   past what a compiler left behind a call that never returns.
-- [ ] PowerPC64 (ELFv2): calls go to a function's local entry, 8 bytes in, which is listed as a function of its own.
+- [x] (2026-12-28) PowerPC64 (ELFv2): calls go to a function's local entry, 8 bytes in, which was listed as a function
+  of its own. `ppc64.rs` finds the first entries, `Target::local_entries` maps calls to them, and the decompiler gets r2
+  and r12 at entry, r2 after `ld r2, 24(r1)`, and the names of the linker's import stubs (`ppc64_stub_names`).
+- [ ] PowerPC64 leftovers: ELFv1 function descriptors (`.opd`; no sample yet), images with several tables of contents,
+  Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%
   of the functions of an x86 one).
 - [ ] 32-bit PowerPC compiled without optimisation: a `bl` to the next instruction whose `mflr` comes more than four

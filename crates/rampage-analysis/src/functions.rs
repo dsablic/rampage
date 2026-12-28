@@ -420,7 +420,49 @@ where
         }
     }
     names.extend(mips_stub_names(binary));
+    names.extend(ppc64_stub_names(binary));
     Ok(names)
+}
+
+/// Names the stubs through which PowerPC64 code calls imports, which the linker places among the code: `std r2,
+/// 24(r1)`, then `ld r12, lo(r2)`, or `addis r12, r2, hi; ld r12, lo(r12)` (r11 in some), `mtctr r12` and `bctr`.
+fn ppc64_stub_names(binary: &Binary) -> Vec<(u64, String)> {
+    let target = binary.target();
+    let Some(table) = target.global_pointer.filter(|_| binary.arch == Arch::PowerPc64) else { return Vec::new() };
+    let word = |bytes: &[u8]| {
+        let bytes = bytes.try_into().unwrap_or_default();
+        if target.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) }
+    };
+    let mut names = Vec::new();
+    for range in binary.code_ranges() {
+        let start = range.start.next_multiple_of(4);
+        let Some(code) = range.end.checked_sub(start).and_then(|size| binary.read(start, size)) else { continue };
+        for (index, bytes) in code.chunks(4).enumerate().filter(|(_, bytes)| bytes.len() == 4) {
+            // `std r2, 24(r1)`.
+            if word(bytes) != 0xF841_0018 {
+                continue;
+            }
+            let words: Vec<u32> = code[index * 4 + 4..].chunks(4).take(4).map(&word).collect();
+            let displacement = |word: u32| i64::from(word as u16 as i16);
+            let (offset, rest) = match *words {
+                [high, low, ref rest @ ..]
+                    if matches!((high >> 16, low >> 16), (0x3D82, 0xE98C) | (0x3D62, 0xE98B)) && low & 3 == 0 =>
+                {
+                    ((displacement(high) << 16) + displacement(low), rest)
+                }
+                [low, ref rest @ ..] if low >> 16 == 0xE982 && low & 3 == 0 => (displacement(low), rest),
+                _ => continue,
+            };
+            // `mtctr r12; bctr`.
+            if !rest.starts_with(&[0x7D89_03A6, 0x4E80_0420]) {
+                continue;
+            }
+            if let Some(slot) = binary.import_slot(table.wrapping_add_signed(offset)) {
+                names.push((start + index as u64 * 4, format!("{}@plt", slot.name)));
+            }
+        }
+    }
+    names
 }
 
 /// Names the lazy-binding stubs in a MIPS `.MIPS.stubs` section (GNU ld's), which jump to the dynamic linker

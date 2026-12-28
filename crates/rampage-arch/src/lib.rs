@@ -242,7 +242,13 @@ pub struct Target {
     /// MIPS only: the image may hold MIPS16e code, which odd code addresses, `jalx` and [`Target::thumb`] select.
     /// Without it, `jalx` targets are not followed (a microMIPS image, a Raw MIPS image).
     pub mips16: bool,
+    /// PowerPC64 only: the sorted addresses of functions with a second entry 8 bytes on (the ELFv2 ABI), which calls
+    /// from code with the same table of contents use.
+    pub local_entries: std::sync::Arc<[u64]>,
 }
+
+/// The distance from a PowerPC64 function's first entry to its second.
+pub const LOCAL_ENTRY: u64 = 8;
 
 /// A libgcc routine (`__gnu_thumb1_case_*`) that Thumb-1 code built for size calls with a switch's index in `r0` and the
 /// table of case offsets right after the `bl`. It returns to the case, so the call is an indirect jump.
@@ -314,7 +320,14 @@ impl Target {
             far_jumps: std::sync::Arc::new([]),
             switch_helpers: std::sync::Arc::new([]),
             mips16: false,
+            local_entries: std::sync::Arc::new([]),
         }
+    }
+
+    /// The function `address` is the second entry of, or `address`.
+    pub(crate) fn first_entry(&self, address: u64) -> u64 {
+        let first = address.wrapping_sub(LOCAL_ENTRY);
+        if self.local_entries.binary_search(&first).is_ok() { first } else { address }
     }
 
     /// Whether `address` lies in Thumb code.

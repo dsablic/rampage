@@ -1200,7 +1200,7 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `__syscall_failed()` is the kernel's error flag.
 - RISC-V: calls through `auipc` and `jalr`, as code linked without relaxation makes them, no longer lose arguments
   that are another call's result.
-- Stripped AArch64, x86, x86-64, RISC-V, 32-bit PowerPC and 64-bit MIPS ELF images: functions that others only ever
+- Stripped AArch64, x86, x86-64, RISC-V, PowerPC and 64-bit MIPS ELF images: functions that others only ever
   tail-call, and those nothing refers to, are found, as on 32-bit ARM, also without unwind tables. In a statically
   linked musl program 109 of 110 functions are found on AArch64, 12 before; all 100 on x86, 12 before; all 98 on
   x86-64, 92 before; 170 of 175 on RISC-V, 153 before; all 101 on PowerPC, 14 before; and 114 of 116 on MIPS64, where
@@ -1212,6 +1212,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   its own address no longer counts as a code pointer; nor do constants among ARM code that it loads into vector
   registers or by an index. A C++ program compiled without optimisation had 1,230 of them on ARM and 3,620 on MIPS,
   25 and none now.
+- PowerPC64 (ELFv2) functions are found at their first entry only. Calls within an image enter 8 bytes on, and each of
+  those places was listed as a function of its own, so calls had no names: 39 of 99 functions of a static musl program
+  were split so. The decompiler knows r2 and r12 at entry, and r2 behind calls of imports: strings, data and imports
+  have their names, `puts@plt("none")`, where offsets from `in_r12` or a stack variable stood, in stripped shared
+  libraries too.
 
 ## 1.22.1 (2026-12-05)
 

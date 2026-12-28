@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_analysis::discover::{Program, XrefKind};
 use rampage_analysis::functions::stub_names;
-use rampage_arch::Arch;
+use rampage_arch::{Arch, LOCAL_ENTRY};
 use rampage_decompiler::worker::WorkerOperation;
 use rampage_loaders::Binary;
 
@@ -44,6 +44,10 @@ pub(super) fn known(
     // What the analyst says of a stub is about the calls to it, which must then stay calls to it.
     let mut stubs = own_stubs(binary, functions);
     stubs.retain(|(stub, _)| annotations.name(*stub).is_none() && !annotations.signatures().contains_key(stub));
+    // The second entry of a PowerPC64 function.
+    stubs.extend(binary.target().local_entries.iter().map(|&first| (first + LOCAL_ENTRY, first)));
+    stubs.sort_unstable();
+    stubs.dedup_by_key(|&mut (from, _)| from);
     CallTargets { stubs, sites: register_calls(binary, program, functions) }
 }
 

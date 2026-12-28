@@ -355,6 +355,7 @@ mod tests {
             far_jumps: std::sync::Arc::new([]),
             switch_helpers: std::sync::Arc::new([]),
             mips16: false,
+            local_entries: std::sync::Arc::new([]),
         };
         let image = rampage_signatures::MaskContext::default();
         assert_eq!(database.identify_in(&target, &image, &body, 0x401000), Some("inflate"));
@@ -406,6 +407,7 @@ mod tests {
             far_jumps: std::sync::Arc::new([]),
             switch_helpers: std::sync::Arc::new([]),
             mips16: false,
+            local_entries: std::sync::Arc::new([]),
         }
     }
 

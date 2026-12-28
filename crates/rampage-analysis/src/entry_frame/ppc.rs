@@ -15,6 +15,8 @@ pub(crate) struct Frame {
     /// The code has read the return address, and stored r0 after that.
     link_read: bool,
     pub(super) link_saved: bool,
+    /// The code has stored something below the stack pointer.
+    below: bool,
     /// The code has computed r2 from its own address in r12.
     based: bool,
     /// Registers have 64 bits. The 288 bytes below the stack pointer are the function's then, and it may store its
@@ -50,6 +52,10 @@ impl Frame {
         let stack = base == STACK;
         // `lmw` and `stmw` go on to r31.
         let several = u32::MAX << target;
+        // Loads of what nothing has stored below the stack pointer.
+        if stack && offset < 0 && !self.opened && !self.below && matches!(word >> 26, 32..=35 | 40..=43 | 46 | 58) {
+            return false;
+        }
         let (reads, writes) = match word >> 26 {
             14 | 15 if stack && target == STACK => {
                 self.opened |= offset < 0;
@@ -74,6 +80,7 @@ impl Frame {
                 if !self.may_store(target, offset) {
                     return false;
                 }
+                self.below |= offset < 0;
                 let whole = opcode == 62 || !self.wide && matches!(opcode, 36 | 47);
                 if !whole {
                     return rt & CALLEE_SAVED & !self.saved == 0;
@@ -170,8 +177,10 @@ mod tests {
         assert!(possible && frame.proven() && frame.link_saved);
         // addis r2, r12, 2
         assert!(run(true, &[0x3C4C_0002]).1.proven());
-        // ld r31, 40(r1); std r9, 24(r1); stw r31, -8(r1)
-        for word in [0xEBE1_0028, 0xF921_0018, 0x93E1_FFF8] {
+        // stw r3, -16(r1); lwz r3, -16(r1)
+        assert!(run(true, &[0x9061_FFF0, 0x8061_FFF0]).0);
+        // ld r31, 40(r1); std r9, 24(r1); stw r31, -8(r1); lwz r3, -16(r1)
+        for word in [0xEBE1_0028, 0xF921_0018, 0x93E1_FFF8, 0x8061_FFF0] {
             assert!(!run(true, &[word]).0, "{word:#x}");
         }
     }

@@ -223,6 +223,7 @@ pub fn inspect_raw_code(bytes: &[u8], request: &RawCodeRequest) -> Result<RawCod
         far_jumps: std::sync::Arc::new([]),
         switch_helpers: std::sync::Arc::new([]),
         mips16: false,
+        local_entries: std::sync::Arc::new([]),
     };
     let mut decoder = rampage_arch::decoder(&target)?;
     let mut probe = rampage_arch::decoder(&target)?;

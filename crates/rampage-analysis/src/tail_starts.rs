@@ -33,7 +33,9 @@ pub(crate) fn applies(binary: &Binary) -> bool {
     let read = match binary.arch {
         Arch::Arm | Arch::Mips | Arch::Mips64 => true,
         Arch::Aarch64 => !matches!(binary.format, Format::MachO | Format::Pe),
-        Arch::X86 | Arch::X86_64 | Arch::Riscv32 | Arch::Riscv64 | Arch::PowerPc => binary.format == Format::Elf,
+        Arch::X86 | Arch::X86_64 | Arch::Riscv32 | Arch::Riscv64 | Arch::PowerPc | Arch::PowerPc64 => {
+            binary.format == Format::Elf
+        }
         _ => false,
     };
     read && !binary.is_sleigh_raw() && binary.go_table.is_none()

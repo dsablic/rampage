@@ -535,6 +535,9 @@ public:
     // if a call failed, if there is one (rampage_decomp_system_call).
     std::map<uintb, uintb> systemCalls;
     VarnodeData systemCallError{nullptr, 0, 0};
+    // PowerPC64: r2 and the address of the table of contents it holds, if that is known.
+    VarnodeData tableRegister{nullptr, 0, 0};
+    uintb table = 0;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
 
@@ -628,7 +631,21 @@ private:
         return length;
     }
 
+    // Whether the instruction at `site` loads r2 from where the ABI keeps it, 24 (ELFv2) or 40 (ELFv1) bytes from the
+    // stack pointer: the stub of the call before it stored it there.
+    bool reloadsTable(uintb site) const {
+        return matches(site, {0x18, 0x00, 0x41, 0xe8}) || matches(site, {0x28, 0x00, 0x41, 0xe8})
+            || matches(site, {0xe8, 0x41, 0x00, 0x18}) || matches(site, {0xe8, 0x41, 0x00, 0x28});
+    }
+
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
+        if (tableRegister.space != nullptr && address.getSpace() == getDefaultCodeSpace()
+            && reloadsTable(address.getOffset())) {
+            const VarnodeData value{getConstantSpace(), table, tableRegister.size};
+            VarnodeData loaded = tableRegister;
+            emit.dump(address, CPUI_COPY, &loaded, const_cast<VarnodeData *>(&value), 1);
+            return 4;
+        }
         const StackProbe probe =
             address.getSpace() == getDefaultCodeSpace() ? stackProbe(address.getOffset()) : StackProbe();
         const bool none = !probe.found && !pcThunks && farJumps.empty() && switchHelpers.empty() && stubTargets.empty()
@@ -4806,6 +4823,9 @@ const char *rampage_decomp_entry_registers(void *h, const char *address, const c
         handle->entryAddressRegister = addressName;
         handle->arch->globalPointerRegister = constantRegister;
         handle->arch->globalPointer = constantName.empty() ? 0 : value & calc_mask(int4(constantRegister.size));
+        const bool table = handle->arch->selectedLanguage().compare(0, 8, "PowerPC:") == 0 && constantRegister.size == 8;
+        handle->arch->jumpSleigh().tableRegister = table ? constantRegister : VarnodeData{nullptr, 0, 0};
+        handle->arch->jumpSleigh().table = handle->arch->globalPointer;
     });
 }
 

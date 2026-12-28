@@ -1,5 +1,5 @@
 {
-  "version": 51,
+  "version": 52,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -98,6 +98,8 @@
     "bin/lone-tail-calls-mips64.elf": "47e58ca9bf660660e81e20845cd0972ee57209f84592af2e48c9d8a21d2bdf8b",
     "bin/lone-tail-calls-ppc-stripped.elf": "5be772072e0da8051eef96eec1e0af284495a323c482cf00b92cdfc6cc23a7a2",
     "bin/lone-tail-calls-ppc.elf": "5be772072e0da8051eef96eec1e0af284495a323c482cf00b92cdfc6cc23a7a2",
+    "bin/lone-tail-calls-ppc64le-stripped.elf": "4cef44969145a297b5682dff4717c66657bab5bc4f0120fb4fbc4da45e513f06",
+    "bin/lone-tail-calls-ppc64le.elf": "4cef44969145a297b5682dff4717c66657bab5bc4f0120fb4fbc4da45e513f06",
     "bin/lone-tail-calls-riscv32-stripped.elf": "47e74a085d2d5bbfa6a766adadfa0b498a3facf59cb798cc1f272b8887ea8275",
     "bin/lone-tail-calls-riscv32.elf": "47e74a085d2d5bbfa6a766adadfa0b498a3facf59cb798cc1f272b8887ea8275",
     "bin/lone-tail-calls-riscv64-stripped.elf": "8d4128a27a3ffb57b50851e160904306a49cea3b96a78d56a028c3d8832ec745",
@@ -169,6 +171,8 @@
     "bin/system-calls-thumb.elf": "9c867addbf80664c2960121c68ff079bd7b5b930d2d4a5547eb6ecf25ab027a0",
     "bin/system-calls-x86.elf": "96a47b90a4f16e3bd5792b131f7781018788a883a69e73113035e0bbc6e3e4c8",
     "bin/system-calls-x86_64.elf": "3d6bdc2479ba5a35dc17f9d7efecc054823a3e6af49b7b0f88817d0a27ac893c",
+    "bin/table-of-contents-ppc64.so": "0581a7c3047a5f24baf4769aeb6e39cb3c3cd652fdf64629e085dd24e1d9eab0",
+    "bin/table-of-contents-ppc64le.so": "e36e9560b1ac143b1e1badf6df9e57ede8146b425c8d71e214a8cc12f4383afa",
     "bin/tail-calls-arm.elf": "86ec4db6c7874242f86355a494bf8f25d7999d894c140b30d365342c5551f210",
     "bin/tail-calls-arm64.elf": "08510650d056d5ba04cd886d2b64be19acec41a8979464ae09a2476d19e94b1c",
     "bin/tail-calls-thumb.elf": "845c4742d21040f8c0e29d2d16856f6da81fa811eb8c055209d3bc43d119033c",
@@ -194,6 +198,8 @@
     "bin/unoptimised-mips64.elf": "ef578a7bbec28581f85e2769bc6f3754e75465e5995affaf56023c98ff77cb72",
     "bin/unoptimised-ppc-stripped.elf": "69264d46c2265b71b85b04d7ccd3f63636263580f5613f44eecefdebdb8b7aac",
     "bin/unoptimised-ppc.elf": "69264d46c2265b71b85b04d7ccd3f63636263580f5613f44eecefdebdb8b7aac",
+    "bin/unoptimised-ppc64le-stripped.elf": "dcce30e8cd71092a5b7cb903fc9a45db20c3114d3cc7788044f599e8973874a1",
+    "bin/unoptimised-ppc64le.elf": "dcce30e8cd71092a5b7cb903fc9a45db20c3114d3cc7788044f599e8973874a1",
     "bin/unoptimised-riscv64-stripped.elf": "f79d67aaf0f3e8d72d6159d179a6457fa8787010bea46607698185d16cbdfc1c",
     "bin/unoptimised-riscv64.elf": "f79d67aaf0f3e8d72d6159d179a6457fa8787010bea46607698185d16cbdfc1c",
     "bin/unoptimised-x86-stripped.elf": "87f1a877805ba7b7a7f6d0ebb57da64a65191bf899311097170408e9fdfbdbb4",

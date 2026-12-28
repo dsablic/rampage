@@ -101,7 +101,8 @@ Areas marked *experimental* are outside the [stability policy](stability.md).
   at each function entry or kept by GCC: calls through the GOT name their imports, GNU ld's lazy-binding
   `.MIPS.stubs` are named (the section header must be present), `lui`/`addiu` and GOT page loads give string
   references, and the decompiler gets `$t9` and `$gp` at entry, so calls read `getenv("…")`; a shared library's
-  calls to its own exported functions through their global GOT entries read by the function's name. MIPS16e, the
+  calls to its own exported functions through their global GOT entries read by the function's name. PowerPC64 code
+  reaches both through r2 in the same way, and a function's second entry (ELFv2) counts as the function. MIPS16e, the
   compressed instruction set most OpenWrt programs are built in, is decoded natively beside MIPS32 in a 32-bit ELF
   whose header marks it: odd code addresses, `jalx` and jumps through registers holding odd addresses select it,
   `EXTEND`ed and PC-relative instructions decode, `$gp` and GOT entries resolve in both modes, and `disassemble`,

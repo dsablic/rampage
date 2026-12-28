@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild bin/unoptimised-{aarch64,arm,mips,mips64,x86,x86_64,riscv64,ppc}.elf, C compiled at -O0, and stripped copies. Needs LLVM's clang, llvm-strip
-# and ld.lld.
+# Rebuild bin/unoptimised-{aarch64,arm,mips,mips64,x86,x86_64,riscv64,ppc,ppc64le}.elf, C compiled at -O0, and stripped
+# copies. Needs LLVM's clang, llvm-strip and ld.lld.
 set -euo pipefail
 cd "$(dirname "$0")"
 llvm=${LLVM:-/opt/homebrew/opt/llvm/bin}
@@ -19,3 +19,4 @@ build x86 --target=i686-linux-gnu
 build x86_64 --target=x86_64-linux-gnu
 build riscv64 --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d
 build ppc --target=powerpc-linux-gnu
+build ppc64le --target=powerpc64le-linux-gnu

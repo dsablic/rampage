@@ -39,6 +39,7 @@ struct Context<'a> {
     far_jumps: &'a [u64],
     switch_helpers: &'a [(u64, rampage_arch::SwitchHelper)],
     mips16: bool,
+    local_entries: &'a [u64],
     global_pointer: Option<u64>,
     got_address: Option<u64>,
     got_entries: &'a [u64],
@@ -133,11 +134,13 @@ pub(super) fn dependency_key(
         far_jumps,
         switch_helpers,
         mips16,
+        local_entries,
     } = binary.target();
     let got_entries = got.as_ref().map_or(&[][..], |got| got.entries.as_ref());
     budget.items(got_entries.len())?;
     budget.items(far_jumps.len())?;
     budget.items(switch_helpers.len())?;
+    budget.items(local_entries.len())?;
     if binary.file_bytes().len() > INPUT_BYTES || binary.image_bytes().len() > INPUT_BYTES {
         return Err(invalid("inventory source byte budget exceeded"));
     }
@@ -178,6 +181,7 @@ pub(super) fn dependency_key(
         far_jumps: &far_jumps,
         switch_helpers: &switch_helpers,
         mips16,
+        local_entries: &local_entries,
         global_pointer,
         got_address: got.as_ref().map(|got| got.address),
         got_entries,
