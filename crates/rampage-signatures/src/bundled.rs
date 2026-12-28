@@ -66,7 +66,7 @@ static CATALOG: [Entry; 4] = [
 ];
 
 /// Supplementary sets identification consults after an architecture's corpus: the embedded firmware library
-/// signatures (scheme 3; newlib, libgcc, FreeRTOS and vendor libraries for Cortex-M), built by
+/// signatures (scheme 3; newlib, picolibc, libgcc, FreeRTOS and vendor libraries for Cortex-M), built by
 /// `tools/embedded-signatures`.
 static EMBEDDED: [Entry; 1] = [Entry::new(
     Arch::Arm,

@@ -659,6 +659,26 @@
       "scope": "complete upstream notice file"
     },
     {
+      "profile": "embedded-picolibc-1.8.6",
+      "license_declaration": "BSD-style per file (COPYING.picolibc)",
+      "source_archive_sha256": "91986ff78f4de0c401de7fb8cb4094ea6dc5112a9e60c8c757372ac54516baa2",
+      "source_notice_path": "share/licenses/picolibc/COPYING.picolibc",
+      "source_notice_sha256": "73879138376be7ab8ccdb4eb116f11d215ff70210ca2ab5183b2b6a7276e52a5",
+      "notice": "picolibc-1.8.6-COPYING.picolibc.txt",
+      "notice_sha256": "73879138376be7ab8ccdb4eb116f11d215ff70210ca2ab5183b2b6a7276e52a5",
+      "scope": "complete upstream notice file, as the toolchain archive ships it; its GPL-2 and AGPL-3 entries cover a test and a build script, neither of them in libc.a"
+    },
+    {
+      "profile": "embedded-picolibc-1.8.10",
+      "license_declaration": "BSD-style per file (COPYING.picolibc)",
+      "source_archive_sha256": "c0fbf111d2232dd533d813f49ddfbcc45014c4e2da7f2a17bf80599ac5bfbdeb",
+      "source_notice_path": "share/licenses/picolibc/COPYING.picolibc",
+      "source_notice_sha256": "c53b57a90e3f7891ccb9d011f4c2d06fc8b3afefca4b315253b962e3e519a774",
+      "notice": "picolibc-1.8.10-COPYING.picolibc.txt",
+      "notice_sha256": "c53b57a90e3f7891ccb9d011f4c2d06fc8b3afefca4b315253b962e3e519a774",
+      "scope": "complete upstream notice file, as the toolchain archive ships it; its GPL-2 and AGPL-3 entries cover a test and a build script, neither of them in libc.a"
+    },
+    {
       "profile": "embedded-compiler-rt-builtins-22.1.8",
       "license_declaration": "Apache-2.0 WITH LLVM-exception",
       "source_archive_sha256": "922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888",

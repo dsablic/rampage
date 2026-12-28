@@ -518,6 +518,10 @@
     "../firmware/embedded-libs-nrfx.elf": {
       "toolchain": "arm-none-eabi-gcc",
       "built": "tools/embedded-signatures/build.py fixture, nRF52840 (Cortex-M4F) -O2, newlib-nano, nrfx 3.9.0; stripped twin"
+    },
+    "../firmware/embedded-libs-picolibc.elf": {
+      "toolchain": "arm-none-eabi-gcc",
+      "built": "tools/embedded-signatures/build.py fixture, Cortex-M33 -O2, picolibc 1.8.10 of Zephyr SDK 1.0.1 (arm-zephyr-eabi-gcc 14.3.0), FreeRTOS; stripped twin"
     }
   },
   "excluded": {

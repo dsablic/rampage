@@ -6,8 +6,8 @@ Subcommands:
   fetch        download the pinned toolchains and source archives into WORK/dl, check their SHA-256 and unpack them
                into WORK/tc/<release> and WORK/src/<name>
   refs         link symbolized reference ELFs (WORK/refs/*.elf) from the training toolchains' newlib, newlib-nano,
-               libm and libgcc archives, and from FreeRTOS, STM32F4 HAL/LL, Pico SDK and nrfx sources compiled at
-               several optimisation levels; `--config hooks` links the kernels with every application hook on
+               libm and libgcc archives, from Zephyr's picolibc, and from FreeRTOS, STM32F4 HAL/LL, Pico SDK and
+               nrfx sources compiled at several optimisation levels; `--config hooks` links the kernels with every application hook on
                (WORK/refs-hooks), which the operand tier and the call graph also train on
   compiler-rt  build LLVM compiler-rt builtins references with clang (--clang, default Homebrew llvm@22; LLVM's own
                22.1.8 release does as well)
@@ -136,6 +136,28 @@ DEV_TOOLCHAINS = {
     "13.2.rel1": (ARM_URL.format(v="13.2.rel1"), "39c44f8af42695b7b871df42e346c09fee670ea8dfc11f17083e296ea2b0d279"),
 }
 
+# Zephyr's SDK, whose toolchain holds picolibc prebuilt as Zephyr and nRF Connect firmware links it. 1.0.1, with GCC
+# 14.3, is held out, and 0.17.0 serves the dev split. release -> (file, sha256).
+ZEPHYR_URL = "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v{v}/{file}"
+ZEPHYR_SDKS = {
+    "zephyr-0.16.8": ("toolchain_macos-aarch64_arm-zephyr-eabi.tar.xz",
+                      "91986ff78f4de0c401de7fb8cb4094ea6dc5112a9e60c8c757372ac54516baa2"),
+    "zephyr-0.17.0": ("toolchain_macos-aarch64_arm-zephyr-eabi.tar.xz",
+                      "1168c50a193a7d5b8ee583dad70bd33bbe43903551096f2e4854cd527c415d5c"),
+    "zephyr-0.17.4": ("toolchain_macos-aarch64_arm-zephyr-eabi.tar.xz",
+                      "c0fbf111d2232dd533d813f49ddfbcc45014c4e2da7f2a17bf80599ac5bfbdeb"),
+    "zephyr-1.0.1": ("toolchain_gnu_macos-aarch64_arm-zephyr-eabi.tar.xz",
+                     "4008edb5d4840cd994aedd7f1309bfb63e7243729d57839ebf1cc83c1f17c886"),
+}
+PICOLIBC_VERSIONS = {
+    "zephyr-0.16.8": "1.8.6",
+    "zephyr-0.17.0": "1.8.8",
+    "zephyr-0.17.4": "1.8.10",
+    "zephyr-1.0.1": "1.8.10",
+}
+PICOLIBC_TRAINING = ["zephyr-0.16.8", "zephyr-0.17.4"]
+PICOLIBC_DEV, PICOLIBC_HELD_OUT = "zephyr-0.17.0", "zephyr-1.0.1"
+
 # Library releases training does not use, for the dev split.
 DEV_SOURCES = {
     "pico-sdk-2.1.1": (
@@ -210,6 +232,13 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def zephyr_sdk(work, release):
+    """What `fetch` needs of a release of Zephyr's SDK."""
+    file, digest = ZEPHYR_SDKS[release]
+    url = ZEPHYR_URL.format(v=release.removeprefix("zephyr-"), file=file)
+    return f"{release}.tar.xz", url, digest, work / "tc" / release, 1
+
+
 def fetch(work, dev=False):
     """The pinned training and held-out inputs; with `dev`, instead the dev toolchains, the 13.3 toolchain the dev
     split's configuration cells use and the negative libraries' sources."""
@@ -218,6 +247,7 @@ def fetch(work, dev=False):
     if dev:
         items = [(f"{release}.tar.{url.rsplit('.', 1)[1]}", url, digest, work / "tc" / release, 1)
                  for release, (url, digest) in DEV_TOOLCHAINS.items()]
+        items.append(zephyr_sdk(work, PICOLIBC_DEV))
         items.append(("arm-13.3.rel1.tar.xz", ARM_URL.format(v="13.3.rel1"), TOOLCHAINS["13.3.rel1"],
                       work / "tc" / "13.3.rel1", 1))
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1)
@@ -227,6 +257,7 @@ def fetch(work, dev=False):
         items = [(f"arm-{v}.tar.{toolchain_url(v).rsplit('.', 1)[1]}", toolchain_url(v), digest, work / "tc" / v, 1)
                  for v, digest in TOOLCHAINS.items()]
         items += [(f"{name}.tar.gz", url, digest, work / "src" / name, 1) for name, (url, digest) in SOURCES.items()]
+        items += [zephyr_sdk(work, release) for release in [*PICOLIBC_TRAINING, PICOLIBC_HELD_OUT]]
         # Only compiler-rt's directory of the LLVM monorepo archive is unpacked.
         items.append(("llvm-project-22.1.8.src.tar.xz", COMPILER_RT_URL, COMPILER_RT_SHA256,
                       work / "src" / "compiler-rt-22.1.8", 2))
@@ -283,10 +314,23 @@ class Toolchain:
     def __init__(self, work, release):
         self.release = release
         self.bin = work / "tc" / release / "bin"
-        self.gcc = self.bin / "arm-none-eabi-gcc"
-        self.ld = self.bin / "arm-none-eabi-ld"
-        self.assembler = self.bin / "arm-none-eabi-as"
+        self.triple = "arm-zephyr-eabi" if release in ZEPHYR_SDKS else "arm-none-eabi"
+        self.gcc = self.tool("gcc")
+        self.ld = self.tool("ld")
+        self.assembler = self.tool("as")
         self.version = run([self.gcc, "-dumpfullversion"]).stdout.strip()
+
+    def tool(self, name):
+        return self.bin / f"{self.triple}-{name}"
+
+    def picolibc(self, core):
+        """The directories of the core's picolibc in a Zephyr SDK toolchain: its headers and its archive."""
+        multilib = run([self.gcc, *CORES[core], "-print-multi-directory"]).stdout.strip()
+        # Beside the toolchain's newlib until SDK 1.0, whose only C library it is.
+        beside = self.bin.parent / "picolibc"
+        if beside.exists():
+            return beside / "include", beside / self.triple / "lib" / multilib
+        return self.bin.parent / self.triple / "include", self.bin.parent / self.triple / "lib" / multilib
 
     def libraries(self, core):
         """The core's multilib directory (newlib archives) and libgcc."""
@@ -380,6 +424,18 @@ def library_refs(toolchain, out):
         ]:
             output = out / f"{name}-gcc{toolchain.version}-{core}.elf"
             jobs.append((output, ["--whole-archive", whole, "--no-whole-archive", *group(libc)]))
+    return jobs
+
+
+def picolibc_refs(toolchain, out):
+    """picolibc (libc and libm in one archive) and libgcc, as a release of Zephyr's SDK ships them for each core."""
+    jobs = []
+    for core in CORES:
+        archive = toolchain.picolibc(core)[1] / "libc.a"
+        libgcc = toolchain.libraries(core)[1]
+        name = f"{PICOLIBC_VERSIONS[toolchain.release]}-gcc{toolchain.version}-{core}"
+        jobs.append((out / f"picolibc-{name}.elf", ["--whole-archive", archive, "--no-whole-archive", libgcc]))
+        jobs.append((out / f"libgcc-picolibc-{name}.elf", ["--whole-archive", libgcc, "--no-whole-archive", archive]))
     return jobs
 
 
@@ -536,7 +592,7 @@ def unwrap(toolchain, chip, paths):
     `paths`, to the name they replace, which is the one their callers mean. libgcc defines most of its functions under
     two names (`__aeabi_dmul`, `__muldf3`); the one the signature tools prefer is taken."""
     _, libgcc = toolchain.libraries(PICO_CHIPS[chip][0])
-    nm = toolchain.bin / "arm-none-eabi-nm"
+    nm = toolchain.tool("nm")
     together = {}
     for member, value, name in re.findall(r":([^:\s]+\.o):([0-9a-f]+) T (\S+)$", run([nm, "-A", libgcc]).stdout, re.M):
         together.setdefault((member, value), []).append(name)
@@ -552,7 +608,7 @@ def unwrap(toolchain, chip, paths):
     names = paths[0].with_name("unwrap.txt")
     names.write_text("".join(f"__wrap_{name} {new}\n" for name, new in renamed.items()))
     for path in paths:
-        run([toolchain.bin / "arm-none-eabi-objcopy", f"--redefine-syms={names}", path])
+        run([toolchain.tool("objcopy"), f"--redefine-syms={names}", path])
     names.unlink()
 
 
@@ -691,17 +747,24 @@ def refs(work, releases, out, configs=None):
     out.mkdir(parents=True, exist_ok=True)
     tasks = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        if configs is None and releases == TRAINING:
+            for toolchain in [Toolchain(work, release) for release in PICOLIBC_TRAINING]:
+                for output, inputs in picolibc_refs(toolchain, out):
+                    tasks.append(pool.submit(link_reference, toolchain, output, inputs))
         for release in releases:
             toolchain = Toolchain(work, release)
             if configs is None:
-                for output, inputs in library_refs(toolchain, out):
+                zephyr = release in ZEPHYR_SDKS
+                for output, inputs in (picolibc_refs if zephyr else library_refs)(toolchain, out):
                     tasks.append(pool.submit(link_reference, toolchain, output, inputs))
                 for optimisation in OPTIMISATIONS:
                     tasks.append(pool.submit(build_hal, work, toolchain, optimisation, out))
+                    if zephyr:  # The programs over a Zephyr toolchain bring their vendor library's own objects.
+                        continue
                     for sdk, chips in PICO_SDKS.items():
                         for chip in chips:
                             tasks.append(pool.submit(build_pico, work, toolchain, sdk, chip, optimisation, out))
-                for name, chips in NRFX_RELEASES.items():
+                for name, chips in ({} if zephyr else NRFX_RELEASES).items():
                     for chip, glue, optimisation in itertools.product(chips, NRFX_GLUES, NRFX_OPTIMISATIONS):
                         tasks.append(pool.submit(build_nrfx, work, toolchain, name, chip, glue, optimisation, out))
             for kernel, own in FREERTOS_CONFIGS.items():
@@ -709,6 +772,8 @@ def refs(work, releases, out, configs=None):
                     continue
                 for core in FREERTOS_PORTS:
                     for config in configs or own:
+                        if release in ZEPHYR_SDKS and config == "cube-reent":  # Over newlib's struct _reent.
+                            continue
                         for optimisation in OPTIMISATIONS:
                             tasks.append(pool.submit(build_freertos, work, toolchain, kernel, core, config, optimisation, out))
         for task in tasks:
@@ -725,6 +790,8 @@ FIXTURES = {
 PICO_FIXTURE = ("embedded-libs-pico", "rp2040", "O2")
 # The nrfx fixture, dev-nrfx likewise.
 NRFX_FIXTURE = ("embedded-libs-nrfx", "nrf52840", "nrfx-v3.9.0", "O2")
+# The dev split's FreeRTOS program over the picolibc of the held-out Zephyr SDK release (GCC 14.3): core, optimisation.
+PICOLIBC_FIXTURE = ("embedded-libs-picolibc", "m33", "O2")
 
 
 def fixture(work, release, destination, evaluator=None):
@@ -761,7 +828,7 @@ def fixture(work, release, destination, evaluator=None):
         program.mkdir(parents=True, exist_ok=True)
         for obj in objects[:2]:
             shutil.copy(obj, program / obj.name)
-        objcopy = toolchain.bin / "arm-none-eabi-objcopy"
+        objcopy = toolchain.tool("objcopy")
         # The headerless flash image a Raw Project opens (base 0x08000000, vector table first).
         run([objcopy, "-O", "binary", "--only-section=.isr_vector", "--only-section=.text", "--only-section=.ARM.exidx", "--only-section=.data", elf, destination / f"{name}.bin"])
         shutil.rmtree(build)
@@ -774,18 +841,25 @@ def fixture(work, release, destination, evaluator=None):
     commit_program(work, evaluator, name, elf, library, program)
     name, chip, sources, optimisation = NRFX_FIXTURE
     elf = destination / name / f"{name}.elf"
-    program, library = build_nrfx_firmware(work, toolchain, chip, sources, optimisation, elf)
+    program, library = build_nrfx_firmware(work, toolchain, chip, sources, optimisation, "nano", elf)
     commit_program(work, evaluator, name, elf, library, program)
+    name, core, optimisation = PICOLIBC_FIXTURE
+    elf = destination / name / f"{name}.elf"
+    zephyr = Toolchain(work, PICOLIBC_HELD_OUT)
+    elf.parent.mkdir(parents=True, exist_ok=True)
+    program = build_firmware(work, zephyr, core, optimisation, "picolibc", False, HERE / "dev-app", elf)
+    commit_program(work, evaluator, name, elf, None, program, "refs-heldout-picolibc")
 
 
-def commit_program(work, evaluator, name, elf, library, program):
+def commit_program(work, evaluator, name, elf, library, program, references="refs-heldout"):
     """The committed forms of a fixture whose vendor libraries were built with it (`library`): its stripped twin and
-    its libid truth."""
+    its libid truth, over the toolchain's library references (WORK/refs-heldout-picolibc from `refs --toolchain
+    zephyr-1.0.1 --output WORK/refs-heldout-picolibc`)."""
     if not evaluator:
         return
     stripped = REPO / "tests" / "fixtures" / "firmware" / f"{name}.elf"
     run([evaluator, "strip", elf, stripped])
-    libraries = [library, *sorted((work / "refs-heldout").glob("*.elf"))]
+    libraries = [*([library] if library else []), *sorted((work / references).glob("*.elf"))]
     short = name.removeprefix("embedded-libs-")
     (REPO / "tests" / "fixtures" / "data" / f"eval-truth-embedded-{short}.json").write_text(
         library_truth(evaluator, elf, stripped, libraries, program))
@@ -846,8 +920,21 @@ DEV_CELLS.update({
     "dev-nrfx-gcc13.2-nrf5340-O2": ("13.2.rel1", "nrf5340", "O2", "nano", False, "nrfx-v3.9.0"),
     "dev-nrfx-gcc13.3-nrf52832-O3": ("13.3.rel1", "nrf52832", "O3", "nano", False, "nrfx-v2.5.0"),
     "dev-nrfx-gcc12.2-nrf51822-Os": ("12.2.rel1", "nrf51822", "Os", "nano", False, "nrfx-v2.5.0"),
+    "dev-picolibc-nrf5340-Os": (PICOLIBC_DEV, "nrf5340", "Os", "picolibc", False, "nrfx-v3.9.0"),
+    "dev-picolibc-m0-Os": (PICOLIBC_DEV, "m0", "Os", "picolibc", False, "dev-app"),
+    "dev-picolibc-m4f-O2": (PICOLIBC_DEV, "m4f", "O2", "picolibc", True, "dev-app"),
 })
 DEV_HAL_MODULES = ["", "_cortex", "_rcc", "_gpio", "_spi", "_i2c", "_adc", "_adc_ex", "_crc", "_dma", "_pwr"]
+
+
+def libc_flags(toolchain, core, libc):
+    """The compiler flags, sources and linker flags of a program over `libc`: "nano" and "full" newlib as Arm's
+    toolchain ships them, or a Zephyr SDK's "picolibc" with dev-picolibc for a platform."""
+    if libc == "picolibc":
+        headers, archive = toolchain.picolibc(core)
+        link = ["-nostdlib", f"-L{archive}", "-lm", "-lc", "-lgcc"]
+        return [f"-isystem{headers}"], [HERE / "dev-picolibc" / "platform.c"], link
+    return [], [], [*(["--specs=nano.specs"] if libc == "nano" else []), "--specs=nosys.specs", "-nostartfiles", "-lm"]
 
 
 def build_firmware(work, toolchain, core, optimisation, libc, hal, app, output):
@@ -874,16 +961,17 @@ def build_firmware(work, toolchain, core, optimisation, libc, hal, app, output):
         hal_source = work / "src" / "f4hal-v1.8.3" / "Src"
         sources += [hal_source / f"stm32f4xx_hal{module}.c" for module in DEV_HAL_MODULES]
         sources += [work / "src" / "cmsis-device-f4-v2.6.10" / "Source" / "Templates" / "system_stm32f4xx.c"]
-    flags += [f"-I{path}" for path in includes]
+    headers, platform, libraries = libc_flags(toolchain, core, libc)
+    flags += [*headers, *(f"-I{path}" for path in includes)]
+    sources = [*sources[:2], *platform, *sources[2:]]
     objects = compile_objects(toolchain, flags, sources, build / "obj")
-    specs = ["--specs=nano.specs"] if libc == "nano" else []
-    link = [toolchain.gcc, *CORES[core], *specs, "--specs=nosys.specs", "-nostartfiles", "-Wl,--gc-sections"]
-    link += ["-Wl,--build-id=none", f"-Wl,-T,{HERE / 'dev-app' / 'dev.ld'}", "-Wl,-e,Reset_Handler", *objects, "-lm", "-o", output]
+    link = [toolchain.gcc, *CORES[core], "-Wl,--gc-sections", "-Wl,--build-id=none"]
+    link += [f"-Wl,-T,{HERE / 'dev-app' / 'dev.ld'}", "-Wl,-e,Reset_Handler", *objects, *libraries, "-o", output]
     run(link)
     program = output.parent / "program"
     program.mkdir(parents=True, exist_ok=True)
     kept = []
-    for obj in objects[:2]:
+    for obj in objects[:2 + len(platform)]:
         kept.append(program / obj.name)
         shutil.copy(obj, kept[-1])
     shutil.rmtree(build)
@@ -909,7 +997,7 @@ def build_pico_firmware(work, toolchain, chip, optimisation, output):
         extra.append(build / "boot2.o")
         run([toolchain.gcc, *PICO_CHIPS[chip][1], "-c", build / "boot2.s", "-o", extra[0]])
     (build / "pico_flash_region.ld").write_text("FLASH(rx) : ORIGIN = 0x10000000, LENGTH = 2048k\n")
-    nm = toolchain.bin / "arm-none-eabi-nm"
+    nm = toolchain.tool("nm")
     wrapped = sorted(set(re.findall(r" [TtWw] __wrap_(\S+)", run([nm, *objects]).stdout)))
     script = work / "src" / sdk / "src" / "rp2_common" / "pico_crt0" / chip / "memmap_default.ld"
     link = [toolchain.gcc, *PICO_CHIPS[chip][1], "--specs=nosys.specs", "-nostartfiles", "-Wl,--gc-sections"]
@@ -924,7 +1012,7 @@ def build_pico_firmware(work, toolchain, chip, optimisation, output):
     return [main], library
 
 
-def build_nrfx_firmware(work, toolchain, chip, release, optimisation, output):
+def build_nrfx_firmware(work, toolchain, chip, release, optimisation, libc, output):
     """Links dev-nrfx over `release`'s drivers, with only the drivers and instances it uses switched on and glue of
     its own. Returns the program's own objects and a reference of the drivers', kept beside `output`."""
     build = work / "build" / output.stem
@@ -939,18 +1027,19 @@ def build_nrfx_firmware(work, toolchain, chip, release, optimisation, output):
     objects, flags = compile_nrfx(work, toolchain, release, chip, HERE / "dev-nrfx", optimisation, build, drivers)
     program = output.parent / "program"
     program.mkdir(parents=True, exist_ok=True)
-    main = program / "main.o"
-    run([toolchain.gcc, *flags, "-c", HERE / "dev-nrfx" / "main.c", "-o", main])
+    core = NRFX_CHIPS[chip][0]
+    headers, platform, libraries = libc_flags(toolchain, core, libc)
+    own = compile_objects(toolchain, [*headers, *flags], [HERE / "dev-nrfx" / "main.c", *platform], program)
     # Nordic's chips have their flash at 0.
     script = build / "dev.ld"
     script.write_text((HERE / "dev-app" / "dev.ld").read_text().replace("0x08000000", "0x00000000"))
-    link = [toolchain.gcc, *CORES[NRFX_CHIPS[chip][0]], "--specs=nano.specs", "--specs=nosys.specs", "-nostartfiles"]
-    link += ["-u", "_printf_float", "-Wl,--gc-sections", "-Wl,--build-id=none", f"-Wl,-T,{script}"]
-    run([*link, "-Wl,-e,Reset_Handler", main, *objects, "-lm", "-o", output])
+    link = [toolchain.gcc, *CORES[core], *(["-u", "_printf_float"] if libc == "nano" else [])]
+    link += ["-Wl,--gc-sections", "-Wl,--build-id=none", f"-Wl,-T,{script}", "-Wl,-e,Reset_Handler"]
+    run([*link, *own, *objects, *libraries, "-o", output])
     library = program / "nrfx.elf"
     link_reference(toolchain, library, objects)
     shutil.rmtree(build)
-    return [main], library
+    return own, library
 
 
 def dev(work, evaluator, cells):
@@ -960,7 +1049,7 @@ def dev(work, evaluator, cells):
     for name in cells:
         release, core, optimisation, libc, hal, app = DEV_CELLS[name]
         toolchain = Toolchain(work, release)
-        if release in DEV_TOOLCHAINS:
+        if release in DEV_TOOLCHAINS or release in ZEPHYR_SDKS:
             libraries = work / "refs-dev" / release
             if not libraries.exists():
                 partial = libraries.with_name(release + ".partial")
@@ -980,7 +1069,7 @@ def dev(work, evaluator, cells):
             program, library = build_pico_firmware(work, toolchain, core, optimisation, elf)
             libraries = [library, *libraries]
         elif app.startswith("nrfx-"):
-            program, library = build_nrfx_firmware(work, toolchain, core, app, optimisation, elf)
+            program, library = build_nrfx_firmware(work, toolchain, core, app, optimisation, libc, elf)
             libraries = [library, *libraries]
         else:
             program = build_firmware(work, toolchain, core, optimisation, libc, hal, HERE / app, elf)
@@ -988,7 +1077,7 @@ def dev(work, evaluator, cells):
         run([evaluator, "strip", elf, stripped])
         truth = library_truth(evaluator, elf, stripped, libraries, program)
         (cell / f"{name}.truth.json").write_text(truth)
-        print(f"{elf}: GCC {toolchain.version} {core} -{optimisation} newlib-{libc}", file=sys.stderr)
+        print(f"{elf}: GCC {toolchain.version} {core} -{optimisation} {libc}", file=sys.stderr)
 
 
 def negative_sources():
@@ -1162,6 +1251,27 @@ def profiles(releases, operands=False):
             "archive_sha256": digest,
             "archive_identity_unavailable": None,
         })
+    for release in PICOLIBC_TRAINING if releases == TRAINING else []:
+        version = PICOLIBC_VERSIONS[release]
+        file, digest = ZEPHYR_SDKS[release]
+        sdk = release.removeprefix("zephyr-")
+        for library, number, license_, scope in [
+            ("picolibc", version, "BSD-style (COPYING.picolibc)", "picolibc's libc.a"),
+            ("libgcc", "12.2.0", "GPL-3.0-or-later WITH GCC-exception-3.1", "libgcc.a"),
+        ]:
+            rows.append({
+                "id": f"{library}-{number}-{release}-armv6m-armv7m",
+                "library": library,
+                "version": number,
+                "target": f"arm-zephyr-eabi {multilibs}",
+                "compiler": f"Zephyr SDK {sdk} (GCC 12.2.0), darwin-arm64 binary release",
+                "optimization": "prebuilt multilib archives as the toolchain ships them (build flags unrecorded)",
+                "license": license_,
+                "source": ZEPHYR_URL.format(v=sdk, file=file),
+                "source_recipe": recipe.format(step=f"refs: whole-archive link of {scope} per multilib"),
+                "archive_sha256": digest,
+                "archive_identity_unavailable": None,
+            })
     rows.append({
         "id": "compiler-rt-builtins-22.1.8-clang22.1.8-armv6m-armv7m",
         "library": "LLVM compiler-rt builtins",

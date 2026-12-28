@@ -87,3 +87,9 @@ fn embedded_signatures_name_library_code_in_a_held_out_pico_program() {
 fn embedded_signatures_name_library_code_in_a_held_out_nrfx_program() {
     assert_embedded_firmware_names("nrfx", (108, 0), 23, &["saadc_generic_mode_set", "_printf_float"]);
 }
+
+/// A FreeRTOS program over picolibc, from a Zephyr SDK (1.0.1) whose GCC no training build of picolibc has.
+#[test]
+fn embedded_signatures_name_library_code_in_a_held_out_picolibc_program() {
+    assert_embedded_firmware_names("picolibc", (57, 7), 19, &["vPortFree", "memset"]);
+}

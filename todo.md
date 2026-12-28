@@ -2486,9 +2486,12 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
 - [x] (2026-12-27) FreeRTOS signatures match only configurations laid out like a trained one; add CubeMX's default
   configuration and more ports (ARM_CM7, ARM_CM33_NTZ). Done with ST's 10.3.1 kernel and the CMSIS-RTOS2 wrapper: 696
   of 819 names in CubeMX programs (291 before), 419 of 590 on M7 and M33 (198), none wrong.
-- [ ] More families: picolibc (Zephyr's SDK has it prebuilt), NXP MCUXpresso drivers, and IAR/Keil runtime libraries
-  (licences permitting). Done (2026-12-28): the Pico SDK (555 of 799 names in three programs, none wrong) and Nordic's
-  nrfx (665 of 889 in four, 483 before).
+- [ ] More families: NXP MCUXpresso drivers, Zephyr's kernel and drivers (its firmware links picolibc, which is done),
+  and IAR/Keil runtime libraries (licences permitting). Done (2026-12-28): the Pico SDK (555 of 799 names in three
+  programs, none wrong), Nordic's nrfx (665 of 889 in four, 483 before) and picolibc from Zephyr SDK 0.16 and 0.17
+  (524 of 660 in three, 326 before).
+- [ ] picolibc built with other compilers. Training has GCC 12.2 builds only, and the held-out GCC 14.3 one (Zephyr SDK
+  1.0.1) gains a single name. Compile picolibc from source with the training toolchains, as the Pico SDK and nrfx are.
 - [x] (2026-12-28) Assembly functions whose symbols have no size (112 of 341 in a Pico RP2040 program: its floating
   point, divider and memory routines) are never learned, since the signature sets take only functions a symbol table
   delimits. Done for the bundled set: `build.py` gives them sizes (Pico fixture: 169 names, 146 before). A user's own
