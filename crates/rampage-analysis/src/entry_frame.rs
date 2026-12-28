@@ -1,6 +1,6 @@
-//! What A32 and MIPS32 code may do with registers from a function's entry on, which tells an entry from code in the
+//! What A32, AArch64 and MIPS32 code may do with registers from a function's entry on, which tells an entry from code in the
 //! middle of a function: only the latter uses callee-saved registers nothing has saved, or reloads what it never
-//! stored. [`ThumbFrame`] is the same for Thumb.
+//! stored, writes to a frame it never opened or closes one. [`ThumbFrame`] is the same for Thumb.
 
 use rampage_loaders::thumb_frame::ThumbFrame;
 
@@ -9,6 +9,16 @@ pub(crate) enum EntryFrame {
     Thumb { frame: ThumbFrame, opened: bool, link: bool },
     A32(Saved),
     Mips(Saved),
+    A64(SavedA64),
+}
+
+/// The same as [`Saved`] for AArch64, by the bits of [`rampage_arch::registers::RegisterAccess`].
+#[derive(Default)]
+pub(crate) struct SavedA64 {
+    saved: u64,
+    opened: bool,
+    /// The code has signed the return address, as an entry does before it stores it.
+    signed: bool,
 }
 
 /// Registers stored on the stack so far, as bits.
@@ -33,11 +43,21 @@ const ARM_CALLEE_SAVED: u32 = 0x0FF0;
 const ARM_LINK: u32 = 1 << 14;
 /// $s0 to $s7 and $fp.
 const MIPS_CALLEE_SAVED: u32 = 0x40FF_0000;
+/// $a0 to $a3.
+const MIPS_ARGUMENTS: u32 = 0xF0;
 const MIPS_STACK: u32 = 29;
 const MIPS_GLOBAL: u32 = 1 << 28;
 const MIPS_LINK: u32 = 1 << 31;
 
+/// x19 to x29 and the low halves of v8 to v15.
+const A64_CALLEE_SAVED: u64 = 0x3FF8_0000 | 0xFF00 << 32;
+const A64_LINK: u64 = 1 << 30;
+
 impl EntryFrame {
+    pub(crate) fn a64() -> Self {
+        Self::A64(SavedA64::default())
+    }
+
     pub(crate) fn thumb() -> Self {
         Self::Thumb { frame: ThumbFrame::default(), opened: false, link: false }
     }
@@ -55,6 +75,7 @@ impl EntryFrame {
         match self {
             Self::Thumb { opened, .. } => *opened,
             Self::A32(saved) | Self::Mips(saved) => saved.opened,
+            Self::A64(saved) => saved.opened,
         }
     }
 
@@ -65,6 +86,7 @@ impl EntryFrame {
             Self::Thumb { link, .. } => *link,
             Self::A32(saved) => saved.opened && saved.saved & ARM_LINK != 0,
             Self::Mips(saved) => saved.based,
+            Self::A64(saved) => saved.signed || saved.opened && saved.saved & A64_LINK != 0,
         }
     }
 
@@ -74,6 +96,7 @@ impl EntryFrame {
             Self::Thumb { link, .. } => *link,
             Self::A32(saved) => saved.saved & ARM_LINK != 0,
             Self::Mips(saved) => saved.saved & MIPS_LINK != 0,
+            Self::A64(saved) => saved.saved & A64_LINK != 0,
         }
     }
 
@@ -83,6 +106,10 @@ impl EntryFrame {
         match self {
             Self::Thumb { frame, opened, link } => {
                 let first = first as u16;
+                // `str rN, [sp, #…]` before the function has a frame.
+                if !*opened && second.is_none() && first & 0xF800 == 0x9000 {
+                    return false;
+                }
                 match second {
                     // `push.w {…}` and `str.w rN, [sp, #-4]!`.
                     Some(second) if first == 0xE92D => {
@@ -106,6 +133,7 @@ impl EntryFrame {
             }
             Self::A32(saved) => a32(saved, first),
             Self::Mips(saved) => mips(saved, first),
+            Self::A64(saved) => a64(saved, first),
         }
     }
 }
@@ -146,6 +174,8 @@ fn a32(saved: &mut Saved, word: u32) -> bool {
                     saved.opened = true;
                     (operand, 0)
                 }
+                // `add sp, sp, #N` closes a frame.
+                4 if stack && word >> 12 & 15 == 13 && !saved.opened => return false,
                 _ => (at(16) | operand, at(12)),
             }
         }
@@ -158,6 +188,9 @@ fn a32(saved: &mut Saved, word: u32) -> bool {
                 // `str rN, [sp, #-4]!` saves.
                 (false, writes_back) if stack => {
                     saved.opened |= writes_back;
+                    if !saved.opened && bit(23) {
+                        return false;
+                    }
                     saved.saved |= value;
                     (0, 0)
                 }
@@ -192,6 +225,53 @@ fn a32(saved: &mut Saved, word: u32) -> bool {
     saved.may_use(reads | writes, ARM_CALLEE_SAVED)
 }
 
+fn a64(saved: &mut SavedA64, word: u32) -> bool {
+    let stack = word >> 5 & 31 == 31;
+    let load = word >> 22 & 1 != 0;
+    // `paciasp` and `pacibsp`.
+    if matches!(word, 0xD503_233F | 0xD503_237F) {
+        saved.signed = true;
+        return true;
+    }
+    // `add sp, sp, #N` closes a frame.
+    if word & 0xFF80_03FF == 0x9100_03FF && !saved.opened {
+        return false;
+    }
+    // `sub sp, sp, #N`.
+    if word & 0xFF80_03FF == 0xD100_03FF {
+        saved.opened = true;
+        return true;
+    }
+    let bit = |shift: u32| {
+        let number = word >> shift & 31;
+        let vector = word >> 26 & 1 != 0;
+        if vector { 1u64 << 32 << number } else { 1u64 << number & !(1 << 31) }
+    };
+    // `stp` and `ldp`, `str` and `ldr`, but for those with an index register, by the stack pointer.
+    let (pair, single) = (word & 0x3A00_0000 == 0x2800_0000, word & 0x3A00_0000 == 0x3800_0000);
+    // Those of half a general register or less keep nothing.
+    let whole = word >> 26 & 1 != 0 || word >> 30 == if pair { 2 } else { 3 };
+    if stack && whole && (pair || single && (word >> 24 & 1 != 0 || word >> 21 & 1 == 0)) {
+        let registers = bit(0) | if pair { bit(10) } else { 0 };
+        let after = if pair { word >> 23 & 3 == 1 } else { word >> 24 & 1 == 0 && word >> 10 & 3 == 1 };
+        // An entry neither pops nor writes to its caller's frame.
+        let below = if pair { word >> 21 & 1 != 0 } else { word >> 24 & 1 == 0 && word >> 20 & 1 != 0 };
+        if !saved.opened && (after || !load && !below) {
+            return false;
+        }
+        if load {
+            // A reload of what was never stored.
+            return registers & (A64_CALLEE_SAVED | A64_LINK) & !saved.saved == 0;
+        }
+        let writes_back = if pair { word >> 23 & 3 == 3 } else { word >> 24 & 1 == 0 && word >> 10 & 3 == 3 };
+        saved.opened |= writes_back;
+        saved.saved |= registers;
+        return true;
+    }
+    let Some(access) = rampage_arch::registers::a64_access(word) else { return true };
+    (access.reads | access.writes) & A64_CALLEE_SAVED & !saved.saved == 0
+}
+
 /// `addu $gp, $gp, $t9`.
 const MIPS_BASE: u32 = 0x0399_E021;
 
@@ -216,6 +296,10 @@ fn mips(saved: &mut Saved, word: u32) -> bool {
         // `addiu $sp, $sp, -N`, and the 64-bit form.
         9 | 25 if stack && number(16) == MIPS_STACK => {
             saved.opened |= word & 0x8000 != 0;
+            // `addiu $sp, $sp, N` closes one.
+            if !saved.opened {
+                return false;
+            }
             (0, 0)
         }
         8..=14 | 24 | 25 => (rs, rt),
@@ -242,7 +326,11 @@ fn mips(saved: &mut Saved, word: u32) -> bool {
             (rs, rt)
         }
         // Stores; one of a whole register to the stack saves it.
+        // Without a frame, a function may store its arguments where its caller left room for them.
         43 | 63 if stack => {
+            if !saved.opened && rt & MIPS_ARGUMENTS == 0 {
+                return false;
+            }
             saved.saved |= rt;
             (0, 0)
         }
@@ -290,6 +378,32 @@ mod tests {
     }
 
     #[test]
+    fn an_aarch64_entry_uses_only_what_it_was_given_or_saved() {
+        let entry = |code: &[u32]| run(EntryFrame::a64(), code).0;
+        // ldr w8, [x0]; add x0, x8, x1; ret
+        assert!(entry(&[0xB940_0008, 0x8B01_0100, 0xD65F_03C0]));
+        // mov x0, x19; str x0, [x20]; ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; fmov d0, d8; add x21, x0, #1;
+        // str w19, [sp, #12]
+        for word in [0xB900_0FF3, 0xAA13_03E0, 0xF900_0280, 0xF940_0BF3, 0xA8C2_7BFD, 0x1E60_4100, 0x9100_0415] {
+            assert!(!entry(&[word]), "{word:#x}");
+        }
+        // stp x29, x30, [sp, #-32]!; mov x29, sp; str x19, [sp, #16]; mov x19, x0; ldr x19, [sp, #16];
+        // ldp x29, x30, [sp], #32
+        let code = [0xA9BE_7BFD, 0x9100_03FD, 0xF900_0BF3, 0xAA00_03F3, 0xF940_0BF3, 0xA8C2_7BFD];
+        let (possible, frame) = run(EntryFrame::a64(), &code);
+        assert!(possible && frame.opened() && frame.proven() && frame.may_call());
+        // sub sp, sp, #32 opens a frame and saves nothing; str x30, [sp, #-16]! saves; paciasp comes before.
+        let (possible, frame) = run(EntryFrame::a64(), &[0xD100_83FF]);
+        assert!(possible && frame.opened() && !frame.proven() && !frame.may_call());
+        assert!(run(EntryFrame::a64(), &[0xF81F_0FFE]).1.proven());
+        assert!(run(EntryFrame::a64(), &[0xD503_233F]).1.proven());
+        // ldr x8, [sp, #8] reads an argument, and stur x0, [sp, #-8] writes below the frame. str x0, [sp, #8],
+        // add sp, sp, #32 and ldr x0, [sp], #16 need a frame.
+        assert!(entry(&[0xF940_07E8]) && entry(&[0xF81F_83E0]));
+        assert!(!entry(&[0xF900_07E0]) && !entry(&[0x9100_83FF]) && !entry(&[0xF841_07E0]));
+    }
+
+    #[test]
     fn a_mips_entry_uses_only_what_it_was_given_or_saved() {
         let entry = |code: &[u32]| run(EntryFrame::mips(), code).0;
         // lw $v0, 0($a0); addu $v0, $v0, $a1; jr $ra
@@ -303,8 +417,9 @@ mod tests {
         let (possible, frame) =
             run(EntryFrame::mips(), &[0x27BD_FFE0, 0xAFBF_001C, 0xAFB0_0018, 0x0080_8025, 0x8FBF_001C]);
         assert!(possible && frame.opened() && frame.may_call() && !frame.proven());
-        // addiu $sp, $sp, 32 closes one.
-        assert!(!run(EntryFrame::mips(), &[0x27BD_0020]).1.opened());
+        // sw $a0, 0($sp) goes where the caller left room; sw $v0, 16($sp), and addiu $sp, $sp, 32, need a frame.
+        assert!(entry(&[0xAFA4_0000]));
+        assert!(!entry(&[0xAFA2_0010]) && !entry(&[0x27BD_0020]));
         // lui $gp, 3; addiu $gp, $gp, -8; addu $gp, $gp, $t9
         assert!(run(EntryFrame::mips(), &[0x3C1C_0003, 0x279C_FFF8, 0x0399_E021]).1.proven());
     }

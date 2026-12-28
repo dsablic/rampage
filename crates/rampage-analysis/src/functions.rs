@@ -784,13 +784,44 @@ mod exidx_tests {
             0xE8BD_8010, // 0x10014 pop {r4, pc}
             0x0001_0010, // 0x10018 pool: 0x10010
         ];
+        snapshot("arm", &words)
+    }
+
+    /// `words` as the code of an image at 0x10000, little-endian.
+    fn snapshot(arch: &str, words: &[u32]) -> Binary {
         let hex: String = words.iter().flat_map(|word| word.to_le_bytes()).map(|byte| format!("{byte:02x}")).collect();
         let snapshot = format!(
-            r#"{{"format": "rampage-snapshot-v1", "arch": "arm", "big_endian": false,
-                "provenance": "owned synthetic exidx fixture",
+            r#"{{"format": "rampage-snapshot-v1", "arch": "{arch}", "big_endian": false,
+                "provenance": "owned synthetic code fixture",
                 "regions": [{{"name": "text", "address": "0x10000", "permissions": "r-x", "bytes": "{hex}"}}]}}"#
         );
         Binary::from_snapshot_bytes(snapshot.into_bytes()).unwrap()
+    }
+
+    /// The starts found from the one at 0x10000.
+    fn starts_of(arch: &str, words: &[u32]) -> Vec<u64> {
+        let mut binary = snapshot(arch, words);
+        binary.function_starts = vec![0x10000];
+        starts(&binary)
+    }
+
+    /// A constant that code adds to its own address is an offset, though its value names code as well.
+    #[test]
+    fn an_offset_from_the_code_is_no_function() {
+        // 0x10000 ldr r0, [pc, #16]; add r0, pc, r0; ldr r1, [r0]; mov r0, r1; 0x10010 add r0, r0, #1; bx lr;
+        // 0x10018 pool: 0x10010
+        let pool = [0xE59F_0010, 0xE08F_0000, 0xE590_1000, 0xE1A0_0001, 0xE280_0001, 0xE12F_FF1E, 0x0001_0010];
+        assert_eq!(starts_of("arm", &pool), [0x10000]);
+        // The same with ldr r0, [pc, r0].
+        let pool = [0xE59F_0010, 0xE79F_0000, 0xE590_1000, 0xE1A0_0001, 0xE280_0001, 0xE12F_FF1E, 0x0001_0010];
+        assert_eq!(starts_of("arm", &pool), [0x10000]);
+        // Not added, it may be an address: mov r2, r0; mov r1, r0.
+        let pool = [0xE59F_0010, 0xE1A0_2000, 0xE1A0_1000, 0xE1A0_0001, 0xE280_0001, 0xE12F_FF1E, 0x0001_0010];
+        assert_eq!(starts_of("arm", &pool), [0x10000, 0x10010]);
+        // lui $v0, 1; addiu $v0, $v0, 0x18; addu $a1, $v0, $t9; lw $v0, 0($a1); addu $v0, $v0, $a0; nop;
+        // 0x10018 jr $ra; nop
+        let gp = [0x3C02_0001, 0x2442_0018, 0x0059_2821, 0x8CA2_0000, 0x0044_1021, 0, 0x03E0_0008, 0];
+        assert_eq!(starts_of("mips", &gp), [0x10000]);
     }
 
     /// Seeding constructors found in gaps extends the first discovery; the program is the one a full discovery

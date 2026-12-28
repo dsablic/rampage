@@ -12,9 +12,9 @@ use rampage_analysis::memory::Memory;
 use rampage_analysis::{functions, noreturn};
 use rampage_loaders::Binary;
 
-/// Every committed 32-bit ARM ELF with code to discover, one x86-64 and one AArch64 program, and three MIPS programs:
+/// Every committed 32-bit ARM ELF with code to discover, one x86-64 and two AArch64 programs, and three MIPS programs:
 /// one of tail calls, two whose switches discovery follows (MIPS16e halfword tables, MIPS32 absolute word tables).
-const FIXTURES: [&str; 20] = [
+const FIXTURES: [&str; 21] = [
     "bin/ctor-classes-arm.elf",
     "bin/thumb-classes-arm.so",
     "bin/hello-thumb.elf",
@@ -22,6 +22,7 @@ const FIXTURES: [&str; 20] = [
     "bin/lone-tail-calls-arm-stripped.elf",
     "bin/lone-tail-calls-thumb-stripped.elf",
     "bin/lone-tail-calls-mips-stripped.elf",
+    "bin/lone-tail-calls-aarch64-stripped.elf",
     "bench-v3/bin/semantics-arm32.elf",
     "bench-v4/twins/boot-cm4.elf",
     "bench-v4/twins/guard-cm4.elf",

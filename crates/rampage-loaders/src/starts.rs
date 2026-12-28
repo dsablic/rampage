@@ -204,7 +204,7 @@ fn arm64_entry(binary: &Binary, image_base: u64, entry: &[u8; 8]) -> Option<(Ran
     Some((start..start.checked_add(length)?, function))
 }
 
-/// Whether `.pdata` allows a function to start at `start`: not strictly inside the code of one entry, which is one
+/// Whether the unwind table allows a function to start at `start`: not strictly inside the code of one entry, which is one
 /// function's (or one fragment's). `ranges` is sorted by start, as [`Binary::unwind_ranges`] is.
 pub fn unwind_allows(ranges: &[Range<u64>], start: u64) -> bool {
     let index = ranges.partition_point(|range| range.start <= start);
@@ -212,9 +212,9 @@ pub fn unwind_allows(ranges: &[Range<u64>], start: u64) -> bool {
 }
 
 /// Reads function starts from the `.eh_frame` call frame information that most ELF toolchains emit even in
-/// stripped binaries: the initial location of every FDE. Parsing stops at the first malformed record, with a
+/// stripped binaries: the code every FDE covers. Parsing stops at the first malformed record, with a
 /// warning.
-pub(crate) fn eh_frame(binary: &Binary) -> (Vec<u64>, Option<String>) {
+pub(crate) fn eh_frame(binary: &Binary) -> (Vec<Range<u64>>, Option<String>) {
     let Some(section) =
         binary.sections.iter().find(|section| section.name == ".eh_frame" || section.name == "__eh_frame")
     else {
@@ -250,7 +250,7 @@ pub(crate) fn eh_frame(binary: &Binary) -> (Vec<u64>, Option<String>) {
     (starts, None)
 }
 
-/// Parses the record at `offset`, returning the next record's offset and, for an FDE, its initial location.
+/// Parses the record at `offset`, returning the next record's offset and, for an FDE, the code it covers.
 /// `cies` caches each CIE's FDE pointer encoding (`None` for the default absolute encoding).
 fn eh_frame_record(
     data: &[u8],
@@ -259,7 +259,7 @@ fn eh_frame_record(
     offset: usize,
     pointer_size: usize,
     cies: &mut std::collections::HashMap<usize, Option<u8>>,
-) -> Option<(usize, Option<u64>)> {
+) -> Option<(usize, Option<Range<u64>>)> {
     let mut cursor = Cursor { data, position: offset, big_endian };
     let length = cursor.u32()?;
     if length == 0 {
@@ -284,7 +284,7 @@ fn eh_frame_record(
     let mut cursor = Cursor { data: &data[..end], ..cursor };
     let start = cursor.encoded_pointer(encoding.unwrap_or(0), base, pointer_size)?;
     let range = cursor.encoded_pointer(encoding.unwrap_or(0) & 0x0f, base, pointer_size)?;
-    Some((end, (range != 0 && start != 0).then_some(start)))
+    Some((end, (range != 0 && start != 0).then(|| start..start.saturating_add(range))))
 }
 
 /// Skips a CIE's fields up to its augmentation data and returns the FDE pointer encoding (`R`), if any.
@@ -428,10 +428,11 @@ mod tests {
         let fde: &[u8] = &[0x14, 0, 0, 0, 0x1c, 0, 0, 0, 0xf0, 0xff, 0xff, 0xff, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let data = [cie, fde].concat();
         let mut cies = std::collections::HashMap::new();
-        let (next, start) = super::eh_frame_record(&data, false, 0x1000, 0, 8, &mut cies).unwrap();
-        assert_eq!((next, start), (cie.len(), None));
-        let (_, start) = super::eh_frame_record(&data, false, 0x1000, next, 8, &mut cies).unwrap();
-        assert_eq!(start, Some(0x1000 + cie.len() as u64 + 8 - 0x10));
+        let (next, range) = super::eh_frame_record(&data, false, 0x1000, 0, 8, &mut cies).unwrap();
+        assert_eq!((next, range), (cie.len(), None));
+        let (_, range) = super::eh_frame_record(&data, false, 0x1000, next, 8, &mut cies).unwrap();
+        let start = 0x1000 + cie.len() as u64 + 8 - 0x10;
+        assert_eq!(range, Some(start..start + 0x20));
         for len in 0..data.len() {
             let mut cies = std::collections::HashMap::new();
             let _ = super::eh_frame_record(&data[..len], false, 0x1000, 0, 8, &mut cies);
@@ -451,8 +452,8 @@ mod tests {
         let mut cies = std::collections::HashMap::new();
         let (next, _) = super::eh_frame_record(&data, false, 0x1000, 0, 4, &mut cies).unwrap();
         assert_eq!(next, cie.len());
-        let (_, start) = super::eh_frame_record(&data, false, 0x1000, next, 4, &mut cies).unwrap();
-        assert_eq!(start, Some(0x0804_9000));
+        let (_, range) = super::eh_frame_record(&data, false, 0x1000, next, 4, &mut cies).unwrap();
+        assert_eq!(range, Some(0x0804_9000..0x0804_9010));
     }
 
     #[test]
@@ -464,8 +465,9 @@ mod tests {
         let data = [cie, fde].concat();
         let mut cies = std::collections::HashMap::new();
         let (next, _) = super::eh_frame_record(&data, true, 0x1000, 0, 8, &mut cies).unwrap();
-        let (_, start) = super::eh_frame_record(&data, true, 0x1000, next, 8, &mut cies).unwrap();
-        assert_eq!(start, Some(0x1000 + cie.len() as u64 + 8 - 0x10));
+        let (_, range) = super::eh_frame_record(&data, true, 0x1000, next, 8, &mut cies).unwrap();
+        let start = 0x1000 + cie.len() as u64 + 8 - 0x10;
+        assert_eq!(range, Some(start..start + 0x20));
     }
 
     #[test]

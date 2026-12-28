@@ -243,6 +243,8 @@ pub struct Aarch32Disassembler {
     sequential_mode: Option<(u64, bool)>,
     /// The base-relative access the instruction last decoded made, if any.
     base_access: Option<BaseAccess>,
+    offset_site: Option<u64>,
+    loaded_base: Option<u64>,
     /// When the instruction last decoded does not fall through: the registers known after it, which the next
     /// instruction decoded does not see. `None` when they are still in `registers`.
     exit_registers: Option<Registers>,
@@ -257,9 +259,16 @@ pub struct Aarch32Disassembler {
 }
 
 impl Aarch32Disassembler {
+    /// The instruction that loaded the constant in `register`.
+    fn offset_of(&self, register: u64) -> Option<u64> {
+        self.registers.get(register).filter(|value| !value.address)?.site
+    }
+
     pub fn new(target: &Target) -> Self {
         Self {
             base_access: None,
+            offset_site: None,
+            loaded_base: None,
             exit_registers: None,
             target: target.clone(),
             it: None,
@@ -466,6 +475,8 @@ impl Aarch32Disassembler {
             };
             if let Some(value) = value {
                 found.data_ref = Some(value.value & 0xffff_ffff);
+                let offset = if rn == PC { rm } else { rn };
+                self.offset_site = self.offset_of(offset);
             }
             written = rd.map(|rd| (rd, value));
         } else if mnemonic == "MOV" && name.starts_with("MOV_r") && unshifted(decoded) {
@@ -480,6 +491,17 @@ impl Aarch32Disassembler {
                     .any(|token| matches!(token, crate::mrs::Token::Text(text) if text.contains("[SP")))
                     .then_some(SP)
             });
+            if let Some(index) = f("Rm") {
+                match rn {
+                    // `ldr r0, [pc, r0]`.
+                    Some(PC) => self.offset_site = self.offset_of(index),
+                    Some(rn) => {
+                        let table = self.registers.get(rn).filter(|base| base.address);
+                        self.loaded_base = table.map(|base| base.value & 0xffff_ffff);
+                    }
+                    None => {}
+                }
+            }
             if let Some(base) = rn.and_then(|rn| read(&self.registers, rn)) {
                 let imm = f("imm12")
                     .or_else(|| f("imm8"))
@@ -525,6 +547,14 @@ impl Aarch32Disassembler {
             written = Some((rd, None));
         }
 
+        // `vld1.64 {d16, d17}, [r1]` and `ldm r1, {r2, r3}` after `adr r1, …`: constants kept in the code.
+        if (mnemonic.starts_with("VLD") || mnemonic.starts_with("LDM"))
+            && self.loaded_base.is_none()
+            && let Some(rn) = r("Rn").filter(|&rn| rn != PC)
+        {
+            let base = self.registers.get(rn).filter(|base| base.address);
+            self.loaded_base = base.map(|base| base.value & 0xffff_ffff);
+        }
         let core_transfer = decoded
             .syntax
             .operands
@@ -663,6 +693,8 @@ impl Disassembler for Aarch32Disassembler {
     fn decode_with_memory(&mut self, bytes: &[u8], address: u64, read: &dyn Fn(u64, u8) -> Option<u64>) -> Insn {
         self.switches.clear();
         self.base_access = None;
+        self.offset_site = None;
+        self.loaded_base = None;
         self.exit_registers = None;
         self.table = None;
         self.conditional_dispatch = false;
@@ -819,6 +851,14 @@ impl Disassembler for Aarch32Disassembler {
 
     fn base_access(&self) -> Option<BaseAccess> {
         self.base_access
+    }
+
+    fn offset_site(&self) -> Option<u64> {
+        self.offset_site
+    }
+
+    fn loaded_base(&self) -> Option<u64> {
+        self.loaded_base
     }
 
     fn facts(&self) -> Option<crate::RegisterFacts> {

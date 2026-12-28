@@ -699,6 +699,16 @@ pub trait Disassembler {
     fn base_access(&self) -> Option<BaseAccess> {
         None
     }
+    /// For an instruction just decoded that adds a constant to its own address, the instruction that loaded the
+    /// constant: an offset, though its value may look like an address.
+    fn offset_site(&self) -> Option<u64> {
+        None
+    }
+    /// The address, formed from the code's own, that the instruction just decoded loads from by an index or into
+    /// several registers: a table or constants, which `data_ref` leaves out.
+    fn loaded_base(&self) -> Option<u64> {
+        None
+    }
     /// For the register-indirect jump just decoded, the code address its register was formed from: the target
     /// itself, or the base a switch adds its jump-table offset to.
     fn indirect_jump_base(&self) -> Option<u64> {

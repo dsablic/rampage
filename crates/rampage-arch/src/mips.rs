@@ -315,6 +315,10 @@ impl Disassembler for MipsDisassembler {
         self.inner.base_access()
     }
 
+    fn offset_site(&self) -> Option<u64> {
+        self.inner.offset_site()
+    }
+
     fn jump_table(&self) -> Option<crate::JumpTable> {
         self.inner.jump_table()
     }

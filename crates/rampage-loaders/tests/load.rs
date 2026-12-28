@@ -401,6 +401,12 @@ fn eh_frame_supplies_function_starts_for_elf() {
         }
         let main = binary.symbol_by_name("main").unwrap().address;
         assert!(binary.function_starts.contains(&main), "{name}: main missing");
+        // The table also says how far each reaches, but nothing about the import stubs, which share one entry.
+        assert!(rampage_loaders::unwind_allows(&binary.unwind_ranges, main), "{name}");
+        assert!(!rampage_loaders::unwind_allows(&binary.unwind_ranges, main + 4), "{name}");
+        for section in binary.sections.iter().filter(|section| section.name.starts_with(".plt")) {
+            assert!(rampage_loaders::unwind_allows(&binary.unwind_ranges, section.address + 16), "{name}");
+        }
     }
 }
 

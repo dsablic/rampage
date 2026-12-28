@@ -1,4 +1,4 @@
-//! Functions of 32-bit ARM and MIPS code that nothing discovery follows leads to, in the gaps between the functions it found: the
+//! Functions of ARM, AArch64 and MIPS32 code that nothing discovery follows leads to, in the gaps between the functions it found: the
 //! parts of a library a linker takes along with the ones a program calls, handlers only a computed address reaches.
 //!
 //! A gap is read from its start, where the code before it ends, past literals and padding. What follows is a function
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_arch::{Arch, Disassembler, Flow};
-use rampage_loaders::{Binary, exidx_allows};
+use rampage_loaders::{Binary, exidx_allows, unwind_allows};
 
 use crate::discover::{Program, XrefKind};
 use crate::relocated_pointers::{Judge, Verdict};
@@ -28,7 +28,7 @@ const MAX_INSTRUCTIONS: usize = 1 << 14;
 pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disassembler) -> Vec<(u64, bool)> {
     let known: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
     let symbols = SymbolExtents::of(binary);
-    // MIPS code keeps no words among its instructions: what it names there is the address of a function.
+    // The others keep no words among their instructions: what they name there is the address of a function.
     let pools = binary.arch == Arch::Arm;
     let mut reader = Reader {
         judge: Judge { binary, decoder, known: &known },
@@ -46,7 +46,8 @@ pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disass
         let mut at = from;
         loop {
             at = reader.skip_filler(at, limit, thumb, &literals);
-            let refused = symbols.inside(at) || !exidx_allows(&binary.arm_exidx_ranges, at);
+            let allowed = exidx_allows(&binary.arm_exidx_ranges, at) && unwind_allows(&binary.unwind_ranges, at);
+            let refused = symbols.inside(at) || !allowed;
             if at >= limit || refused || reader.judge.is_stub(at) {
                 break;
             }

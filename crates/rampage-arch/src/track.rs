@@ -45,6 +45,8 @@ pub(crate) struct Found {
     pub immediate: Option<u64>,
     /// The target of an indirect branch through a known register (RISC-V `auipc`/`jalr`).
     pub branch_target: Option<u64>,
+    /// The instruction that formed the constant this one adds to an address: an offset.
+    pub offset_site: Option<u64>,
 }
 
 pub(crate) struct Tracker {
@@ -53,6 +55,8 @@ pub(crate) struct Tracker {
     known: Vec<(u16, Value)>,
     /// The global-pointer register and its value, when the image has one.
     global_pointer: Option<(u16, u64)>,
+    /// The instruction that formed the constant the last one added to an address.
+    offset_site: Option<u64>,
     got: Option<Got>,
     /// Instructions left before a call made in a delay slot's shadow forgets every register.
     forget_after: Option<u8>,
@@ -159,6 +163,7 @@ impl Tracker {
             at_entry: None,
             slots: Vec::new(),
             base_access: None,
+            offset_site: None,
             stepped: 0,
             gp_slots: Vec::new(),
             run_killed: Vec::new(),
@@ -196,6 +201,10 @@ impl Tracker {
     /// formed earlier in the run, never the global pointer or a stack register.
     pub(crate) fn base_access(&self) -> Option<BaseAccess> {
         self.base_access
+    }
+
+    pub(crate) fn offset_site(&self) -> Option<u64> {
+        self.offset_site
     }
 
     /// The value a register is known to hold, and whether it is certainly an address.
@@ -314,6 +323,7 @@ impl Tracker {
         let mut found = Found::default();
         self.stepped = address;
         self.base_access = None;
+        self.offset_site = None;
         // A load or store through a known base: its address.
         let mut access = None;
         for operand in operands {
@@ -332,6 +342,7 @@ impl Tracker {
             Some(reload) => Some(reload),
             None => self.result(mnemonic, operands, address, &mut found),
         };
+        self.offset_site = found.offset_site;
         // A function-wide value whose register a load replaced through itself (`lw $s0, %call16(f)($s0)`) stays
         // function-wide only if the next read of that register is the call or jump through it: then the load was the
         // value's last use on this path (MIPS16e code ends a path so), and other paths, which discovery may decode
@@ -518,9 +529,20 @@ impl Tracker {
             }
             (Arch::Mips | Arch::Mips64, "ori", &[R(rt), R(rs), I(value)]) => Some((rt, or(rs, value)?)),
             (Arch::Mips | Arch::Mips64, "move", &[R(rd), R(rs)]) => Some((rd, self.get(rs)?)),
-            // PIC prologues add `$t9` to the distance to the global pointer (`_gp_disp`).
+            // PIC prologues add `$t9` to the distance to the global pointer (`_gp_disp`), which is no address even
+            // where `$t9` is unknown: in code that seems to run on into the function.
             (Arch::Mips | Arch::Mips64, "addu" | "daddu", &[R(rd), R(rs), R(rt)]) => {
-                let (left, right) = (self.get(rs)?, self.get(rt)?);
+                let (left, right) = (self.get(rs), self.get(rt));
+                let based = |register: u16, value: Option<Value>| {
+                    Some(register) == self.entry_register || value.is_some_and(|value| value.address)
+                };
+                let offset = |value: Option<Value>| value.filter(|value| !value.address).and_then(|value| value.site);
+                found.offset_site = match (based(rs, left), based(rt, right)) {
+                    (true, false) => offset(right),
+                    (false, true) => offset(left),
+                    _ => None,
+                };
+                let (left, right) = (left?, right?);
                 let sum = left.value.wrapping_add(right.value);
                 let value = if mnemonic == "addu" { self.extend32(sum)? } else { sum };
                 Some((rd, Value { value, address: left.address || right.address, site: None }))
@@ -754,6 +776,7 @@ mod width_tests {
             at_entry: None,
             slots: Vec::new(),
             base_access: None,
+            offset_site: None,
             stepped: 0,
             gp_slots: Vec::new(),
             run_killed: Vec::new(),
@@ -783,6 +806,7 @@ mod width_tests {
             at_entry: None,
             slots: Vec::new(),
             base_access: None,
+            offset_site: None,
             stepped: 0,
             gp_slots: Vec::new(),
             run_killed: Vec::new(),

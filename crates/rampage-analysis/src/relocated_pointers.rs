@@ -210,10 +210,11 @@ impl Judge<'_> {
         if self.binary.arch == Arch::X86 {
             return self.x86_verdict(target);
         }
-        let mut frame = match (mips, thumb) {
-            (true, _) => EntryFrame::mips(),
-            (false, true) => EntryFrame::thumb(),
-            (false, false) => EntryFrame::a32(),
+        let mut frame = match (self.binary.arch, thumb) {
+            (Arch::Mips, _) => EntryFrame::mips(),
+            (Arch::Aarch64, _) => EntryFrame::a64(),
+            (_, true) => EntryFrame::thumb(),
+            (_, false) => EntryFrame::a32(),
         };
         let mut unsure = false;
         let mut at = target;
@@ -382,12 +383,16 @@ impl Judge<'_> {
     /// The bytes of the zero or `nop` at `at`, as between functions; `None` where there is something else.
     pub(crate) fn padding(&self, at: u64, thumb: bool) -> Option<u64> {
         if !thumb {
-            let mips = self.binary.arch == Arch::Mips;
+            let arch = self.binary.arch;
             // LLD fills the gaps of MIPS code with `sigrie 1`.
             let filler = |word: &u32| match *word {
                 0 => true,
-                0x0417_0001 => mips,
-                0xE320_F000 | 0xE1A0_0000 => !mips,
+                0x0417_0001 => arch == Arch::Mips,
+                0xE320_F000 | 0xE1A0_0000 => arch == Arch::Arm,
+                // Before an `adr` it is what LLD made of an `adrp`, and code.
+                0xD503_201F => {
+                    arch == Arch::Aarch64 && self.word(at + 4).is_none_or(|next| next & 0x9F00_0000 != 0x1000_0000)
+                }
                 _ => false,
             };
             return self.word(at).filter(filler).map(|_| 4);

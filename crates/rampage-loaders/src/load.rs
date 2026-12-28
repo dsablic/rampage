@@ -92,8 +92,8 @@ pub struct Binary {
     /// ends with a range of no single function. Empty without a table.
     #[serde(skip)]
     pub arm_exidx_ranges: Vec<crate::ExidxRange>,
-    /// x64 and ARM64 PE: the code each `.pdata` entry covers, sorted by start; an entry describes one function, or a
-    /// fragment of one. Empty without an exception directory.
+    /// The code each unwind entry covers, sorted by start; an entry describes one function, or a fragment of one:
+    /// `.pdata` in an x64 or ARM64 PE, `.eh_frame` in a linked ELF image, import stubs left out. Empty without them.
     #[serde(skip)]
     pub unwind_ranges: Vec<std::ops::Range<u64>>,
     /// The functions the loader runs before the entry logic, in run order (ELF and Mach-O).
@@ -1511,8 +1511,17 @@ impl Binary {
                     merged(binary.mips16_ranges.drain(..).chain(std::iter::once(start..start + 2)).collect());
             }
         }
-        let (starts, warning) = starts::eh_frame(&binary);
-        function_starts.extend(starts);
+        let (ranges, warning) = starts::eh_frame(&binary);
+        function_starts.extend(ranges.iter().map(|range| range.start));
+        if format == Format::Elf && binary.relocated.is_none() {
+            // One entry covers all stubs of a `.plt`.
+            let stubs = |at: u64| {
+                let inside = |section: &Section| at.checked_sub(section.address).is_some_and(|by| by < section.size);
+                binary.sections.iter().any(|section| section.name.starts_with(".plt") && inside(section))
+            };
+            binary.unwind_ranges = ranges.into_iter().filter(|range| !stubs(range.start)).collect();
+            binary.unwind_ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        }
         binary.warnings.extend(warning);
         // A COFF object's `.pdata` entries start its functions, SEH funclets (`$fin$0`, `$dtor$0`) among them, which
         // only the exception tables reach. The layout's image base is 0, so each begin is the function's address.

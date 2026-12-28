@@ -74,10 +74,23 @@ fn functions_first_reached_by_a_tail_call_are_not_split_at_their_joins() {
 #[test]
 fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
     let fixture = |name: &str| fixture("../bin").join(name);
-    for mode in ["arm", "thumb", "mips"] {
+    for mode in ["arm", "thumb", "mips", "aarch64"] {
         let truth = truth(&fixture(&format!("lone-tail-calls-{mode}.elf")));
         assert_eq!(truth.len(), 19, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("lone-tail-calls-{mode}-stripped.elf"))).unwrap());
+        assert_eq!(found, truth, "{}", report(mode, &found, &truth));
+    }
+}
+
+/// Code compiled without optimisation jumps to the very next instruction, where no function starts
+/// (`tests/fixtures/build-unoptimised.sh`). Two functions nothing refers to are found.
+#[test]
+fn the_blocks_of_unoptimised_code_are_no_functions() {
+    let fixture = |name: &str| fixture("../bin").join(name);
+    for mode in ["aarch64", "arm", "mips"] {
+        let truth = truth(&fixture(&format!("unoptimised-{mode}.elf")));
+        assert_eq!(truth.len(), 8, "{truth:x?}");
+        let found = starts(&Binary::open(fixture(&format!("unoptimised-{mode}-stripped.elf"))).unwrap());
         assert_eq!(found, truth, "{}", report(mode, &found, &truth));
     }
 }

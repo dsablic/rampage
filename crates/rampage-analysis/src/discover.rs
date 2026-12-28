@@ -1164,7 +1164,7 @@ fn explore(
             if !memory.may_point_to_code(target) {
                 refs.doubtful.push(code);
             } else {
-                refs.pointers.push(code);
+                refs.pointers.push((insn.address, code));
                 if let Some(mode) = memory.code_pointer_mode(target) {
                     refs.modes.push((insn.address, code, mode));
                 }
@@ -1214,7 +1214,12 @@ fn explore(
             }
             None => {
                 if worklist.is_empty() && !stack_saves.is_empty() {
-                    let formed: Vec<u64> = code_refs.pointers.iter().chain(&code_refs.doubtful).copied().collect();
+                    let formed: Vec<u64> = code_refs
+                        .pointers
+                        .iter()
+                        .map(|&(_, code)| code)
+                        .chain(code_refs.doubtful.iter().copied())
+                        .collect();
                     for from in formed {
                         let settled = is_other_function(from)
                             || instructions.contains(&from)
@@ -1300,6 +1305,7 @@ fn explore(
                 resolved_flows.push(ResolvedFlow { function: start, address, flow });
             }
             jump_bases.extend(decoder.indirect_jump_base());
+            let (offset_site, loaded_base) = (decoder.offset_site(), decoder.loaded_base());
             let jump_table = decoder.jump_table();
             let conditional_dispatch = decoder.conditional_dispatch();
             if saves_stack(decoder, bytes, &insn) {
@@ -1362,6 +1368,7 @@ fn explore(
                         field_refs.push(field);
                     }
                     record_refs(&slot, &mut xrefs, &mut code_refs);
+                    code_refs.offsets.extend(decoder.offset_site());
                     next = next.saturating_add(u64::from(slot.len));
                 }
                 if gated_slot {
@@ -1376,6 +1383,8 @@ fn explore(
                 field_refs.push(field);
             }
             record_refs(&insn, &mut xrefs, &mut code_refs);
+            code_refs.offsets.extend(offset_site);
+            code_refs.accessed.extend(loaded_base.map(|table| memory.code_address(table)));
             let stops = never_returns(&insn, resolved);
             // A switch dispatch: an indirect jump, or a conditional one that falls through to the default (A32
             // `ldrls pc, [pc, rN, lsl #2]`), whose table the decoder read.
@@ -1575,10 +1584,16 @@ fn explore(
     // An address the function also loads from is data, such as a literal pool `adr` points at.
     let end = function.end();
     let is_local_jump_base = |target: u64| start < target && target <= end && jump_bases.contains(&target);
-    let CodeRefs { pointers, accessed, modes: pointer_mode_hints, .. } = code_refs;
+    let CodeRefs { pointers, accessed, offsets, mut modes, .. } = code_refs;
+    modes.retain(|(from, ..)| !offsets.contains(from));
+    // The load of an offset refers to the word it loads only.
+    xrefs.retain(|xref| {
+        xref.kind != XrefKind::Data || !offsets.contains(&xref.from) || accessed.contains(&memory.code_address(xref.to))
+    });
     // A pointer into one of its own switch tables (the table's address, or an entry's) is data.
     let tables = table_ranges_of(&switch_tables);
-    new_seeds.extend(pointers.into_iter().filter(|&target| {
+    let pointers = pointers.into_iter().filter(|(from, _)| !offsets.contains(from)).map(|(_, target)| target);
+    new_seeds.extend(pointers.filter(|&target| {
         !is_local_jump_base(target)
             && !accessed.contains(&target)
             && !in_ranges(&tables, target)
@@ -1594,7 +1609,7 @@ fn explore(
         jumps,
         branch_targets,
         mode_hints,
-        pointer_mode_hints,
+        pointer_mode_hints: modes,
         instruction_modes,
         resolved_flows,
         noreturn_calls,
@@ -1785,7 +1800,10 @@ impl Explored {
 /// The code pointers a function's instructions form or load, and the addresses they load from or store to.
 #[derive(Default)]
 struct CodeRefs {
-    pointers: Vec<u64>,
+    /// Each with the instruction it came from.
+    pointers: Vec<(u64, u64)>,
+    /// The instructions that loaded a constant another adds to its own address.
+    offsets: BTreeSet<u64>,
     /// Addresses of executable memory that are no pointer to a function ([`Memory::may_point_to_code`]).
     doubtful: Vec<u64>,
     accessed: Vec<u64>,
@@ -1990,6 +2008,24 @@ mod tests {
         let addresses: Vec<_> = program.functions.iter().map(|function| function.address).collect();
         assert_eq!(addresses, [0]);
         assert!(program.xrefs.contains(&Xref { to: 0xc, from: 4, kind: XrefKind::Data }), "{:?}", program.xrefs);
+    }
+
+    #[test]
+    fn a_table_the_code_loads_from_is_not_a_function() {
+        // 0: add r1, pc, #8 (0x10); vld1.64 {d16, d17}, [r1:128]; vst1.64 {d16, d17}, [r0]; bx lr
+        let vector = [0xe28f_1008, 0xf461_0aef, 0xf440_0acf, 0xe12f_ff1e];
+        // 0: add r2, pc, #8 (0x10); ldr r0, [r2, r0, lsl #2]; str r0, [r1]; bx lr
+        let indexed = [0xe28f_2008, 0xe792_0100, 0xe581_0000, 0xe12f_ff1e];
+        // 0: add r2, pc, #8 (0x10); str r2, [r1]; nop; bx lr: a callback.
+        let stored = [0xe28f_2008, 0xe581_2000, 0xe320_f000, 0xe12f_ff1e];
+        for (code, expected) in [(vector, vec![0]), (indexed, vec![0]), (stored, vec![0, 0x10])] {
+            // 10: mov r0, #1; bx lr
+            let words = code.into_iter().chain([0xe3a0_0001u32, 0xe12f_ff1e]);
+            let memory = FlatMemory { base: 0, bytes: words.flat_map(u32::to_le_bytes).collect() };
+            let program = discover(&memory, || decoder_for(Arch::Arm).unwrap(), &[0]);
+            let starts: Vec<_> = program.functions.iter().map(|function| function.address).collect();
+            assert_eq!(starts, expected, "{code:x?}");
+        }
     }
 
     #[test]

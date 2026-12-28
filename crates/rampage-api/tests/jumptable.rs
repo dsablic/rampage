@@ -5,12 +5,14 @@ use rampage_loaders::Binary;
 fn explicit_tables_validate_every_target_without_modifying_discovery() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/runtime-jumptable.snapshot.json");
+    let functions = |project: &Project| project.functions(&Default::default()).unwrap().total;
+    let untouched = functions(&Project::new(Binary::open(&path).unwrap()));
     let project = Project::new(Binary::open(&path).unwrap());
     for (at, base) in [(0x3000, None), (0x4000, Some(0x3000))] {
         let table = project.inspect_jump_table(at, Some(2), base).unwrap();
         assert_eq!(table.entries.iter().map(|entry| entry.target).collect::<Vec<_>>(), [0x1000, 0x1004]);
     }
-    assert_eq!(project.functions(&Default::default()).unwrap().total, 1);
+    assert_eq!(functions(&project), untouched);
     for (at, count, base) in
         [(0x3001, 2, None), (0x3000, 3, None), (0x3000, 0, None), (0x4000, 2, Some(0)), (0x3000, 4097, None)]
     {

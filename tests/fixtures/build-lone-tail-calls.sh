@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuild bin/lone-tail-calls-{arm,thumb,mips}.elf, functions one tail call or nothing reaches, and stripped copies.
-# Needs arm-none-eabi-gcc (GCC 8 or later) and binutils, and for the MIPS pair LLVM's clang, llvm-strip and ld.lld.
+# Rebuild bin/lone-tail-calls-{arm,thumb,mips,aarch64}.elf, functions one tail call or nothing reaches, and stripped copies.
+# Needs arm-none-eabi-gcc (GCC 8 or later) and binutils, and for the other pairs LLVM's clang, llvm-strip and ld.lld.
 set -euo pipefail
 cd "$(dirname "$0")"
 for mode in arm thumb; do
@@ -20,9 +20,12 @@ order=$(mktemp)
 trap 'rm -f "$order"' EXIT
 printf '%s\n' step calls_leaf calls_framed calls_chain calls_next next_leaf halt loops far_leaf far_framed chain_first \
   unused_step unused_leaf unused_framed between chain_last name_of pick _start >"$order"
-"$llvm/clang" --target=mips-linux-gnu -mips32r2 -msoft-float -mno-abicalls -fno-pic -G0 -mllvm -mips-tail-calls=1 -Os \
-  -ffreestanding -nostdlib -static -fuse-ld=lld -g0 -fno-ident -fno-asynchronous-unwind-tables -Wno-unknown-attributes \
-  -ffunction-sections -Wl,--symbol-ordering-file="$order" \
-  -Wl,--build-id=none,-z,max-page-size=4096,-e,_start,-Ttext=0x408000,--section-start=.far=0x440000 \
-  -o bin/lone-tail-calls-mips.elf src/lone-tail-calls.c
-"$llvm/llvm-strip" -s -o bin/lone-tail-calls-mips-stripped.elf bin/lone-tail-calls-mips.elf
+build() {
+  "$llvm/clang" "${@:2}" -Os -ffreestanding -nostdlib -static -fuse-ld=lld -g0 -fno-ident \
+    -fno-asynchronous-unwind-tables -Wno-unknown-attributes -ffunction-sections -Wl,--symbol-ordering-file="$order" \
+    -Wl,--build-id=none,-z,max-page-size=4096,-e,_start,-Ttext=0x408000,--section-start=.far=0x440000 \
+    -o "bin/lone-tail-calls-$1.elf" src/lone-tail-calls.c
+  "$llvm/llvm-strip" -s -o "bin/lone-tail-calls-$1-stripped.elf" "bin/lone-tail-calls-$1.elf"
+}
+build mips --target=mips-linux-gnu -mips32r2 -msoft-float -mno-abicalls -fno-pic -G0 -mllvm -mips-tail-calls=1
+build aarch64 --target=aarch64-linux-gnu -fno-pic

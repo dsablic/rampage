@@ -552,6 +552,10 @@ impl Disassembler for CapstoneDisassembler {
         self.tracker.base_access()
     }
 
+    fn offset_site(&self) -> Option<u64> {
+        self.tracker.offset_site()
+    }
+
     fn reset(&mut self) {
         self.tracker.reset();
         self.switches.iter_mut().for_each(Switches::reset);

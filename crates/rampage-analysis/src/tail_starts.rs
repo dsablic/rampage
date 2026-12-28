@@ -1,4 +1,4 @@
-//! Functions of 32-bit ARM and MIPS code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
+//! Functions of ARM, AArch64 and MIPS32 code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
 //! a function, so discovery takes its code for part of each function that jumps to it.
 //!
 //! A jump leads to a function of its own when every way there is an unconditional jump, no code runs on into the
@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_arch::{Arch, Disassembler, Flow};
-use rampage_loaders::{Binary, exidx_allows};
+use rampage_loaders::{Binary, Format, exidx_allows, unwind_allows};
 
 use crate::discover::{Program, XrefKind};
 use crate::relocated_pointers::{Judge, Verdict};
@@ -28,9 +28,14 @@ pub(crate) const MAX_ROUNDS: usize = 8;
 /// middle of a long function: a 16-bit load reaches 1 KiB.
 const SHORT: u64 = 512;
 
-/// Whether the passes read `binary`.
+/// Whether the passes read `binary`. A Go program lists all its functions itself, and so does a Mach-O one.
 pub(crate) fn applies(binary: &Binary) -> bool {
-    matches!(binary.arch, Arch::Arm | Arch::Mips) && !binary.is_sleigh_raw()
+    let read = match binary.arch {
+        Arch::Arm | Arch::Mips => true,
+        Arch::Aarch64 => !matches!(binary.format, Format::MachO | Format::Pe),
+        _ => false,
+    };
+    read && !binary.is_sleigh_raw() && binary.go_table.is_none()
 }
 
 /// The starts, with whether each is Thumb, that `program`'s jumps lead to and it has not found. `bounds` holds the
@@ -57,6 +62,7 @@ pub(crate) fn round(
         !known.contains(&to)
             && !symbols.inside(to)
             && exidx_allows(&binary.arm_exidx_ranges, to)
+            && unwind_allows(&binary.unwind_ranges, to)
             && mips16.iter().all(|range| !range.contains(&to))
     };
     for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to)) {

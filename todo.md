@@ -2637,9 +2637,17 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   with a prototype model of the kernel's registers. Checked by eye on 14 to 22 wrappers of a static musl program for
   each of eleven targets. Left, in need of a sample: MIPS n32, ARM's old ABI, SPARC and s390x, `call *_dl_sysinfo` in
   static 32-bit glibc programs.
-- [ ] AArch64 and x86-64 programs without unwind tables (musl built without them, boot loaders): 10 to 18% of the
-  functions of four small static programs are not found once `.eh_frame` is removed, none with it. `tail_starts` and
-  `gap_starts` need an `EntryFrame` for them.
+- [x] (2026-12-28) AArch64 programs without unwind tables: `tail_starts` and `gap_starts` read AArch64 through an
+  `EntryFrame` of its own. A static musl program: 109 of 110 functions, 12 before. Checking it on unoptimised code
+  showed 1,230 (ARM) and 3,620 (MIPS) false starts in a C++ program, from offsets taken for code pointers, and some 60
+  of these passes, from jumps to the next instruction. Fixed: `offset_site`, `loaded_base`, `.eh_frame` ranges in
+  `unwind_ranges`, and entries that close or write to a frame they have not opened are none.
+- [ ] x86-64 programs without unwind tables (6 of 98 functions of a static musl program missed) and i386 ones (88 of
+  100) need an `EntryFrame` too; `X86Entry` has the rules for i386. Fewer in need: 64-bit MIPS (nearly all missed even
+  with the table, since calls go through the GOT), and RISC-V (21 of 175).
+- [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
+  s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
+  (0x80000).
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
 - [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6): PDB types; virtual
