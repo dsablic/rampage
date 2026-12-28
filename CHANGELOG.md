@@ -1156,8 +1156,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   before), in three built with GCC 11.3 706 of 959 (428); no name is wrong.
 - Signatures of Thumb functions no longer hold the addresses a `movw`/`movt` pair builds, so databases made with
   `build_signatures` from clang-built firmware match the same code where its data lies elsewhere.
-- Library functions of Raspberry Pi Pico firmware (RP2040 and RP2350) are recognised: the Pico SDK 1.5.1 and 2.2.0. In
-  three test programs built with SDK 2.1.1, 530 of 748 library functions are named (179 before); no name is wrong.
+- Library functions of Raspberry Pi Pico firmware (RP2040 and RP2350) are recognised: the Pico SDK 1.5.1 and 2.2.0, its
+  assembly included. In three test programs built with SDK 2.1.1, 555 of 799 library functions are named; no name is
+  wrong. A function the SDK puts in the place of a C library one has the name it replaces (`printf`).
+- Nordic's nrfx peripheral drivers are recognised in nRF51, nRF52, nRF53 and nRF91 firmware (nrfx 1.8.6, 2.11.0 and
+  3.5.0). In four test programs built with other nrfx releases, 665 of 889 library functions are named (483 before).
 - More library functions of Cortex-M firmware are named from their callers, where training holds several versions of
   the caller and what its callees do tells them apart.
 - `query_debugger` and `runtime debugger query` list the call stack of a thread in a stopped LLDB session

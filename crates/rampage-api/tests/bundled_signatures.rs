@@ -79,5 +79,11 @@ fn embedded_call_graph_names_more_library_code_in_held_out_firmware_m0() {
 /// A Raspberry Pi Pico program, whose SDK release (2.1.1) the embedded set does not hold either.
 #[test]
 fn embedded_signatures_name_library_code_in_a_held_out_pico_program() {
-    assert_embedded_firmware_names("pico", (114, 1), 31, &["memset", "_exit"]);
+    assert_embedded_firmware_names("pico", (137, 1), 31, &["_exit"]);
+}
+
+/// A Nordic nRF52840 program, whose nrfx release (3.9.0) and interrupt glue the embedded set does not hold either.
+#[test]
+fn embedded_signatures_name_library_code_in_a_held_out_nrfx_program() {
+    assert_embedded_firmware_names("nrfx", (108, 0), 23, &["saadc_generic_mode_set", "_printf_float"]);
 }

@@ -40,7 +40,13 @@
       "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
       "target": "../firmware/embedded-libs-pico.elf",
       "truth": "eval-truth-embedded-pico.json",
-      "min_recall": 0.4615
+      "min_recall": 0.5000
+    },
+    "libid-embedded-nrfx": {
+      "dbs": ["../../../crates/rampage-signatures/data/embedded-thumb.json.gz"],
+      "target": "../firmware/embedded-libs-nrfx.elf",
+      "truth": "eval-truth-embedded-nrfx.json",
+      "min_recall": 0.4909
     },
     "discovery-x86_64": {
       "family": "discovery",
@@ -59,7 +65,7 @@
     "toolid": {
       "family": "toolid",
       "truth": "eval-truth-toolid.json",
-      "min_recall": 0.8274,
+      "min_recall": 0.8282,
       "min_precision": 1.0
     },
     "types-params-x86_64": {

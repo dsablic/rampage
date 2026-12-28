@@ -77,13 +77,14 @@ are harness labels only; native runtime optimization is not inferred. Zig runtim
 
 ## Embedded firmware set
 
-A second bundled ARM database, `data/embedded-thumb.json.gz` (2.99 MB gzip, 5.65 MB JSON; 54,828 masked entries and
-7,166 callee keys over 51 recorded profiles in `embedded-thumb.index.json`), names the library code microcontroller
+A second bundled ARM database, `data/embedded-thumb.json.gz` (3.86 MB gzip, 7.32 MB JSON; 73,386 masked entries and
+7,316 callee keys over 66 recorded profiles in `embedded-thumb.index.json`), names the library code microcontroller
 firmware links: newlib and newlib-nano (libc and libm), libgcc, LLVM compiler-rt builtins, the FreeRTOS kernel, the
-STM32F4 HAL/LL drivers and the Raspberry Pi Pico SDK. Identification consults it after the ARM corpus, with source
-`rampage-builtin embedded`, for firmware only: a [Cortex-M Raw project](sleigh-decoding.md#cortex-m-profile), or an
-ELF executable (`ET_EXEC`) with no interpreter and no dynamic section. Linux PIE, shared and dynamically linked armhf
-programs never meet its names (`rampage_signatures::firmware_like`).
+STM32F4 HAL/LL drivers, the Raspberry Pi Pico SDK and Nordic's nrfx drivers. Identification consults it after the ARM
+corpus, with source `rampage-builtin embedded`, for firmware only: a [Cortex-M Raw
+project](sleigh-decoding.md#cortex-m-profile), or an ELF executable (`ET_EXEC`) with no interpreter and no dynamic
+section. Linux PIE, shared and dynamically linked armhf programs never meet its names
+(`rampage_signatures::firmware_like`).
 
 | Library | Versions | Built with | Cores and options |
 | --- | --- | --- | --- |
@@ -94,6 +95,7 @@ programs never meet its names (`rampage_signatures::firmware_like`).
 | FreeRTOS kernel as CubeMX projects carry it, with the CMSIS-RTOS2 wrapper | ST's copy of 10.3.1 | the same | the same ports and levels; CubeMX's default configuration, with and without newlib re-entrancy |
 | STM32F4 HAL/LL, CMSIS core | HAL 1.8.3, cmsis-device-f4 2.6.10, CMSIS 5.9.0 | the same | Cortex-M4F, STM32F407xx, every module; -Os, -O2, -O3, -Og, -O0 |
 | Raspberry Pi Pico SDK | 1.5.1, 2.2.0 | the same | RP2040 (Cortex-M0+; both releases) and RP2350 (Cortex-M33, softfp; 2.2.0): the libraries a default program can link, in the SDK's default configuration; -Os, -O2, -O3, -Og, -O0 |
+| Nordic nrfx | 1.8.6, 2.11.0, 3.5.0 | the same | nRF51822, nRF52832, nRF52840, nRF5340 application core (not 1.8.6) and nRF9160: every driver of the chip's template configuration, with two styles of project glue; -Os, -O2, -O3 |
 
 It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere except Thumb code:
 
@@ -126,7 +128,7 @@ hashes them. Downloads and build trees stay outside the repository:
 
 ```sh
 python3 -I tools/embedded-signatures/build.py fetch            # WORK defaults to /private/var/tmp/rampage-embsig-work
-python3 -I tools/embedded-signatures/build.py refs             # 970 references from the training toolchains
+python3 -I tools/embedded-signatures/build.py refs             # 1,390 references from the training toolchains
 python3 -I tools/embedded-signatures/build.py compiler-rt      # 12 more with clang 22.1.8 (--clang)
 cargo build -p rampage-eval --example embedded_signatures --example signature_bundle_index
 target/debug/examples/embedded_signatures --output WORK/db.json --gzip WORK/db.json.gz WORK/refs/*.elf
@@ -148,7 +150,7 @@ target/debug/examples/signature_bundle_index --database WORK/operands.json.gz \
   --output crates/rampage-signatures/data/embedded-thumb-operands.index.json
 ```
 
-**Embedded call graph.** `data/embedded-callgraph.json.gz` (115 KB gzip; 5,590 caller names, 12,437 distinct call
+**Embedded call graph.** `data/embedded-callgraph.json.gz` (129 KB gzip; 6,492 caller names, 14,995 distinct call
 sequences) holds the same training references' call sequences, plus the kernels built with every application hook on
 (`build.py refs --config hooks`, 250 references): each reference function's direct calls and tail jumps in call-site
 order, as the callees' symbol names. Firmware that gets the embedded set propagates names with it after the
@@ -171,7 +173,7 @@ links, and `__aeabi_idiv0`) and `__aeabi_idiv0` on M0. The hooks kernels exist f
 training sequence holding it there propagation named the hook after the library function that held that position in
 another configuration (`prvInsertBlockIntoFreeList`, on dev).
 
-**Operand tier.** `data/embedded-thumb-operands.json.gz` (2.81 MB gzip, 5.31 MB JSON; 50,761 masked entries and 6,970
+**Operand tier.** `data/embedded-thumb-operands.json.gz` (3.64 MB gzip, 6.93 MB JSON; 68,410 masked entries and 7,117
 callee keys, `embedded-thumb-operands.index.json`) hashes the same references, and the hooks kernels, under hash
 scheme 4 (`THUMB_OPERAND_SCHEME`): scheme 3 with the offset of every Thumb load and store (`LDR`/`STR` of any size
 `[Rn, #imm]`, `[SP, #imm]`, `LDRD`/`STRD`, `VLDR`/`VSTR`, with `Rn` not the PC) and the stack adjustments (`ADD Rd,
@@ -194,7 +196,7 @@ toolchains. A stricter instruction gate (8 to 12) or requiring callee keys of ev
 removing those collisions.
 
 **Splits.** Training is the references above (GCC 10.3, 11.3, 12.3, 13.3, 15.2; clang 22 for compiler-rt). The final
-split is the three GCC 14.3 fixtures below; it is read only to report a change, never to choose one. The dev split, the
+split is the four GCC 14.3 fixtures below; it is read only to report a change, never to choose one. The dev split, the
 one to iterate on, is `build.py dev`: an owned application (`tools/embedded-signatures/dev-app`), unlike the fixture's
 program, built with the dev kernel configuration (unlike the training ones and the fixture's), scored against the
 library functions of the same toolchain's references. Every cell keeps GCC and changes what training has not seen:
@@ -206,9 +208,10 @@ library functions of the same toolchain's references. Every cell keeps GCC and c
 | `dev-gcc13.2-*` | Arm GNU Toolchain 13.2.rel1 | the same as 11.3, and M33 -Os nano | the GCC release |
 | `dev-cube-gcc12.2-*`, `dev-cube-gcc13.2-*` | 12.2.rel1, 13.2.rel1 | M4F -Os, M33 -O2; M0 -O0, M7 -O2, all nano | the GCC release; another program (`dev-cube`, the CMSIS-RTOS2 API over ST's kernel in CubeMX's configuration) |
 | `dev-pico-*` | 13.2.rel1, 12.2.rel1; 13.3.rel1 (training) | RP2040 -O3, RP2350 -Os; RP2350 -O3 | the SDK release (2.1.1); another program (`dev-pico`) |
+| `dev-nrfx-*` | 12.2.rel1, 13.2.rel1; 13.3.rel1 (training) | nRF52840 and nRF51822 -Os, nRF5340 -O2; nRF52832 -O3, all nano | the nrfx release (3.9.0; 2.5.0 on nRF52832 and nRF51822) and the interrupt glue; another program (`dev-nrfx`) |
 | `dev-gcc13.3-*` | Arm GNU Toolchain 13.3.rel1 (training) | M4F -O1 nano + HAL, M0 -Os full | options and kernel configuration only |
 
-The 20 dev images hold 5,719 library functions (the 11 of the table below, 3,562). The gate is the host arms' (see the
+The 24 dev images hold 6,659 library functions (the 11 of the table below, 3,562). The gate is the host arms' (see the
 [flywheel](flywheel.md#the-gate)): training, each GCC release left out in turn, may gain no false positive and lose F1
 on no reference; dev must gain, with at most one more false positive per 100 names gained and F1 lost on no image; the
 12 held-out negatives may get no name they did not have. Dev's baseline is main's identification (the scheme-3 set and
@@ -252,8 +255,10 @@ held-out negatives get the six false names they had. The held-out fixtures below
 **Pico SDK (2026-12-28).** `build.py` compiles the SDK's libraries without its CMake, with the definitions and
 generated headers that gives them. Left out are the libraries it wraps (TinyUSB, lwIP, mbedTLS, cyw43, BTstack), its
 I2C slave library, and `double_v1_rom_shim.S` of 1.5.1, which is licensed only for use on a Pico or under the GPL. The
-SDK replaces C library and libgcc functions with the linker's `--wrap`; the truth names such a function by its own
-symbol (`__wrap_printf`), or, where the SDK's assembly gives it no size, by the name it replaces (`memset`).
+SDK replaces C library and libgcc functions with the linker's `--wrap`: training and truth give such a function the
+name it replaces (`printf`, not `__wrap_printf`), the one its callers mean, in libgcc's preferred spelling. The SDK's
+assembly gives its functions no size, and the signature tools take only functions a symbol table delimits, so
+`build.py` first sets each one's size to end at the next function.
 
 The SDK also has its own versions of newlib functions. Its `__assert_func` calls `printf` and `_exit`, newlib's
 `fiprintf` and `abort`, and with both in the call graph neither named its callees: firmware with full newlib lost
@@ -262,25 +267,38 @@ one fits (an `abort` makes two calls, `_exit` at most one). The host-library gra
 
 | Dev images | Library functions | Correct before | Correct after | False after |
 | --- | ---: | ---: | ---: | ---: |
-| Pico (3) | 748 | 179 | 530 | 0 |
+| Pico (3), before its assembly had sizes | 748 | 179 | 530 | 0 |
 | GCC 11.3 (3) | 959 | 706 | 720 | 0 |
 | GCC 12.2, 13.2 and 13.3 on M0, M3 and M4F (8) | 2,603 | 1,848 | 1,888 | 0 |
 | M7 and M33 (2) | 590 | 419 | 429 | 0 |
 | CubeMX program (4) | 819 | 696 | 704 | 0 |
 
-The evaluator counts one false name on the RP2040 image, `__aeabi_d2iz`, which is the function's other name (the truth
-has `__fixdfsi`). The signatures gain no false name with any training release left out, and the held-out negatives get
-the six they had. Most of what the Pico images still miss is the SDK's assembly, whose symbols have no size: neither
-signature set learns a function its symbol table does not delimit.
+With the assembly's functions, the three Pico images have 799 library functions, of which 555 are named, none wrong.
+Most of the rest are the floating-point entry points, a few instructions that jump into the boot ROM, and code below
+the gate.
 
-**Held-out measurement.** Arm GNU Toolchain 14.3.rel1 (GCC 14.3.1, newlib 4.5.0 as that release built it) is not
-used for training. `build.py fixture` builds two owned FreeRTOS applications with it
+**nrfx (2026-12-28).** nrfx leaves interrupts, critical sections, atomics and delays to the project's `nrfx_glue.h`,
+so the same driver compiles differently in every project. Training has two owned headers
+(`tools/embedded-signatures/nrfx`): one in the manner of Nordic's nRF5 SDK (CMSIS's inline interrupt functions) and
+one in the manner of an RTOS port (calls into the kernel); the dev program has a third. A driver's debug levels (-O0,
+-Og) would add half again as many entries and are left out: Nordic's own build systems use -O3 and -Os. In the four
+dev images 665 of 889 library functions are named (483 before, from newlib and libgcc), and no other dev image
+changes. The evaluator counts five false names there. Four are one function under its other name: nrfx calls the
+clock's interrupt handler `nrfx_clock_irq_handler` or `nrfx_power_clock_irq_handler`, depending on whether the power
+driver is on too. The fifth was there before (CMSIS's `__NVIC_ClearPendingIRQ`, named after the STM32 HAL's wrapper of
+it). The misses are mostly interrupt handlers, whose length depends on the instances a project enables. With each
+training release left out in turn, the operand tier adds 74 to 446 names and no false one; the signatures alone give
+152 false names there beside 328,661 correct ones (134 and 231,459 before nrfx). The held-out negatives get the six
+they had.
+
+**Held-out measurement.** Arm GNU Toolchain 14.3.rel1 (GCC 14.3.1, newlib 4.5.0 as that release built it) is not used
+for training. `build.py fixture` builds two owned FreeRTOS applications with it
 (`tests/fixtures/firmware/embedded-libs/`): Cortex-M4F at -Os with newlib-nano, libm, libgcc soft double and the
-STM32F4 HAL, and Cortex-M0 at -O1 (an optimisation level not trained either) with full newlib and soft float. Both
-use a FreeRTOS configuration unlike the two training ones. A third is the Pico program of the dev split, built with
-this toolchain and SDK 2.1.1 at -O2. The committed stripped ELFs and their flash images are
-scored against the library functions of the symbolized builds (`--library` the 14.3 references, `--program` the
-fixture's own objects), so any name on the fixture's own code counts as spurious:
+STM32F4 HAL, and Cortex-M0 at -O1 (an optimisation level not trained either) with full newlib and soft float. Both use
+a FreeRTOS configuration unlike the two training ones. A third is the Pico program of the dev split, built with this
+toolchain and SDK 2.1.1 at -O2, and a fourth its nrfx program (nRF52840, nrfx 3.9.0, -O2). The committed stripped ELFs
+and their flash images are scored against the library functions of the symbolized builds (`--library` the 14.3
+references, `--program` the fixture's own objects), so any name on the fixture's own code counts as spurious:
 
 | Fixture | Library functions | Signatures and operand tier | With the call graph | Wrong or spurious | Precision | Recall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -288,7 +306,8 @@ fixture's own objects), so any name on the fixture's own code counts as spurious
 | `embedded-libs-m4f` (Raw, vector table) | 158 | 95 | 107 | 0 | 100% | 67.7% (was 60.1%) |
 | `embedded-libs-m0` (ELF) | 227 | 79 | 116 | 0 | 100% | 51.1% (was 45.4%) |
 | `embedded-libs-m0` (Raw, vector table) | 227 | 79 | 116 | 0 | 100% | 51.1% (was 45.4%) |
-| `embedded-libs-pico` (ELF) | 247 | 115 | 146 | 0 | 100% | 59.1% |
+| `embedded-libs-pico` (ELF) | 274 | 138 | 169 | 0 | 100% | 61.7% |
+| `embedded-libs-nrfx` (ELF) | 220 | 108 | 131 | 0 | 100% | 59.5% |
 
 The operand tier and the hooks call graph were measured on these fixtures once, after both were chosen and gated on
 dev (final read 1 of this split; rebuilding the tier with the split negatives and wide stack adjustments later changed
@@ -300,8 +319,8 @@ four names the call graph gave before; the call graph change alone changes neith
 dev's: the fixtures' misses are mostly code GCC 14.3 laid out differently (other lengths), which no operand mask
 reaches. Before the call graph (2026-11-21) the signatures alone recalled 51.3% and 31.3%.
 
-The `libid-embedded-m4f`, `libid-embedded-m0` and `libid-embedded-pico` slices of
-`tests/fixtures/data/eval-manifest.json` gate the scheme-3 database alone on the ELF rows (93, 79 and 114);
+The `libid-embedded-m4f`, `libid-embedded-m0`, `libid-embedded-pico` and `libid-embedded-nrfx` slices of
+`tests/fixtures/data/eval-manifest.json` gate the scheme-3 database alone on the ELF rows (93, 79, 137 and 108);
 `crates/rampage-api/tests/bundled_signatures.rs` gates identification as the product runs it (signatures, the operand
 tier, then the call graph) on the ELFs, and the MCP Raw-project tests (`crates/rampage-mcp/tests/raw_project.rs`) on
 the Raw rows, each requiring exactly those counts with every name matching the truth. The fixtures also join the
@@ -314,9 +333,9 @@ compiler-rt built by clang 23.1.5 (held out) is recognised at 100% precision and
 toolchain's own build is recognised far better: newlib and libgcc archive code is byte-identical within a toolchain
 release.
 
-Limits: two vendor libraries (STM32F4 HAL, Pico SDK), GCC-built newlib and FreeRTOS only (no IAR, Keil/armcc, picolibc
-or other vendor SDKs), little-endian Thumb only, and FreeRTOS signatures match only configurations whose code agrees
-with a trained one up to structure offsets and stack slots (the operand tier); a configuration that changes a
+Limits: three vendor libraries (STM32F4 HAL, Pico SDK, nrfx), GCC-built newlib and FreeRTOS only (no IAR, Keil/armcc,
+picolibc or other vendor SDKs), little-endian Thumb only, and FreeRTOS signatures match only configurations whose code
+agrees with a trained one up to structure offsets and stack slots (the operand tier); a configuration that changes a
 function's length or instructions is not reached. A firmware's own copy of a library function with identical code is
 named after the library, and through the operand tier so is its own code that is identical up to load/store offsets
 and stack slots (a list insertion shaped like `vListInsert` over a structure with other field offsets, say); such

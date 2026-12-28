@@ -107,6 +107,7 @@ fn run_manifest_reports_every_slice_at_its_baseline() {
         "libid-cross-x86_64",
         "libid-embedded-m0",
         "libid-embedded-m4f",
+        "libid-embedded-nrfx",
         "libid-embedded-pico",
         "libid-twin-aarch64",
         "libid-twin-x86_64",

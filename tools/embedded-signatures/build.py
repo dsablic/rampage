@@ -6,8 +6,8 @@ Subcommands:
   fetch        download the pinned toolchains and source archives into WORK/dl, check their SHA-256 and unpack them
                into WORK/tc/<release> and WORK/src/<name>
   refs         link symbolized reference ELFs (WORK/refs/*.elf) from the training toolchains' newlib, newlib-nano,
-               libm and libgcc archives, and from FreeRTOS and STM32F4 HAL/LL sources compiled at several
-               optimisation levels; `--config hooks` links the kernels with every application hook on
+               libm and libgcc archives, and from FreeRTOS, STM32F4 HAL/LL, Pico SDK and nrfx sources compiled at
+               several optimisation levels; `--config hooks` links the kernels with every application hook on
                (WORK/refs-hooks), which the operand tier and the call graph also train on
   compiler-rt  build LLVM compiler-rt builtins references with clang (--clang, default Homebrew llvm@22; LLVM's own
                22.1.8 release does as well)
@@ -38,10 +38,12 @@ is executed. Run with `python3 -I`.
 import argparse
 import concurrent.futures
 import hashlib
+import itertools
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -97,6 +99,18 @@ SOURCES = {
         "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.2.0.tar.gz",
         "dbd8db79015aced4ef35cbaa88051b0d451775010d20202e1c7d2bee69c25b35",
     ),
+    "nrfx-v1.8.6": (
+        "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v1.8.6.tar.gz",
+        "bce451fb2edca937c31efbad6507c054798ff36e421d20cb7d44e83fa134d9c9",
+    ),
+    "nrfx-v2.11.0": (
+        "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v2.11.0.tar.gz",
+        "2f8132db721d8a6d2560cf285c34c3a7a91f68e36d2df9c8734b83e4a6e3b0a5",
+    ),
+    "nrfx-v3.5.0": (
+        "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.5.0.tar.gz",
+        "6791e032d120476691a8c99985d93e5e970716d95e10c328d62d8d5f2d48bf77",
+    ),
     "f4hal-v1.8.3": (
         "https://github.com/STMicroelectronics/stm32f4xx-hal-driver/archive/refs/tags/v1.8.3.tar.gz",
         "8e8a1a4872ab9617684806a6e7bd5aa82b71b5bfe0f88b6679760ca2933a8c02",
@@ -122,11 +136,19 @@ DEV_TOOLCHAINS = {
     "13.2.rel1": (ARM_URL.format(v="13.2.rel1"), "39c44f8af42695b7b871df42e346c09fee670ea8dfc11f17083e296ea2b0d279"),
 }
 
-# A Pico SDK release training does not use, for the dev split.
+# Library releases training does not use, for the dev split.
 DEV_SOURCES = {
     "pico-sdk-2.1.1": (
         "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/2.1.1.tar.gz",
         "179c5531e75ac7f82d0679e70b6e8881f871738dc0ef17baf3b4ff4679291c41",
+    ),
+    "nrfx-v2.5.0": (
+        "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v2.5.0.tar.gz",
+        "be1fc4e904cfdb071f0f86d5c0303c888d96635df2a7e7dcbb1093cacca9dafa",
+    ),
+    "nrfx-v3.9.0": (
+        "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.9.0.tar.gz",
+        "419a4df0c489011663ef89c944e7996b58b83eafcc13405c5284204c72dd5454",
     ),
 }
 
@@ -319,6 +341,32 @@ def compile_objects(toolchain, flags, sources, build):
     return objects
 
 
+def size_functions(path):
+    """Gives each function symbol of the 32-bit little-endian ELF object at `path` that has no size, as assembly
+    without `.size` leaves them, the bytes up to the next function of its section or the section's end. The signature
+    tools take only functions a symbol table delimits; they hash the extent discovery finds inside it."""
+    data = bytearray(path.read_bytes())
+    if data[:6] != b"\x7fELF\x01\x01":
+        raise RuntimeError(f"{path}: not a 32-bit little-endian ELF object")
+    sections_at, = struct.unpack_from("<I", data, 32)
+    entry_size, count = struct.unpack_from("<HH", data, 46)
+    # Of each section header: type, address, offset, size.
+    sections = [struct.unpack_from("<IIIIII", data, sections_at + entry_size * index)[1:] for index in range(count)]
+    for kind, _, _, offset, size in sections:
+        if kind != 2:  # SHT_SYMTAB
+            continue
+        symbols = []
+        for at in range(offset, offset + size, 16):
+            _, value, length, info, _, section = struct.unpack_from("<IIIBBH", data, at)
+            if info & 15 == 2 and 0 < section < count:  # STT_FUNC, defined here
+                symbols.append((at, section, value & ~1, length))
+        for at, section, start, length in symbols:
+            if length == 0:
+                later = [other for _, own, other, _ in symbols if own == section and other > start]
+                struct.pack_into("<I", data, at + 8, min(later, default=sections[section][4]) - start)
+    path.write_bytes(data)
+
+
 def library_refs(toolchain, out):
     jobs = []
     for core in CORES:
@@ -478,13 +526,108 @@ def compile_pico(work, toolchain, sdk, chip, optimisation, build):
     for path in sources:
         objects.append(build / f"{path.parent.name}-{path.name}.o")
         run([toolchain.gcc, *flags, "-c", path, "-o", objects[-1]])
+        if path.suffix == ".S":
+            size_functions(objects[-1])
     return objects, flags
+
+
+def unwrap(toolchain, chip, paths):
+    """Renames the functions `--wrap` puts in the place of a C library or libgcc one, in the objects or ELFs at
+    `paths`, to the name they replace, which is the one their callers mean. libgcc defines most of its functions under
+    two names (`__aeabi_dmul`, `__muldf3`); the one the signature tools prefer is taken."""
+    _, libgcc = toolchain.libraries(PICO_CHIPS[chip][0])
+    nm = toolchain.bin / "arm-none-eabi-nm"
+    together = {}
+    for member, value, name in re.findall(r":([^:\s]+\.o):([0-9a-f]+) T (\S+)$", run([nm, "-A", libgcc]).stdout, re.M):
+        together.setdefault((member, value), []).append(name)
+    # rampage_signatures::alias_rank.
+    preferred = {name: min(names, key=lambda name: (name.startswith("_"), len(name), name))
+                 for names in together.values() for name in names}
+    wrapped = sorted(set(re.findall(r" [TtWw] __wrap_(\S+)$", run([nm, *paths]).stdout, re.M)))
+    renamed = {}
+    for name in wrapped:
+        # One function only can take a name (libgcc has one where the SDK has `__aeabi_cdcmpeq` and `__aeabi_cdcmple`).
+        choice = preferred.get(name, name)
+        renamed[name] = name if choice in wrapped or choice in renamed.values() else choice
+    names = paths[0].with_name("unwrap.txt")
+    names.write_text("".join(f"__wrap_{name} {new}\n" for name, new in renamed.items()))
+    for path in paths:
+        run([toolchain.bin / "arm-none-eabi-objcopy", f"--redefine-syms={names}", path])
+    names.unlink()
 
 
 def build_pico(work, toolchain, sdk, chip, optimisation, out):
     name = f"{sdk}-{chip}-gcc{toolchain.version}-{PICO_CHIPS[chip][0]}-{optimisation}"
     build = work / "build" / name
     objects, _ = compile_pico(work, toolchain, sdk, chip, optimisation, build)
+    unwrap(toolchain, chip, objects)
+    link_reference(toolchain, out / f"{name}.elf", objects)
+    shutil.rmtree(build)
+
+
+# nrfx chip -> (core, definitions, the names its template configuration and its system file go by).
+NRFX_CHIPS = {
+    "nrf51822": ("m0", ["NRF51", "NRF51822_XXAA"], ["nrf51"]),
+    "nrf52832": ("m4f", ["NRF52832_XXAA"], ["nrf52832", "nrf52"]),
+    "nrf52840": ("m4f", ["NRF52840_XXAA"], ["nrf52840"]),
+    "nrf5340": ("m33", ["NRF5340_XXAA_APPLICATION"], ["nrf5340_application"]),
+    # Its programs run non-secure, beside a secure partition manager.
+    "nrf9160": ("m33", ["NRF9160_XXAA", "NRF_TRUSTZONE_NONSECURE"], ["nrf91", "nrf9160"]),
+}
+# 1.8.6 is of the line Nordic's nRF5 SDK carries, which has no complete nRF5340 support.
+NRFX_RELEASES = {
+    "nrfx-v1.8.6": ["nrf51822", "nrf52832", "nrf52840", "nrf9160"],
+    "nrfx-v2.11.0": list(NRFX_CHIPS),
+    "nrfx-v3.5.0": list(NRFX_CHIPS),
+}
+# The project's part of the drivers (tools/embedded-signatures/nrfx): interrupts, critical sections, delays.
+NRFX_GLUES = ["sdk", "rtos"]
+# The levels Nordic's build systems use for release builds, and the one between; the drivers at -O0 and -Og would add
+# another half to the data.
+NRFX_OPTIMISATIONS = ["Os", "O2", "O3"]
+# Drivers for series training leaves out (nRF54, nRF92).
+NRFX_SKIP = re.compile(r"_lumos|_ppib|bellboard|grtc|rramc|_tbm|vevif")
+
+
+def compile_nrfx(work, toolchain, release, chip, glue, optimisation, build, drivers=None):
+    """Compiles nrfx's drivers for `chip`: every driver and instance the chip's template configuration lists, or
+    those of them in `drivers`, with its other options left at their defaults. `glue` is a directory with an
+    nrfx_glue.h. Returns the objects and the flags."""
+    source = work / "src" / release
+    core, definitions, names = NRFX_CHIPS[chip]
+    # nRF51 has no RAM sections to control, and older releases' atomics need critical sections without a scope of
+    # their own there.
+    unbuildable = {("nrf51822", "nrfx_ram_ctrl.c")}
+    if release in ("nrfx-v1.8.6", "nrfx-v2.5.0"):
+        unbuildable.add(("nrf51822", "nrfx_atomic.c"))
+    # One file per chip, or before 2.0 one directory (nRF52832).
+    templates = [source / "templates" / f"nrfx_config_{name}.h" for name in names]
+    templates += [path for path in sorted((source / "templates").glob("nRF*/nrfx_config.h"))
+                  if path.parent.name.lower() in names]
+    config = next(path for path in templates if path.exists())
+    options = config.read_text()
+    enabled = [name for name in re.findall(r"^#define (NRFX_\w+_ENABLED) +0$", options, re.M)
+               if not re.search(r"_CONFIG_|_PRS_|_WORKAROUND_|_EXTENDED_", name)]
+    if drivers:
+        enabled = [name for name in enabled if name.removeprefix("NRFX_").removesuffix("_ENABLED") in drivers]
+    flags = [*CORES[core], f"-{optimisation}", "-ffunction-sections", "-fdata-sections", "-g0", "-w"]
+    flags += [f"-D{name}" for name in definitions] + [f"-D{name}=1" for name in enabled]
+    includes = [glue, config.parent, source / "templates", source, source / "drivers" / "include", source / "hal",
+                source / "mdk"]
+    includes += [work / "src" / "cmsis5" / "CMSIS" / "Core" / "Include"]
+    flags += [f"-I{path}" for path in includes]
+    sources = [path for directory in ("drivers/src", "helpers", "soc")
+               for path in sorted((source / directory).glob("*.c"))]
+    sources = [path for path in sources if not NRFX_SKIP.search(path.name) and (chip, path.name) not in unbuildable]
+    system = next(path for path in (source / "mdk" / f"system_{name}.c" for name in names) if path.exists())
+    return compile_objects(toolchain, flags, [*sources, system], build), flags
+
+
+def build_nrfx(work, toolchain, release, chip, glue, optimisation, out):
+    core = NRFX_CHIPS[chip][0]
+    name = f"{release}-{chip}-{glue}-gcc{toolchain.version}-{core}-{optimisation}"
+    build = work / "build" / name
+    objects, _ = compile_nrfx(work, toolchain, release, chip, HERE / "nrfx" / glue, optimisation, build)
     link_reference(toolchain, out / f"{name}.elf", objects)
     shutil.rmtree(build)
 
@@ -558,6 +701,9 @@ def refs(work, releases, out, configs=None):
                     for sdk, chips in PICO_SDKS.items():
                         for chip in chips:
                             tasks.append(pool.submit(build_pico, work, toolchain, sdk, chip, optimisation, out))
+                for name, chips in NRFX_RELEASES.items():
+                    for chip, glue, optimisation in itertools.product(chips, NRFX_GLUES, NRFX_OPTIMISATIONS):
+                        tasks.append(pool.submit(build_nrfx, work, toolchain, name, chip, glue, optimisation, out))
             for kernel, own in FREERTOS_CONFIGS.items():
                 if configs == ["hooks"] and "cube" in own:
                     continue
@@ -577,6 +723,8 @@ FIXTURES = {
 }
 # The Pico fixture: dev-pico with the held-out toolchain. Training has neither that nor this SDK release.
 PICO_FIXTURE = ("embedded-libs-pico", "rp2040", "O2")
+# The nrfx fixture, dev-nrfx likewise.
+NRFX_FIXTURE = ("embedded-libs-nrfx", "nrf52840", "nrfx-v3.9.0", "O2")
 
 
 def fixture(work, release, destination, evaluator=None):
@@ -623,46 +771,35 @@ def fixture(work, release, destination, evaluator=None):
     name, chip, optimisation = PICO_FIXTURE
     elf = destination / name / f"{name}.elf"
     program, library = build_pico_firmware(work, toolchain, chip, optimisation, elf)
-    if evaluator:
-        stripped = REPO / "tests" / "fixtures" / "firmware" / f"{name}.elf"
-        run([evaluator, "strip", elf, stripped])
-        libraries = [library, *sorted((work / "refs-heldout").glob("*.elf"))]
-        truth = pico_truth(evaluator, toolchain, elf, stripped, libraries, program)
-        (REPO / "tests" / "fixtures" / "data" / "eval-truth-embedded-pico.json").write_text(truth)
+    commit_program(work, evaluator, name, elf, library, program)
+    name, chip, sources, optimisation = NRFX_FIXTURE
+    elf = destination / name / f"{name}.elf"
+    program, library = build_nrfx_firmware(work, toolchain, chip, sources, optimisation, elf)
+    commit_program(work, evaluator, name, elf, library, program)
 
 
-def pico_truth(evaluator, toolchain, elf, stripped, libraries, program):
-    """The libid truth of a Pico image: the library functions its symbol table delimits, and the functions `--wrap`
-    puts in the place of a C library or libgcc one. The SDK writes many of those in assembly without a size; they go
-    by the name they replace, which is what callers mean, in the spelling the truth uses for libgcc's aliases."""
+def commit_program(work, evaluator, name, elf, library, program):
+    """The committed forms of a fixture whose vendor libraries were built with it (`library`): its stripped twin and
+    its libid truth."""
+    if not evaluator:
+        return
+    stripped = REPO / "tests" / "fixtures" / "firmware" / f"{name}.elf"
+    run([evaluator, "strip", elf, stripped])
+    libraries = [library, *sorted((work / "refs-heldout").glob("*.elf"))]
+    short = name.removeprefix("embedded-libs-")
+    (REPO / "tests" / "fixtures" / "data" / f"eval-truth-embedded-{short}.json").write_text(
+        library_truth(evaluator, elf, stripped, libraries, program))
+
+
+def library_truth(evaluator, elf, stripped, libraries, program):
+    """The libid truth of an image: the functions of its symbol table that `libraries` also define, minus those of the
+    program's own objects."""
     command = [evaluator, "truth", elf, "--stripped", stripped]
     for library in libraries:
         command += ["--library", library]
     for item in program:
         command += ["--program", item]
-    truth = json.loads(run(command).stdout)
-    known = {int(address, 16) for address in truth}
-    readelf = toolchain.bin / "arm-none-eabi-readelf"
-    symbols = run([readelf, "-sW", elf]).stdout
-    # libgcc defines most of its functions under two names (`__aeabi_dmul`, `__muldf3`).
-    aliases = {}
-    for library in libraries:
-        if "libgcc" in library.name:
-            together = {}
-            for value, name in re.findall(r"^ *\d+: ([0-9a-f]+) +[1-9]\d* FUNC .* (\S+)$", run([readelf, "-sW", library]).stdout,
-                                          re.M):
-                together.setdefault(value, set()).add(name)
-            for names in together.values():
-                for name in names:
-                    aliases.setdefault(name, set()).update(names)
-    wrapped = {}
-    for value, name in re.findall(r"^ *\d+: ([0-9a-f]+) +0 FUNC .* __wrap_(\S+)$", symbols, re.M):
-        address = int(value, 16) & ~1
-        if address not in known:
-            wrapped.setdefault(address, set()).update(aliases.get(name, {name}))
-    for address, names in wrapped.items():
-        truth[f"{address:#x}"] = min(names, key=lambda name: (name.startswith("_"), len(name), name))
-    return json.dumps(dict(sorted(truth.items(), key=lambda item: int(item[0], 16))), indent=2) + "\n"
+    return run(command).stdout
 
 
 def commit(work, evaluator, name, elf, destination):
@@ -671,12 +808,9 @@ def commit(work, evaluator, name, elf, destination):
     --toolchain 14.3.rel1 --output WORK/refs-heldout`) also define, minus the fixture's own program objects."""
     stripped = REPO / "tests" / "fixtures" / "firmware" / f"{name}.elf"
     run([evaluator, "strip", elf, stripped])
-    command = [evaluator, "truth", elf, "--stripped", stripped]
-    for library in sorted((work / "refs-heldout").glob("*.elf")):
-        command += ["--library", library]
-    for program in sorted((work / "program" / name).glob("*.o")):
-        command += ["--program", program]
-    truth = run(command).stdout
+    libraries = sorted((work / "refs-heldout").glob("*.elf"))
+    program = sorted((work / "program" / name).glob("*.o"))
+    truth = library_truth(evaluator, elf, stripped, libraries, program)
     short = name.removeprefix("embedded-libs-")
     (REPO / "tests" / "fixtures" / "data" / f"eval-truth-embedded-{short}.json").write_text(truth)
     image = REPO / "tests" / "fixtures" / "firmware" / f"{name}.bin"
@@ -689,7 +823,8 @@ def commit(work, evaluator, name, elf, destination):
 # that does, with a newlib of its own), or, on a training toolchain (13.3), only the options and the kernel
 # configuration. dev-app is built with a kernel configuration of its own (dev-app/FreeRTOSConfig.h), unlike training's
 # and the fixture's; dev-cube with CubeMX's, which training has, over ST's kernel; dev-pico (whose core is the chip)
-# with a Pico SDK release training does not have.
+# with a Pico SDK release training does not have, and dev-nrfx (named by its nrfx release) with nrfx releases and glue
+# training does not have.
 DEV_CELLS = {
     f"dev-{tag}-{core}-{optimisation}": (release, core, optimisation, libc, core == "m4f", "dev-app")
     for release, tag in [("xpack-11.3.1-1.1", "gcc11.3"), ("12.2.rel1", "gcc12.2"), ("13.2.rel1", "gcc13.2")]
@@ -707,6 +842,10 @@ DEV_CELLS.update({
     "dev-pico-gcc13.2-rp2040-O3": ("13.2.rel1", "rp2040", "O3", "full", False, "dev-pico"),
     "dev-pico-gcc12.2-rp2350-Os": ("12.2.rel1", "rp2350", "Os", "full", False, "dev-pico"),
     "dev-pico-gcc13.3-rp2350-O3": ("13.3.rel1", "rp2350", "O3", "full", False, "dev-pico"),
+    "dev-nrfx-gcc12.2-nrf52840-Os": ("12.2.rel1", "nrf52840", "Os", "nano", False, "nrfx-v3.9.0"),
+    "dev-nrfx-gcc13.2-nrf5340-O2": ("13.2.rel1", "nrf5340", "O2", "nano", False, "nrfx-v3.9.0"),
+    "dev-nrfx-gcc13.3-nrf52832-O3": ("13.3.rel1", "nrf52832", "O3", "nano", False, "nrfx-v2.5.0"),
+    "dev-nrfx-gcc12.2-nrf51822-Os": ("12.2.rel1", "nrf51822", "Os", "nano", False, "nrfx-v2.5.0"),
 })
 DEV_HAL_MODULES = ["", "_cortex", "_rcc", "_gpio", "_spi", "_i2c", "_adc", "_adc_ex", "_crc", "_dma", "_pwr"]
 
@@ -776,7 +915,39 @@ def build_pico_firmware(work, toolchain, chip, optimisation, output):
     link = [toolchain.gcc, *PICO_CHIPS[chip][1], "--specs=nosys.specs", "-nostartfiles", "-Wl,--gc-sections"]
     link += ["-Wl,--build-id=none", f"-Wl,-T,{script}", f"-L{build}", *(f"-Wl,--wrap={name}" for name in wrapped)]
     run([*link, main, *objects, *extra, "-lm", "-o", output])
+    # The truth takes the functions under the names training does.
+    unwrap(toolchain, chip, [output])
+    unwrap(toolchain, chip, objects)
     library = program / "pico-sdk.elf"
+    link_reference(toolchain, library, objects)
+    shutil.rmtree(build)
+    return [main], library
+
+
+def build_nrfx_firmware(work, toolchain, chip, release, optimisation, output):
+    """Links dev-nrfx over `release`'s drivers, with only the drivers and instances it uses switched on and glue of
+    its own. Returns the program's own objects and a reference of the drivers', kept beside `output`."""
+    build = work / "build" / output.stem
+    if build.exists():
+        shutil.rmtree(build)
+    drivers = ["CLOCK", "NVMC", "TIMER", "TIMER1", "RTC", "RTC0", "WDT", "WDT0", "GPIOTE", "GPIOTE0", "PPI", "DPPI",
+               "TEMP"]
+    if chip == "nrf51822":
+        drivers += ["UART", "UART0", "TWI", "TWI0", "SPI", "SPI1", "ADC"]
+    else:
+        drivers += ["UARTE", "UARTE0", "TWIM", "TWIM1", "SPIM", "SPIM2", "SAADC", "PWM", "PWM0"]
+    objects, flags = compile_nrfx(work, toolchain, release, chip, HERE / "dev-nrfx", optimisation, build, drivers)
+    program = output.parent / "program"
+    program.mkdir(parents=True, exist_ok=True)
+    main = program / "main.o"
+    run([toolchain.gcc, *flags, "-c", HERE / "dev-nrfx" / "main.c", "-o", main])
+    # Nordic's chips have their flash at 0.
+    script = build / "dev.ld"
+    script.write_text((HERE / "dev-app" / "dev.ld").read_text().replace("0x08000000", "0x00000000"))
+    link = [toolchain.gcc, *CORES[NRFX_CHIPS[chip][0]], "--specs=nano.specs", "--specs=nosys.specs", "-nostartfiles"]
+    link += ["-u", "_printf_float", "-Wl,--gc-sections", "-Wl,--build-id=none", f"-Wl,-T,{script}"]
+    run([*link, "-Wl,-e,Reset_Handler", main, *objects, "-lm", "-o", output])
+    library = program / "nrfx.elf"
     link_reference(toolchain, library, objects)
     shutil.rmtree(build)
     return [main], library
@@ -806,20 +977,16 @@ def dev(work, evaluator, cells):
         cell.mkdir(parents=True)
         elf = cell / f"{name}.elf"
         if app == "dev-pico":
-            program, sdk = build_pico_firmware(work, toolchain, core, optimisation, elf)
+            program, library = build_pico_firmware(work, toolchain, core, optimisation, elf)
+            libraries = [library, *libraries]
+        elif app.startswith("nrfx-"):
+            program, library = build_nrfx_firmware(work, toolchain, core, app, optimisation, elf)
+            libraries = [library, *libraries]
         else:
             program = build_firmware(work, toolchain, core, optimisation, libc, hal, HERE / app, elf)
         stripped = cell / f"{name}.stripped.elf"
         run([evaluator, "strip", elf, stripped])
-        if app == "dev-pico":
-            truth = pico_truth(evaluator, toolchain, elf, stripped, [sdk, *libraries], program)
-        else:
-            command = [evaluator, "truth", elf, "--stripped", stripped]
-            for library in libraries:
-                command += ["--library", library]
-            for obj in program:
-                command += ["--program", obj]
-            truth = run(command).stdout
+        truth = library_truth(evaluator, elf, stripped, libraries, program)
         (cell / f"{name}.truth.json").write_text(truth)
         print(f"{elf}: GCC {toolchain.version} {core} -{optimisation} newlib-{libc}", file=sys.stderr)
 
@@ -955,6 +1122,29 @@ def profiles(releases, operands=False):
                 "source": url,
                 "source_recipe": recipe.format(step="refs: the SDK's sources with its default configuration, without "
                                                "its CMake"),
+                "archive_sha256": digest,
+                "archive_identity_unavailable": None,
+            })
+        for name, chips in NRFX_RELEASES.items():
+            url, digest = SOURCES[name]
+            targets = {
+                "nrf51822": "nRF51822 (cortex-m0)",
+                "nrf52832": "nRF52832 (cortex-m4 hard float)",
+                "nrf52840": "nRF52840 (cortex-m4 hard float)",
+                "nrf5340": "nRF5340 application core (cortex-m33 hard float)",
+                "nrf9160": "nRF9160 non-secure (cortex-m33 hard float)",
+            }
+            rows.append({
+                "id": f"{name}-gcc{gcc}-{'-'.join(chip.removeprefix('nrf') for chip in chips)}",
+                "library": "nrfx (Nordic Semiconductor's peripheral drivers and system files)",
+                "version": name.split("-v")[1],
+                "target": f"arm-none-eabi {', '.join(targets[chip] for chip in chips)}",
+                "compiler": compiler,
+                "optimization": " ".join(f"-{level}" for level in NRFX_OPTIMISATIONS),
+                "license": "BSD-3-Clause; Apache-2.0 (CMSIS core)",
+                "source": url,
+                "source_recipe": recipe.format(step="refs: every driver of the chip's template configuration, with "
+                                               "the glue headers under tools/embedded-signatures/nrfx"),
                 "archive_sha256": digest,
                 "archive_identity_unavailable": None,
             })

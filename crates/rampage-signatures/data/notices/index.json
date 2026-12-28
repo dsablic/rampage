@@ -629,6 +629,36 @@
       "scope": "complete upstream notice file, identical in the 2.x releases; linked into tests/fixtures/firmware/embedded-libs-pico.elf only"
     },
     {
+      "profile": "embedded-nrfx-1.8.6",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "bce451fb2edca937c31efbad6507c054798ff36e421d20cb7d44e83fa134d9c9",
+      "source_notice_path": "LICENSE",
+      "source_notice_sha256": "499bb7590fff83b340bc13a8f6c99cabac0287953f84a5acecacc794e75c8cb0",
+      "notice": "nrfx-1.8.6-LICENSE.txt",
+      "notice_sha256": "499bb7590fff83b340bc13a8f6c99cabac0287953f84a5acecacc794e75c8cb0",
+      "scope": "complete upstream notice file"
+    },
+    {
+      "profile": "embedded-nrfx-2.11.0",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "2f8132db721d8a6d2560cf285c34c3a7a91f68e36d2df9c8734b83e4a6e3b0a5",
+      "source_notice_path": "LICENSE",
+      "source_notice_sha256": "f5f9d98c72ce9082380a802035afd4afe79c244eec30be6f7b91a8beaae35c67",
+      "notice": "nrfx-2.11.0-LICENSE.txt",
+      "notice_sha256": "f5f9d98c72ce9082380a802035afd4afe79c244eec30be6f7b91a8beaae35c67",
+      "scope": "complete upstream notice file"
+    },
+    {
+      "profile": "embedded-nrfx-3.5.0",
+      "license_declaration": "BSD-3-Clause",
+      "source_archive_sha256": "6791e032d120476691a8c99985d93e5e970716d95e10c328d62d8d5f2d48bf77",
+      "source_notice_path": "LICENSE",
+      "source_notice_sha256": "0b1d649b90f668dac908a7bc184f6d0285aa38090ed281a7f94d53e036785911",
+      "notice": "nrfx-3.5.0-LICENSE.txt",
+      "notice_sha256": "0b1d649b90f668dac908a7bc184f6d0285aa38090ed281a7f94d53e036785911",
+      "scope": "complete upstream notice file"
+    },
+    {
       "profile": "embedded-compiler-rt-builtins-22.1.8",
       "license_declaration": "Apache-2.0 WITH LLVM-exception",
       "source_archive_sha256": "922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888",
