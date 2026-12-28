@@ -1,0 +1,498 @@
+# Linux system calls: name, number per architecture (- where there is none) and parameters. Numbers from the
+# arch/*/bits/syscall.h.in headers of musl (MIT, see THIRD-PARTY-NOTICES). `?` stands for parameters left out here;
+# those in brackets only some of the call's operations have. `loff_t` is a 64-bit integer, which 32-bit architectures
+# pass in two registers.
+name	x86_64	i386	arm	aarch64	mips	mips64	powerpc	powerpc64	riscv32	riscv64	parameters
+_llseek	-	140	140	-	4140	-	140	140	62	-	int fd, unsigned long offset_high, unsigned long offset_low, void *result, unsigned int whence
+_newselect	-	142	142	-	4142	5022	142	142	-	-	int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout
+_sysctl	156	149	149	-	4153	5152	149	149	-	-	void *args
+accept	43	-	285	202	4168	5042	330	330	202	202	int sockfd, void *addr, unsigned int *addrlen
+accept4	288	364	366	242	4334	5293	344	344	242	242	int sockfd, void *addr, unsigned int *addrlen, int flags
+access	21	33	33	-	4033	5020	33	33	-	-	const char *path, int mode
+acct	163	51	51	89	4051	5158	51	51	89	89	const char *path
+add_key	248	286	309	217	4280	5239	269	269	217	217	const char *type, const char *description, const void *payload, unsigned long length, int keyring
+adjtimex	159	124	124	171	4124	5154	124	124	-	171	void *buf
+afs_syscall	183	137	-	-	4137	5176	137	137	-	-	?
+alarm	37	27	-	-	4027	5037	27	27	-	-	unsigned int seconds
+arch_prctl	158	384	-	-	-	-	-	-	-	-	int option, unsigned long value
+arm_fadvise64_64	-	-	270	-	-	-	-	-	-	-	int fd, int advice, loff_t offset, loff_t length
+arm_sync_file_range	-	-	341	-	-	-	-	-	-	-	int fd, unsigned int flags, loff_t offset, loff_t length
+bdflush	-	134	134	-	4134	-	134	134	-	-	int func, long data
+bind	49	361	282	200	4169	5048	327	327	200	200	int sockfd, const void *addr, unsigned int addrlen
+bpf	321	357	386	280	4355	5315	361	361	280	280	int command, void *attr, unsigned int size
+break	-	17	-	-	4017	-	17	17	-	-	?
+breakpoint	-	-	983041	-	-	-	-	-	-	-	?
+brk	12	45	45	214	4045	5012	45	45	214	214	void *addr
+cachectl	-	-	-	-	4148	5198	-	-	-	-	void *addr, int length, int operation
+cacheflush	-	-	983042	-	-	-	-	-	-	-	unsigned long start, unsigned long end, int flags
+cacheflush	-	-	-	-	4147	5197	-	-	-	-	void *addr, int length, int cache
+cachestat	451	451	451	451	4451	5451	451	451	451	451	unsigned int fd, void *range, void *stat, unsigned int flags
+capget	125	184	184	90	4204	5123	183	183	90	90	void *header, void *data
+capset	126	185	185	91	4205	5124	184	184	91	91	void *header, const void *data
+chdir	80	12	12	49	4012	5078	12	12	49	49	const char *path
+chmod	90	15	15	-	4015	5088	15	15	-	-	const char *path, unsigned int mode
+chown	92	182	182	-	4202	5090	181	181	-	-	const char *path, unsigned int owner, unsigned int group
+chown32	-	212	212	-	-	-	-	-	-	-	const char *path, unsigned int owner, unsigned int group
+chroot	161	61	61	51	4061	5156	61	61	51	51	const char *path
+clock_adjtime	305	343	372	266	4341	5300	347	347	-	266	int clock, void *buf
+clock_adjtime64	-	405	405	-	4405	-	405	-	405	-	int clock, void *buf
+clock_getres	229	-	-	114	-	5223	-	247	-	114	int clock, void *resolution
+clock_getres_time32	-	266	264	-	4264	-	247	-	-	-	int clock, void *resolution
+clock_getres_time64	-	406	406	-	4406	-	406	-	406	-	int clock, void *resolution
+clock_gettime	228	-	-	113	-	5222	-	246	-	113	int clock, void *time
+clock_gettime32	-	265	263	-	4263	-	246	-	-	-	int clock, void *time
+clock_gettime64	-	403	403	-	4403	-	403	-	403	-	int clock, void *time
+clock_nanosleep	230	-	-	115	-	5224	-	248	-	115	int clock, int flags, const void *request, void *remain
+clock_nanosleep_time32	-	267	265	-	4265	-	248	-	-	-	int clock, int flags, const void *request, void *remain
+clock_nanosleep_time64	-	407	407	-	4407	-	407	-	407	-	int clock, int flags, const void *request, void *remain
+clock_settime	227	-	-	112	-	5221	-	245	-	112	int clock, const void *time
+clock_settime32	-	264	262	-	4262	-	245	-	-	-	int clock, const void *time
+clock_settime64	-	404	404	-	4404	-	404	-	404	-	int clock, const void *time
+clone	56	-	-	-	-	-	-	-	-	-	unsigned long flags, void *stack, [int *parent_tid, int *child_tid, unsigned long tls]
+clone	-	120	120	220	4120	5055	120	120	220	220	unsigned long flags, void *stack, [int *parent_tid, unsigned long tls, int *child_tid]
+clone3	435	435	435	435	4435	5435	435	435	435	435	void *args, unsigned long size
+close	3	6	6	57	4006	5003	6	6	57	57	int fd
+close_range	436	436	436	436	4436	5436	436	436	-	436	unsigned int first, unsigned int last, unsigned int flags
+connect	42	362	283	203	4170	5041	328	328	203	203	int sockfd, const void *addr, unsigned int addrlen
+copy_file_range	326	377	391	285	4360	5320	379	379	285	285	int fd_in, void *offset_in, int fd_out, void *offset_out, unsigned long length, unsigned int flags
+creat	85	8	8	-	4008	5083	8	8	-	-	const char *path, unsigned int mode
+create_module	174	127	-	-	4127	5167	127	127	-	-	?
+delete_module	176	129	129	106	4129	5169	129	129	106	106	const char *name, unsigned int flags
+dup	32	41	41	23	4041	5031	41	41	23	23	int oldfd
+dup2	33	63	63	-	4063	5032	63	63	-	-	int oldfd, int newfd
+dup3	292	330	358	24	4327	5286	316	316	24	24	int oldfd, int newfd, int flags
+epoll_create	213	254	250	-	4248	5207	236	236	-	-	int size
+epoll_create1	291	329	357	20	4326	5285	315	315	20	20	int flags
+epoll_ctl	233	255	251	21	4249	5208	237	237	21	21	int epfd, int operation, int fd, void *event
+epoll_ctl_old	214	-	-	-	-	-	-	-	-	-	?
+epoll_pwait	281	319	346	22	4313	5272	303	303	22	22	int epfd, void *events, int maxevents, int timeout, const void *sigmask, unsigned long sigsetsize
+epoll_pwait2	441	441	441	441	4441	5441	441	441	441	441	int epfd, void *events, int maxevents, const void *timeout, const void *sigmask, unsigned long sigsetsize
+epoll_wait	232	256	252	-	4250	5209	238	238	-	-	int epfd, void *events, int maxevents, int timeout
+epoll_wait_old	215	-	-	-	-	-	-	-	-	-	?
+eventfd	284	323	351	-	4319	5278	307	307	-	-	unsigned int initval
+eventfd2	290	328	356	19	4325	5284	314	314	19	19	unsigned int initval, int flags
+execve	59	11	11	221	4011	5057	11	11	221	221	const char *path, void *argv, void *envp
+execveat	322	358	387	281	4356	5316	362	362	281	281	int dirfd, const char *path, void *argv, void *envp, int flags
+exit	60	1	1	93	4001	5058	1	1	93	93	int status
+exit_group	231	252	248	94	4246	5205	234	234	94	94	int status
+faccessat	269	307	334	48	4300	5259	298	298	48	48	int dirfd, const char *path, int mode
+faccessat2	439	439	439	439	4439	5439	439	439	439	439	int dirfd, const char *path, int mode, int flags
+fadvise64	221	250	-	223	4254	5215	233	233	-	223	int fd, loff_t offset, unsigned long length, int advice
+fadvise64_64	-	-	-	-	-	-	254	-	-	-	?
+fadvise64_64	-	272	270	-	-	-	-	-	223	-	int fd, loff_t offset, loff_t length, int advice
+fallocate	285	324	352	47	4320	5279	309	309	47	47	int fd, int mode, loff_t offset, loff_t length
+fanotify_init	300	338	367	262	4336	5295	323	323	262	262	unsigned int flags, unsigned int event_flags
+fanotify_mark	301	339	368	263	4337	5296	324	324	263	263	int fd, unsigned int flags, loff_t mask, int dirfd, const char *path
+fchdir	81	133	133	50	4133	5079	133	133	50	50	int fd
+fchmod	91	94	94	52	4094	5089	94	94	52	52	int fd, unsigned int mode
+fchmodat	268	306	333	53	4299	5258	297	297	53	53	int dirfd, const char *path, unsigned int mode
+fchmodat2	452	452	452	452	4452	5452	452	452	452	452	int dirfd, const char *path, unsigned int mode, int flags
+fchown	93	95	95	55	4095	5091	95	95	55	55	int fd, unsigned int owner, unsigned int group
+fchown32	-	207	207	-	-	-	-	-	-	-	int fd, unsigned int owner, unsigned int group
+fchownat	260	298	325	54	4291	5250	289	289	54	54	int dirfd, const char *path, unsigned int owner, unsigned int group, int flags
+fcntl	72	55	55	25	4055	5070	55	55	-	25	int fd, int command, [unsigned long arg]
+fcntl64	-	221	221	-	4220	-	204	-	25	-	int fd, int command, [unsigned long arg]
+fdatasync	75	148	148	83	4152	5073	148	148	83	83	int fd
+fgetxattr	193	231	231	10	4229	5185	214	214	10	10	int fd, const char *name, void *value, unsigned long size
+finit_module	313	350	379	273	4348	5307	353	353	273	273	int fd, const char *params, int flags
+flistxattr	196	234	234	13	4232	5188	217	217	13	13	int fd, char *list, unsigned long size
+flock	73	143	143	32	4143	5071	143	143	32	32	int fd, int operation
+fork	57	2	2	-	4002	5056	2	2	-	-	void
+fremovexattr	199	237	237	16	4235	5191	220	220	16	16	int fd, const char *name
+fsconfig	431	431	431	431	4431	5431	431	431	431	431	int fd, unsigned int command, const char *key, const void *value, int aux
+fsetxattr	190	228	228	7	4226	5182	211	211	7	7	int fd, const char *name, const void *value, unsigned long size, int flags
+fsmount	432	432	432	432	4432	5432	432	432	432	432	int fd, unsigned int flags, unsigned int attr_flags
+fsopen	430	430	430	430	4430	5430	430	430	430	430	const char *fsname, unsigned int flags
+fspick	433	433	433	433	4433	5433	433	433	433	433	int dirfd, const char *path, unsigned int flags
+fstat	5	108	108	80	4108	5005	108	108	-	80	int fd, void *statbuf
+fstat64	-	197	197	-	4215	-	197	-	-	-	int fd, void *statbuf
+fstatat64	-	300	327	-	4293	-	291	-	-	-	int dirfd, const char *path, void *statbuf, int flags
+fstatfs	138	100	100	44	4100	5135	100	100	-	44	int fd, void *buf
+fstatfs64	-	269	267	-	4256	-	253	253	44	-	int fd, unsigned long size, void *buf
+fsync	74	118	118	82	4118	5072	118	118	82	82	int fd
+ftime	-	35	-	-	4035	-	35	35	-	-	?
+ftruncate	77	93	93	46	4093	5075	93	93	-	46	int fd, unsigned long length
+ftruncate64	-	194	194	-	4212	-	194	-	46	-	int fd, loff_t length
+futex	202	240	240	98	4238	5194	221	221	-	98	int *uaddr, int operation, int value, [const void *timeout, int *uaddr2, int value3]
+futex_time64	-	422	422	-	4422	-	422	-	422	-	int *uaddr, int operation, int value, [const void *timeout, int *uaddr2, int value3]
+futex_waitv	449	449	449	449	4449	5449	449	449	449	449	void *waiters, unsigned int count, unsigned int flags, void *timeout, int clock
+futimesat	261	299	326	-	4292	5251	290	290	-	-	int dirfd, const char *path, const void *times
+get_kernel_syms	177	130	-	-	4130	5170	130	130	-	-	?
+get_mempolicy	239	275	320	236	4269	5228	260	260	236	236	int *mode, unsigned long *nodemask, unsigned long maxnode, void *addr, unsigned long flags
+get_robust_list	274	312	339	100	4310	5269	299	299	100	100	int pid, void *head, void *length
+get_thread_area	211	244	-	-	-	-	-	-	-	-	void *info
+get_tls	-	-	983046	-	-	-	-	-	-	-	?
+getcpu	309	318	345	168	4312	5271	302	302	168	168	unsigned int *cpu, unsigned int *node, void *cache
+getcwd	79	183	183	17	4203	5077	182	182	17	17	char *buf, unsigned long size
+getdents	78	141	141	-	4141	5076	141	141	-	-	int fd, void *dirp, unsigned int count
+getdents64	217	220	217	61	4219	5308	202	202	61	61	int fd, void *dirp, unsigned int count
+getegid	108	50	50	177	4050	5106	50	50	177	177	void
+getegid32	-	202	202	-	-	-	-	-	-	-	void
+geteuid	107	49	49	175	4049	5105	49	49	175	175	void
+geteuid32	-	201	201	-	-	-	-	-	-	-	void
+getgid	104	47	47	176	4047	5102	47	47	176	176	void
+getgid32	-	200	200	-	-	-	-	-	-	-	void
+getgroups	115	80	80	158	4080	5113	80	80	158	158	int size, void *list
+getgroups32	-	205	205	-	-	-	-	-	-	-	int size, void *list
+getitimer	36	105	105	102	4105	5035	105	105	102	102	int which, void *value
+getpeername	52	368	287	205	4171	5051	332	332	205	205	int sockfd, void *addr, unsigned int *addrlen
+getpgid	121	132	132	155	4132	5119	132	132	155	155	int pid
+getpgrp	111	65	65	-	4065	5109	65	65	-	-	void
+getpid	39	20	20	172	4020	5038	20	20	172	172	void
+getpmsg	181	188	-	-	4208	5174	187	187	-	-	?
+getppid	110	64	64	173	4064	5108	64	64	173	173	void
+getpriority	140	96	96	141	4096	5137	96	96	141	141	int which, int who
+getrandom	318	355	384	278	4353	5313	359	359	278	278	void *buf, unsigned long length, unsigned int flags
+getresgid	120	171	171	150	4191	5118	170	170	150	150	unsigned int *rgid, unsigned int *egid, unsigned int *sgid
+getresgid32	-	211	211	-	-	-	-	-	-	-	unsigned int *rgid, unsigned int *egid, unsigned int *sgid
+getresuid	118	165	165	148	4186	5116	165	165	148	148	unsigned int *ruid, unsigned int *euid, unsigned int *suid
+getresuid32	-	209	209	-	-	-	-	-	-	-	unsigned int *ruid, unsigned int *euid, unsigned int *suid
+getrlimit	97	76	-	163	4076	5095	76	76	-	163	int resource, void *limit
+getrusage	98	77	77	165	4077	5096	77	77	165	165	int who, void *usage
+getsid	124	147	147	156	4151	5122	147	147	156	156	int pid
+getsockname	51	367	286	204	4172	5050	331	331	204	204	int sockfd, void *addr, unsigned int *addrlen
+getsockopt	55	365	295	209	4173	5054	340	340	209	209	int sockfd, int level, int option, void *value, unsigned int *length
+gettid	186	224	224	178	4222	5178	207	207	178	178	void
+gettimeofday	96	-	-	169	-	5094	-	78	-	169	void *time, void *zone
+gettimeofday_time32	-	78	78	-	4078	-	78	-	-	-	void *time, void *zone
+getuid	102	24	24	174	4024	5100	24	24	174	174	void
+getuid32	-	199	199	-	-	-	-	-	-	-	void
+getxattr	191	229	229	8	4227	5183	212	212	8	8	const char *path, const char *name, void *value, unsigned long size
+gtty	-	32	-	-	4032	-	32	32	-	-	?
+init_module	175	128	128	105	4128	5168	128	128	105	105	void *image, unsigned long length, const char *params
+inotify_add_watch	254	292	317	27	4285	5244	276	276	27	27	int fd, const char *path, unsigned int mask
+inotify_init	253	291	316	-	4284	5243	275	275	-	-	void
+inotify_init1	294	332	360	26	4329	5288	318	318	26	26	int flags
+inotify_rm_watch	255	293	318	28	4286	5245	277	277	28	28	int fd, int wd
+io_cancel	210	249	247	3	4245	5204	231	231	3	3	void *context, void *iocb, void *result
+io_destroy	207	246	244	1	4242	5201	228	228	1	1	void *context
+io_getevents	208	247	245	4	4243	5202	229	229	-	4	void *context, long min, long max, void *events, void *timeout
+io_pgetevents	333	385	399	292	4368	5328	388	388	-	292	void *context, long min, long max, void *events, void *timeout, const void *sigmask
+io_pgetevents_time64	-	416	416	-	4416	-	416	-	416	-	void *context, long min, long max, void *events, void *timeout, const void *sigmask
+io_setup	206	245	243	0	4241	5200	227	227	0	0	unsigned int events, void *context
+io_submit	209	248	246	2	4244	5203	230	230	2	2	void *context, long count, void *iocbs
+io_uring_enter	426	426	426	426	4426	5426	426	426	426	426	unsigned int fd, unsigned int to_submit, unsigned int min_complete, unsigned int flags, [const void *arg, unsigned long size]
+io_uring_register	427	427	427	427	4427	5427	427	427	427	427	unsigned int fd, unsigned int opcode, void *arg, unsigned int count
+io_uring_setup	425	425	425	425	4425	5425	425	425	425	425	unsigned int entries, void *params
+ioctl	16	54	54	29	4054	5015	54	54	29	29	int fd, unsigned int request, [void *arg]
+ioperm	173	101	-	-	4101	-	101	101	-	-	unsigned long from, unsigned long count, int enable
+iopl	172	110	-	-	4110	-	110	110	-	-	int level
+ioprio_get	252	290	315	31	4315	5274	274	274	31	31	int which, int who
+ioprio_set	251	289	314	30	4314	5273	273	273	30	30	int which, int who, int priority
+ipc	-	117	-	-	4117	-	117	117	-	-	unsigned int call, int first, [unsigned long second, unsigned long third, void *pointer, long fifth]
+kcmp	312	349	378	272	4347	5306	354	354	272	272	int pid1, int pid2, int type, unsigned long idx1, unsigned long idx2
+kexec_file_load	320	-	401	294	-	-	382	382	294	294	int kernel_fd, int initrd_fd, unsigned long cmdline_length, const char *cmdline, unsigned long flags
+kexec_load	246	283	347	104	4311	5270	268	268	104	104	unsigned long entry, unsigned long count, void *segments, unsigned long flags
+keyctl	250	288	311	219	4282	5241	271	271	219	219	int operation, [unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5]
+kill	62	37	37	129	4037	5060	37	37	129	129	int pid, int sig
+landlock_add_rule	445	445	445	445	4445	5445	445	445	445	445	int fd, int type, const void *attr, unsigned int flags
+landlock_create_ruleset	444	444	444	444	4444	5444	444	444	444	444	const void *attr, unsigned long size, unsigned int flags
+landlock_restrict_self	446	446	446	446	4446	5446	446	446	446	446	int fd, unsigned int flags
+lchown	94	16	16	-	4016	5092	16	16	-	-	const char *path, unsigned int owner, unsigned int group
+lchown32	-	198	198	-	-	-	-	-	-	-	const char *path, unsigned int owner, unsigned int group
+lgetxattr	192	230	230	9	4228	5184	213	213	9	9	const char *path, const char *name, void *value, unsigned long size
+link	86	9	9	-	4009	5084	9	9	-	-	const char *oldpath, const char *newpath
+linkat	265	303	330	37	4296	5255	294	294	37	37	int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags
+listen	50	363	284	201	4174	5049	329	329	201	201	int sockfd, int backlog
+listxattr	194	232	232	11	4230	5186	215	215	11	11	const char *path, char *list, unsigned long size
+llistxattr	195	233	233	12	4231	5187	216	216	12	12	const char *path, char *list, unsigned long size
+lock	-	53	-	-	4053	-	53	53	-	-	?
+lookup_dcookie	212	253	249	18	4247	5206	235	235	18	18	loff_t cookie, char *buf, unsigned long length
+lremovexattr	198	236	236	15	4234	5190	219	219	15	15	const char *path, const char *name
+lseek	8	19	19	62	4019	5008	19	19	-	62	int fd, long offset, int whence
+lsetxattr	189	227	227	6	4225	5181	210	210	6	6	const char *path, const char *name, const void *value, unsigned long size, int flags
+lstat	6	107	107	-	4107	5006	107	107	-	-	const char *path, void *statbuf
+lstat64	-	196	196	-	4214	-	196	-	-	-	const char *path, void *statbuf
+madvise	28	219	220	233	4218	5027	205	205	233	233	void *addr, unsigned long length, int advice
+mbind	237	274	319	235	4268	5227	259	259	235	235	void *addr, unsigned long length, int mode, const unsigned long *nodemask, unsigned long maxnode, unsigned int flags
+membarrier	324	375	389	283	4358	5318	365	365	283	283	int command, unsigned int flags, int cpu
+memfd_create	319	356	385	279	4354	5314	360	360	279	279	const char *name, unsigned int flags
+memfd_secret	447	447	-	-	-	-	-	-	-	-	unsigned int flags
+migrate_pages	256	294	400	238	4287	5246	258	258	238	238	int pid, unsigned long maxnode, const unsigned long *old_nodes, const unsigned long *new_nodes
+mincore	27	218	219	232	4217	5026	206	206	232	232	void *addr, unsigned long length, void *vec
+mkdir	83	39	39	-	4039	5081	39	39	-	-	const char *path, unsigned int mode
+mkdirat	258	296	323	34	4289	5248	287	287	34	34	int dirfd, const char *path, unsigned int mode
+mknod	133	14	14	-	4014	5131	14	14	-	-	const char *path, unsigned int mode, unsigned int dev
+mknodat	259	297	324	33	4290	5249	288	288	33	33	int dirfd, const char *path, unsigned int mode, unsigned int dev
+mlock	149	150	150	228	4154	5146	150	150	228	228	const void *addr, unsigned long length
+mlock2	325	376	390	284	4359	5319	378	378	284	284	const void *addr, unsigned long length, int flags
+mlockall	151	152	152	230	4156	5148	152	152	230	230	int flags
+mmap	9	-	-	222	4090	5009	90	90	-	222	void *addr, unsigned long length, int prot, int flags, int fd, unsigned long offset
+mmap	-	90	-	-	-	-	-	-	-	-	void *args
+mmap2	-	192	192	-	4210	-	192	-	222	-	void *addr, unsigned long length, int prot, int flags, int fd, unsigned long page_offset
+modify_ldt	154	123	-	-	4123	-	123	123	-	-	int func, void *pointer, unsigned long count
+mount	165	21	21	40	4021	5160	21	21	40	40	const char *source, const char *target, const char *fstype, unsigned long flags, const void *data
+mount_setattr	442	442	442	442	4442	5442	442	442	442	442	int dirfd, const char *path, unsigned int flags, void *attr, unsigned long size
+move_mount	429	429	429	429	4429	5429	429	429	429	429	int from_dirfd, const char *from_path, int to_dirfd, const char *to_path, unsigned int flags
+move_pages	279	317	344	239	4308	5267	301	301	239	239	int pid, unsigned long count, void *pages, const int *nodes, int *status, int flags
+mprotect	10	125	125	226	4125	5010	125	125	226	226	void *addr, unsigned long length, int prot
+mpx	-	56	-	-	4056	-	56	56	-	-	?
+mq_getsetattr	245	-	279	185	4276	5235	267	267	185	185	int mqdes, const void *new_attr, void *old_attr
+mq_notify	244	-	278	184	4275	5234	266	266	184	184	int mqdes, const void *notification
+mq_open	240	277	274	180	4271	5230	262	262	180	180	const char *name, int flags, [unsigned int mode, void *attr]
+mq_timedreceive	243	-	277	183	4274	5233	265	265	-	183	int mqdes, char *message, unsigned long length, unsigned int *priority, const void *timeout
+mq_timedreceive_time64	-	419	419	-	4419	-	419	-	419	-	int mqdes, char *message, unsigned long length, unsigned int *priority, const void *timeout
+mq_timedsend	242	-	276	182	4273	5232	264	264	-	182	int mqdes, const char *message, unsigned long length, unsigned int priority, const void *timeout
+mq_timedsend_time64	-	418	418	-	4418	-	418	-	418	-	int mqdes, const char *message, unsigned long length, unsigned int priority, const void *timeout
+mq_unlink	241	-	275	181	4272	5231	263	263	181	181	const char *name
+mremap	25	163	163	216	4167	5024	163	163	216	216	void *old_addr, unsigned long old_length, unsigned long new_length, int flags, [void *new_addr]
+msgctl	71	402	304	187	4402	5069	402	402	187	187	int msqid, int command, void *buf
+msgget	68	399	303	186	4399	5066	399	399	186	186	int key, int flags
+msgrcv	70	401	302	188	4401	5068	401	401	188	188	int msqid, void *message, unsigned long size, long type, int flags
+msgsnd	69	400	301	189	4400	5067	400	400	189	189	int msqid, const void *message, unsigned long size, int flags
+msync	26	144	144	227	4144	5025	144	144	227	227	void *addr, unsigned long length, int flags
+multiplexer	-	-	-	-	-	-	201	201	-	-	?
+munlock	150	151	151	229	4155	5147	151	151	229	229	const void *addr, unsigned long length
+munlockall	152	153	153	231	4157	5149	153	153	231	231	void
+munmap	11	91	91	215	4091	5011	91	91	215	215	void *addr, unsigned long length
+name_to_handle_at	303	341	370	264	4339	5298	345	345	264	264	int dirfd, const char *path, void *handle, int *mount_id, int flags
+nanosleep	35	162	162	101	4166	5034	162	162	101	101	const void *request, void *remain
+newfstatat	262	-	-	79	-	5252	-	291	-	79	int dirfd, const char *path, void *statbuf, int flags
+nfsservctl	180	169	169	42	4189	5173	168	168	42	42	?
+nice	-	34	34	-	4034	-	34	34	-	-	int increment
+oldfstat	-	28	-	-	-	-	28	28	-	-	?
+oldlstat	-	84	-	-	-	-	84	84	-	-	?
+oldolduname	-	59	-	-	-	-	59	59	-	-	?
+oldstat	-	18	-	-	-	-	18	18	-	-	?
+olduname	-	109	-	-	-	-	109	109	-	-	?
+open	2	5	5	-	4005	5002	5	5	-	-	const char *path, int flags, [unsigned int mode]
+open_by_handle_at	304	342	371	265	4340	5299	346	346	265	265	int mount_fd, void *handle, int flags
+open_tree	428	428	428	428	4428	5428	428	428	428	428	int dirfd, const char *path, unsigned int flags
+openat	257	295	322	56	4288	5247	286	286	56	56	int dirfd, const char *path, int flags, [unsigned int mode]
+openat2	437	437	437	437	4437	5437	437	437	437	437	int dirfd, const char *path, void *how, unsigned long size
+pause	34	29	29	-	4029	5033	29	29	-	-	void
+pciconfig_iobase	-	-	271	-	-	-	200	200	-	-	?
+pciconfig_read	-	-	272	-	-	-	198	198	-	-	?
+pciconfig_write	-	-	273	-	-	-	199	199	-	-	?
+perf_event_open	298	336	364	241	4333	5292	319	319	241	241	void *attr, int pid, int cpu, int group_fd, unsigned long flags
+personality	135	136	136	92	4136	5132	136	136	92	92	unsigned int persona
+pidfd_getfd	438	438	438	438	4438	5438	438	438	438	438	int pidfd, int targetfd, unsigned int flags
+pidfd_open	434	434	434	434	4434	5434	434	434	434	434	int pid, unsigned int flags
+pidfd_send_signal	424	424	424	424	4424	5424	424	424	424	424	int pidfd, int sig, void *info, unsigned int flags
+pipe	22	42	42	-	-	-	42	42	-	-	int *pipefd
+pipe	-	-	-	-	4042	5021	-	-	-	-	void
+pipe2	293	331	359	59	4328	5287	317	317	59	59	int *pipefd, int flags
+pivot_root	155	217	218	41	4216	5151	203	203	41	41	const char *new_root, const char *put_old
+pkey_alloc	330	381	395	289	4364	5324	384	384	289	289	unsigned int flags, unsigned int access_rights
+pkey_free	331	382	396	290	4365	5325	385	385	290	290	int pkey
+pkey_mprotect	329	380	394	288	4363	5323	386	386	288	288	void *addr, unsigned long length, int prot, int pkey
+poll	7	168	168	-	4188	5007	167	167	-	-	void *fds, unsigned int count, int timeout
+ppoll	271	309	336	73	4302	5261	281	281	-	73	void *fds, unsigned int count, void *timeout, const void *sigmask, unsigned long sigsetsize
+ppoll_time64	-	414	414	-	4414	-	414	-	414	-	void *fds, unsigned int count, void *timeout, const void *sigmask, unsigned long sigsetsize
+prctl	157	172	172	167	4192	5153	171	171	167	167	int option, [unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5]
+pread64	17	180	180	67	4200	5016	179	179	67	67	int fd, void *buf, unsigned long count, loff_t offset
+preadv	295	333	361	69	4330	5289	320	320	69	69	int fd, const void *iov, unsigned long count, unsigned long offset_low, unsigned long offset_high
+preadv2	327	378	392	286	4361	5321	380	380	286	286	int fd, const void *iov, unsigned long count, unsigned long offset_low, unsigned long offset_high, int flags
+prlimit64	302	340	369	261	4338	5297	325	325	261	261	int pid, int resource, const void *new_limit, void *old_limit
+process_madvise	440	440	440	440	4440	5440	440	440	440	440	int pidfd, const void *iov, unsigned long count, int advice, unsigned int flags
+process_mrelease	448	448	448	448	4448	5448	448	448	448	448	int pidfd, unsigned int flags
+process_vm_readv	310	347	376	270	4345	5304	351	351	270	270	int pid, const void *local, unsigned long local_count, const void *remote, unsigned long remote_count, unsigned long flags
+process_vm_writev	311	348	377	271	4346	5305	352	352	271	271	int pid, const void *local, unsigned long local_count, const void *remote, unsigned long remote_count, unsigned long flags
+prof	-	44	-	-	4044	-	44	44	-	-	?
+profil	-	98	-	-	4098	-	98	98	-	-	?
+pselect6	270	308	335	72	4301	5260	280	280	-	72	int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout, const void *sigmask
+pselect6_time64	-	413	413	-	4413	-	413	-	413	-	int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout, const void *sigmask
+ptrace	101	26	26	117	4026	5099	26	26	117	117	long request, int pid, [void *addr, void *data]
+putpmsg	182	189	-	-	4209	5175	188	188	-	-	?
+pwrite64	18	181	181	68	4201	5017	180	180	68	68	int fd, const void *buf, unsigned long count, loff_t offset
+pwritev	296	334	362	70	4331	5290	321	321	70	70	int fd, const void *iov, unsigned long count, unsigned long offset_low, unsigned long offset_high
+pwritev2	328	379	393	287	4362	5322	381	381	287	287	int fd, const void *iov, unsigned long count, unsigned long offset_low, unsigned long offset_high, int flags
+query_module	178	167	-	-	4187	5171	166	166	-	-	?
+quotactl	179	131	131	60	4131	5172	131	131	60	60	int command, const char *special, int id, [void *addr]
+read	0	3	3	63	4003	5000	3	3	63	63	int fd, void *buf, unsigned long count
+readahead	187	225	225	213	4223	5179	191	191	213	213	int fd, loff_t offset, unsigned long count
+readdir	-	89	-	-	4089	-	89	89	-	-	int fd, void *dirp, unsigned int count
+readlink	89	85	85	-	4085	5087	85	85	-	-	const char *path, char *buf, unsigned long size
+readlinkat	267	305	332	78	4298	5257	296	296	78	78	int dirfd, const char *path, char *buf, unsigned long size
+readv	19	145	145	65	4145	5018	145	145	65	65	int fd, const void *iov, unsigned long count
+reboot	169	88	88	142	4088	5164	88	88	142	142	int magic, int magic2, int command, [void *arg]
+recv	-	-	291	-	4175	-	336	336	-	-	int sockfd, void *buf, unsigned long length, int flags
+recvfrom	45	371	292	207	4176	5044	337	337	207	207	int sockfd, void *buf, unsigned long length, int flags, void *addr, unsigned int *addrlen
+recvmmsg	299	337	365	243	4335	5294	343	343	-	243	int sockfd, void *messages, unsigned int count, int flags, void *timeout
+recvmmsg_time64	-	417	417	-	4417	-	417	-	417	-	int sockfd, void *messages, unsigned int count, int flags, void *timeout
+recvmsg	47	372	297	212	4177	5046	342	342	212	212	int sockfd, void *message, int flags
+remap_file_pages	216	257	253	234	4251	5210	239	239	234	234	void *addr, unsigned long size, int prot, unsigned long page_offset, int flags
+removexattr	197	235	235	14	4233	5189	218	218	14	14	const char *path, const char *name
+rename	82	38	38	-	4038	5080	38	38	-	-	const char *oldpath, const char *newpath
+renameat	264	302	329	38	4295	5254	293	293	-	-	int olddirfd, const char *oldpath, int newdirfd, const char *newpath
+renameat2	316	353	382	276	4351	5311	357	357	276	276	int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags
+request_key	249	287	310	218	4281	5240	270	270	218	218	const char *type, const char *description, const char *callout, int keyring
+restart_syscall	219	0	0	128	4253	5213	0	0	128	128	void
+riscv_flush_icache	-	-	-	-	-	-	-	-	259	259	unsigned long start, unsigned long end, unsigned long flags
+rmdir	84	40	40	-	4040	5082	40	40	-	-	const char *path
+rseq	334	386	398	293	4367	5327	387	387	293	293	void *rseq, unsigned int length, int flags, unsigned int signature
+rt_sigaction	13	174	174	134	4194	5013	173	173	134	134	int sig, const void *action, void *old_action, unsigned long sigsetsize
+rt_sigpending	127	176	176	136	4196	5125	175	175	136	136	void *set, unsigned long sigsetsize
+rt_sigprocmask	14	175	175	135	4195	5014	174	174	135	135	int how, const void *set, void *old_set, unsigned long sigsetsize
+rt_sigqueueinfo	129	178	178	138	4198	5127	177	177	138	138	int pid, int sig, void *info
+rt_sigreturn	15	173	173	139	4193	5211	172	172	139	139	void
+rt_sigsuspend	130	179	179	133	4199	5128	178	178	133	133	const void *set, unsigned long sigsetsize
+rt_sigtimedwait	128	177	177	137	4197	5126	176	176	-	137	const void *set, void *info, const void *timeout, unsigned long sigsetsize
+rt_sigtimedwait_time64	-	421	421	-	4421	-	421	-	421	-	const void *set, void *info, const void *timeout, unsigned long sigsetsize
+rt_tgsigqueueinfo	297	335	363	240	4332	5291	322	322	240	240	int tgid, int tid, int sig, void *info
+rtas	-	-	-	-	-	-	255	255	-	-	?
+sched_get_priority_max	146	159	159	125	4163	5143	159	159	125	125	int policy
+sched_get_priority_min	147	160	160	126	4164	5144	160	160	126	126	int policy
+sched_getaffinity	204	242	242	123	4240	5196	223	223	123	123	int pid, unsigned int length, unsigned long *mask
+sched_getattr	315	352	381	275	4350	5310	356	356	275	275	int pid, void *attr, unsigned int size, unsigned int flags
+sched_getparam	143	155	155	121	4159	5140	155	155	121	121	int pid, void *param
+sched_getscheduler	145	157	157	120	4161	5142	157	157	120	120	int pid
+sched_rr_get_interval	148	161	161	127	4165	5145	161	161	-	127	int pid, void *interval
+sched_rr_get_interval_time64	-	423	423	-	4423	-	423	-	423	-	int pid, void *interval
+sched_setaffinity	203	241	241	122	4239	5195	222	222	122	122	int pid, unsigned int length, const unsigned long *mask
+sched_setattr	314	351	380	274	4349	5309	355	355	274	274	int pid, void *attr, unsigned int flags
+sched_setparam	142	154	154	118	4158	5139	154	154	118	118	int pid, const void *param
+sched_setscheduler	144	156	156	119	4160	5141	156	156	119	119	int pid, int policy, const void *param
+sched_yield	24	158	158	124	4162	5023	158	158	124	124	void
+seccomp	317	354	383	277	4352	5312	358	358	277	277	unsigned int operation, unsigned int flags, void *args
+security	185	-	-	-	-	-	-	-	-	-	?
+select	-	-	-	-	-	-	82	-	-	-	?
+select	23	-	-	-	-	-	-	82	-	-	int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout
+select	-	82	-	-	-	-	-	-	-	-	void *args
+semctl	66	394	300	191	4394	5064	394	394	191	191	int semid, int semnum, int command, [unsigned long arg]
+semget	64	393	299	190	4393	5062	393	393	190	190	int key, int count, int flags
+semop	65	-	298	193	-	5063	-	-	193	193	int semid, void *operations, unsigned int count
+semtimedop	220	-	312	192	-	5214	-	392	-	192	int semid, void *operations, unsigned int count, const void *timeout
+semtimedop_time64	-	420	420	-	4420	-	420	-	420	-	int semid, void *operations, unsigned int count, const void *timeout
+send	-	-	289	-	4178	-	334	334	-	-	int sockfd, const void *buf, unsigned long length, int flags
+sendfile	40	187	187	71	4207	5039	186	186	-	71	int out_fd, int in_fd, void *offset, unsigned long count
+sendfile64	-	239	239	-	4237	-	226	-	71	-	int out_fd, int in_fd, void *offset, unsigned long count
+sendmmsg	307	345	374	269	4343	5302	349	349	269	269	int sockfd, void *messages, unsigned int count, int flags
+sendmsg	46	370	296	211	4179	5045	341	341	211	211	int sockfd, const void *message, int flags
+sendto	44	369	290	206	4180	5043	335	335	206	206	int sockfd, const void *buf, unsigned long length, int flags, const void *addr, unsigned int addrlen
+set_mempolicy	238	276	321	237	4270	5229	261	261	237	237	int mode, const unsigned long *nodemask, unsigned long maxnode
+set_mempolicy_home_node	450	450	450	450	4450	5450	450	450	450	450	unsigned long start, unsigned long length, unsigned long home_node, unsigned long flags
+set_robust_list	273	311	338	99	4309	5268	300	300	99	99	void *head, unsigned long length
+set_thread_area	205	243	-	-	4283	5242	-	-	-	-	void *info
+set_tid_address	218	258	256	96	4252	5212	232	232	96	96	int *tidptr
+set_tls	-	-	983045	-	-	-	-	-	-	-	void *tls
+setdomainname	171	121	121	162	4121	5166	121	121	162	162	const char *name, int length
+setfsgid	123	139	139	152	4139	5121	139	139	152	152	unsigned int gid
+setfsgid32	-	216	216	-	-	-	-	-	-	-	unsigned int gid
+setfsuid	122	138	138	151	4138	5120	138	138	151	151	unsigned int uid
+setfsuid32	-	215	215	-	-	-	-	-	-	-	unsigned int uid
+setgid	106	46	46	144	4046	5104	46	46	144	144	unsigned int gid
+setgid32	-	214	214	-	-	-	-	-	-	-	unsigned int gid
+setgroups	116	81	81	159	4081	5114	81	81	159	159	int size, const void *list
+setgroups32	-	206	206	-	-	-	-	-	-	-	int size, const void *list
+sethostname	170	74	74	161	4074	5165	74	74	161	161	const char *name, int length
+setitimer	38	104	104	103	4104	5036	104	104	103	103	int which, const void *new_value, void *old_value
+setns	308	346	375	268	4344	5303	350	350	268	268	int fd, int type
+setpgid	109	57	57	154	4057	5107	57	57	154	154	int pid, int pgid
+setpriority	141	97	97	140	4097	5138	97	97	140	140	int which, int who, int priority
+setregid	114	71	71	143	4071	5112	71	71	143	143	unsigned int rgid, unsigned int egid
+setregid32	-	204	204	-	-	-	-	-	-	-	unsigned int rgid, unsigned int egid
+setresgid	119	170	170	149	4190	5117	169	169	149	149	unsigned int rgid, unsigned int egid, unsigned int sgid
+setresgid32	-	210	210	-	-	-	-	-	-	-	unsigned int rgid, unsigned int egid, unsigned int sgid
+setresuid	117	164	164	147	4185	5115	164	164	147	147	unsigned int ruid, unsigned int euid, unsigned int suid
+setresuid32	-	208	208	-	-	-	-	-	-	-	unsigned int ruid, unsigned int euid, unsigned int suid
+setreuid	113	70	70	145	4070	5111	70	70	145	145	unsigned int ruid, unsigned int euid
+setreuid32	-	203	203	-	-	-	-	-	-	-	unsigned int ruid, unsigned int euid
+setrlimit	160	75	75	164	4075	5155	75	75	-	164	int resource, const void *limit
+setsid	112	66	66	157	4066	5110	66	66	157	157	void
+setsockopt	54	366	294	208	4181	5053	339	339	208	208	int sockfd, int level, int option, const void *value, unsigned int length
+settimeofday	164	-	-	170	-	5159	-	79	-	170	const void *time, const void *zone
+settimeofday_time32	-	79	79	-	4079	-	79	-	-	-	const void *time, const void *zone
+setuid	105	23	23	146	4023	5103	23	23	146	146	unsigned int uid
+setuid32	-	213	213	-	-	-	-	-	-	-	unsigned int uid
+setxattr	188	226	226	5	4224	5180	209	209	5	5	const char *path, const char *name, const void *value, unsigned long size, int flags
+sgetmask	-	68	-	-	4068	-	68	68	-	-	void
+shmat	30	397	305	196	4397	5029	397	397	196	196	int shmid, const void *addr, int flags
+shmctl	31	396	308	195	4396	5030	396	396	195	195	int shmid, int command, void *buf
+shmdt	67	398	306	197	4398	5065	398	398	197	197	const void *addr
+shmget	29	395	307	194	4395	5028	395	395	194	194	int key, unsigned long size, int flags
+shutdown	48	373	293	210	4182	5047	338	338	210	210	int sockfd, int how
+sigaction	-	67	67	-	4067	-	67	67	-	-	int sig, const void *action, void *old_action
+sigaltstack	131	186	186	132	4206	5129	185	185	132	132	const void *new_stack, void *old_stack
+signal	-	48	-	-	4048	-	48	48	-	-	int sig, void *handler
+signalfd	282	321	349	-	4317	5276	305	305	-	-	int fd, const void *mask, unsigned long sigsetsize
+signalfd4	289	327	355	74	4324	5283	313	313	74	74	int fd, const void *mask, unsigned long sigsetsize, int flags
+sigpending	-	73	73	-	4073	-	73	73	-	-	void *set
+sigprocmask	-	126	126	-	4126	-	126	126	-	-	int how, const void *set, void *old_set
+sigreturn	-	119	119	-	4119	-	119	119	-	-	void
+sigsuspend	-	72	72	-	4072	-	72	72	-	-	?
+socket	41	359	281	198	4183	5040	326	326	198	198	int domain, int type, int protocol
+socketcall	-	102	-	-	4102	-	102	102	-	-	int call, unsigned long *args
+socketpair	53	360	288	199	4184	5052	333	333	199	199	int domain, int type, int protocol, int *sockets
+splice	275	313	340	76	4304	5263	283	283	76	76	int fd_in, void *offset_in, int fd_out, void *offset_out, unsigned long length, unsigned int flags
+spu_create	-	-	-	-	-	-	279	279	-	-	?
+spu_run	-	-	-	-	-	-	278	278	-	-	?
+ssetmask	-	69	-	-	4069	-	69	69	-	-	int mask
+stat	4	106	106	-	4106	5004	106	106	-	-	const char *path, void *statbuf
+stat64	-	195	195	-	4213	-	195	-	-	-	const char *path, void *statbuf
+statfs	137	99	99	43	4099	5134	99	99	-	43	const char *path, void *buf
+statfs64	-	268	266	-	4255	-	252	252	43	-	const char *path, unsigned long size, void *buf
+statx	332	383	397	291	4366	5326	383	383	291	291	int dirfd, const char *path, int flags, unsigned int mask, void *statxbuf
+stime	-	25	-	-	4025	-	25	25	-	-	const void *time
+stty	-	31	-	-	4031	-	31	31	-	-	?
+subpage_prot	-	-	-	-	-	-	310	310	-	-	?
+swapcontext	-	-	-	-	-	-	249	249	-	-	?
+swapoff	168	115	115	225	4115	5163	115	115	225	225	const char *path
+swapon	167	87	87	224	4087	5162	87	87	224	224	const char *path, int flags
+switch_endian	-	-	-	-	-	-	363	363	-	-	?
+symlink	88	83	83	-	4083	5086	83	83	-	-	const char *target, const char *linkpath
+symlinkat	266	304	331	36	4297	5256	295	295	36	36	const char *target, int newdirfd, const char *linkpath
+sync	162	36	36	81	4036	5157	36	36	81	81	void
+sync_file_range	277	314	-	84	4305	5264	-	-	84	84	int fd, loff_t offset, loff_t length, unsigned int flags
+sync_file_range2	-	-	341	-	-	-	308	308	-	-	int fd, unsigned int flags, loff_t offset, loff_t length
+syncfs	306	344	373	267	4342	5301	348	348	267	267	int fd
+sys_debug_setcontext	-	-	-	-	-	-	256	256	-	-	?
+sys_setaltroot	-	285	-	-	-	-	-	-	-	-	?
+sysfs	139	135	135	-	4135	5136	135	135	-	-	int option, unsigned long arg1, unsigned long arg2
+sysinfo	99	116	116	179	4116	5097	116	116	179	179	void *info
+syslog	103	103	103	116	4103	5101	103	103	116	116	int type, char *buf, int length
+sysmips	-	-	-	-	4149	5199	-	-	-	-	?
+tee	276	315	342	77	4306	5265	284	284	77	77	int fd_in, int fd_out, unsigned long length, unsigned int flags
+tgkill	234	270	268	131	4266	5225	250	250	131	131	int tgid, int tid, int sig
+time	201	13	-	-	4013	-	13	13	-	-	void *time
+timer_create	222	259	257	107	4257	5216	240	240	107	107	int clock, void *event, void *timer
+timer_delete	226	263	261	111	4261	5220	244	244	111	111	int timer
+timer_getoverrun	225	262	260	109	4260	5219	243	243	109	109	int timer
+timer_gettime	224	-	-	108	-	5218	-	242	-	108	int timer, void *value
+timer_gettime32	-	261	259	-	4259	-	242	-	-	-	int timer, void *value
+timer_gettime64	-	408	408	-	4408	-	408	-	408	-	int timer, void *value
+timer_settime	223	-	-	110	-	5217	-	241	-	110	int timer, int flags, const void *new_value, void *old_value
+timer_settime32	-	260	258	-	4258	-	241	-	-	-	int timer, int flags, const void *new_value, void *old_value
+timer_settime64	-	409	409	-	4409	-	409	-	409	-	int timer, int flags, const void *new_value, void *old_value
+timerfd	-	-	-	-	4318	5277	-	-	-	-	?
+timerfd_create	283	322	350	85	4321	5280	306	306	85	85	int clock, int flags
+timerfd_gettime	287	-	-	87	-	5281	-	312	-	87	int fd, void *value
+timerfd_gettime32	-	326	354	-	4322	-	312	-	-	-	int fd, void *value
+timerfd_gettime64	-	410	410	-	4410	-	410	-	410	-	int fd, void *value
+timerfd_settime	286	-	-	86	-	5282	-	311	-	86	int fd, int flags, const void *new_value, void *old_value
+timerfd_settime32	-	325	353	-	4323	-	311	-	-	-	int fd, int flags, const void *new_value, void *old_value
+timerfd_settime64	-	411	411	-	4411	-	411	-	411	-	int fd, int flags, const void *new_value, void *old_value
+times	100	43	43	153	4043	5098	43	43	153	153	void *buf
+tkill	200	238	238	130	4236	5192	208	208	130	130	int tid, int sig
+truncate	76	92	92	45	4092	5074	92	92	-	45	const char *path, unsigned long length
+truncate64	-	193	193	-	4211	-	193	-	45	-	const char *path, loff_t length
+tuxcall	184	-	-	-	-	-	225	225	-	-	?
+ugetrlimit	-	191	191	-	-	-	190	190	-	-	int resource, void *limit
+ulimit	-	58	-	-	4058	-	58	58	-	-	?
+umask	95	60	60	166	4060	5093	60	60	166	166	unsigned int mask
+umount	-	22	-	-	4022	-	22	22	-	-	const char *target
+umount2	166	52	52	39	4052	5161	52	52	39	39	const char *target, int flags
+uname	63	122	122	160	4122	5061	122	122	160	160	void *buf
+unlink	87	10	10	-	4010	5085	10	10	-	-	const char *path
+unlinkat	263	301	328	35	4294	5253	292	292	35	35	int dirfd, const char *path, int flags
+unshare	272	310	337	97	4303	5262	282	282	97	97	unsigned long flags
+uselib	134	86	86	-	4086	-	86	86	-	-	const char *library
+userfaultfd	323	374	388	282	4357	5317	364	364	282	282	int flags
+usr26	-	-	983043	-	-	-	-	-	-	-	?
+usr32	-	-	983044	-	-	-	-	-	-	-	?
+ustat	136	62	62	-	4062	5133	62	62	-	-	unsigned int dev, void *buf
+utime	132	30	-	-	4030	5130	30	30	-	-	const char *path, const void *times
+utimensat	280	320	348	88	4316	5275	304	304	-	88	int dirfd, const char *path, const void *times, int flags
+utimensat_time64	-	412	412	-	4412	-	412	-	412	-	int dirfd, const char *path, const void *times, int flags
+utimes	235	271	269	-	4267	5226	251	251	-	-	const char *path, const void *times
+vfork	58	190	190	-	-	-	189	189	-	-	void
+vhangup	153	111	111	58	4111	5150	111	111	58	58	void
+vm86	-	166	-	-	4113	-	113	113	-	-	?
+vm86old	-	113	-	-	-	-	-	-	-	-	?
+vmsplice	278	316	343	75	4307	5266	285	285	75	75	int fd, const void *iov, unsigned long count, unsigned int flags
+vserver	236	273	313	-	4277	5236	-	-	-	-	?
+wait4	61	114	114	260	4114	5059	114	114	-	260	int pid, int *status, int options, void *usage
+waitid	247	284	280	95	4278	5237	272	272	95	95	int type, int id, void *info, int options, void *usage
+waitpid	-	7	-	-	4007	-	7	7	-	-	int pid, int *status, int options
+write	1	4	4	64	4004	5001	4	4	64	64	int fd, const void *buf, unsigned long count
+writev	20	146	146	66	4146	5019	146	146	66	66	int fd, const void *iov, unsigned long count

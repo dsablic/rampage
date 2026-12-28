@@ -2631,6 +2631,12 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   read MIPS32, and the Thumb far-`bl` rule no longer takes a `jal` for a jump. 3-14 missed of about 250 in six
   programs, 9-20 of 2,061 in OpenWrt's `libc.so`, no false start inside a function. Left: a leaf behind its caller's
   own return (`wctomb`/`wcrtomb`), chains that jump backwards to one nobody has found (`strtod`/`strtox`).
+- [x] (2026-12-28) Linux system calls had no effects in the C: the number or the first argument read as the result, a
+  buffer the kernel fills kept its old value, and `exit_group` returned. Done on x86, x86-64, ARM, AArch64, MIPS o32
+  and n64, PowerPC and RISC-V: `system_calls.rs` finds the calls and their numbers, `JumpSleigh` emits each as a call
+  with a prototype model of the kernel's registers. Checked by eye on 14 to 22 wrappers of a static musl program for
+  each of eleven targets. Left, in need of a sample: MIPS n32, ARM's old ABI, SPARC and s390x, `call *_dl_sysinfo` in
+  static 32-bit glibc programs.
 - [ ] AArch64 and x86-64 programs without unwind tables (musl built without them, boot loaders): 10 to 18% of the
   functions of four small static programs are not found once `.eh_frame` is removed, none with it. `tail_starts` and
   `gap_starts` need an `EntryFrame` for them.

@@ -210,6 +210,8 @@ pub struct Project {
     /// The strings code points at, as the decompiler registers them (packed, see
     /// [`rampage_decompiler::worker::pack_strings`]), and the code pointer tables among them, found once.
     pub(crate) known_strings: OnceLock<(Vec<u64>, Vec<PointerTable>)>,
+    /// See [`crate::decompile`]: the operating system's calls in the image's code.
+    pub(crate) system_calls: OnceLock<Option<rampage_decompiler::worker::WorkerOperation>>,
     /// The embedded decompiler, built once over the executable segments on first use. Behind a mutex because
     /// Ghidra's decompiler is not thread-safe and a project is shared across threads.
     pub(crate) decompiler: std::sync::Mutex<crate::decompile::DecompilerState>,
@@ -525,6 +527,7 @@ impl Project {
             container_scan: OnceLock::new(),
             strings: OnceLock::new(),
             known_strings: OnceLock::new(),
+            system_calls: OnceLock::new(),
             decompiler: std::sync::Mutex::new(crate::decompile::DecompilerState::default()),
             packs: RwLock::default(),
             go_prototypes: OnceLock::new(),

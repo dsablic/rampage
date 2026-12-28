@@ -19,6 +19,7 @@ pub(crate) type StructureOutcome = Result<rampage_decompiler::StructuredResult, 
 /// Functions one worker process decompiles for [`Project::decompile_structures`].
 const STRUCTURE_BATCH: usize = 64;
 mod symbols;
+mod system_calls;
 mod tail_calls;
 mod types;
 

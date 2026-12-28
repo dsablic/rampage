@@ -186,6 +186,12 @@ Processor specifications are embedded: relocated executables need no external Gh
 Bundled Darwin ARM64 rules model declared narrow integer register inputs with signed/unsigned extension to 32 bits,
 without assuming values for the upper 32 bits. General variadic-call recovery remains separate.
 
+Linux system calls read as calls of the kernel's functions, `sys_write(1,"ready",5)`, on x86, x86-64, ARM, AArch64,
+MIPS, PowerPC and RISC-V: with the kernel's parameters, what it may write to memory, and the registers it keeps.
+`sys_call(number,…)` is one whose number the code does not fix, such as in a C library's `syscall`. On MIPS and
+PowerPC `__syscall_failed()` is the flag with which the kernel says that the call before it failed. An image counts as
+one for Linux by its dynamic linker, C library or ELF header, or, if static, by the calls it makes.
+
 Decompilation runs in a supervised `rampage-worker` process when one is installed beside `rampage` (or named by
 `RAMPAGE_WORKER`). **Without a worker, it runs in-process**, inside the server or CLI, without the worker's time,
 memory and output limits. The MCP server warns on stderr at startup when it finds no worker, and each `decompile`

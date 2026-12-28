@@ -11,6 +11,7 @@
 #include "tokens.hh"
 #include "results.hh"
 #include "local_variables.hh"
+#include "system_calls.hh"
 #include "type_hints.hh"
 #include "type_library.hh"
 
@@ -326,6 +327,7 @@ class JumpSleigh : public Sleigh {
         const JumpSleigh &sleigh;
         PcodeEmit &next;
         const StackProbe probe;
+        bool called = false;  // whether the instruction was a system call, already passed on
 
     public:
         JumpEmit(const JumpSleigh &translator, PcodeEmit &emit, const StackProbe &stackProbe)
@@ -333,6 +335,17 @@ class JumpSleigh : public Sleigh {
         void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
             VarnodeData target;
             std::vector<VarnodeData> known;
+            // What comes behind the call is how the specification says that it does not know what it does.
+            if (called) return;
+            const auto call = sleigh.systemCalls.find(addr.getOffset());
+            if (call != sleigh.systemCalls.end()) {
+                if (opc == CPUI_CALLOTHER || opc == CPUI_CALLIND) {
+                    called = true;
+                    sleigh.systemCall(addr, call->second, next);
+                } else if (opc == CPUI_CBRANCH || (outvar != nullptr && outvar->space == sleigh.getUniqueSpace()))
+                    next.dump(addr, opc, outvar, vars, isize);  // Its condition, without the return address
+                return;
+            }
             if (probe.found) {
                 if (probe.atCall) return;  // With what it pushes
                 const VarnodeData size = sleigh.getRegister(probe.size);
@@ -478,6 +491,22 @@ class JumpSleigh : public Sleigh {
         emit.dump(site, CPUI_BRANCHIND, nullptr, &target, 1);
     }
 
+    // The call that a system call at `site` is, of the function at `function`, and the flag that says whether it failed.
+    void systemCall(const Address &site, uintb function, PcodeEmit &emit) const {
+        VarnodeData target{getDefaultCodeSpace(), function, getDefaultCodeSpace()->getAddrSize()};
+        emit.dump(site, CPUI_CALL, nullptr, &target, 1);
+        if (systemCallError.space == nullptr) return;
+        VarnodeData operation{getConstantSpace(), ownOperation(1), 4}, flag = systemCallError;
+        emit.dump(site, CPUI_CALLOTHER, &flag, &operation, 1);
+    }
+
+    // The index of one of the operations getUserOpNames adds.
+    uintb ownOperation(size_t which) const {
+        vector<string> names;
+        Sleigh::getUserOpNames(names);
+        return names.size() + which;
+    }
+
 public:
     // Call instructions that only jump (rampage_decomp_far_jumps), in order.
     std::vector<uintb> farJumps;
@@ -502,15 +531,20 @@ public:
     // An edge is placed once an instruction is translated: the modes of the code are known by then.
     mutable std::vector<Resume> unplaced;
     mutable std::vector<ResumeEdge> edges;
+    // The instructions that call the operating system, with the function each is a call of, and the register that is set
+    // if a call failed, if there is one (rampage_decomp_system_call).
+    std::map<uintb, uintb> systemCalls;
+    VarnodeData systemCallError{nullptr, 0, 0};
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
 
     JumpSleigh(LoadImage *image, ContextDatabase *database) : Sleigh(image, database), image(image) {}
 
-    // The language's operations, and the one a resume is emitted with.
+    // The language's operations, and those a resume and a system call are emitted with.
     void getUserOpNames(vector<string> &names) const override {
         Sleigh::getUserOpNames(names);
         names.push_back("__builtin_setjmp");
+        names.push_back(rampage::systemCallFailed);
     }
 
     int4 oneInstruction(PcodeEmit &emit, const Address &address) const override {
@@ -526,10 +560,8 @@ public:
 private:
     // `if (__builtin_setjmp() != 0) goto target;`
     void resume(const Address &site, uintb target, PcodeEmit &emit) const {
-        vector<string> names;
-        Sleigh::getUserOpNames(names);
         const uintb temporary = getUniqueStart(Translate::INJECT);
-        VarnodeData operation{getConstantSpace(), names.size(), 4};
+        VarnodeData operation{getConstantSpace(), ownOperation(0), 4};
         VarnodeData returned{getUniqueSpace(), temporary, 4};
         emit.dump(site, CPUI_CALLOTHER, &returned, &operation, 1);
         VarnodeData compared[] = {returned, {getConstantSpace(), 0, 4}};
@@ -600,7 +632,7 @@ private:
         const StackProbe probe =
             address.getSpace() == getDefaultCodeSpace() ? stackProbe(address.getOffset()) : StackProbe();
         const bool none = !probe.found && !pcThunks && farJumps.empty() && switchHelpers.empty() && stubTargets.empty()
-            && knownTargets.empty();
+            && knownTargets.empty() && systemCalls.empty();
         if (none || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
         JumpEmit jumps(*this, emit, probe);
@@ -744,6 +776,9 @@ public:
     uintb modeFlags = 0;
     // Functions with the C library's prototype for their name, not one somebody gave.
     std::set<Address> runtimePrototypes;
+    bool systemCall(const Address &site) const override {
+        return jumpSleigh().systemCalls.count(site.getOffset()) != 0;
+    }
     bool libraryPrototype(const Address &callee) const override { return runtimePrototypes.count(callee) != 0; }
     int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const override;
 
@@ -967,6 +1002,11 @@ struct Handle {
     uintb nextExternal = 0;
     std::map<uintb, ExternRefSymbol *> imports;
     std::map<uintb, uintb> externalSlots;
+    // How the image calls the system, the functions of these calls, which lie nowhere, and their models by the arguments
+    // they have at most and whether the number is one.
+    std::unique_ptr<rampage::SystemCallRegisters> systemCallRegisters;
+    std::set<uintb> systemCallEntries;
+    std::map<std::pair<uint32_t, bool>, ProtoModel *> systemCallModels;
     std::vector<rampage::Token> tokens;
     std::string results;
     std::string typeResult;
@@ -4279,7 +4319,9 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         std::unique_ptr<rampage::TokenEmitter> emitter(new rampage::TokenEmitter(handle->tokens));
         arch->printer().setEmitter(emitter.get());
         handle->emitter = emitter.release();
-        handle->nextExternal = arch->getDefaultCodeSpace()->getHighest();
+        // Not at the very end: constants like -1 would read as the function there.
+        const uintb highest = arch->getDefaultCodeSpace()->getHighest();
+        handle->nextExternal = highest < 0xffffffff ? highest : highest - (highest >> 8) - 0x123456;
         Handle *owner = handle.get();
         arch->commentArguments = [owner](const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
                                          std::vector<std::string> &after) {
@@ -4342,6 +4384,28 @@ const char *rampage_decomp_symbol(void *h, uint64_t addr, const char *name) noex
     });
 }
 
+// An address of no mapped byte and no function, for one that has none in the image.
+static uintb externalAddress(Handle *handle) {
+    AddrSpace *space = handle->arch->getDefaultCodeSpace();
+    Scope *global = handle->arch->symboltab->getGlobalScope();
+    const uintb size = handle->arch->min_funcsymbol_size;
+    if (handle->nextExternal < size) throw LowlevelError("No address available for external function");
+    uintb candidate = (handle->nextExternal - (size - 1)) / size * size;
+    bool free = false;
+    uintb attempts = 0;
+    while (candidate >= size && !free && attempts++ < 65536) {
+        free = global->findOverlap(Address(space, candidate), size) == nullptr;
+        for (uintb offset = 0; offset < size; ++offset) {
+            if (handle->arch->mapped(candidate + offset)
+                || global->queryFunction(Address(space, candidate + offset)) != nullptr) free = false;
+        }
+        if (!free) candidate -= size;
+    }
+    if (!free) throw LowlevelError("No address available for external function");
+    handle->nextExternal = candidate - 1;
+    return candidate;
+}
+
 const char *rampage_decomp_import(void *h, uint64_t slot, uint64_t target, uint8_t hasTarget,
                                 const char *name) noexcept {
     Handle *handle = static_cast<Handle *>(h);
@@ -4351,22 +4415,7 @@ const char *rampage_decomp_import(void *h, uint64_t slot, uint64_t target, uint8
         if (handle->imports.find(slot) != handle->imports.end())
             throw LowlevelError("Import slot is already registered");
         if (hasTarget == 0) {
-            uintb size = handle->arch->min_funcsymbol_size;
-            if (handle->nextExternal < size) throw LowlevelError("No address available for external function");
-            uintb candidate = (handle->nextExternal - (size - 1)) / size * size;
-            bool free = false;
-            uintb attempts = 0;
-            while (candidate >= size && !free && attempts++ < 65536) {
-                free = global->findOverlap(Address(space, candidate), size) == nullptr;
-                for (uintb offset = 0; offset < size; ++offset) {
-                    if (handle->arch->mapped(candidate + offset)
-                        || global->queryFunction(Address(space, candidate + offset)) != nullptr) free = false;
-                }
-                if (!free) candidate -= size;
-            }
-            if (!free) throw LowlevelError("No address available for external function");
-            target = candidate;
-            handle->nextExternal = candidate - 1;
+            target = externalAddress(handle);
             nativeMutation = true;
             global->addFunction(Address(space, target), name);
             handle->externalSlots[target] = slot;
@@ -4394,6 +4443,52 @@ const char *rampage_decomp_prototype(void *h, uint64_t addr, uint8_t indirect, u
         std::set<Address> &runtimes = handle->arch->runtimePrototypes;
         if (runtime != 0) runtimes.insert(function->getAddress());
         else runtimes.erase(function->getAddress());
+    });
+}
+
+// Says how the image's system calls take their number and arguments, return their result, say that they failed (a
+// register's name, or an empty text) and what they destroy: names of registers, separated by spaces. Arguments that do
+// not fit lie at `stack` from the stack pointer, unless that is 0. Once for a decompiler.
+const char *rampage_decomp_system_call_registers(void *h, const char *number, const char *arguments, const char *result,
+                                                 const char *error, const char *clobbered, uint32_t stack) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        if (handle->systemCallRegisters != nullptr) throw LowlevelError("System calls are already described");
+        const auto words = [](const char *text) {
+            std::istringstream source(text);
+            return std::vector<std::string>(std::istream_iterator<std::string>(source), {});
+        };
+        const rampage::SystemCallRegisters registers{number, words(arguments), result, words(clobbered), error,
+                                                     int(stack)};
+        VarnodeData flag{nullptr, 0, 0};
+        if (!registers.error.empty()) flag = handle->arch->translate->getRegister(registers.error);
+        nativeMutation = true;
+        handle->arch->jumpSleigh().systemCallError = flag;
+        handle->systemCallRegisters = std::make_unique<rampage::SystemCallRegisters>(registers);
+    });
+}
+
+// Makes the `count` instructions at `sites` calls of one function, declared by `text`, with at most `most` arguments
+// unless that is 0; if `numbered`, its first parameter is the system call's number.
+const char *rampage_decomp_system_call(void *h, const char *text, uint32_t most, uint8_t numbered, uint8_t noReturn,
+                                       const uint64_t *sites, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        if (handle->systemCallRegisters == nullptr) throw LowlevelError("System calls are not described");
+        PrototypePieces pieces = rampage::declaredPrototype(handle->arch, text);
+        nativeMutation = true;
+        ProtoModel *&model = handle->systemCallModels[{most, numbered != 0}];
+        if (model == nullptr)
+            model = rampage::systemCallModel(*handle->arch, *handle->systemCallRegisters, most, numbered != 0);
+        pieces.model = model;
+        const uintb entry = externalAddress(handle);
+        FunctionSymbol *symbol = handle->arch->symboltab->getGlobalScope()->addFunction(
+            Address(handle->arch->getDefaultCodeSpace(), entry), pieces.name);
+        FuncProto &prototype = symbol->getFunction()->getFuncProto();
+        prototype.setPieces(pieces);
+        prototype.setNoReturn(noReturn != 0);
+        handle->systemCallEntries.insert(entry);
+        for (size_t i = 0; i < count; ++i) handle->arch->jumpSleigh().systemCalls[sites[i]] = entry;
     });
 }
 
@@ -5330,12 +5425,13 @@ static char *decompileFunction(void *h, uint64_t addr, const char *name, uint8_t
         nativeMutation = false;
         rampage::collectFlow(fd, handle->tokens);
         nativeMutation = true;
-        handle->results = rampage::collectResults(fd, handle->externalSlots, &savedLocals);
+        handle->results = rampage::collectResults(fd, handle->externalSlots, &savedLocals, handle->systemCallEntries);
         nativeMutation = false;
         for (auto &token : handle->tokens) {
             if (!token.hasAddress || (token.kind != "call" && token.kind != "function")) continue;
             auto external = handle->externalSlots.find(token.address);
             if (external != handle->externalSlots.end()) token.address = external->second;
+            if (handle->systemCallEntries.count(token.address) != 0) token.hasAddress = false;
         }
         nativeMutation = true;
         rampage::restoreLocals(fd->getScopeLocal(), savedLocals);

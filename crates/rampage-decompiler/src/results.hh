@@ -731,7 +731,8 @@ inline std::map<ghidra::int4, FieldUse> fieldUses(ghidra::Funcdata *function, co
 
 inline std::string collectResults(ghidra::Funcdata *function,
                                   const std::map<ghidra::uintb, ghidra::uintb> &externalSlots = {},
-                                  const std::vector<SavedLocal> *saved = nullptr) {
+                                  const std::vector<SavedLocal> *saved = nullptr,
+                                  const std::set<ghidra::uintb> &systemCalls = {}) {
     using namespace results_detail;
     if (function == nullptr) throw ghidra::LowlevelError("Missing function for structured result");
     Json json;
@@ -885,6 +886,7 @@ inline std::string collectResults(ghidra::Funcdata *function,
         const auto &target = call->getEntryAddress();
         auto external = target.isInvalid() ? externalSlots.end() : externalSlots.find(target.getOffset());
         if (external != externalSlots.end()) json.number(external->second);
+        else if (!target.isInvalid() && systemCalls.count(target.getOffset()) != 0) json.append("null");
         else json.address(target);
         json.append(",\"name\":");
         if (!call->getName().empty()) json.quote(call->getName());

@@ -566,6 +566,24 @@ unsafe extern "C" {
     ) -> *const c_char;
     fn rampage_decomp_resumes(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_switch_cases(handle: *mut Opaque, words: *const u64, count: usize) -> *const c_char;
+    fn rampage_decomp_system_call_registers(
+        handle: *mut Opaque,
+        number: *const c_char,
+        arguments: *const c_char,
+        result: *const c_char,
+        error: *const c_char,
+        clobbered: *const c_char,
+        stack: u32,
+    ) -> *const c_char;
+    fn rampage_decomp_system_call(
+        handle: *mut Opaque,
+        text: *const c_char,
+        most: u32,
+        numbered: u8,
+        no_return: u8,
+        sites: *const u64,
+        count: usize,
+    ) -> *const c_char;
     fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
     fn rampage_decomp_strings(
@@ -796,6 +814,36 @@ pub struct ClassRecord {
     pub members: Vec<ClassMember>,
 }
 
+/// Where an operating system's calls take and return values, by the names the processor's specification gives the
+/// registers; lists are separated by spaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemCallRegisters {
+    pub number: String,
+    pub arguments: String,
+    pub result: String,
+    /// The register that is set if the call failed; empty where the result says so.
+    pub error: String,
+    /// What the kernel destroys besides `result` and `error`. It keeps all others.
+    pub clobbered: String,
+    /// Where further arguments lie, from the stack pointer; 0 if none do.
+    pub stack: u32,
+}
+
+/// One of the operating system's calls and the instructions that make it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemCall {
+    /// A C declaration.
+    pub declaration: String,
+    /// The arguments it has at most, if the declaration ends with `...`; 0 for as many as there may be.
+    pub most: u32,
+    /// The first parameter is the call's number.
+    pub numbered: bool,
+    pub no_return: bool,
+    pub sites: Vec<u64>,
+}
+
 /// What the decompiler infers about a function's direct callees before decompiling it. Off by default: Ghidra then
 /// takes each callee's effects from the calling convention and its parameters from each call site alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1022,6 +1070,47 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: the handle is live and `words` outlives the call, which copies it.
         ffi_result(unsafe { rampage_decomp_switch_cases(self.handle, words.as_ptr(), words.len()) })
+    }
+
+    /// Makes instructions that call the operating system read as calls of functions: `sys_write(1,"ready",5)`. Once for
+    /// a decompiler, before it decompiles a function that has one.
+    pub fn set_system_calls(&mut self, registers: &SystemCallRegisters, calls: &[SystemCall]) -> Result<(), Error> {
+        let text = |text: &str| {
+            CString::new(text).map_err(|_| Error::Ghidra("a system call's description contains NUL".to_owned()))
+        };
+        let (number, arguments) = (text(&registers.number)?, text(&registers.arguments)?);
+        let (result, error) = (text(&registers.result)?, text(&registers.error)?);
+        let clobbered = text(&registers.clobbered)?;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: the handle is live and locked, and the strings outlive the call, which copies them; the returned
+        // error belongs to the handle.
+        ffi_result(unsafe {
+            rampage_decomp_system_call_registers(
+                self.handle,
+                number.as_ptr(),
+                arguments.as_ptr(),
+                result.as_ptr(),
+                error.as_ptr(),
+                clobbered.as_ptr(),
+                registers.stack,
+            )
+        })?;
+        for call in calls {
+            let declaration = text(&call.declaration)?;
+            // SAFETY: as above, for the text and the call's `sites.len()` addresses.
+            ffi_result(unsafe {
+                rampage_decomp_system_call(
+                    self.handle,
+                    declaration.as_ptr(),
+                    call.most,
+                    u8::from(call.numbered),
+                    u8::from(call.no_return),
+                    call.sites.as_ptr(),
+                    call.sites.len(),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Says that the function at `address` is such a [`rampage_arch::SwitchHelper`]: a call to it reads as

@@ -809,9 +809,9 @@ fn mask(value: u64, size: u32) -> u64 {
 }
 
 /// One decoded basic block: its instructions' p-code and the blocks it may continue to.
-struct DecodedBlock {
+pub(crate) struct DecodedBlock {
     start: u64,
-    instructions: Vec<(u64, Vec<rampage_decompiler::sleigh_decode::PcodeOp>)>,
+    pub(crate) instructions: Vec<(u64, Vec<rampage_decompiler::sleigh_decode::PcodeOp>)>,
     successors: Vec<u64>,
 }
 
@@ -863,7 +863,7 @@ impl Evaluator<'_> {
 
     /// Runs one instruction's p-code over `values`, appending the accesses it makes at constant addresses outside
     /// read-only image memory to `accesses`.
-    fn step(
+    pub(crate) fn step(
         &self,
         ops: &[rampage_decompiler::sleigh_decode::PcodeOp],
         values: &mut Values,
@@ -940,6 +940,8 @@ impl Evaluator<'_> {
                     (((value << (64 - bits)) as i64) >> (64 - bits)) as u64
                 }),
                 "INT_ADD" => input(0).zip(input(1)).map(|(a, b)| a.wrapping_add(b)),
+                // `xor eax, eax`, whatever the register held.
+                "INT_XOR" | "INT_SUB" if op.inputs.len() == 2 && op.inputs[0] == op.inputs[1] => Some(0),
                 "INT_SUB" => input(0).zip(input(1)).map(|(a, b)| a.wrapping_sub(b)),
                 "INT_OR" => input(0).zip(input(1)).map(|(a, b)| a | b),
                 "INT_AND" => input(0).zip(input(1)).map(|(a, b)| a & b),
@@ -957,11 +959,21 @@ impl Evaluator<'_> {
                 && let Some(offset) = output.offset
                 && output.space != self.ram
             {
-                // A write to part of a known varnode forgets every known varnode it overlaps.
-                values.retain(|&(space, start, size), _| {
-                    space != output.space
+                // A write to part of a known varnode forgets every known varnode it overlaps, but for the low part of
+                // a wider one (`xor eax, eax`, `mov al, 56`).
+                let little = !self.binary.target().big_endian;
+                values.retain(|&(space, start, size), value| {
+                    if space != output.space
                         || start.saturating_add(u64::from(size)) <= offset
                         || offset.saturating_add(u64::from(output.size)) <= start
+                    {
+                        return true;
+                    }
+                    let Some(low) = result.filter(|_| little && start == offset && output.size < size.min(8)) else {
+                        return false;
+                    };
+                    *value = *value & !mask(u64::MAX, output.size) | mask(low, output.size);
+                    !conditional
                 });
                 if let Some(result) = result {
                     values.insert((output.space, offset, output.size), result);
@@ -976,6 +988,98 @@ impl Evaluator<'_> {
             values.remove(&key);
         }
     }
+}
+
+/// Decodes the blocks of `function`, ascending, or `None` if they have more than `limit` instructions. A block ends
+/// early at what the decoder rejects.
+pub(crate) fn decode_function(
+    binary: &rampage_loaders::Binary,
+    decoder: &mut SleighDecoder,
+    evaluator: &Evaluator,
+    modes: &[(u64, bool)],
+    function: &rampage_analysis::discover::DiscoveredFunction,
+    limit: usize,
+) -> Option<Vec<DecodedBlock>> {
+    let mut decoded = 0;
+    let mut blocks: Vec<DecodedBlock> = Vec::with_capacity(function.blocks.len());
+    for block in &function.blocks {
+        if binary.arch == rampage_arch::Arch::Arm {
+            decoder.set_context_variable("TMode", u32::from(thumb_at(binary, modes, block.start)));
+        }
+        let mut decoded_block =
+            DecodedBlock { start: block.start, instructions: Vec::new(), successors: vec![block.end] };
+        let mut address = block.start;
+        while address < block.end {
+            decoded += 1;
+            if decoded > limit {
+                return None;
+            }
+            let Some(bytes) = binary.read_to_segment_end(address) else { break };
+            let instruction = decoder.decode_instruction(&bytes[..bytes.len().min(16)], address);
+            if instruction.status != DecodeStatus::Valid || instruction.length == 0 {
+                break;
+            }
+            // Every branch target in the code space may continue this block; so may the next block.
+            for op in &instruction.pcode {
+                if matches!(op.name.as_str(), "BRANCH" | "CBRANCH")
+                    && let Some(target) = op.inputs.first().filter(|node| node.space == evaluator.ram)
+                    && let Some(offset) = target.offset
+                {
+                    decoded_block.successors.push(offset);
+                }
+            }
+            decoded_block.instructions.push((address, instruction.pcode));
+            address += u64::from(instruction.length);
+        }
+        blocks.push(decoded_block);
+    }
+    blocks.sort_by_key(|block| block.start);
+    Some(blocks)
+}
+
+/// Forward dataflow over [`decode_function`]'s blocks: each block's entry values are those every visited predecessor
+/// agrees on, `None` for a block not reached. `after` corrects the values behind each instruction.
+pub(crate) fn entry_values(
+    evaluator: &Evaluator,
+    function: u64,
+    blocks: &[DecodedBlock],
+    after: impl Fn(u64, &mut Values),
+) -> Vec<Option<Values>> {
+    let index_of = |address: u64| blocks.binary_search_by_key(&address, |block| block.start).ok();
+    let mut entry: Vec<Option<Values>> = vec![None; blocks.len()];
+    let mut work = std::collections::BTreeSet::new();
+    if let Some(first) = index_of(function) {
+        entry[first] = Some(Values::new());
+        work.insert(first);
+    }
+    let mut budget = blocks.len().saturating_mul(16).max(64);
+    while let Some(index) = work.pop_first() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        let mut values = entry[index].clone().unwrap_or_default();
+        for (address, ops) in &blocks[index].instructions {
+            evaluator.step(ops, &mut values, |_, _, _| {});
+            after(*address, &mut values);
+        }
+        for &successor in &blocks[index].successors {
+            let Some(next) = index_of(successor) else { continue };
+            let merged = match &entry[next] {
+                None => values.clone(),
+                Some(known) => known
+                    .iter()
+                    .filter(|(key, value)| values.get(key) == Some(value))
+                    .map(|(key, value)| (*key, *value))
+                    .collect(),
+            };
+            if entry[next].as_ref() != Some(&merged) {
+                entry[next] = Some(merged);
+                work.insert(next);
+            }
+        }
+    }
+    entry
 }
 
 impl Project {
@@ -1009,92 +1113,24 @@ impl Project {
         cancel: Option<&AtomicBool>,
     ) -> Result<AccessIndex, ApiError> {
         let binary = &self.binary;
-        let arm = binary.arch == rampage_arch::Arch::Arm;
         let (mut decoder, evaluator) = emulation_setup(binary, "access scan")?;
         let analysis = self.analysis()?;
         let modes = &analysis.program.code_modes;
         let mut accesses: Vec<Access> = Vec::new();
         let mut decoded = 0usize;
         let mut incomplete = false;
-        let mut current_mode: Option<bool> = None;
         for function in &analysis.program.functions {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
                 return Err(ApiError::Unavailable(CANCELLED.to_owned()));
             }
-            let mut blocks: Vec<DecodedBlock> = Vec::with_capacity(function.blocks.len());
-            for block in &function.blocks {
-                let thumb = arm && thumb_at(binary, modes, block.start);
-                if arm && current_mode != Some(thumb) {
-                    decoder.set_context_variable("TMode", u32::from(thumb));
-                    current_mode = Some(thumb);
-                }
-                let mut decoded_block =
-                    DecodedBlock { start: block.start, instructions: Vec::new(), successors: vec![block.end] };
-                let mut address = block.start;
-                while address < block.end {
-                    decoded += 1;
-                    if decoded > max_instructions {
-                        incomplete = true;
-                        break;
-                    }
-                    let Some(bytes) = binary.read_to_segment_end(address) else { break };
-                    let instruction = decoder.decode_instruction(&bytes[..bytes.len().min(16)], address);
-                    if instruction.status != DecodeStatus::Valid || instruction.length == 0 {
-                        break;
-                    }
-                    // Every branch target in the code space may continue this block; so may the next block.
-                    for op in &instruction.pcode {
-                        if matches!(op.name.as_str(), "BRANCH" | "CBRANCH")
-                            && let Some(target) = op.inputs.first().filter(|node| node.space == evaluator.ram)
-                            && let Some(offset) = target.offset
-                        {
-                            decoded_block.successors.push(offset);
-                        }
-                    }
-                    decoded_block.instructions.push((address, instruction.pcode));
-                    address += u64::from(instruction.length);
-                }
-                blocks.push(decoded_block);
-            }
             // A function cut short by the budget would report a partial set of accesses: report none of it.
-            if incomplete {
+            let left = max_instructions - decoded;
+            let Some(blocks) = decode_function(binary, &mut decoder, &evaluator, modes, function, left) else {
+                incomplete = true;
                 break;
-            }
-            blocks.sort_by_key(|block| block.start);
-            let index_of = |address: u64| blocks.binary_search_by_key(&address, |block| block.start).ok();
-            // Forward dataflow: a block's entry values are those every visited predecessor agrees on.
-            let mut entry: Vec<Option<Values>> = vec![None; blocks.len()];
-            if let Some(first) = index_of(function.address) {
-                entry[first] = Some(Values::new());
-            }
-            let mut work: std::collections::BTreeSet<usize> =
-                entry.iter().enumerate().filter(|(_, values)| values.is_some()).map(|(index, _)| index).collect();
-            let mut budget = blocks.len().saturating_mul(16).max(64);
-            while let Some(index) = work.pop_first() {
-                if budget == 0 {
-                    break;
-                }
-                budget -= 1;
-                let mut values = entry[index].clone().unwrap_or_default();
-                for (_, ops) in &blocks[index].instructions {
-                    evaluator.step(ops, &mut values, |_, _, _| {});
-                }
-                for &successor in &blocks[index].successors {
-                    let Some(next) = index_of(successor) else { continue };
-                    let merged = match &entry[next] {
-                        None => values.clone(),
-                        Some(known) => known
-                            .iter()
-                            .filter(|(key, value)| values.get(key) == Some(value))
-                            .map(|(key, value)| (*key, *value))
-                            .collect(),
-                    };
-                    if entry[next].as_ref() != Some(&merged) {
-                        entry[next] = Some(merged);
-                        work.insert(next);
-                    }
-                }
-            }
+            };
+            decoded += blocks.iter().map(|block| block.instructions.len()).sum::<usize>();
+            let entry = entry_values(&evaluator, function.address, &blocks, |_, _| {});
             let mut found: Vec<Access> = Vec::new();
             for (index, block) in blocks.iter().enumerate() {
                 let mut values = entry[index].clone().unwrap_or_default();

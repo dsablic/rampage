@@ -129,7 +129,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         operations.push(WorkerOperation::FloatRegisters { enabled: true });
     }
     operations.extend(super::float_abi::operation(&project.binary));
-    if let Some(flags) = mode_flags(&project.binary) {
+    if let Some(flags) = mode_flags(project)? {
         operations.push(WorkerOperation::ModeFlags { flags });
     }
     // Parameter evidence across calls: each direct callee's parameters are locked as its own decompilation recovers
@@ -224,6 +224,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     if !switches.is_empty() {
         operations.push(WorkerOperation::SwitchCases { switches });
     }
+    operations.extend(super::system_calls::operation(project)?);
     let handlers = super::handlers::vector_handlers(binary, &analysis.program);
     for (&address, identity) in &identities {
         let display = project.function_name_in(annotations, address);
@@ -524,31 +525,27 @@ fn vtable_name(symbol: &str) -> Option<String> {
     Some(format!("vtable_{class}"))
 }
 
-/// The flags with which `open` takes a mode on the image's system, where that is certain: a Mach-O image, or a Linux
-/// executable or library by its dynamic linker or C library, on an architecture whose values are checked here. Static
-/// executables and firmware do not say which system or C library they are for (newlib's `O_CREAT` is not Linux's).
-fn mode_flags(binary: &rampage_loaders::Binary) -> Option<u32> {
+/// The flags with which `open` takes a mode on the image's system, where that is certain: a Mach-O image, or a program or
+/// library for Linux, on an architecture whose values are checked here. Firmware, and a static program that does not call
+/// Linux itself, do not say which system or C library they are for (newlib's `O_CREAT` is not Linux's).
+fn mode_flags(project: &Project) -> Result<Option<u32>, ApiError> {
     use rampage_arch::Arch;
-    let details = match &binary.details {
-        rampage_loaders::Details::MachO(_) => return Some(0x200),
-        rampage_loaders::Details::Elf(details) => details,
-        _ => return None,
-    };
-    let linker = |path: &str| {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        ["ld-linux", "ld-musl-", "ld-uClibc", "ld64-uClibc"].iter().any(|known| name.starts_with(known))
-            || matches!(path, "/system/bin/linker" | "/system/bin/linker64")
-    };
-    let linux = details.interpreter.as_deref().is_some_and(linker)
-        || details.needed.iter().any(|name| name == "libc.so.6" || name.starts_with("libc.musl-") || linker(name));
+    let binary = &project.binary;
+    match &binary.details {
+        rampage_loaders::Details::MachO(_) => return Ok(Some(0x200)),
+        rampage_loaders::Details::Elf(_) => {}
+        _ => return Ok(None),
+    }
     let create = match binary.arch {
         Arch::Mips | Arch::Mips64 => 0x100,
         Arch::X86 | Arch::X86_64 | Arch::Arm | Arch::Aarch64 | Arch::Riscv32 | Arch::Riscv64 => 0x40,
         Arch::PowerPc | Arch::PowerPc64 => 0x40,
-        _ => return None,
+        _ => return Ok(None),
     };
+    let linux =
+        super::system_calls::names_linux(binary) == Some(true) || super::system_calls::operation(project)?.is_some();
     // `O_TMPFILE` without the `O_DIRECTORY` in it.
-    linux.then_some(create | 0x40_0000)
+    Ok(linux.then_some(create | 0x40_0000))
 }
 
 /// The names of the pointer tables that would have read as strings, where one is known: the analyst's, a data
@@ -1318,6 +1315,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             }
             WorkerOperation::SwitchCases { switches } => {
                 engine.set_switch_cases(&switches).map_err(|error| failure(0, "set switch cases", error))?
+            }
+            WorkerOperation::SystemCalls { registers, calls } => {
+                engine.set_system_calls(&registers, &calls).map_err(|error| failure(0, "set system calls", error))?
             }
             WorkerOperation::DataName { address, name } => {
                 engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?

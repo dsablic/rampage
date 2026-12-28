@@ -1193,6 +1193,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   their neighbours.
 - `list_functions` lists entry points inside encrypted or packed code by address and name (`unexplored_code`, up to 32
   of those the filters select) instead of only counting them.
+- Linux system calls read as calls in the C, `sys_write(1,"ready",5)`, with the kernel's names, parameters and
+  register rules on x86, x86-64, ARM, AArch64, MIPS, PowerPC and RISC-V. Before, the call's number or its first
+  argument read as its result, a buffer the kernel fills read as it was before, and code behind `exit_group` ran on
+  into the next function. A call whose number the code does not fix is `sys_call(number,…)`; on MIPS and PowerPC,
+  `__syscall_failed()` is the kernel's error flag.
+- RISC-V: calls through `auipc` and `jalr`, as code linked without relaxation makes them, no longer lose arguments
+  that are another call's result.
 
 ## 1.22.1 (2026-12-05)
 

@@ -39,7 +39,7 @@ pub const MAX_BATCH_FUNCTIONS: usize = 256;
 /// leaves any out: their size is not bounded by their number.
 pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -526,6 +526,11 @@ pub enum WorkerOperation {
     /// 34.
     SwitchCases {
         switches: Vec<(u64, u64, Vec<u64>)>,
+    },
+    /// The instructions that call the operating system (see `Decompiler::set_system_calls`); since protocol 35.
+    SystemCalls {
+        registers: crate::SystemCallRegisters,
+        calls: Vec<crate::SystemCall>,
     },
     /// Name the untyped global at a data address (see `Decompiler::set_data_name`).
     DataName {
@@ -1671,6 +1676,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::CallTargets { stubs, sites } => engine.set_call_targets(&stubs, &sites),
             WorkerOperation::Resumes { sites } => engine.set_resumes(&sites),
             WorkerOperation::SwitchCases { switches } => engine.set_switch_cases(&switches),
+            WorkerOperation::SystemCalls { registers, calls } => engine.set_system_calls(&registers, &calls),
             WorkerOperation::DataName { address, name } => engine.set_data_name(address, &name),
             WorkerOperation::DataRegion { first, last, prefix } => engine.add_data_region(first, last, &prefix),
             WorkerOperation::Strings { packed, integer_floor } => {

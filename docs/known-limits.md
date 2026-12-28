@@ -52,8 +52,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   where it is read on every path, and none the callee only passes on); and everything in images with MSVC vtables.
   Functions of more than 16,384 raw p-code operations are not searched, nor are callees of more than 8,192 read, nor the
   `switch` cases of callees of more than 1,024; a `WARNING` comment above the code says when that, a failure or the time
-  limit left the search undone (batch results, which carry no text, do not). A static executable or firmware does not
-  say which system it is for, so `open` there may show a mode its flags do not call for, and a static `open` or `fcntl`
+  limit left the search undone (batch results, which carry no text, do not). Firmware, or a static executable without
+  Linux system calls that rampage knows, does not say which system it is for, so `open` there may show a mode its flags do not call for, and a static `open` or `fcntl`
   known only by its symbol, not identified as the library's, may show leftover registers as optional arguments.
   Nothing at all is looked up in a callee of more than 65,536: its callers show that `WARNING`, too.
   Whether a function that a jump at the end leads to returns something is not looked for in one of more than 16,384
@@ -61,6 +61,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   Decompiling a function whose calls miss arguments takes about twice as long, since it is done again with them. A
   parameter its function never reads, and no callee reads, stays missing: callers' arguments are not used as evidence
   ([type propagation](type-propagation.md#parameter-types-from-callees)).
+- **System calls are known for Linux only**, and not everywhere there: MIPS n32 programs, ARM's old ABI (`svc` with a
+  number) and calls through the vDSO read as before, an instruction without effects or a call through a pointer. A
+  static program that does not say it is for Linux counts as such if it calls `exit_group`, or four different calls
+  and none unknown (one on MIPS). A number that comes from the caller, memory or arithmetic the constant tracking does
+  not follow shows as `sys_call(number,…)`. An optional argument that the function only passes on is missing.
 - **A tail call shows as a call only where the target is known to be a function**: something calls it, it has a name
   that is not a split part's (`.cold`), or it has none and starts by making a frame (AArch64, x86, x86-64; elsewhere by
   saving the return address). In a stripped image any other function that is only ever jumped to is still shown as part

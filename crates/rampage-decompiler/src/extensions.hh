@@ -110,6 +110,8 @@ public:
     virtual bool derivedCalleePrototype(const ghidra::Address &callee) const = 0;
     // Whether the prototype of the function at `callee` is that of a known library function.
     virtual bool libraryPrototype(const ghidra::Address &callee) const = 0;
+    // Whether the instruction at `site` calls the operating system.
+    virtual bool systemCall(const ghidra::Address &site) const = 0;
     // The argument registers of the direct call at `site`, where its own recovery left out some the callee is known to
     // read as parameters; null where it did not.
     virtual const std::vector<ConsumedArgument> *consumedArguments(const ghidra::Address &site) const = 0;
@@ -1452,6 +1454,38 @@ class RecoverResult : public ghidra::ActionReturnRecovery {
         return false;
     }
 
+    // Whether what `trial`'s register holds in the end is only what a system call was passed there: the kernel keeps
+    // all registers but the result's, so one that also returns the second half of a result seems to return it.
+    static bool passedToSystem(const ghidra::Funcdata &data, const ghidra::PcodeOp *ret,
+                               const ghidra::ParamTrial &trial) {
+        using namespace ghidra;
+        const auto source = [](const Varnode *vn) {
+            for (int4 depth = 0; depth < 16 && vn->isWritten(); ++depth) {
+                const PcodeOp *def = vn->getDef();
+                if (def->code() != CPUI_COPY && (def->code() != CPUI_SUBPIECE || def->getIn(1)->getOffset() != 0)) break;
+                vn = def->getIn(0);
+            }
+            return vn;
+        };
+        const Varnode *value = source(ret->getIn(trial.getSlot()));
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            const FuncCallSpecs *call = data.getCallSpecs(i);
+            const PcodeOp *op = call->getOp();
+            if (op == nullptr || !extended(data.getArch()).systemCall(op->getAddr())) continue;
+            for (int4 slot = 1; slot < op->numInput() && slot <= call->numParams(); ++slot) {
+                const ProtoParameter *parameter = call->getParam(slot - 1);
+                if (!trial.getAddress().justifiedContain(trial.getSize(), parameter->getAddress(),
+                                                         parameter->getSize(), false)) {
+                    const Varnode *passed = source(op->getIn(slot));
+                    if (passed == value) return true;
+                    if (passed->isConstant() && value->isConstant()
+                        && passed->getOffset() == (value->getOffset() & calc_mask(passed->getSize()))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Whether `vn`, what the function returns in a float register, is all of a value: Ghidra recovers the low half only
     // of a double. That of a call is what the function called returns.
     static bool isWhole(const ghidra::Funcdata &data, const ghidra::Varnode *vn) {
@@ -1656,6 +1690,8 @@ protected:
         for (int4 i = 0; i < active->getNumTrials(); ++i)
             if (isRead(active->getTrial(i))) return true;
         if (returnedElsewhere(active, ret, trial)) return true;
+        if (passedToSystem(data, ret, trial)
+            && !arch.callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())) return true;
         const bool jumps = returnsJumpResult(data, ret, trial);
         if (jumps && !arch.callersReadResult(data.getAddress(), trial.getAddress(), trial.getSize())
             && leavesNoResult(data, trial)) return true;
@@ -1967,6 +2003,31 @@ public:
     }
 };
 
+// The operation that says whether a system call failed, in the register the kernel says so in.
+constexpr const char *systemCallFailed = "__syscall_failed";
+
+// Drops it where nobody asks. Ghidra keeps every operation of a processor that it does not know, whether its result is
+// used or not.
+class DropUnusedFailure : public ghidra::Rule {
+public:
+    explicit DropUnusedFailure(const std::string &group) : Rule(group, 0, "dropunusedfailure") {}
+    ghidra::Rule *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new DropUnusedFailure(getGroup()) : nullptr;
+    }
+    void getOpList(std::vector<ghidra::uint4> &operations) const override {
+        operations.push_back(ghidra::CPUI_CALLOTHER);
+    }
+    ghidra::int4 applyOp(ghidra::PcodeOp *op, ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        const Varnode *result = op->getOut();
+        if (result != nullptr && !result->hasNoDescend()) return 0;
+        const UserPcodeOp *operation = data.getArch()->userops.getOp(uint4(op->getIn(0)->getOffset()));
+        if (operation == nullptr || operation->getName() != systemCallFailed) return 0;
+        data.opDestroy(op);
+        return 1;
+    }
+};
+
 // Adds a rule to each pool of `action` called `name`; returns how many there are.
 template <typename Added> int addRule(ghidra::Action *action, const std::string &name, const std::string &group) {
     if (auto *pool = dynamic_cast<ghidra::ActionPool *>(action)) {
@@ -2013,7 +2074,8 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
         || replaceAction<ActionConstantPtr, FindStringArguments>(all) != 1
         || addRule<FollowReturnAddress>(all, "oppool1", "stackvars") != 1
         || addRule<FollowGlobalPointer>(all, "oppool1", "analysis") != 1
-        || addRule<FollowCalledAddress>(all, "oppool1", "analysis") != 1)
+        || addRule<FollowCalledAddress>(all, "oppool1", "analysis") != 1
+        || addRule<DropUnusedFailure>(all, "oppool1", "deadcode") != 1)
         throw LowlevelError("Ghidra's actions are not those rampage extends");
     // Once is Ghidra's limit. A call or a jump that turns out to be direct, dead code to remove later and a switch with
     // more cases than there were at first each start the analysis over, but not twice.

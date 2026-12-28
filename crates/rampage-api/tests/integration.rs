@@ -100,6 +100,7 @@ mod search_wrapper;
 mod signature_import;
 mod sleigh_surface;
 mod slow_functions;
+mod system_calls;
 mod tail_calls;
 mod test_targets;
 mod unbounded_switches;

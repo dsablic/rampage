@@ -64,10 +64,10 @@ fn own_stubs(binary: &Binary, functions: &BTreeMap<u64, String>) -> Vec<(u64, u6
         .collect()
 }
 
-/// MIPS calls and jumps through the register that holds the callee's address in position-independent code, with the
-/// function discovery found each to go to, in address order.
+/// Calls and jumps through a register with the function discovery found each to go to, in address order: MIPS's through
+/// the one that holds the callee's address in position-independent code, and RISC-V's `auipc` and `jalr`.
 fn register_calls(binary: &Binary, program: &Program, functions: &BTreeMap<u64, String>) -> Vec<(u64, u64)> {
-    if binary.arch != Arch::Mips {
+    if !matches!(binary.arch, Arch::Mips | Arch::Riscv32 | Arch::Riscv64) {
         return Vec::new();
     }
     let mut targets: BTreeMap<u64, Option<u64>> = BTreeMap::new();
@@ -106,8 +106,8 @@ fn replaced_entries(binary: &Binary) -> BTreeSet<u64> {
         .collect()
 }
 
-/// Whether the instruction at `site` is `jalr $t9` or `jr $t9`, or one of MIPS16e's through a register that passes no
-/// argument: one that does would look like an argument of the call.
+/// Whether the instruction at `site` is MIPS's `jalr $t9` or `jr $t9`, or one of MIPS16e's or RISC-V's through a register
+/// that passes no argument: one that does would look like an argument of the call.
 fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
     let bytes = |count| binary.read(site, count);
     if mips16 {
@@ -122,5 +122,9 @@ fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
         true => u32::from_be_bytes(bytes),
         false => u32::from_le_bytes(bytes),
     });
+    if binary.arch != Arch::Mips {
+        // `jalr rd, imm(rs1)`, with an argument in x10 to x17.
+        return word.is_some_and(|word| word & 0x707f == 0x67 && !(10..=17).contains(&(word >> 15 & 31)));
+    }
     matches!(word, Some(0x0320_f809 | 0x0320_0008))
 }
