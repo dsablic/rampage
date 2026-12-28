@@ -1183,6 +1183,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   database records what its functions call, and a contradicted name is withheld. On 32-bit ARM, four or five
   instructions around a global (`counter++`) no longer name a function either. In twelve pairs of test programs 17 of
   19 wrong names go, and 14 of some 1,200 right ones. Build a database again to gain this.
+- Signature databases built from MIPS programs and libraries match functions in programs linked at other addresses:
+  the `lui`/`addiu` pairs that hold addresses and offsets from `$gp` no longer count, and functions that differ only
+  in what they call are told apart by it. Between statically linked musl programs of one toolchain, 120 to 140 of 235
+  shared functions are named, 81 to 93 before. Databases built before keep working; build them again to gain this.
 
 ## 1.22.1 (2026-12-05)
 

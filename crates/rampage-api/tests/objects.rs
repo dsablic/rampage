@@ -283,12 +283,12 @@ fn library_signatures_name_the_functions_of_a_program_linked_against_the_library
     let calls = program.xrefs(XrefQuery::From(entry), None, Some(50)).unwrap().items;
     assert!(calls.iter().any(|xref| xref.to == main), "{calls:?}");
 
-    // The same objects' hashes, without the relocation-exact patterns, name only what has no relocations.
+    // One object's hashes, without the relocation-exact patterns, name all of its functions, addresses in them or not.
     let hashes = project("objects-mipsel.o").build_signatures();
     let only = program.apply_signatures(&hashes, false).unwrap();
     let mut hashed: Vec<&str> = only.matches.iter().map(|item| item.name.as_str()).collect();
     hashed.sort_unstable();
-    assert_eq!(hashed, ["thrice", "twice"]);
+    assert_eq!(hashed, ["dispatch", "main", "scale", "sum", "thrice", "twice"]);
     // Building is deterministic.
     let again = rampage_api::build_library_signatures(&library, None, &|| false).unwrap();
     assert_eq!(again.database.to_json(), built.database.to_json());
@@ -357,6 +357,28 @@ fn arm_signatures_name_the_functions_of_a_program_linked_elsewhere() {
     let library = rampage_api::build_library_signatures(&Path::new(DIR).join("libarm.a"), None, &|| false).unwrap();
     assert!(library.report.pat_records >= 7 && library.report.warnings.is_empty(), "{:?}", library.report);
     assert_eq!(named(&library.database), expected);
+}
+
+#[test]
+fn mips_signatures_name_the_functions_of_a_program_linked_elsewhere() {
+    let target = project("linked-mips");
+    let expected = [
+        (0x480520, "record_event"),
+        (0x480568, "poll_device"),
+        (0x4805b0, "label_length"),
+        (0x4805f0, "label_twice"),
+        (0x480630, "poll_twice"),
+        // Five instructions, under scheme 3's gate of six.
+        (0x480670, "mix_words"),
+        (0x480684, "set_total"),
+    ]
+    .map(|(address, name)| (address, name.to_owned()));
+    let library = rampage_api::build_library_signatures(&Path::new(DIR).join("libmips.a"), None, &|| false).unwrap();
+    for database in [project("linked-mips-symbols").build_signatures(), library.database] {
+        let found = target.apply_signatures(&database, false).unwrap();
+        let named: Vec<(u64, String)> = found.matches.iter().map(|item| (item.address, item.name.clone())).collect();
+        assert_eq!(named, expected);
+    }
 }
 
 /// Members that are no object are skipped by their format, counted by why; a cancelled build writes nothing.

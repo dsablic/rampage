@@ -20,8 +20,9 @@
 //! [`function_hash_in`]); scheme 1's hashes stay frozen. A [`SignatureDb`] records its scheme and
 //! [`SignatureDb::identify_in`] hashes with it, so databases saved under scheme 1 keep matching exactly as before.
 //! New databases, the bundled corpora included, are scheme 2. Scheme 3 ([`LITERAL_POOL_SCHEME`]) adds the
-//! literal pools, `MOVW`/`MOVT` addresses and call targets of 32-bit ARM code, and a stricter gate for it; the bundled
-//! embedded set uses it, and so do the databases users build from 32-bit ARM code ([`build_scheme`]).
+//! literal pools, `MOVW`/`MOVT` addresses and call targets of 32-bit ARM code, the address pairs and call targets of
+//! MIPS code, and a stricter gate for both; the bundled embedded set uses it, and so do the databases users build from
+//! ARM and MIPS code ([`build_scheme`]).
 //! Scheme 4 ([`THUMB_OPERAND_SCHEME`]) is scheme 3 with Thumb load/store offsets and stack adjustments masked too,
 //! bit by bit: the embedded set's operand tier, which names a library function whose structure offsets or stack
 //! slots changed with a kernel configuration or a compiler release while its code did not.
@@ -110,11 +111,12 @@ pub type FunctionHash = [u8; 32];
 pub const LEGACY_SCHEME: u32 = 1;
 
 /// Hash scheme 2: [`function_hash_in`], which also masks absolute addresses into the image. New databases use it,
-/// except for 32-bit ARM ([`build_scheme`]).
+/// except for 32-bit ARM and MIPS ([`build_scheme`]).
 pub const CURRENT_SCHEME: u32 = 2;
 
 /// Hash scheme 3: scheme 2 plus the literal pools, `MOVW`/`MOVT` addresses and call targets of 32-bit ARM code, Thumb
-/// and A32 (see [`function_hash_scheme`]). Every other architecture hashes exactly as under scheme 2. The embedded Thumb
+/// and A32, and the `LUI` address pairs, `$gp` offsets and call targets of MIPS code (see [`function_hash_scheme`]).
+/// Every other architecture hashes exactly as under scheme 2. The embedded Thumb
 /// signature set uses it; scheme 2 databases are unchanged.
 pub const LITERAL_POOL_SCHEME: u32 = 3;
 
@@ -128,11 +130,11 @@ pub const THUMB_OPERAND_SCHEME: u32 = 4;
 /// The hash schemes this version reads.
 pub const KNOWN_SCHEMES: [u32; 4] = [LEGACY_SCHEME, CURRENT_SCHEME, LITERAL_POOL_SCHEME, THUMB_OPERAND_SCHEME];
 
-/// The scheme to build a new database of `arch` functions under: [`LITERAL_POOL_SCHEME`] for 32-bit ARM, whose
-/// functions keep the addresses of their literal pools in a scheme 2 hash and so match no other link, and
-/// [`CURRENT_SCHEME`] for every other architecture.
+/// The scheme to build a new database of `arch` functions under: [`LITERAL_POOL_SCHEME`] for 32-bit ARM and MIPS, whose
+/// functions keep the addresses of their literal pools or `LUI` pairs in a scheme 2 hash and so match no other link,
+/// and [`CURRENT_SCHEME`] for every other architecture.
 pub fn build_scheme(arch: Arch) -> u32 {
-    if arch == Arch::Arm { LITERAL_POOL_SCHEME } else { CURRENT_SCHEME }
+    if matches!(arch, Arch::Arm | Arch::Mips | Arch::Mips64) { LITERAL_POOL_SCHEME } else { CURRENT_SCHEME }
 }
 
 /// Whether a database under `scheme` may hold a PAT namespace: any but the legacy one, whose lookups know no image.
@@ -1190,6 +1192,164 @@ fn mask_mips(word: u32, current: bool) -> u32 {
     }
 }
 
+/// Scheme 3's MIPS hash: scheme 2's, with
+/// - the two halves of an address masked: a `LUI` and the `ADDIU` or the load or store that completes it, also after
+///   an index was added to the register or it was copied. Compilers build no other constants this way (a number takes
+///   `ORI`), but device registers are addresses too: those are fixed, and kept ([`mips_device_register`]);
+/// - offsets from `$gp` masked (small data and the global offset table, and `$gp`'s own distance from the function), and
+///   those added to an address the table gave, whose lower half they are for a local symbol;
+/// - the targets of `J`, `JAL`, `BAL` and `B` recorded, so a body several functions share is told apart by its callees;
+/// - the stricter gate of [`MIN_POOL_INSTRUCTIONS`].
+fn mips_address_fingerprint(bytes: &[u8], address: u64, big_endian: bool, image: &MaskContext) -> Fingerprint {
+    const GP: usize = 28;
+    /// What a register holds of an address: the upper half and the word that loaded it, or an entry of the table.
+    #[derive(Clone, Copy)]
+    enum Part {
+        Upper { at: usize, value: u32 },
+        Table,
+    }
+    let (words, _) = bytes.as_chunks::<4>();
+    let words: Vec<u32> = words
+        .iter()
+        .take(MAX_INSTRUCTIONS as usize)
+        .map(|word| if big_endian { u32::from_be_bytes(*word) } else { u32::from_le_bytes(*word) })
+        .collect();
+    let mut masked = vec![false; words.len()];
+    let mut parts: [Option<Part>; 32] = [None; 32];
+    // The registers at the targets of the branches so far, for a block nothing falls into: one behind the return
+    // still uses what the epilogue has restored by then.
+    let mut arriving: BTreeMap<usize, [Option<Part>; 32]> = BTreeMap::new();
+    let mut end = 0;
+    for (at, &word) in words.iter().enumerate() {
+        if at.checked_sub(2).is_some_and(|before| mips_never_falls_through(words[before])) {
+            parts = arriving.remove(&at).unwrap_or([None; 32]);
+        }
+        // NOP, and the SIGRIE LLD fills gaps with.
+        if !matches!(word, 0 | 0x0417_0001) {
+            end = at + 1;
+        }
+        let field = |shift: u32| (word >> shift & 0x1f) as usize;
+        let (rs, rt, rd) = (field(21), field(16), field(11));
+        let opcode = word >> 26;
+        // LB to SWR, LL to SDC1, LD and SD; the floating-point and coprocessor ones write no general register.
+        let memory = matches!(opcode, 0x1a | 0x1b | 0x20..=0x2e | 0x30..=0x3f) && opcode != 0x33;
+        let addition = matches!(opcode, 0x09 | 0x19);
+        if memory || addition {
+            let part = if rs == GP { Some(Part::Table) } else { parts[rs] };
+            match part {
+                Some(Part::Upper { at: upper, value }) => {
+                    let whole = value.wrapping_add_signed(i32::from(word as u16 as i16));
+                    if image.contains(u64::from(whole)) || !mips_device_register(whole) {
+                        (masked[upper], masked[at]) = (true, true);
+                    }
+                }
+                Some(Part::Table) => masked[at] = true,
+                None => {}
+            }
+        }
+        let written = match opcode {
+            0x00 | 0x1c => rd,
+            // EXT and INS write `rt`, the rest of SPECIAL3 (SEB, SEH, WSBH) `rd`.
+            0x1f if word & 0x3f < 8 => rt,
+            0x1f => rd,
+            // MFC0, MFC1 and the like.
+            0x10..=0x12 if rs < 4 => rt,
+            0x08..=0x0f | 0x18..=0x1b | 0x20..=0x27 | 0x30 | 0x34 | 0x37 | 0x38 | 0x3c => rt,
+            _ => 0,
+        };
+        let part = match opcode {
+            0x0f if rt == GP => {
+                masked[at] = true;
+                None
+            }
+            0x0f => Some(Part::Upper { at, value: word << 16 }),
+            // ADDU, DADDU and OR (a copy when a source is $zero) keep the one part among their sources.
+            0x00 if matches!(word & 0x7ff, 0x21 | 0x2d) || word & 0x7ff == 0x25 && (rs == 0 || rt == 0) => {
+                match (parts[rs], parts[rt]) {
+                    (Some(part), None) | (None, Some(part)) => Some(part),
+                    _ => None,
+                }
+            }
+            // LW and LD from the table.
+            0x23 | 0x37 if rs == GP => Some(Part::Table),
+            _ => None,
+        };
+        if written != 0 && written != GP {
+            parts[written] = part;
+        }
+        // Past the delay slot: a branch arrives with these registers, and a call preserves only some.
+        let Some(before) = at.checked_sub(1) else { continue };
+        if mips_calls(words[before]) {
+            parts[1..16].fill(None);
+            parts[24..26].fill(None);
+        } else if let Some(target) = mips_jump_index(words[before], before, address).filter(|&target| target > at) {
+            arriving.entry(target).or_insert(parts);
+        }
+    }
+    let mut fingerprint = Fingerprint::new();
+    fingerprint.measure.min_instructions = MIN_POOL_INSTRUCTIONS;
+    fingerprint.core.min_instructions = MIN_POOL_INSTRUCTIONS;
+    for (at, &word) in words[..end].iter().enumerate() {
+        let kept = mask_mips(word, true) & if masked[at] { !0xffff } else { u32::MAX };
+        fingerprint.push(&kept.to_le_bytes(), mips_branch_target(word, address.wrapping_add(4 * at as u64)));
+    }
+    fingerprint
+}
+
+/// Whether an instruction of a MIPS body has `$gp` for its base register or first operand.
+fn mips_uses_global_pointer(body: &Body<'_>) -> bool {
+    let (words, _) = body.bytes.as_chunks::<4>();
+    words.iter().any(|word| {
+        let word = if body.target.big_endian { u32::from_be_bytes(*word) } else { u32::from_le_bytes(*word) };
+        // J, JAL, LUI and the coprocessor moves have no base register there.
+        (word >> 21) & 0x1f == 28 && !matches!(word >> 26, 0x02 | 0x03 | 0x0f..=0x13)
+    })
+}
+
+/// Whether `address` lies in the uncached, unmapped segment (KSEG1) through which MIPS code reaches device registers.
+fn mips_device_register(address: u32) -> bool {
+    (0xa000_0000..0xc000_0000).contains(&address)
+}
+
+/// Whether nothing behind the delay slot of `word` runs after it: a MIPS J, JR or B.
+fn mips_never_falls_through(word: u32) -> bool {
+    // JR is JALR to $zero from release 6 on; either may carry a hint.
+    let jr = word >> 26 == 0 && (word & 0x3f == 0x08 || word & 0x3f == 0x09 && word >> 11 & 0x1f == 0);
+    word >> 26 == 0b000010 || word >> 16 == 0x1000 || jr
+}
+
+/// The index of the instruction that a MIPS branch or J at index `at` of the function at `address` goes to, where it
+/// is not before the function.
+fn mips_jump_index(word: u32, at: usize, address: u64) -> Option<usize> {
+    let here = address.wrapping_add(4 * at as u64);
+    let near = here.wrapping_add_signed(4 + i64::from(word as u16 as i16) * 4);
+    let target = match word >> 26 {
+        0b000010 => mips_branch_target(word, here)?,
+        // BLTZ to BGEZL, BEQ to BGTZ, BEQL to BGTZL, and BC1F to BC1TL.
+        0b000001 if (word >> 16) & 0x1f < 4 => near,
+        0b000100..=0b000111 | 0b010100..=0b010111 => near,
+        0b010001 if (word >> 21) & 0x1f == 8 => near,
+        _ => return None,
+    };
+    usize::try_from(target.checked_sub(address)? / 4).ok()
+}
+
+/// Whether `word` is a MIPS JAL, BAL or JALR.
+fn mips_calls(word: u32) -> bool {
+    let jalr = word >> 26 == 0 && word & 0x3f == 0x09 && !mips_never_falls_through(word);
+    word >> 26 == 0b000011 || word >> 16 == 0x0411 || jalr
+}
+
+/// The target of a MIPS J, JAL, BAL or B (`BEQ $zero, $zero`) at `address`, the direct branches that leave a function.
+fn mips_branch_target(word: u32, address: u64) -> Option<u64> {
+    let next = address.wrapping_add(4);
+    match word >> 26 {
+        0b000010 | 0b000011 => Some(next & !0x0fff_ffff | u64::from(word & 0x03ff_ffff) << 2),
+        _ if matches!(word >> 16, 0x0411 | 0x1000) => Some(next.wrapping_add_signed(i64::from(word as u16 as i16) * 4)),
+        _ => None,
+    }
+}
+
 /// Masks the position-dependent target of a PowerPC branch. The I-form branch (primary opcode 18) has a 24-bit LI
 /// field in bits [25:2]; the B-form conditional branch (opcode 16) has a 14-bit BD field in bits [15:2]. Both are
 /// PC-relative only when AA (bit 1) is 0, so absolute branches and all data immediates are left intact.
@@ -1435,6 +1595,9 @@ fn fingerprint_with(
         // MIPS16e has no masking of its own yet: its halfword encodings would be masked as MIPS32 words, so its
         // functions get no fingerprint rather than a wrong one.
         Arch::Mips if target.mips16 && target.is_thumb(address) => return None,
+        Arch::Mips | Arch::Mips64 if pools && image.is_some() => {
+            mips_address_fingerprint(bytes, address, big_endian, image?)
+        }
         Arch::Mips | Arch::Mips64 => {
             fixed_word_fingerprint(bytes, address, big_endian, |word| mask_mips(word, image.is_some()), no_branch)
         }
@@ -1782,25 +1945,30 @@ impl SignatureDb {
                     let exact =
                         (self.scheme != LEGACY_SCHEME).then(|| function_hash(&target, bytes, symbol.address)).flatten();
                     self.add(hash, exact, callees, &symbol.name);
-                } else if let Some(exact) = self.short_arm_hash(&Body::new(&target, &image, bytes, symbol.address)) {
+                } else if let Some(exact) = self.short_hash(&Body::new(&target, &image, bytes, symbol.address)) {
                     self.add_exact(hex(&exact), symbol.name.clone());
                 }
             }
         }
     }
 
-    /// The scheme 2 hash of a 32-bit ARM body too short to tell apart once this database's scheme has masked its literal
-    /// pool: with the pool kept, a body of four or five instructions is named as a scheme 2 database names it, where
-    /// it holds no address or the same one. None where the body ends before a literal it loads and calls nothing that
-    /// could tell it apart: `counter++` is one code whatever the counter.
-    fn short_arm_hash(&self, body: &Body<'_>) -> Option<FunctionHash> {
-        let masks_pools = matches!(self.scheme, LITERAL_POOL_SCHEME | THUMB_OPERAND_SCHEME);
-        if !masks_pools || body.target.arch != Arch::Arm {
+    /// The scheme 2 hash of a 32-bit ARM or MIPS body too short to tell apart once this database's scheme has masked
+    /// its addresses: with them kept, a body of four or five instructions is named as a scheme 2 database names it,
+    /// where it holds no address or the same one. None where it calls nothing that could tell it apart and reaches
+    /// data by an address it does not show, in a literal pool behind its end or from `$gp`: `counter++` is one code
+    /// whatever the counter.
+    fn short_hash(&self, body: &Body<'_>) -> Option<FunctionHash> {
+        if !matches!(self.scheme, LITERAL_POOL_SCHEME | THUMB_OPERAND_SCHEME) {
             return None;
         }
+        let hides_address = match body.target.arch {
+            Arch::Arm => loads_literal_outside(body),
+            Arch::Mips | Arch::Mips64 => mips_uses_global_pointer(body),
+            _ => return None,
+        };
         let end = body.address.saturating_add(body.bytes.len() as u64);
-        let calls = body.print(self.scheme).is_some_and(|print| !print.outside(body.address..end).is_empty());
-        if calls || !loads_literal_outside(body) { body.hash(CURRENT_SCHEME) } else { None }
+        let calls = || body.print(self.scheme).is_some_and(|print| !print.outside(body.address..end).is_empty());
+        if !hides_address || calls() { body.hash(CURRENT_SCHEME) } else { None }
     }
 
     /// Adds every named function from `binary` to this database, hashed under this database's scheme, so one
@@ -2065,7 +2233,7 @@ impl SignatureDb {
             .then(|| print.callee_key(extent.clone(), callee))
             .flatten();
         let Some(hash) = print.finish().map(|hash| hex(&hash)) else {
-            return match self.short_arm_hash(body).map(|exact| hex(&exact)) {
+            return match self.short_hash(body).map(|exact| hex(&exact)) {
                 Some(exact) if self.ambiguous_exact.contains(&exact) => NativeLookup::Ambiguous,
                 Some(exact) => self.exact.get(&exact).map_or(NativeLookup::Unknown, |name| NativeLookup::Named(name)),
                 None => NativeLookup::Unknown,
@@ -3086,11 +3254,89 @@ mod tests {
         assert!(function_hash_in(&thumb_target(false), &MaskContext::default(), &getter, 0x100).is_some());
     }
 
+    /// The scheme 3 hash of a big-endian MIPS body at `address`.
+    fn mips_hash(words: &[u32], address: u64) -> Option<FunctionHash> {
+        let (target, image) = (target(Arch::Mips, true), MaskContext::default());
+        function_hash_scheme(LITERAL_POOL_SCHEME, &target, &image, &words_to_bytes(words, true), address)
+    }
+
+    #[test]
+    fn scheme_3_masks_the_address_pairs_of_mips_code() {
+        // lui $a1, hi; lw $v0, lo($a1); addu $v0, $v0, $a0; xori $v0, $v0, 0x55; sll $v0, $v0, 3; jr $ra;
+        // sw $v0, lo($a1).
+        let body = |high: u32, low: u32, mix: u32| {
+            [
+                0x3c05_0000 | high,
+                0x8ca2_0000 | low,
+                0x0044_1021,
+                0x3842_0000 | mix,
+                0x0002_10c0,
+                0x03e0_0008,
+                0xaca2_0000 | low,
+            ]
+        };
+        let hash = mips_hash(&body(0x45, 0x9b18, 0x55), 0x40_0000);
+        assert!(hash.is_some());
+        assert_eq!(mips_hash(&body(0x56, 0x32b8, 0x55), 0x50_0000), hash);
+        assert_ne!(mips_hash(&body(0x45, 0x9b18, 0x56), 0x40_0000), hash, "a number is kept");
+        // Device registers, reached uncached, do not move.
+        let device = mips_hash(&body(0xb800, 0x0020, 0x55), 0x40_0000);
+        assert!(device.is_some() && device != hash);
+        assert_ne!(mips_hash(&body(0xb800, 0x0024, 0x55), 0x40_0000), device);
+        // Either byte order gives one hash.
+        let little = target(Arch::Mips, false);
+        let bytes = words_to_bytes(&body(0x45, 0x9b18, 0x55), false);
+        let image = MaskContext::default();
+        assert_eq!(function_hash_scheme(LITERAL_POOL_SCHEME, &little, &image, &bytes, 0x40_0000), hash);
+    }
+
+    #[test]
+    fn mips_address_halves_are_followed_past_a_return_and_not_past_a_call() {
+        // lui $s0, hi; beqz $a0, 1f; move $a1, $a0; lw $s0, 16($sp); jr $ra; addiu $sp, $sp, 32;
+        // 1: lw $v0, lo($s0); jr $ra; addiu $sp, $sp, 32: the block behind the return uses what it restored.
+        let behind = |high: u32, low: u32| {
+            [
+                0x3c10_0000 | high,
+                0x1080_0004,
+                0x0080_2825,
+                0x8fb0_0010,
+                0x03e0_0008,
+                0x27bd_0020,
+                0x8e02_0000 | low,
+                0x03e0_0008,
+                0x27bd_0020,
+            ]
+        };
+        let hash = mips_hash(&behind(0x45, 0x9b18), 0x40_0000);
+        assert!(hash.is_some());
+        assert_eq!(mips_hash(&behind(0x56, 0x32b8), 0x50_0000), hash);
+        // lui $v0, 0x45; jal callee; sw $v0, 16($sp); lw $a0, offset($v0): a field of what the callee returned.
+        let field = |offset: u32| {
+            [0x3c02_0045, 0x0c10_0400, 0xafa2_0010, 0x8c44_0000 | offset, 0x0080_1025, 0x03e0_0008, 0x27bd_0020]
+        };
+        let hash = mips_hash(&field(0x10), 0x40_0000);
+        assert!(hash.is_some());
+        assert_ne!(mips_hash(&field(0x14), 0x40_0000), hash);
+    }
+
+    #[test]
+    fn a_short_mips_body_that_reaches_data_from_gp_has_no_name() {
+        let hash = |words: &[u32]| {
+            let database = SignatureDb::empty(Arch::Mips, LITERAL_POOL_SCHEME);
+            let bytes = words_to_bytes(words, true);
+            database.short_hash(&Body::new(&target(Arch::Mips, true), &MaskContext::default(), &bytes, 0x100))
+        };
+        // lw $v0, offset($gp); addiu $v0, $v0, 1; xor $v0, $v0, $a0; jr $ra; sw $v0, offset($gp).
+        assert!(hash(&[0x8f82_8010, 0x2442_0001, 0x0044_1026, 0x03e0_0008, 0xaf82_8010]).is_none());
+        // The same through lui, whose address it shows.
+        assert!(hash(&[0x3c03_0045, 0x8c62_9b18, 0x0044_1026, 0x03e0_0008, 0xac62_9b18]).is_some());
+    }
+
     #[test]
     fn a_short_arm_body_without_its_pool_has_a_name_only_by_what_it_calls() {
         let hash = |target: &Target, bytes: &[u8]| {
             let database = SignatureDb::empty(Arch::Arm, LITERAL_POOL_SCHEME);
-            database.short_arm_hash(&Body::new(target, &MaskContext::default(), bytes, 0x100))
+            database.short_hash(&Body::new(target, &MaskContext::default(), bytes, 0x100))
         };
         // ldr r2, =counter; ldr r3, [r2]; adds r3, #1; str r3, [r2]; bx lr; nop, then the pool.
         let mut bump = halfwords_to_bytes(&[0x4a02, 0x6813, 0x3301, 0x6013, 0x4770, 0xbf00], false);

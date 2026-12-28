@@ -206,23 +206,23 @@ rampage function identify --db libfoo.json --no-bundled stripped-program
 Each function adds the masked-hash signatures a binary's would (over its symbol size and its discovered extent),
 and a pattern record (the [PAT namespace](signature-imports.md)) whose wildcards are exactly the bytes its
 relocations patched: the field's bytes, or for a MIPS `%hi`/`%lo`, GOT or GP-relative relocation the instruction's
-16-bit immediate alone, and every field left unapplied. The hashes can only mask what an instruction's form says
-may move, and keep MIPS `lui`/`addiu` address pairs, which differ between an object and the program it is linked
-into; the patterns leave those out and nothing else. A record whose fixed bytes are under half of what it covers
+16-bit immediate alone, and every field left unapplied. The hashes can only mask what the code itself says may
+move; the patterns leave out what the relocations say, and nothing else. A record whose fixed bytes are under half of what it covers
 is not written, since it would only withhold names. The receipt counts members used and skipped, functions,
 signatures, callee keys and `pat_records`.
 
-A database of 32-bit ARM functions, from a program or a library, uses hash scheme 3 ([signature
-corpus](signature-corpus.md#embedded-firmware-set)): a function's literal pool, Thumb or A32, may hold other addresses
-in the program it is looked for in, and functions that differ only in what they call are told apart by the names of
-their callees. Bodies too short for that scheme (four or five instructions) are kept by the hash the older scheme
-gives them. One that calls nothing and loads a word from behind its end is not: `counter++` is the same code for every
-counter. Databases built before keep working, under the scheme they record.
+A database of 32-bit ARM or MIPS functions, from a program or a library, uses hash scheme 3 ([signature
+corpus](signature-corpus.md#embedded-firmware-set)): the addresses in a function's literal pool, Thumb or A32, or in
+its MIPS `lui` pairs may be others in the program it is looked for in, and functions that differ only in what they
+call are told apart by the names of their callees. Bodies too short for that scheme (four or five instructions) are
+kept by the hash the older scheme gives them. One that calls nothing and loads a word from behind its end, or on MIPS
+from `$gp`, is not: `counter++` is the same code for every counter. MIPS device registers (`0xa0000000` to
+`0xbfffffff`) do not move and are kept. Databases built before keep working, under the scheme they record.
 
 A program often holds one of two such functions only: one that prints no floats has `fiprintf` and no `fprintf`, and
 the body alone would name both `fiprintf`. A database built from a program therefore also records what each of its
 functions with up to eight calls calls, and a name is withheld where a callee is a function the database names
-otherwise. This goes for every architecture with callee keys (x86, x86-64, AArch64, 32-bit ARM); a database built
+otherwise. This goes for every architecture with callee keys (x86, x86-64, AArch64, 32-bit ARM, MIPS); a database built
 before lacks the record and names as it did.
 
 Where the patterns of two functions match one body, as they do when only a call's target differs, the callee key
@@ -242,12 +242,12 @@ functions`, and a library none of whose objects names one is refused. A cancelle
 and writes nothing.
 
 On the fixtures, a database built from a two-member MIPS library names all seven of its functions in a stripped
-program statically linked against it; the same objects' hashes alone name two (the ones with no relocation). One
-built from the COFF `.lib` names all ten functions of the program `lld-link` links from it (x64), and one from the
-universal library's arm64 slice the four of `ld64.lld`'s program that pass the hash gate's four instructions and
-keep their bytes (`_bump`'s GOT load is relaxed by the linker); the patterns alone, with every hash taken out of the
-database, name the functions with relocations in both. That program is linked without arm64 optimization hints:
-with them, `ld64.lld` rewrites `adrp`/`ldr` pairs no relocation names, and those functions do not match.
+program statically linked against it; the hashes of the larger member alone name its six. One built from the COFF
+`.lib` names all ten functions of the program `lld-link` links from it (x64), and one from the universal library's
+arm64 slice the four of `ld64.lld`'s program that pass the hash gate's four instructions and keep their bytes
+(`_bump`'s GOT load is relaxed by the linker); the patterns alone, with every hash taken out of the database, name the
+functions with relocations in both. That program is linked without arm64 optimization hints: with them, `ld64.lld`
+rewrites `adrp`/`ldr` pairs no relocation names, and those functions do not match.
 
 ## Limits
 

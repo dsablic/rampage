@@ -72,7 +72,7 @@ impl SignatureDb {
     /// The hash that answers for `body` by itself, and the functions it calls or branches to.
     fn calls_of(&self, body: &Body<'_>) -> Option<(String, Vec<u64>)> {
         let print = body.print(self.scheme)?;
-        let hash = print.finish().or_else(|| self.short_arm_hash(body))?;
+        let hash = print.finish().or_else(|| self.short_hash(body))?;
         Some((hex(&hash), print.outside(body.address..body.address.saturating_add(body.bytes.len() as u64))))
     }
 
