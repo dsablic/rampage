@@ -2514,12 +2514,11 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
 - [x] (2026-12-28) A32 code is hashed with the addresses in its literal pools and `movw`/`movt` pairs, so it matches
   only at the same data addresses. Done in scheme 3, switch tables too: 218 of 296 newlib functions two programs share
   (191 before).
-- [ ] A database built from one program can name a function after its twin, where the program holds only one of the
-  two: `fprintf` is named `fiprintf`, `gmtime` `localtime` (4 of 222 names on A32, 5 of 257 on Thumb; the reference
-  had only the second of each). What the body calls contradicts the name, but a database keeps callee keys only for
-  bodies that collide in it. Keep them for every body that has one, and withhold a name whose callees are all named
-  and give another key; measure what aliases of one callee lose by that. A library (`.a`) holds both twins and is not
-  affected.
+- [x] (2026-12-28) A database built from one program can name a function after its twin, where the program holds only
+  one of the two: `fprintf` was named `fiprintf`, `gmtime` `localtime` (4 of 222 names on A32, 5 of 257 on Thumb).
+  Done: it records the callees' names, and a name they contradict is withheld (`SignatureDb::contradicted`). In twelve
+  pairs of programs 11 of 19 wrong names go, no right one; those left call nothing the database names otherwise. The
+  bundled sets do not record callees: they are trained on whole libraries, twins included.
 - [x] ELF discovery does not seed Cortex-M vector-table handlers (Raw projects do), so `xPortPendSVHandler` and
   friends stay unnamed in ELF firmware. Done: an M-profile ELF's table (vector section, or the lowest flash words,
   corroborated by Reset == entry) seeds its handlers. Open: report the ELF table's per-word evidence in

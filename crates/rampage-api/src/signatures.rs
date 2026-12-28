@@ -101,7 +101,10 @@ impl Project {
             Err(_) => BTreeMap::new(),
         };
         let object = renamed_coff_object(&self.binary);
-        new_database(object.as_ref().unwrap_or(&self.binary), &extents)
+        let binary = object.as_ref().unwrap_or(&self.binary);
+        let mut database = new_database(binary, &extents);
+        database.record_callees(binary, &extents);
+        database
     }
 
     /// Identifies discovered functions against `database`. When `apply` is set, matches for functions that are

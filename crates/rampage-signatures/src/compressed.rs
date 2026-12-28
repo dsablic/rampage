@@ -13,7 +13,7 @@ use crate::{SignatureDb, add_unambiguous};
 const MAX_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
-const MAX_NAME_BYTES: usize = 4096;
+pub(crate) const MAX_NAME_BYTES: usize = 4096;
 
 /// Stable error categories for bounded gzip database reads and writes.
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +73,7 @@ impl SignatureDb {
         db.ambiguous = strict.ambiguous;
         db.ambiguous_exact = strict.ambiguous_exact;
         db.ambiguous_calls = strict.ambiguous_calls;
+        db.callees = strict.callees;
         db.pat = strict.pat;
         db.fid = strict.fid;
         db.dll_keys = strict.dll_keys;
@@ -154,9 +155,19 @@ impl SignatureDb {
             self.make_ambiguous(hash.clone());
             incoming.make_ambiguous(hash);
         }
+        // Of an answer both give, what both record is kept: the other copy may call something else.
+        let mut callees = std::mem::take(&mut self.callees);
+        callees.retain(|hash, names| {
+            incoming.answer(hash).is_none() || incoming.callees.get(hash).is_some_and(|other| other == names)
+        });
+        let added = std::mem::take(&mut incoming.callees);
+        callees.extend(added.into_iter().filter(|(hash, _)| self.answer(hash).is_none()));
         union_answers(&mut self.exact, &mut self.ambiguous_exact, &incoming.exact, &incoming.ambiguous_exact);
         union_answers(&mut self.calls, &mut self.ambiguous_calls, &incoming.calls, &incoming.ambiguous_calls);
+        // Of an answer both give, what both record is kept: the other copy may call something else.
         self.entries.extend(incoming.entries);
+        callees.retain(|hash, _| self.answer(hash).is_some());
+        self.callees = callees;
         for (hash, keys) in incoming.entry_exact {
             self.entry_exact.entry(hash).or_default().extend(keys);
         }
@@ -253,6 +264,7 @@ impl SignatureDb {
         self.ambiguous_calls = rejected_calls;
         self.entries.retain(|key, _| !self.ambiguous.contains(key));
         self.exact.retain(|key, _| !self.ambiguous_exact.contains(key));
+        self.drop_unanswered_callees();
         self.calls.retain(|key, _| !self.ambiguous_calls.contains(key));
         self.entry_exact.retain(|hash, keys| {
             keys.retain(|key| !self.ambiguous_exact.contains(key));
@@ -295,6 +307,7 @@ impl SignatureDb {
         }
         self.exact.clear();
         self.entry_exact.clear();
+        self.drop_unanswered_callees();
         Ok(removed)
     }
 
@@ -314,12 +327,16 @@ impl SignatureDb {
             + self.ambiguous.len()
             + self.ambiguous_exact.len()
             + self.ambiguous_calls.len()
+            + self.callees.len()
             + self.pat_records()
             + self.fid_records();
         if total + self.dll_keys.iter().map(|list| list.keys.len()).sum::<usize>() > MAX_ENTRIES {
             return Err(SignatureDbError::LimitExceeded("entries"));
         }
         crate::validate_dll_keys(&self.dll_keys).map_err(SignatureDbError::InvalidDatabase)?;
+        if self.callees.iter().any(|(key, names)| self.answer(key).is_none() || !valid_name(names)) {
+            return Err(SignatureDbError::InvalidDatabase("callees without an answer"));
+        }
         for (map, ambiguous) in [
             (&self.entries, &self.ambiguous),
             (&self.exact, &self.ambiguous_exact),
@@ -533,6 +550,8 @@ struct StrictDb {
     ambiguous_exact: BTreeSet<String>,
     #[serde(default, deserialize_with = "hash_set")]
     ambiguous_calls: BTreeSet<String>,
+    #[serde(default, deserialize_with = "hash_map")]
+    callees: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "crate::pat::deserialize_namespace")]
     pat: Option<crate::PatternDb>,
     #[serde(default, deserialize_with = "crate::fid::deserialize_namespace")]

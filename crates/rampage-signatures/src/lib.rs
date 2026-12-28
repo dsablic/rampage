@@ -44,6 +44,7 @@
 //! follow, so this matches a stripped target where discovery stops at the same place in both.
 
 mod bundled;
+mod callees;
 pub mod callgraph;
 mod compressed;
 mod diagnostics;
@@ -347,8 +348,7 @@ impl Fingerprint {
         if !self.measure.discriminating() || !self.callee_core().has_content() {
             return None;
         }
-        let callees = self.branch_targets.iter().filter(|target| !body.contains(target));
-        let names: Vec<&str> = callees.map(|&target| name(target)).collect::<Option<_>>()?;
+        let names: Vec<&str> = self.outside(body).into_iter().map(name).collect::<Option<_>>()?;
         if names.is_empty() {
             return None;
         }
@@ -360,6 +360,11 @@ impl Fingerprint {
             hasher.update([0]);
         }
         Some(hasher.finalize().into())
+    }
+
+    /// The targets of the branches and calls that leave `body`, in instruction order.
+    fn outside(&self, body: Range<u64>) -> Vec<u64> {
+        self.branch_targets.iter().copied().filter(|target| !body.contains(target)).collect()
     }
 
     fn callee_core(&self) -> Measure {
@@ -1464,6 +1469,10 @@ pub struct SignatureDb {
     /// Callee-keyed hashes seen with more than one name.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     ambiguous_calls: BTreeSet<String>,
+    /// The hash of an answer in `entries` or `exact` to the names of what its body calls ([`SignatureDb::record_callees`]), which
+    /// contradict the entry's name in a function that calls others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    callees: BTreeMap<String, String>,
     /// Optional versioned native-pattern namespace. Omitted for hash-only databases, preserving their
     /// original JSON bytes. Stores bounded canonical PAT text chunks and withheld record indices;
     /// loading reparses every constraint rather than trusting an unchecked serialized AST.
@@ -1506,6 +1515,8 @@ struct JsonDb {
     calls: BTreeMap<String, String>,
     #[serde(default)]
     ambiguous_calls: BTreeSet<String>,
+    #[serde(default)]
+    callees: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "pat::deserialize_namespace")]
     pat: Option<PatternDb>,
     #[serde(default, deserialize_with = "fid::deserialize_namespace")]
@@ -1596,6 +1607,7 @@ impl SignatureDb {
             ambiguous_exact: BTreeSet::new(),
             calls: BTreeMap::new(),
             ambiguous_calls: BTreeSet::new(),
+            callees: BTreeMap::new(),
             pat: None,
             fid: None,
             dll_keys: Vec::new(),
@@ -1639,6 +1651,7 @@ impl SignatureDb {
 
     /// Marks a masked hash ambiguous, moving its entry's function (if any) to the exact and callee fallbacks.
     fn make_ambiguous(&mut self, hash: String) {
+        self.callees.remove(&hash);
         let exact = self.entry_exact.remove(&hash);
         let callees = self.entry_calls.remove(&hash).unwrap_or_default();
         if let Some(name) = self.entries.remove(&hash) {
@@ -1653,6 +1666,9 @@ impl SignatureDb {
     }
 
     fn add_exact(&mut self, exact: String, name: String) {
+        if self.exact.get(&exact).is_some_and(|known| *known != name) {
+            self.callees.remove(&exact);
+        }
         add_unambiguous(&mut self.exact, &mut self.ambiguous_exact, exact, name);
     }
 
@@ -1825,6 +1841,7 @@ impl SignatureDb {
             self.entries.remove(hash);
             self.entry_exact.remove(hash);
             self.entry_calls.remove(hash);
+            self.callees.remove(hash);
             self.ambiguous.insert(hash.clone());
         }
         for (hash, name) in &other.entries {
@@ -1837,14 +1854,23 @@ impl SignatureDb {
                 Some(keys) => self.entry_calls.insert(hash.clone(), keys.clone()),
                 None => self.entry_calls.remove(hash),
             };
+            match other.callees.get(hash) {
+                Some(names) => self.callees.insert(hash.clone(), names.clone()),
+                None => self.callees.remove(hash),
+            };
             self.entries.insert(hash.clone(), name.clone());
         }
         for hash in &other.ambiguous_exact {
             self.exact.remove(hash);
+            self.callees.remove(hash);
             self.ambiguous_exact.insert(hash.clone());
         }
         for (hash, name) in &other.exact {
             self.ambiguous_exact.remove(hash);
+            match other.callees.get(hash) {
+                Some(names) => self.callees.insert(hash.clone(), names.clone()),
+                None => self.callees.remove(hash),
+            };
             self.exact.insert(hash.clone(), name.clone());
         }
         for key in &other.ambiguous_calls {
@@ -1906,6 +1932,7 @@ impl SignatureDb {
         self.calls.retain(|_, name| allowed.contains(name));
         self.entry_exact.retain(|hash, _| self.entries.contains_key(hash));
         self.entry_calls.retain(|hash, _| self.entries.contains_key(hash));
+        self.drop_unanswered_callees();
         if let Some(patterns) = &mut self.pat {
             patterns.retain_names(allowed);
         }
@@ -2088,6 +2115,7 @@ impl SignatureDb {
         db.ambiguous = wire.ambiguous;
         db.ambiguous_exact = wire.ambiguous_exact;
         db.ambiguous_calls = wire.ambiguous_calls;
+        db.callees = wire.callees;
         db.pat = wire.pat;
         db.fid = wire.fid;
         db.dll_keys = wire.dll_keys;
@@ -2137,6 +2165,8 @@ fn add_unambiguous(map: &mut BTreeMap<String, String>, ambiguous: &mut BTreeSet<
 /// names found so far
 /// ([`SignatureDb::identify_with_callees`]). This repeats while it finds new names, so a wrapper is named once its
 /// callee is, up to [`MAX_CALLEE_ROUNDS`] rounds. A callee-keyed name rests on its callees' names being right.
+/// A name that the function's callees contradict, in a database that records them
+/// ([`SignatureDb::record_callees`]), is not given.
 ///
 /// Names come out as [`canonical_name`] spells them.
 pub fn identify_program<'d>(
@@ -2158,8 +2188,59 @@ pub fn identify_program_sources<'d>(
     image: &MaskContext,
     functions: &[(u64, &[u8])],
 ) -> BTreeMap<u64, (usize, Cow<'d, str>)> {
+    // A name that what its function calls contradicts is refused, and the names are found again without it.
+    let mut refused = Refused::new();
+    let names = loop {
+        let names = identify_round(databases, target, image, functions, &refused);
+        let contradicted = contradictions(databases, target, image, functions, &names, &refused);
+        if contradicted.is_empty() {
+            break names;
+        }
+        refused.extend(contradicted);
+    };
+    // Callee keys were built over the databases' own spellings, so names are canonicalized only on the way out.
+    names.into_iter().map(|(address, (index, name))| (address, (index, canonical_name(name)))).collect()
+}
+
+/// The names refused to functions, with the index of the database that gave each.
+type Refused<'d> = BTreeSet<(u64, usize, &'d str)>;
+
+/// The names a database gave by the body alone that the functions it calls contradict ([`SignatureDb::contradicted`]).
+/// Every round refuses at least one more, so there are at most as many as functions times databases.
+fn contradictions<'d>(
+    databases: &[&'d SignatureDb],
+    target: &Target,
+    image: &MaskContext,
+    functions: &[(u64, &[u8])],
+    names: &BTreeMap<u64, (usize, &'d str)>,
+    refused: &Refused<'d>,
+) -> Vec<(u64, usize, &'d str)> {
+    let mut contradicted = Vec::new();
+    for (index, database) in databases.iter().enumerate().filter(|(_, database)| !database.callees.is_empty()) {
+        let answers = database.answers();
+        let found = |at: u64| names.get(&at).filter(|(by, _)| *by == index).map(|&(_, name)| name);
+        for &(address, bytes) in functions {
+            let Some(name) = found(address) else { continue };
+            let body = Body::new(target, image, bytes, address);
+            let refused = |at: u64, name: &str| refused.contains(&(at, index, name));
+            if database.contradicted(&body, name, found, refused, &answers) {
+                contradicted.push((address, index, name));
+            }
+        }
+    }
+    contradicted
+}
+
+/// One pass of [`identify_program_sources`] over all functions, never giving a name in `refused`.
+fn identify_round<'d>(
+    databases: &[&'d SignatureDb],
+    target: &Target,
+    image: &MaskContext,
+    functions: &[(u64, &[u8])],
+    refused: &Refused<'d>,
+) -> BTreeMap<u64, (usize, &'d str)> {
     let mut names: BTreeMap<u64, (usize, &'d str)> = BTreeMap::new();
-    let (mut found, mut pending) = first_round(databases, target, image, functions);
+    let (mut found, mut pending) = first_round(databases, target, image, functions, refused);
     // A database below one still waiting on a function's callees does not name it, until no round finds more.
     let mut defer = true;
     for _ in 0..MAX_CALLEE_ROUNDS + 2 {
@@ -2170,10 +2251,9 @@ pub fn identify_program_sources<'d>(
             defer = false;
         }
         names.extend(found);
-        found = settle(databases, &mut pending, &names, defer);
+        found = settle(databases, &mut pending, &names, refused, defer);
     }
-    // Callee keys were built over the databases' own spellings, so names are canonicalized only on the way out.
-    names.into_iter().map(|(address, (index, name))| (address, (index, canonical_name(name)))).collect()
+    names
 }
 
 type Found<'d> = Vec<(u64, (usize, &'d str))>;
@@ -2187,12 +2267,13 @@ fn first_round<'d, 'a>(
     target: &'a Target,
     image: &'a MaskContext,
     functions: &[(u64, &'a [u8])],
+    refused: &Refused<'d>,
 ) -> (Found<'d>, Vec<Body<'a>>) {
     let judge = |functions: &[(u64, &'a [u8])]| {
         let (mut found, mut waiting) = (Vec::new(), Vec::new());
         for &(address, bytes) in functions {
             let mut body = vec![Body::new(target, image, bytes, address)];
-            found.extend(settle(databases, &mut body, &BTreeMap::new(), true));
+            found.extend(settle(databases, &mut body, &BTreeMap::new(), refused, true));
             waiting.append(&mut body);
         }
         (found, waiting)
@@ -2220,6 +2301,7 @@ fn settle<'d>(
     databases: &[&'d SignatureDb],
     pending: &mut Vec<Body<'_>>,
     names: &BTreeMap<u64, (usize, &'d str)>,
+    refused: &Refused<'d>,
     defer: bool,
 ) -> Found<'d> {
     let mut found = Vec::new();
@@ -2228,6 +2310,7 @@ fn settle<'d>(
         let mut waits = false;
         for (index, database) in databases.iter().enumerate() {
             match database.lookup(body, callee) {
+                Lookup::Named(name) if refused.contains(&(body.address, index, name)) => {}
                 Lookup::Named(name) => {
                     found.push((body.address, (index, name)));
                     return false;

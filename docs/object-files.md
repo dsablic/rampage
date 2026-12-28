@@ -218,6 +218,12 @@ in the program it is looked for in, and functions that differ only in what they 
 their callees. Bodies too short for that scheme (four or five instructions) are kept by the hash the older scheme
 gives them. Databases built before keep working, under the scheme they record.
 
+A program often holds one of two such functions only: one that prints no floats has `fiprintf` and no `fprintf`, and
+the body alone would name both `fiprintf`. A database built from a program therefore also records what each of its
+functions with up to eight calls calls, and a name is withheld where a callee is a function the database names
+otherwise. This goes for every architecture with callee keys (x86, x86-64, AArch64, 32-bit ARM); a database built
+before lacks the record and names as it did.
+
 Where the patterns of two functions match one body, as they do when only a call's target differs, the callee key
 chooses between the names the patterns offer, on every architecture that has callee keys.
 
