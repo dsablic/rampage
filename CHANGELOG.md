@@ -1180,8 +1180,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   before). A database built before keeps working; build it again to gain this.
 - A database that `build_signatures` makes from a program no longer names a function after a twin that calls something
   else, such as `fprintf` after `fiprintf` or `calloc` after `realloc` where the program holds only the second: the
-  database records what its functions call, and a contradicted name is withheld. In twelve pairs of test programs 11
-  of 17 wrong names go and no right one. Build a database again to gain this.
+  database records what its functions call, and a contradicted name is withheld. On 32-bit ARM, four or five
+  instructions around a global (`counter++`) no longer name a function either. In twelve pairs of test programs 17 of
+  19 wrong names go, and 14 of some 1,200 right ones. Build a database again to gain this.
 
 ## 1.22.1 (2026-12-05)
 

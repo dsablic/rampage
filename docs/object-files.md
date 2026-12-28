@@ -216,7 +216,8 @@ A database of 32-bit ARM functions, from a program or a library, uses hash schem
 corpus](signature-corpus.md#embedded-firmware-set)): a function's literal pool, Thumb or A32, may hold other addresses
 in the program it is looked for in, and functions that differ only in what they call are told apart by the names of
 their callees. Bodies too short for that scheme (four or five instructions) are kept by the hash the older scheme
-gives them. Databases built before keep working, under the scheme they record.
+gives them. One that calls nothing and loads a word from behind its end is not: `counter++` is the same code for every
+counter. Databases built before keep working, under the scheme they record.
 
 A program often holds one of two such functions only: one that prints no floats has `fiprintf` and no `fprintf`, and
 the body alone would name both `fiprintf`. A database built from a program therefore also records what each of its

@@ -915,6 +915,32 @@ fn arm_pool_fingerprint(
     fingerprint
 }
 
+/// Whether a 32-bit ARM body loads a word from its literal pool (`LDR Rt, [PC, #imm]`) that lies outside `body`.
+fn loads_literal_outside(body: &Body<'_>) -> bool {
+    let (bytes, big_endian) = (body.bytes, body.target.big_endian);
+    let outside = |target: u64| target.checked_add(4).is_none_or(|end| end > bytes.len() as u64);
+    if body.target.is_thumb(body.address) {
+        let read = |at: usize| {
+            let raw = [bytes[at], bytes[at + 1]];
+            if big_endian { u16::from_be_bytes(raw) } else { u16::from_le_bytes(raw) }
+        };
+        return thumb_tokens(bytes, body.address, &read, body.target.data_big_endian).iter().any(|token| {
+            let ThumbToken::Instruction { at, length } = *token else { return false };
+            let base = (body.address.wrapping_add(at as u64 + 4) & !3).wrapping_sub(body.address);
+            let first = read(at);
+            match length {
+                2 => first & 0xf800 == 0x4800 && outside(base + u64::from(first & 0xff) * 4),
+                _ => first == 0xf8df && outside(base + u64::from(read(at + 2) & 0xfff)),
+            }
+        });
+    }
+    let (words, _) = bytes.as_chunks::<4>();
+    words.iter().enumerate().any(|(index, word)| {
+        let word = if big_endian { u32::from_be_bytes(*word) } else { u32::from_le_bytes(*word) };
+        word & 0x0fff_0000 == 0x059f_0000 && outside(4 * index as u64 + 8 + u64::from(word & 0xfff))
+    })
+}
+
 /// The target of an A32 B, BL or BLX (immediate) at `address`.
 fn arm_branch_target(word: u32, address: u64) -> Option<u64> {
     if word >> 25 & 7 != 0b101 {
@@ -1765,10 +1791,16 @@ impl SignatureDb {
 
     /// The scheme 2 hash of a 32-bit ARM body too short to tell apart once this database's scheme has masked its literal
     /// pool: with the pool kept, a body of four or five instructions is named as a scheme 2 database names it, where
-    /// it holds no address or the same one.
+    /// it holds no address or the same one. None where the body ends before a literal it loads and calls nothing that
+    /// could tell it apart: `counter++` is one code whatever the counter.
     fn short_arm_hash(&self, body: &Body<'_>) -> Option<FunctionHash> {
         let masks_pools = matches!(self.scheme, LITERAL_POOL_SCHEME | THUMB_OPERAND_SCHEME);
-        (masks_pools && body.target.arch == Arch::Arm).then(|| body.hash(CURRENT_SCHEME)).flatten()
+        if !masks_pools || body.target.arch != Arch::Arm {
+            return None;
+        }
+        let end = body.address.saturating_add(body.bytes.len() as u64);
+        let calls = body.print(self.scheme).is_some_and(|print| !print.outside(body.address..end).is_empty());
+        if calls || !loads_literal_outside(body) { body.hash(CURRENT_SCHEME) } else { None }
     }
 
     /// Adds every named function from `binary` to this database, hashed under this database's scheme, so one
@@ -3052,6 +3084,28 @@ mod tests {
         assert!(pool_hash(&getter, 0x100).is_none());
         // Scheme 2's gate admits the same body.
         assert!(function_hash_in(&thumb_target(false), &MaskContext::default(), &getter, 0x100).is_some());
+    }
+
+    #[test]
+    fn a_short_arm_body_without_its_pool_has_a_name_only_by_what_it_calls() {
+        let hash = |target: &Target, bytes: &[u8]| {
+            let database = SignatureDb::empty(Arch::Arm, LITERAL_POOL_SCHEME);
+            database.short_arm_hash(&Body::new(target, &MaskContext::default(), bytes, 0x100))
+        };
+        // ldr r2, =counter; ldr r3, [r2]; adds r3, #1; str r3, [r2]; bx lr; nop, then the pool.
+        let mut bump = halfwords_to_bytes(&[0x4a02, 0x6813, 0x3301, 0x6013, 0x4770, 0xbf00], false);
+        assert!(hash(&thumb_target(false), &bump[..10]).is_none());
+        bump.extend_from_slice(&0x2000_0000u32.to_le_bytes());
+        assert!(hash(&thumb_target(false), &bump).is_some(), "with the counter's address");
+        // The last instruction a tail call.
+        let wrapper = halfwords_to_bytes(&[0x4a02, 0x6813, 0x3301, 0x6013, 0xf000, 0xb900], false);
+        assert!(hash(&thumb_target(false), &wrapper).is_some());
+
+        let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+        let bump = words(&[0xe59f_200c, 0xe592_3000, 0xe283_3001, 0xe582_3000, 0xe12f_ff1e, 0x2000_0000]);
+        assert!(hash(&arm_target(), &bump[..20]).is_none());
+        assert!(hash(&arm_target(), &bump).is_some());
+        assert!(hash(&arm_target(), &words(&[0xe59f_2008, 0xe592_3000, 0xe583_0001, 0xea00_0100])).is_some());
     }
 
     #[test]

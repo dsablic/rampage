@@ -311,7 +311,8 @@ fn thumb_signatures_name_the_functions_of_a_program_linked_elsewhere() {
         (0x80204f8, "label_length"),
         (0x8020520, "label_twice"),
         (0x8020536, "poll_twice"),
-        // Four and five instructions, under scheme 3's gate of six.
+        // Four and five instructions, under scheme 3's gate of six. The second is `total = value * 9 + 4`, whose pool
+        // lies after it: only the library's pattern, which knows the relocation, tells it from another global's.
         (0x802054c, "mix_words"),
         (0x8020558, "set_total"),
     ]
@@ -319,7 +320,7 @@ fn thumb_signatures_name_the_functions_of_a_program_linked_elsewhere() {
     let program = project("linked-thumb-symbols");
     let from_program = program.build_signatures();
     assert_eq!(from_program.scheme(), LITERAL_POOL_SCHEME);
-    assert_eq!(named(&from_program), expected);
+    assert_eq!(named(&from_program), expected[..6]);
     let library = rampage_api::build_library_signatures(&Path::new(DIR).join("libthumb.a"), None, &|| false).unwrap();
     assert_eq!(library.database.scheme(), LITERAL_POOL_SCHEME);
     assert!(library.report.pat_records >= 7 && library.report.warnings.is_empty(), "{:?}", library.report);
@@ -346,12 +347,13 @@ fn arm_signatures_name_the_functions_of_a_program_linked_elsewhere() {
         (0x40558, "label_length"),
         (0x40594, "label_twice"),
         (0x405b4, "poll_twice"),
-        // Four and five instructions, under scheme 3's gate of six.
+        // Four and five instructions, under scheme 3's gate of six. The second is `total = value * 9 + 4`, whose pool
+        // lies after it: only the library's pattern, which knows the relocation, tells it from another global's.
         (0x405d4, "mix_words"),
         (0x405e4, "set_total"),
     ]
     .map(|(address, name)| (address, name.to_owned()));
-    assert_eq!(named(&project("linked-arm-symbols").build_signatures()), expected);
+    assert_eq!(named(&project("linked-arm-symbols").build_signatures()), expected[..6]);
     let library = rampage_api::build_library_signatures(&Path::new(DIR).join("libarm.a"), None, &|| false).unwrap();
     assert!(library.report.pat_records >= 7 && library.report.warnings.is_empty(), "{:?}", library.report);
     assert_eq!(named(&library.database), expected);
