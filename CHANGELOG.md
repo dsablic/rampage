@@ -1174,6 +1174,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   hint" or "Unsupported native hint": a type that a neighbouring function does not take is left out, with a limitation
   in the result. Of 80 functions given a result type in a Cortex-M0 image, 6 failed. A signature naming a structure the
   decompiler made up (`astruct_…`) is still refused, and the error now says what to use instead.
+- `build_signatures` databases also match A32 (32-bit, non-Thumb) ARM functions in a program linked at other
+  addresses: the addresses in literal pools, `movw`/`movt` pairs and switch tables no longer count, and functions that
+  differ only in what they call are told apart. Of 296 newlib functions two programs share, 218 are named (191
+  before). A database built before keeps working; build it again to gain this.
 
 ## 1.22.1 (2026-12-05)
 

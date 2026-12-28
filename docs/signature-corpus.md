@@ -100,7 +100,7 @@ no dynamic section. Linux PIE, shared and dynamically linked armhf programs neve
 | Nordic nrfx | 1.8.6, 2.11.0, 3.5.0 | the same | nRF51822, nRF52832, nRF52840, nRF5340 application core (not 1.8.6) and nRF9160: every driver of the chip's template configuration, with two styles of project glue; -Os, -O2, -O3 |
 | NXP MCUXpresso SDK | 2.11.0, 2.16.000 | the same | LPC845, MK64F12, MIMXRT1062, LPC55S69 (core 0): every driver the SDK lists for the chip, with its FreeRTOS and DMA layers, with assertions and with `NDEBUG`; -Os, -O2 |
 
-It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere except Thumb code:
+It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere except 32-bit ARM code. For Thumb:
 
 - A word a PC-relative load (`LDR`, `LDR.W`, `LDRD`, `VLDR`) reads from inside the body is hashed as
   literal-pool data, not decoded as instructions, in the data byte order. Address-like words are masked: those
@@ -112,7 +112,7 @@ It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere exce
 - The immediates of a `MOVW`/`MOVT` pair are masked under the same rule for the value they build, and also where the
   code adds it to the PC (a distance, in position-independent code). Clang writes such a pair for every global on
   ARMv7, where GCC loads a literal: of the 414 hashable functions of a clang-built FreeRTOS and STM32 HAL program, 277
-  kept their hash in another layout without this, and all do with it. A32 code still hashes with its pairs and pools.
+  kept their hash in another layout without this, and all do with it.
 - `TBB`/`TBH` tables are hashed as data and skipped, so decoding resumes at the first case.
 - BL, B.W and 16-bit B targets are recorded, so a body several functions share is told apart by its callees'
   names, as on x86 and AArch64.
@@ -123,6 +123,13 @@ It uses hash scheme 3 (`LITERAL_POOL_SCHEME`), which is scheme 2 everywhere exce
   (discovery cannot tell a call to an unnamed `abort` never returns); symbol-size hashes, which span a trailing
   pool no discovered body includes, and exact fallbacks (layout-specific, never matching another link) do not ship.
   Masked hashes two names share stay tombstones.
+
+A32 code (2026-12-28), which databases built by users hold and the bundled set does not, is hashed the same way. As
+every instruction has one length there, a pool counts wherever it lies, before the code that loads it too; one after
+the last instruction is left out, since a stripped program's discovered extent often ends before it. A switch table
+(`ldr pc, [pc, rN, lsl #2]`) holds addresses of the function's own code and is hashed by their distance from its
+start. Of 296 newlib functions that two GCC 13.2 programs at different addresses share, a database of the one names
+218 in the other (191 before, without `printf`'s, `scanf`'s and `strtod`'s large functions).
 
 `tools/embedded-signatures/build.py` fetches the pinned archives (toolchain and source SHA-256s are in the script
 and the index), links whole-archive reference ELFs per multilib (with one-instruction stubs for symbols nothing

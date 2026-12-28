@@ -2511,8 +2511,15 @@ Held-out GCC 14.3 firmware: 100% precision, 51% (M4F) and 31% (M0) recall. Open:
   every global on ARMv7, GCC for ARMv7-A and with `-mslow-flash-data`), so such a function matches only at the same
   data addresses. Done in scheme 3, which only the bundled embedded set used in a release: 414 of 414 functions of a
   clang program match in another layout (277 before).
-- [ ] A32 code is hashed with the addresses in its literal pools and `movw`/`movt` pairs, so it matches only at the same
-  data addresses.
+- [x] (2026-12-28) A32 code is hashed with the addresses in its literal pools and `movw`/`movt` pairs, so it matches
+  only at the same data addresses. Done in scheme 3, switch tables too: 218 of 296 newlib functions two programs share
+  (191 before).
+- [ ] A database built from one program can name a function after its twin, where the program holds only one of the
+  two: `fprintf` is named `fiprintf`, `gmtime` `localtime` (4 of 222 names on A32, 5 of 257 on Thumb; the reference
+  had only the second of each). What the body calls contradicts the name, but a database keeps callee keys only for
+  bodies that collide in it. Keep them for every body that has one, and withhold a name whose callees are all named
+  and give another key; measure what aliases of one callee lose by that. A library (`.a`) holds both twins and is not
+  affected.
 - [x] ELF discovery does not seed Cortex-M vector-table handlers (Raw projects do), so `xPortPendSVHandler` and
   friends stay unnamed in ELF firmware. Done: an M-profile ELF's table (vector section, or the lowest flash words,
   corroborated by Reset == entry) seeds its handlers. Open: report the ELF table's per-word evidence in
@@ -2641,8 +2648,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.md#heuristic-flywheel-propose---measure---gate---promote).
 
 - [ ] Additional bound/comparison forms (including `BC.cond`) and broader compiled scheduling acceptance.
-- [ ] Masking for 32-bit ARM literal pools, once a cross-program fixture exists (Thumb's are masked since scheme 3; MIPS
-  `lui`/`addiu` pairs have their entry under "Pending follow-ups from this wave").
+- [x] (2026-12-28) Masking for 32-bit ARM literal pools: Thumb's and A32's are masked in scheme 3 (MIPS `lui`/`addiu`
+  pairs have their entry under "Pending follow-ups from this wave").
 - [ ] Tool-ID remaining: Zig on stripped builds and PEs, Clang on Mach-O/PE (no producer record), the whole-file
   "rustc version" rule (tentative; scope or drop), real NSIS/Inno Setup installer fixtures, a Zig-language Mach-O
   fixture.

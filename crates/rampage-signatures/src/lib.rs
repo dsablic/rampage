@@ -19,8 +19,8 @@
 //! address. It also masks relative fields scheme 1 missed or over-masked on Thumb and MIPS (see
 //! [`function_hash_in`]); scheme 1's hashes stay frozen. A [`SignatureDb`] records its scheme and
 //! [`SignatureDb::identify_in`] hashes with it, so databases saved under scheme 1 keep matching exactly as before.
-//! New databases, the bundled corpora included, are scheme 2. Scheme 3 ([`LITERAL_POOL_SCHEME`]) adds Thumb
-//! literal pools, `MOVW`/`MOVT` addresses, Thumb call targets and a stricter Thumb gate for firmware; the bundled
+//! New databases, the bundled corpora included, are scheme 2. Scheme 3 ([`LITERAL_POOL_SCHEME`]) adds the
+//! literal pools, `MOVW`/`MOVT` addresses and call targets of 32-bit ARM code, and a stricter gate for it; the bundled
 //! embedded set uses it, and so do the databases users build from 32-bit ARM code ([`build_scheme`]).
 //! Scheme 4 ([`THUMB_OPERAND_SCHEME`]) is scheme 3 with Thumb load/store offsets and stack adjustments masked too,
 //! bit by bit: the embedded set's operand tier, which names a library function whose structure offsets or stack
@@ -112,8 +112,8 @@ pub const LEGACY_SCHEME: u32 = 1;
 /// except for 32-bit ARM ([`build_scheme`]).
 pub const CURRENT_SCHEME: u32 = 2;
 
-/// Hash scheme 3: scheme 2 plus Thumb literal pools, `MOVW`/`MOVT` addresses and Thumb call targets, for firmware
-/// (see [`function_hash_scheme`]). Every other architecture hashes exactly as under scheme 2. The embedded Thumb
+/// Hash scheme 3: scheme 2 plus the literal pools, `MOVW`/`MOVT` addresses and call targets of 32-bit ARM code, Thumb
+/// and A32 (see [`function_hash_scheme`]). Every other architecture hashes exactly as under scheme 2. The embedded Thumb
 /// signature set uses it; scheme 2 databases are unchanged.
 pub const LITERAL_POOL_SCHEME: u32 = 3;
 
@@ -127,9 +127,9 @@ pub const THUMB_OPERAND_SCHEME: u32 = 4;
 /// The hash schemes this version reads.
 pub const KNOWN_SCHEMES: [u32; 4] = [LEGACY_SCHEME, CURRENT_SCHEME, LITERAL_POOL_SCHEME, THUMB_OPERAND_SCHEME];
 
-/// The scheme to build a new database of `arch` functions under: [`LITERAL_POOL_SCHEME`] for 32-bit ARM, whose Thumb
-/// functions keep the addresses of their literal pools in a scheme 2 hash and so match no other link (A32 code
-/// hashes alike under both), and [`CURRENT_SCHEME`] for every other architecture.
+/// The scheme to build a new database of `arch` functions under: [`LITERAL_POOL_SCHEME`] for 32-bit ARM, whose
+/// functions keep the addresses of their literal pools in a scheme 2 hash and so match no other link, and
+/// [`CURRENT_SCHEME`] for every other architecture.
 pub fn build_scheme(arch: Arch) -> u32 {
     if arch == Arch::Arm { LITERAL_POOL_SCHEME } else { CURRENT_SCHEME }
 }
@@ -147,7 +147,7 @@ fn takes_patterns(scheme: u32) -> bool {
 /// since they discriminate functions and never move; smaller positive float constants and integers are masked.
 const POOL_ADDRESS_LIMIT: u32 = 0x4000_0000;
 
-/// Fewest instructions (pool words excluded) a [`LITERAL_POOL_SCHEME`] Thumb body needs: short firmware
+/// Fewest instructions (pool words excluded) a [`LITERAL_POOL_SCHEME`] body needs: short firmware
 /// accessors (`ldr r3, =global; ldr r0, [r3]; bx lr`) mask to the same few instructions in every program, so
 /// they are left unnamed rather than guessed.
 const MIN_POOL_INSTRUCTIONS: u32 = 6;
@@ -792,7 +792,136 @@ fn thumb_pool_fingerprint(
     fingerprint
 }
 
-/// Whether scheme 3 masks a constant a Thumb body loads (see [`POOL_ADDRESS_LIMIT`]).
+/// Scheme 3's A32 hash, with what [`thumb_pool_fingerprint`] does for Thumb code: literal pools are data whose possible
+/// addresses are masked, as are those a `MOVW`/`MOVT` pair builds, branch targets are recorded, trailing `nop`s are left
+/// out and the gate is the stricter one. A pool after the last instruction is left out too: a symbol's size takes it
+/// in, and the extent discovered in a stripped program often does not. A value the code adds to the PC is a distance, masked whatever it is. The
+/// table of a `LDR PC, [PC, Rn, LSL #2]` switch holds addresses of the function's own code, hashed as their distance
+/// from its start.
+fn arm_pool_fingerprint(
+    bytes: &[u8],
+    address: u64,
+    code_big_endian: bool,
+    data_big_endian: bool,
+    image: &MaskContext,
+) -> Fingerprint {
+    let (words, _) = bytes.as_chunks::<4>();
+    let words = &words[..words.len().min(MAX_INSTRUCTIONS as usize)];
+    let read = |index: usize, big_endian: bool| {
+        if big_endian { u32::from_be_bytes(words[index]) } else { u32::from_le_bytes(words[index]) }
+    };
+    let own_code = |word: u32| {
+        let offset = u64::from(word).wrapping_sub(address);
+        (word & 3 == 0 && offset < bytes.len() as u64).then_some(offset as u32)
+    };
+    // The offsets of pool words, before the code that loads them too, and of the entries of switch tables.
+    let mut pool: BTreeSet<usize> = BTreeSet::new();
+    let mut cases: BTreeSet<usize> = BTreeSet::new();
+    let note = |pool: &mut BTreeSet<usize>, target: u64, count: u64| {
+        if target.is_multiple_of(4) && target.checked_add(4 * count).is_some_and(|end| end <= bytes.len() as u64) {
+            pool.extend((0..count).map(|word| (target + 4 * word) as usize));
+        }
+    };
+    let mut masked: BTreeSet<usize> = BTreeSet::new();
+    let mut lows: [Option<(usize, u32)>; 16] = [None; 16];
+    // The words a register's value comes from, until it is added to the PC.
+    let mut open: [Option<[usize; 2]>; 16] = [None; 16];
+    let mut end = 0;
+    for index in 0..words.len() {
+        let at = 4 * index;
+        if pool.contains(&at) {
+            continue;
+        }
+        if cases.contains(&at) {
+            end = index + 1;
+            continue;
+        }
+        let word = read(index, code_big_endian);
+        // `nop` and `mov r0, r0`.
+        if !matches!(word, 0xe320_f000 | 0xe1a0_0000) {
+            end = index + 1;
+        }
+        let register = (word >> 12 & 0xf) as usize;
+        let literal = |offset: u32| {
+            let base = at as u64 + 8;
+            let offset = u64::from(offset);
+            if word >> 23 & 1 != 0 { base + offset } else { base.wrapping_sub(offset) }
+        };
+        if word & 0x0f7f_0000 == 0x051f_0000 {
+            // LDR Rt, [PC, #+/-imm12].
+            let target = literal(word & 0xfff);
+            note(&mut pool, target, 1);
+            open[register] = Some([target as usize; 2]);
+        } else if word & 0x0f7f_00f0 == 0x014f_00d0 {
+            // LDRD Rt, Rt2, [PC, #+/-imm8].
+            note(&mut pool, literal(word >> 4 & 0xf0 | word & 0xf), 2);
+        } else if word & 0x0f3f_0e00 == 0x0d1f_0a00 {
+            // VLDR Sd/Dd, [PC, #+/-imm8 * 4].
+            note(&mut pool, literal((word & 0xff) * 4), 1 + u64::from(word >> 8 & 1));
+        } else if matches!(word >> 20 & 0xff, 0x30 | 0x34) {
+            // MOVW and MOVT: cond 0011 0H00 imm4 Rd imm12.
+            let half = word >> 4 & 0xf000 | word & 0xfff;
+            open[register] = None;
+            if word >> 22 & 1 == 0 {
+                lows[register] = Some((at, half));
+            } else if let Some((low_at, low)) = lows[register] {
+                if may_be_address(half << 16 | low, image) {
+                    masked.extend([low_at, at]);
+                } else {
+                    open[register] = Some([low_at, at]);
+                }
+            }
+        } else if word & 0x0fff_fff0 == 0x079f_f100 {
+            // LDR PC, [PC, Rn, LSL #2]: the table starts where the PC points, after the default case's branch.
+            let table = (index + 2..words.len()).take_while(|&entry| own_code(read(entry, data_big_endian)).is_some());
+            cases.extend(table.map(|entry| 4 * entry));
+        } else {
+            // ADD Rd, PC, Rm and LDR Rt, [PC, Rm]; ADD Rd, Rn, PC.
+            let added = match word {
+                _ if word & 0x0fef_0ff0 == 0x008f_0000 || word & 0x0fff_0ff0 == 0x079f_0000 => word & 0xf,
+                _ if word & 0x0fe0_0fff == 0x0080_000f => word >> 16 & 0xf,
+                _ => continue,
+            };
+            masked.extend(open[added as usize].take().into_iter().flatten());
+        }
+    }
+    let mut fingerprint = Fingerprint::new();
+    fingerprint.measure.min_instructions = MIN_POOL_INSTRUCTIONS;
+    fingerprint.core.min_instructions = MIN_POOL_INSTRUCTIONS;
+    for index in 0..end {
+        let at = 4 * index;
+        let data = read(index, data_big_endian);
+        if cases.contains(&at) {
+            fingerprint.hasher.update(TABLE_MARKER);
+            fingerprint.hasher.update(own_code(data).unwrap_or_default().to_le_bytes());
+            fingerprint.stream.extend_from_slice(&[0; 4]);
+        } else if pool.contains(&at) {
+            let kept = if masked.contains(&at) || may_be_address(data, image) { 0 } else { data };
+            fingerprint.hasher.update(POOL_MARKER);
+            fingerprint.hasher.update(kept.to_le_bytes());
+            fingerprint.stream.extend_from_slice(&[0; 4]);
+        } else {
+            let word = read(index, code_big_endian);
+            let kept = if masked.contains(&at) { !0x000f_0fff } else { u32::MAX };
+            let target = arm_branch_target(word, address.wrapping_add(at as u64));
+            fingerprint.push(&(mask_arm_a32(word) & kept).to_le_bytes(), target);
+        }
+    }
+    fingerprint
+}
+
+/// The target of an A32 B, BL or BLX (immediate) at `address`.
+fn arm_branch_target(word: u32, address: u64) -> Option<u64> {
+    if word >> 25 & 7 != 0b101 {
+        return None;
+    }
+    let offset = i64::from((word << 8) as i32 >> 6);
+    // BLX, in the space of the condition 0b1111, takes a halfword bit in place of the link bit.
+    let halfword = if word >> 28 == 0xf { u64::from(word >> 24 & 1) * 2 } else { 0 };
+    Some(address.wrapping_add(8).wrapping_add_signed(offset).wrapping_add(halfword))
+}
+
+/// Whether scheme 3 masks a constant a 32-bit ARM body loads (see [`POOL_ADDRESS_LIMIT`]).
 fn may_be_address(word: u32, image: &MaskContext) -> bool {
     word < POOL_ADDRESS_LIMIT || image.contains_code(u64::from(word & !1))
 }
@@ -1268,7 +1397,10 @@ fn fingerprint_with(
             }
             _ => thumb_fingerprint(bytes, big_endian, image.is_some()),
         },
-        Arch::Arm => fixed_word_fingerprint(bytes, address, big_endian, mask_arm_a32, no_branch),
+        Arch::Arm => match image {
+            Some(image) if pools => arm_pool_fingerprint(bytes, address, big_endian, target.data_big_endian, image),
+            _ => fixed_word_fingerprint(bytes, address, big_endian, mask_arm_a32, no_branch),
+        },
         // MIPS16e has no masking of its own yet: its halfword encodings would be masked as MIPS32 words, so its
         // functions get no fingerprint rather than a wrong one.
         Arch::Mips if target.mips16 && target.is_thumb(address) => return None,
@@ -1608,21 +1740,19 @@ impl SignatureDb {
                     let exact =
                         (self.scheme != LEGACY_SCHEME).then(|| function_hash(&target, bytes, symbol.address)).flatten();
                     self.add(hash, exact, callees, &symbol.name);
-                } else if let Some(exact) = self.short_thumb_hash(&Body::new(&target, &image, bytes, symbol.address)) {
+                } else if let Some(exact) = self.short_arm_hash(&Body::new(&target, &image, bytes, symbol.address)) {
                     self.add_exact(hex(&exact), symbol.name.clone());
                 }
             }
         }
     }
 
-    /// The scheme 2 hash of a Thumb body too short to tell apart once this database's scheme has masked its literal
+    /// The scheme 2 hash of a 32-bit ARM body too short to tell apart once this database's scheme has masked its literal
     /// pool: with the pool kept, a body of four or five instructions is named as a scheme 2 database names it, where
     /// it holds no address or the same one.
-    fn short_thumb_hash(&self, body: &Body<'_>) -> Option<FunctionHash> {
+    fn short_arm_hash(&self, body: &Body<'_>) -> Option<FunctionHash> {
         let masks_pools = matches!(self.scheme, LITERAL_POOL_SCHEME | THUMB_OPERAND_SCHEME);
-        (masks_pools && body.target.arch == Arch::Arm && body.target.is_thumb(body.address))
-            .then(|| body.hash(CURRENT_SCHEME))
-            .flatten()
+        (masks_pools && body.target.arch == Arch::Arm).then(|| body.hash(CURRENT_SCHEME)).flatten()
     }
 
     /// Adds every named function from `binary` to this database, hashed under this database's scheme, so one
@@ -1876,7 +2006,7 @@ impl SignatureDb {
             .then(|| print.callee_key(extent.clone(), callee))
             .flatten();
         let Some(hash) = print.finish().map(|hash| hex(&hash)) else {
-            return match self.short_thumb_hash(body).map(|exact| hex(&exact)) {
+            return match self.short_arm_hash(body).map(|exact| hex(&exact)) {
                 Some(exact) if self.ambiguous_exact.contains(&exact) => NativeLookup::Ambiguous,
                 Some(exact) => self.exact.get(&exact).map_or(NativeLookup::Unknown, |name| NativeLookup::Named(name)),
                 None => NativeLookup::Unknown,
@@ -2733,6 +2863,81 @@ mod tests {
         assert_ne!(hash(0x9000_1235, &MaskContext::default()), hash(0x9000_4445, &MaskContext::default()));
         assert_eq!(hash(0x9000_1235, &xip), hash(0x9000_4445, &xip));
         assert_eq!(hash(0x9000_1235, &xip), hash(0x2000_0010, &xip));
+    }
+
+    fn arm_target() -> Target {
+        target(Arch::Arm, false)
+    }
+
+    fn arm_hash(words: &[u32], address: u64) -> Option<FunctionHash> {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        function_hash_scheme(LITERAL_POOL_SCHEME, &arm_target(), &MaskContext::default(), &bytes, address)
+    }
+
+    /// push {r4, lr}; ldr r3, [pc, #16]; ldr r0, [r3]; ldr r2, [pc, #12]; add r0, r0, r2; pop {r4, pc}, a `nop`, then
+    /// the pool.
+    fn arm_pooled(first: u32, second: u32) -> [u32; 9] {
+        [0xe92d_4010, 0xe59f_3010, 0xe593_0000, 0xe59f_200c, 0xe080_0002, 0xe8bd_8010, 0xe320_f000, first, second]
+    }
+
+    #[test]
+    fn scheme_3_masks_the_addresses_of_arm_literal_pools_and_pairs() {
+        let base = arm_hash(&arm_pooled(0x2_1000, 0xe000_1000), 0x1_0000);
+        assert!(base.is_some());
+        assert_eq!(base, arm_hash(&arm_pooled(0x12_4568, 0xe000_1000), 0x10_0000));
+        assert_eq!(base, arm_hash(&arm_pooled(0x2_1000, 0xe000_1000)[..6], 0x1_0000), "the pool after the code");
+        // Scheme 2, which the bundled corpus uses, hashes the pool as instructions.
+        let scheme_2 = |first| {
+            let bytes: Vec<u8> = arm_pooled(first, 0).iter().flat_map(|word| word.to_le_bytes()).collect();
+            function_hash_in(&arm_target(), &MaskContext::default(), &bytes, 0)
+        };
+        assert_ne!(scheme_2(0x2_1000), scheme_2(0x12_4568));
+
+        // A pool in front of the code that loads it: b over it; the word; then ldr r3, [pc, #-12].
+        let backward = |address: u32| {
+            let code = [0xe593_0000, 0xe280_0001, 0xe583_0000, 0xe080_0003, 0xe12f_ff1e];
+            arm_hash(&[&[0xea00_0000, address, 0xe51f_300c], &code[..]].concat(), 0x1_0000)
+        };
+        assert!(backward(0x2_1000).is_some());
+        assert_eq!(backward(0x2_1000), backward(0x12_4568));
+        assert_ne!(backward(0x2_1000), backward(0xe000_1000), "a device's register is kept");
+
+        // movw r3, #low; push; movt r3, #high; then `last`, and code after it.
+        let pair = |value: u32, last: u32| {
+            let half = |half: u32| (half & 0xf000) << 4 | half & 0xfff;
+            let (low, high) = (0xe300_3000 | half(value & 0xffff), 0xe340_3000 | half(value >> 16));
+            arm_hash(&[low, 0xe92d_4010, high, last, 0xe080_0002, 0xe280_0001, 0xe8bd_8010], 0x1_0000)
+        };
+        let (load, add_pc) = (0xe593_0000, 0xe08f_3003);
+        assert_eq!(pair(0x2_1004, load), pair(0x12_4568, load));
+        assert_ne!(pair(0xe000_1000, load), pair(0xe000_2000, load));
+        assert_eq!(pair(0xffff_1000, add_pc), pair(0xfffe_2000, add_pc), "a distance back from the PC");
+    }
+
+    #[test]
+    fn scheme_3_hashes_arm_switch_tables_by_the_cases_they_reach() {
+        // cmp r0, #2; ldrls pc, [pc, r0, lsl #2]; b default; a table; the cases.
+        let switch = |base: u32, cases: [u32; 3]| {
+            let mut words = vec![0xe350_0002, 0x979f_f100, 0xea00_0006];
+            words.extend(cases.map(|case| base + case));
+            words.extend([0xe3a0_0001, 0xe12f_ff1e, 0xe3a0_0005, 0xe12f_ff1e, 0xe280_0009, 0xe12f_ff1e]);
+            arm_hash(&words, u64::from(base))
+        };
+        let base = switch(0x1_0000, [0x18, 0x20, 0x28]);
+        assert!(base.is_some());
+        assert_eq!(base, switch(0x10_0400, [0x18, 0x20, 0x28]));
+        assert_ne!(base, switch(0x1_0000, [0x18, 0x28, 0x20]));
+    }
+
+    #[test]
+    fn scheme_3_records_arm_branch_targets() {
+        let words = [0xe92d_4010, 0xe3a0_0001, 0xeb00_0006, 0xfb00_0006, 0xe280_0003, 0xe8bd_4010, 0xeaff_fff8];
+        let bytes: Vec<u8> = words.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+        let image = MaskContext::default();
+        let print = fingerprint_scheme(LITERAL_POOL_SCHEME, &arm_target(), &image, &bytes, 0x1000).unwrap();
+        // bl at 0x1008, blx (to Thumb code, two bytes on) at 0x100c, b at 0x1018.
+        assert_eq!(print.branch_targets, [0x1028, 0x102e, 0x1000]);
+        assert!(print.callee_key(0x1000..0x101c, |_| Some("callee")).is_some());
     }
 
     #[test]

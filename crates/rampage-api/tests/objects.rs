@@ -332,6 +332,31 @@ fn thumb_signatures_name_the_functions_of_a_program_linked_elsewhere() {
     assert!(named(&earlier).iter().all(|pair| expected.contains(pair)));
 }
 
+/// The same library as A32 code, whose literal pools hold addresses too.
+#[test]
+fn arm_signatures_name_the_functions_of_a_program_linked_elsewhere() {
+    let target = project("linked-arm");
+    let named = |database: &rampage_signatures::SignatureDb| -> Vec<(u64, String)> {
+        let found = target.apply_signatures(database, false).unwrap();
+        found.matches.iter().map(|item| (item.address, item.name.clone())).collect()
+    };
+    let expected = [
+        (0x404e0, "record_event"),
+        (0x4051c, "poll_device"),
+        (0x40558, "label_length"),
+        (0x40594, "label_twice"),
+        (0x405b4, "poll_twice"),
+        // Four and five instructions, under scheme 3's gate of six.
+        (0x405d4, "mix_words"),
+        (0x405e4, "set_total"),
+    ]
+    .map(|(address, name)| (address, name.to_owned()));
+    assert_eq!(named(&project("linked-arm-symbols").build_signatures()), expected);
+    let library = rampage_api::build_library_signatures(&Path::new(DIR).join("libarm.a"), None, &|| false).unwrap();
+    assert!(library.report.pat_records >= 7 && library.report.warnings.is_empty(), "{:?}", library.report);
+    assert_eq!(named(&library.database), expected);
+}
+
 /// Members that are no object are skipped by their format, counted by why; a cancelled build writes nothing.
 #[test]
 fn library_signature_builds_skip_by_member_format_and_stop_when_cancelled() {
