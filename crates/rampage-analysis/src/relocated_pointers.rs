@@ -283,7 +283,9 @@ impl Judge<'_> {
     pub(crate) fn runs_on(&mut self, program: &Program, block: &Block, thumb: bool) -> bool {
         let mut at = block.start;
         while let Some((flow, conditional, len)) = self.decode(at, thumb).filter(|&(.., len)| len != 0) {
-            if at + len >= block.end {
+            // A MIPS branch that ends a block runs the instruction after it.
+            let slot = if flow == Flow::Next { 0 } else { self.delay_slot() };
+            if at + len + slot >= block.end {
                 return !ends_flow(flow, conditional) && program.noreturn_calls.binary_search(&at).is_err();
             }
             at += len;
@@ -350,14 +352,23 @@ impl Judge<'_> {
     /// the next function.
     pub(crate) fn padded_after_call(&mut self, at: u64, thumb: bool) -> bool {
         let unit = if thumb { 2 } else { 4 };
+        let mips = self.binary.arch == Arch::Mips;
         let mut end = at;
         while let Some(previous) = end.checked_sub(unit).filter(|&at| self.padding(at, thumb) == Some(unit)) {
             end = previous;
         }
-        end != at
-            && end.checked_sub(4).is_some_and(|call| {
+        let mut calls = |before: u64| {
+            end.checked_sub(before).is_some_and(|call| {
                 matches!(self.decode(call, thumb), Some((Flow::Call(_) | Flow::IndirectCall, false, 4)))
             })
+        };
+        // The delay slot of a MIPS call may read as padding.
+        end != at && (calls(4) || mips && calls(8))
+    }
+
+    /// The bytes behind a jump that run with it.
+    pub(crate) fn delay_slot(&self) -> u64 {
+        if self.binary.arch == Arch::Mips { 4 } else { 0 }
     }
 
     fn step(&self, frame: &mut EntryFrame, at: u64, thumb: bool, len: u64) -> bool {
@@ -371,7 +382,15 @@ impl Judge<'_> {
     /// The bytes of the zero or `nop` at `at`, as between functions; `None` where there is something else.
     pub(crate) fn padding(&self, at: u64, thumb: bool) -> Option<u64> {
         if !thumb {
-            return self.word(at).filter(|word| matches!(word, 0 | 0xE320_F000 | 0xE1A0_0000)).map(|_| 4);
+            let mips = self.binary.arch == Arch::Mips;
+            // LLD fills the gaps of MIPS code with `sigrie 1`.
+            let filler = |word: &u32| match *word {
+                0 => true,
+                0x0417_0001 => mips,
+                0xE320_F000 | 0xE1A0_0000 => !mips,
+                _ => false,
+            };
+            return self.word(at).filter(filler).map(|_| 4);
         }
         match self.halfword(at)? {
             0 | 0xBF00 | 0x46C0 => Some(2),

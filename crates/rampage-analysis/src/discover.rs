@@ -1445,9 +1445,10 @@ fn explore(
                 // A `bl` into the function's own code is a branch, not a call: Thumb-1 has no long unconditional
                 // branch, so GCC reaches far labels of the same function with `bl` (the link register unused).
                 // Own code: an instruction already decoded or a branch target here, or, when a literal pool
-                // follows the `bl`, an address between the start and it.
+                // follows the `bl`, an address between the start and it. MIPS code only calls with `jal`.
                 Flow::Call(target)
                     if !insn.conditional
+                        && delay_slots == 0
                         && target != start
                         && !is_other_function(target)
                         && (instructions.contains(&target)

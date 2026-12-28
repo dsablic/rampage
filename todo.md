@@ -2625,8 +2625,11 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   `linked-mips*`, `libmips.a`. OpenWrt musl programs: 81-93 of 235 shared functions named before, 120-140 now, none
   lost; `sprintf` is still named `sscanf` where the reference has no `vsprintf`. Across two OpenWrt releases, 63 of
   232.
-- [ ] MIPS discovery runs a function on into the one its `j` tail call goes to: in a stripped static musl program, 65
-  of 263 functions are not found and `cos` spans 912 bytes for 272.
+- [x] (2026-12-28) MIPS discovery ran a function on into the one its `j` tail call goes to: in a stripped static musl
+  program 65 of 263 functions were not found and `cos` spanned 912 bytes for 272. Done: `tail_starts` and `gap_starts`
+  read MIPS32, and the Thumb far-`bl` rule no longer takes a `jal` for a jump. 3-14 missed of about 250 in six
+  programs, 9-20 of 2,061 in OpenWrt's `libc.so`, no false start inside a function. Left: a leaf behind its caller's
+  own return (`wctomb`/`wcrtomb`), chains that jump backwards to one nobody has found (`strtod`/`strtox`).
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
 - [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6): PDB types; virtual

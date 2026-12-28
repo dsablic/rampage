@@ -34,6 +34,7 @@ const ARM_LINK: u32 = 1 << 14;
 /// $s0 to $s7 and $fp.
 const MIPS_CALLEE_SAVED: u32 = 0x40FF_0000;
 const MIPS_STACK: u32 = 29;
+const MIPS_GLOBAL: u32 = 1 << 28;
 const MIPS_LINK: u32 = 1 << 31;
 
 impl EntryFrame {
@@ -233,9 +234,9 @@ fn mips(saved: &mut Saved, word: u32) -> bool {
             59 => (0, rt),
             _ => (rs | rt, rd),
         },
-        // Loads; one of a kept register from the stack restores it.
+        // Loads; one of a kept register, or `$gp`, from the stack restores it.
         32..=39 | 48 | 55 => {
-            if stack && rt & kept & !saved.saved != 0 {
+            if stack && rt & (kept | MIPS_GLOBAL) & !saved.saved != 0 {
                 return false;
             }
             (rs, rt)
@@ -293,8 +294,9 @@ mod tests {
         let entry = |code: &[u32]| run(EntryFrame::mips(), code).0;
         // lw $v0, 0($a0); addu $v0, $v0, $a1; jr $ra
         assert!(entry(&[0x8C82_0000, 0x0045_1021, 0x03E0_0008]));
-        // sw $a0, 0($s0); move $v0, $s1; addiu $s0, $a0, 1; lw $s4, 164($fp); lw $ra, 28($sp); lw $s0, 24($sp)
-        for word in [0xAE04_0000, 0x0220_1025, 0x2490_0001, 0x8FD4_00A4, 0x8FBF_001C, 0x8FB0_0018] {
+        // sw $a0, 0($s0); move $v0, $s1; addiu $s0, $a0, 1; lw $s4, 164($fp); lw $ra, 28($sp); lw $s0, 24($sp);
+        // lw $gp, 16($sp)
+        for word in [0xAE04_0000, 0x0220_1025, 0x2490_0001, 0x8FD4_00A4, 0x8FBF_001C, 0x8FB0_0018, 0x8FBC_0010] {
             assert!(!entry(&[word]), "{word:#x}");
         }
         // addiu $sp, $sp, -32; sw $ra, 28($sp); sw $s0, 24($sp); move $s0, $a0; lw $ra, 28($sp)

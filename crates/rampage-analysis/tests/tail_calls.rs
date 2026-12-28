@@ -74,7 +74,7 @@ fn functions_first_reached_by_a_tail_call_are_not_split_at_their_joins() {
 #[test]
 fn functions_only_one_tail_call_or_nothing_reaches_are_found() {
     let fixture = |name: &str| fixture("../bin").join(name);
-    for mode in ["arm", "thumb"] {
+    for mode in ["arm", "thumb", "mips"] {
         let truth = truth(&fixture(&format!("lone-tail-calls-{mode}.elf")));
         assert_eq!(truth.len(), 19, "{truth:x?}");
         let found = starts(&Binary::open(fixture(&format!("lone-tail-calls-{mode}-stripped.elf"))).unwrap());

@@ -1,4 +1,4 @@
-//! Functions of 32-bit ARM code that nothing discovery follows leads to, in the gaps between the functions it found: the
+//! Functions of 32-bit ARM and MIPS code that nothing discovery follows leads to, in the gaps between the functions it found: the
 //! parts of a library a linker takes along with the ones a program calls, handlers only a computed address reaches.
 //!
 //! A gap is read from its start, where the code before it ends, past literals and padding. What follows is a function
@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rampage_arch::{Disassembler, Flow};
+use rampage_arch::{Arch, Disassembler, Flow};
 use rampage_loaders::{Binary, exidx_allows};
 
 use crate::discover::{Program, XrefKind};
@@ -28,10 +28,13 @@ const MAX_INSTRUCTIONS: usize = 1 << 14;
 pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disassembler) -> Vec<(u64, bool)> {
     let known: BTreeSet<u64> = program.functions.iter().map(|function| function.address).collect();
     let symbols = SymbolExtents::of(binary);
+    // MIPS code keeps no words among its instructions: what it names there is the address of a function.
+    let pools = binary.arch == Arch::Arm;
     let mut reader = Reader {
         judge: Judge { binary, decoder, known: &known },
         covered: Covered::of(program),
-        loaded: program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Data).map(|xref| xref.to).collect(),
+        pools,
+        loaded: program.xrefs.iter().filter(|xref| pools && xref.kind == XrefKind::Data).map(|xref| xref.to).collect(),
         noreturn: &program.noreturn,
     };
     let unfollowed = unfollowed_jumps(&mut reader.judge, program);
@@ -84,13 +87,15 @@ fn unfollowed_jumps(judge: &mut Judge, program: &Program) -> BTreeSet<u64> {
                 .get(&block.start)
                 .copied()
                 .unwrap_or_else(|| judge.binary.m_profile() || target.is_thumb(block.start));
-            // The jump is the last instruction, 2 or 4 bytes long.
-            for at in [block.end.wrapping_sub(4), block.end.wrapping_sub(2)] {
+            // The jump is the last instruction, 2 or 4 bytes long, but for a delay slot.
+            let slot = judge.delay_slot();
+            let last = block.end.wrapping_sub(slot);
+            for at in [last.wrapping_sub(4), last.wrapping_sub(2)] {
                 if at < block.start || !thumb && !at.is_multiple_of(4) {
                     continue;
                 }
                 if let Some((Flow::IndirectJump, _, len)) = judge.decode(at, thumb)
-                    && at + len == block.end
+                    && at + len == last
                     && !judge.exchanges(at, thumb)
                     && function.switches.binary_search_by_key(&at, |switch| switch.jump).is_err()
                 {
@@ -156,6 +161,8 @@ struct Body {
 struct Reader<'a> {
     judge: Judge<'a>,
     covered: Covered,
+    /// The code may keep the words it loads among its instructions.
+    pools: bool,
     /// The addresses discovered code reads.
     loaded: BTreeSet<u64>,
     noreturn: &'a [u64],
@@ -206,7 +213,7 @@ impl Reader<'_> {
                     return None;
                 }
                 seen.insert(at, len);
-                literals.extend(insn.data_ref.map(|word| word & !3));
+                literals.extend(insn.data_ref.filter(|_| self.pools).map(|word| word & !3));
                 at += len;
                 called = false;
                 let goes_on = match insn.flow {
@@ -232,6 +239,14 @@ impl Reader<'_> {
                     }
                     _ => insn.conditional,
                 };
+                let slot = self.judge.delay_slot();
+                if insn.flow != Flow::Next && slot != 0 {
+                    if at + slot > limit {
+                        return None;
+                    }
+                    seen.entry(at).or_insert(slot);
+                    at += slot;
+                }
                 if !goes_on {
                     break;
                 }

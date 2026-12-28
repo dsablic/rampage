@@ -1,4 +1,4 @@
-//! Functions of 32-bit ARM code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
+//! Functions of 32-bit ARM and MIPS code that others only ever tail-call (`b.w strtod` at the end of `atof`). Nothing calls such
 //! a function, so discovery takes its code for part of each function that jumps to it.
 //!
 //! A jump leads to a function of its own when every way there is an unconditional jump, no code runs on into the
@@ -30,7 +30,7 @@ const SHORT: u64 = 512;
 
 /// Whether the passes read `binary`.
 pub(crate) fn applies(binary: &Binary) -> bool {
-    binary.arch == Arch::Arm && !binary.is_sleigh_raw()
+    matches!(binary.arch, Arch::Arm | Arch::Mips) && !binary.is_sleigh_raw()
 }
 
 /// The starts, with whether each is Thumb, that `program`'s jumps lead to and it has not found. `bounds` holds the
@@ -51,7 +51,14 @@ pub(crate) fn round(
         .collect();
     let mut jumps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let symbols = SymbolExtents::of(binary);
-    let wanted = |to: u64| !known.contains(&to) && !symbols.inside(to) && exidx_allows(&binary.arm_exidx_ranges, to);
+    // MIPS16e code has no frame the judge reads.
+    let mips16 = binary.mips16_ranges();
+    let wanted = |to: u64| {
+        !known.contains(&to)
+            && !symbols.inside(to)
+            && exidx_allows(&binary.arm_exidx_ranges, to)
+            && mips16.iter().all(|range| !range.contains(&to))
+    };
     for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to)) {
         jumps.entry(xref.to).or_default().push(xref.from);
     }
@@ -116,7 +123,8 @@ fn skips_no_code(judge: &mut Judge, program: &Program, known: &BTreeSet<u64>, fr
         return false;
     }
     let Some((_, _, len)) = judge.decode(from, thumb) else { return false };
-    let mut at = from + len;
+    // A MIPS jump runs the instruction after it.
+    let mut at = from + len + judge.delay_slot();
     while at < to {
         let loaded = |at: u64| program.xrefs_to(at).iter().any(|xref| xref.kind == XrefKind::Data);
         if at.is_multiple_of(4) && loaded(at) {

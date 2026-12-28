@@ -1185,8 +1185,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   19 wrong names go, and 14 of some 1,200 right ones. Build a database again to gain this.
 - Signature databases built from MIPS programs and libraries match functions in programs linked at other addresses:
   the `lui`/`addiu` pairs that hold addresses and offsets from `$gp` no longer count, and functions that differ only
-  in what they call are told apart by it. Between statically linked musl programs of one toolchain, 120 to 140 of 235
+  in what they call are told apart by it. Between statically linked musl programs of one toolchain, 154 to 159 of 235
   shared functions are named, 81 to 93 before. Databases built before keep working; build them again to gain this.
+- Stripped MIPS32 images: functions that others only ever tail-call, and those nothing refers to, are found, as on
+  32-bit ARM, and a `jal` into code the function also jumps to is a call (`frexp` calls itself). In six statically
+  linked musl programs 3 to 14 of some 250 functions are missed now, 27 to 65 before; the found ones no longer span
+  their neighbours.
 
 ## 1.22.1 (2026-12-05)
 
