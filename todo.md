@@ -2693,7 +2693,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   past switches and past `nop` behind calls (`gap_starts::Reader::resume`). Left: some 24 KB of OpenWrt's `busybox`
   that a function the search cannot judge hides, tables of assembly in `libcrypto` read as a dozen functions, functions
   that a conditional branch tail-calls.
-- [ ] Switches on s390x in discovery: `switches.rs` takes any machine's operations.
+- [x] (2026-12-31) Switches on s390x in discovery (`s390x_switch_op`): 27% more of Debian's `bc`. There is no
+  specification to decompile it with.
 - [ ] PowerPC64 leftovers: images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%

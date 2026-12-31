@@ -165,6 +165,7 @@ impl Tracker {
                 &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"]
             }
             Arch::M68k => &["a2", "a3", "a4", "a5"],
+            Arch::S390x => &["r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13"],
             Arch::Sparc | Arch::Sparc64 => {
                 &["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "i0", "i1", "i2", "i3", "i4", "i5"]
             }
@@ -879,7 +880,8 @@ pub(crate) fn written_registers(arch: Arch, mnemonic: &str, detail: &InsnDetail,
     let mut registers = operands.iter().filter_map(register);
     let destination =
         if matches!(arch, Arch::Sparc | Arch::Sparc64) { registers.next_back() } else { registers.next() };
-    // Neither do PowerPC's and RISC-V's stores, comparisons and branches change it, nor what moves it elsewhere.
+    // Neither do PowerPC's, RISC-V's and z/Architecture's stores, comparisons and branches change it, nor what moves it
+    // elsewhere.
     let bare = mnemonic.strip_prefix("c.").unwrap_or(mnemonic);
     let reads = match arch {
         Arch::PowerPc | Arch::PowerPc64 => {
@@ -889,6 +891,12 @@ pub(crate) fn written_registers(arch: Arch, mnemonic: &str, detail: &InsnDetail,
             let branches = matches!(bare, "jr" | "beq" | "bne" | "beqz" | "bnez" | "blt" | "bge" | "bltu" | "bgeu");
             let stores = ["sb", "sh", "sw", "sd", "swsp", "sdsp", "fsw", "fsd", "fswsp", "fsdsp"];
             branches || matches!(bare, "bltz" | "bgez" | "blez" | "bgtz") || stores.contains(&bare)
+        }
+        // Conversions to an integer (`cgdbr`) and compare-and-swap do write theirs.
+        Arch::S390x => {
+            let compares = bare.starts_with('c') && !bare.ends_with("br") && !bare.starts_with("cs") && bare != "cds";
+            let branches = bare.starts_with(['b', 'j']) && !bare.starts_with("brct") && !bare.starts_with("bct");
+            compares || branches || bare.starts_with("st") || bare.starts_with("mv")
         }
         _ => false,
     };

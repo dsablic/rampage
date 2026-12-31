@@ -81,7 +81,7 @@ impl CapstoneDisassembler {
             Arch::Mips => track::register_named(&engine, "zero").map(Switches::new),
             Arch::Sparc | Arch::Sparc64 => track::register_named(&engine, "g0").map(Switches::new),
             Arch::Riscv32 | Arch::Riscv64 => track::register_named(&engine, "zero").map(Switches::new),
-            Arch::M68k | Arch::PowerPc | Arch::PowerPc64 => Some(Switches::new(switches::NO_ZERO)),
+            Arch::M68k | Arch::PowerPc | Arch::PowerPc64 | Arch::S390x => Some(Switches::new(switches::NO_ZERO)),
             _ => None,
         };
         let address_registers = std::array::from_fn(|number| {
@@ -368,6 +368,73 @@ fn riscv_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero
         ("jr", &[R(register)]) if flow == Flow::IndirectJump => Op::Jump { register },
         _ => Op::Other,
     }
+}
+
+/// What a z/Architecture instruction does towards a switch dispatch: `clfi idx, N; jh default; risbg i, idx, 29, 188,
+/// 3; larl table; lg o, 0(i, table); b 0(o, table)`. The second operation is the branch of a compare-and-branch, or the
+/// addition of an entry read from memory.
+fn s390x_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> (switches::Op, Option<switches::Op>) {
+    use switches::{Base, Bound, LOADED, NOT_HIGHER, Op};
+    use track::Operand::{Immediate as I, Memory as M, Register as R};
+    let load = |size, signed| match *operands {
+        [R(to), M { base, index: 0, disp }] => Op::Load { to, base, disp, size, signed },
+        [R(to), M { base, index, disp }] => {
+            Op::LoadIndexed { to, base: Base::Register { register: base, disp }, index, shift: 0, size, signed }
+        }
+        _ => Op::Other,
+    };
+    let below = |index, last: i64| {
+        let bound = Bound::Immediate((last as u64 & 0xffff_ffff) + 1);
+        Op::SetBelow { to: NOT_HIGHER, index, bound }
+    };
+    let branch = |taken_if_zero| Op::Branch { flag: NOT_HIGHER, taken_if_zero };
+    let shift = |to, from, amount| u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount });
+    let op = match (mnemonic, operands) {
+        ("clfi" | "clgfi", &[R(index), I(last)]) => below(index, last),
+        ("clijh" | "clgijh", &[R(index), I(last), ..]) => return (below(index, last), Some(branch(true))),
+        ("clijle" | "clgijle" | "clijnh" | "clgijnh", &[R(index), I(last), ..]) => {
+            return (below(index, last), Some(branch(false)));
+        }
+        ("jh" | "jgh", _) if matches!(flow, Flow::ConditionalJump(_)) => branch(true),
+        ("jle" | "jgle" | "jnh" | "jgnh", _) if matches!(flow, Flow::ConditionalJump(_)) => branch(false),
+        // A conditional return.
+        ("bhr", _) => branch(true),
+        ("lgr" | "lr" | "llgfr" | "lgfr", &[R(to), R(from)]) => Op::Move { to, from },
+        ("sllg", &[R(to), R(from), I(amount) | M { base: 0, index: 0, disp: amount }]) => shift(to, from, amount),
+        // The low 32 bits shifted, zero elsewhere.
+        ("risbg" | "risbgn", &[R(to), R(from), I(_), I(last), I(amount)]) if last == 128 + 63 - amount => {
+            shift(to, from, amount)
+        }
+        ("lg", _) => load(8, false),
+        ("lgf", _) => load(4, true),
+        ("llgf", _) => load(4, false),
+        ("agr", &[R(to), R(right)]) => Op::Add { to, left: to, right },
+        ("agrk", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
+        ("agf" | "ag", &[R(to), M { base, index, disp }]) if index != 0 => {
+            let size = if mnemonic == "ag" { 8 } else { 4 };
+            let base = Base::Register { register: base, disp };
+            let entry = Op::LoadIndexed { to: LOADED, base, index, shift: 0, size, signed: true };
+            return (entry, Some(Op::Add { to, left: LOADED, right: to }));
+        }
+        ("lmg" | "lm", _) => Op::Call,
+        ("b", &[M { base, index, disp: 0 }]) if index != 0 => {
+            Op::JumpFrom { base: Base::Register { register: base, disp: 0 }, register: index }
+        }
+        ("br", &[R(register)]) if flow == Flow::IndirectJump => Op::Jump { register },
+        _ => Op::Other,
+    };
+    (op, None)
+}
+
+/// Whether a z/Architecture instruction leaves the condition code alone.
+fn s390x_keeps_condition(mnemonic: &str) -> bool {
+    let load = mnemonic.starts_with('l') && !["lt", "lc", "ln", "lp"].iter().any(|start| mnemonic.starts_with(start));
+    let compares = mnemonic.starts_with('c') && mnemonic.contains('j');
+    load || compares
+        || matches!(mnemonic, "sllg" | "srlg" | "sll" | "srl" | "risbgn")
+        || mnemonic.starts_with("st")
+        || mnemonic.starts_with("mv")
+        || mnemonic.starts_with(['j', 'b'])
 }
 
 /// Typed MIPS operands: registers, semantic immediates (`lui`'s shifted into place, others as the instruction
@@ -721,7 +788,8 @@ impl Disassembler for CapstoneDisassembler {
         let is_call = matches!(flow, Flow::Call(_) | Flow::IndirectCall);
         let annulled = std::mem::take(&mut self.annulled);
         // Compilers keep a table's address in a register for as long as a loop runs.
-        let carries_constants = matches!(arch, Arch::PowerPc | Arch::PowerPc64 | Arch::Riscv32 | Arch::Riscv64);
+        let carries_constants =
+            matches!(arch, Arch::PowerPc | Arch::PowerPc64 | Arch::Riscv32 | Arch::Riscv64 | Arch::S390x);
         if let Some(switches) = self.switches.as_mut().filter(|_| matches!(arch, Arch::Sparc | Arch::Sparc64)) {
             let mut changed = writes.clone();
             if mnemonic == "cmp" || mnemonic == "tst" || mnemonic == "btst" || mnemonic.ends_with("cc") {
@@ -745,8 +813,16 @@ impl Disassembler for CapstoneDisassembler {
             }
         } else if let Some(switches) = self.switches.as_mut().filter(|_| carries_constants) {
             let mut changed = writes.clone();
+            let mut second = None;
             let op = if matches!(arch, Arch::Riscv32 | Arch::Riscv64) {
                 riscv_switch_op(mnemonic, &operands, flow, switches.zero())
+            } else if arch == Arch::S390x {
+                if !s390x_keeps_condition(mnemonic) {
+                    changed.push(switches::NOT_HIGHER);
+                }
+                let first;
+                (first, second) = s390x_switch_op(mnemonic, &operands, flow);
+                first
             } else {
                 if mnemonic.starts_with("cmp")
                     || mnemonic.starts_with("cr")
@@ -774,8 +850,13 @@ impl Disassembler for CapstoneDisassembler {
             };
             let value = |register| self.tracker.value(register).map(|(value, _)| value);
             let value = |register| value(register).filter(|&value| value <= u64::from(u32::MAX));
-            let alignment = if matches!(arch, Arch::Riscv32 | Arch::Riscv64) { 2 } else { 4 };
-            switches.step(op, &changed, address, &value, false, alignment, 0);
+            let alignment = if matches!(arch, Arch::PowerPc | Arch::PowerPc64) { 4 } else { 2 };
+            if let Some(second) = second {
+                switches.step(op, &[], address, &value, false, alignment, 0);
+                switches.step(second, &changed, address, &value, false, alignment, 0);
+            } else {
+                switches.step(op, &changed, address, &value, false, alignment, 0);
+            }
         } else if let Some(switches) = &mut self.switches {
             let op =
                 if is_call { switches::Op::Call } else { mips32_switch_op(mnemonic, &operands, flow, switches.zero()) };

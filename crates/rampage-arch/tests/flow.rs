@@ -430,6 +430,22 @@ fn a_riscv_switch_compares_and_branches_at_once() {
     assert_eq!(layout(&format!("b70402001b0705001b05f5ffd14763eae700{dispatch}")), None);
 }
 
+#[test]
+fn a_z_architecture_switch_branches_to_a_sum() {
+    let layout = |hex: &str| {
+        let table = switch_table(big_endian(Arch::S390x), hex)?;
+        Some((table.guard, table.table, table.entries, table.entry_size, table.base))
+    };
+    // clfi %r11, 3; jh; risbg %r10, %r11, 29, 188, 3; larl %r5, .+0xcb2c; lg %r14, 0(%r10, %r5); b 0(%r14, %r5)
+    let dispatch = "ecab1dbc0355c05000006596e3ea5000000447fe5000";
+    let table = 0x1010 + 2 * 0x6596;
+    let found = Some((0x1000, table, 4, 8, Some(table)));
+    assert_eq!(layout(&format!("c2bf00000003a724ff71{dispatch}")), found);
+    // `jhe` lets one less through than the comparison is read for, and `ar %r1, %r1` sets the condition code anew.
+    assert_eq!(layout(&format!("c2bf00000003a7a4ff71{dispatch}")), None);
+    assert_eq!(layout(&format!("c2bf000000031a11a724ff71{dispatch}")), None);
+}
+
 /// 32-bit PowerPC code finds its table of addresses from its own address, and keeps that in `r30`.
 #[test]
 fn powerpc_address_table_register() {

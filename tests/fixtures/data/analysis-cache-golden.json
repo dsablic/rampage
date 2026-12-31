@@ -1,5 +1,5 @@
 {
-  "version": 62,
+  "version": 63,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -188,6 +188,7 @@
     "bin/switch-loop-ppc.elf": "0942a7ef1d1ef1605e84ebf1ae88a4490fff19ca6b82e1f8d93b03a4b0de1de7",
     "bin/switch-loop-ppc64le.elf": "57b7cd24b26e503e4d80025f7e37208c6978961928918199b0a6fb72fa428d12",
     "bin/switch-loop-riscv64.elf": "12a7680c228dfe6c1ff73fe9b88b3158d2f84336f9552eb76419f768b07da6d5",
+    "bin/switch-loop-s390x.elf": "4cbb6e5c6a439b9aea4c0c7ee3cf86c61371342aaefb604d1171b48eb3bfd5a4",
     "bin/switch-pic-i386.so": "0daaa7f65a0611875aaf9283c1ae09103c0d4d63e666936223dc8e7c6229697c",
     "bin/switch-scheduled-arm64.so": "931ac5148e8c94e836e5bd0f237c7ded1ebca38c93e2280c259a9d754dc9228a",
     "bin/system-calls-aarch64.elf": "1f2cf4c15e19dbed52e45530e0b55f6c1c6913a7d5bb32a91c7e74f17302327e",

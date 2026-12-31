@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Rebuilds bin/switch-loop-{ppc,ppc64le,riscv64}.elf from src/switch-loop.c: stripped position-independent programs with
+# Rebuilds bin/switch-loop-{ppc,ppc64le,riscv64,s390x}.elf from src/switch-loop.c: stripped position-independent
+# programs with
 # a switch in a loop. Needs LLVM's clang and ld.lld (Homebrew's llvm and lld); no sysroot: the library they import from
 # is a stub built from the same source and thrown away.
 set -euo pipefail
@@ -24,3 +25,4 @@ tables="-mllvm -ppc-min-jump-table-entries=4"
 build ppc --target=powerpc-linux-gnu -msecure-plt $tables
 build ppc64le --target=powerpc64le-linux-gnu $tables
 build riscv64 --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d
+build s390x --target=s390x-linux-gnu

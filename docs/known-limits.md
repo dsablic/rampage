@@ -280,11 +280,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   is the call through it, so GOT calls in blocks discovery decodes after an epilogue are references to their imports.
   When such a load is followed by any other read (the register now holds data), later blocks no longer take it for the
   global pointer, even where another path still holds it there.
-- On SPARC, m68k, PowerPC and RISC-V a `switch` is followed where an unsigned comparison with a constant (`cmp` and
-  `bgu`; `cmp.l` and `bcs`, or `cmpi.l` and `bhi`; `cmplwi` and `bgt`; `bltu`) bounds the index and the table's address,
-  index and entry reach the jump through registers. Switches of z/Architecture are not followed by discovery, though the
-  decompiler shows most of them: a function that only their cases call is found by its own code or not at all. The body
-  of a SPARC import stub, which the dynamic linker rewrites, reads as a trap.
+- On SPARC, m68k, PowerPC, z/Architecture and RISC-V a `switch` is followed where an unsigned comparison with a constant
+  (`cmp` and `bgu`; `cmp.l` and `bcs`, or `cmpi.l` and `bhi`; `cmplwi` and `bgt`; `clfi` and `jh`; `bltu`) bounds the
+  index and the table's address, index and entry reach the jump through registers. The body of a SPARC import stub,
+  which the dynamic linker rewrites, reads as a trap.
 - ELF files without section headers (OpenWrt strips every program with `sstrip`) have their dynamic symbols,
   imports, exports and import slots read through `PT_DYNAMIC`. The symbol count comes from `DT_MIPS_SYMTABNO`,
   `DT_HASH` or `DT_GNU_HASH`; a file with none of them lists no dynamic symbols (the count is not guessed), and on

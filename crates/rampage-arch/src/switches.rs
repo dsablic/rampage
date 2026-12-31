@@ -1,4 +1,5 @@
-//! Switch jump tables in 32-bit MIPS (MIPS32 and MIPS16e alike), SPARC, m68k, PowerPC and RISC-V code, followed through
+//! Switch jump tables in 32-bit MIPS (MIPS32 and MIPS16e alike), SPARC, m68k, PowerPC, z/Architecture and RISC-V code,
+//! followed through
 //! registers within
 //! a straight-line run. On MIPS a range check sets a flag (`sltiu $v0, $a0, N`, or MIPS16e `sltiu $a0, N` into `$t8`),
 //! a branch on it leaves for the default (`beqz $v0` or `bteqz`), so the index is below `N` where execution falls
@@ -7,7 +8,8 @@
 //! GCC's `.gpword` tables, of the table's own address for MIPS16e's halfword tables, whose entries carry the ISA bit).
 //! Register numbers are the shared tracker's (Capstone's) ids in both modes.
 //!
-//! SPARC, m68k and PowerPC compare, and branch on condition codes: those are registers here too, whose numbers no other
+//! SPARC, m68k, PowerPC and z/Architecture compare, and branch on condition codes: those are registers here too, whose
+//! numbers no other
 //! has. RISC-V compares and branches in one instruction, often a copy of the index.
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
@@ -102,6 +104,8 @@ pub(crate) enum Base {
 /// lower.
 pub(crate) const NOT_HIGHER: u16 = u16::MAX - 1;
 pub(crate) const NOT_LOWER: u16 = u16::MAX - 2;
+/// The number for a value that an instruction reads from memory and adds to a register.
+pub(crate) const LOADED: u16 = u16::MAX - 4;
 /// The flag that condition register field `field` of a PowerPC holds after an unsigned comparison: [`NOT_HIGHER`]'s
 /// kind.
 pub(crate) const fn condition_field(field: u16) -> u16 {
