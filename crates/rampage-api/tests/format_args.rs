@@ -54,7 +54,8 @@ fn after_format(project: &Project, function: &str, format: &str) -> Vec<String> 
 
 #[test]
 fn a_format_string_says_which_registers_and_slots_are_arguments_on_linux() {
-    for name in ["arm", "mips", "x86", "x64", "arm64"] {
+    const LATER: [&str; 5] = ["mips64", "mips64el", "ppc64le", "riscv32", "riscv64"];
+    for name in ["arm", "mips", "x86", "x64", "arm64"].into_iter().chain(LATER) {
         let path = format!("{}/../../tests/fixtures/bin/format-args-{name}.elf", env!("CARGO_MANIFEST_DIR"));
         let project = Project::new(rampage_loaders::Binary::open(&path).unwrap());
         let arguments = |function: &str, format: &str| after_format(&project, function, format);
@@ -77,5 +78,18 @@ fn a_format_string_says_which_registers_and_slots_are_arguments_on_linux() {
         assert_eq!(arguments("scan", "%d %*d").len(), 3, "{name}");
         // `__snprintf_chk`, whose arguments the caller also uses for something else.
         assert_eq!(arguments("fortified", "J%1d").len(), 2, "{name}");
+        // RISC-V moves the double to a core register, from one that is no argument.
+        assert!(!code(&project, "fortified").contains("in_register"), "{name}");
+        if LATER.contains(&name) {
+            // On the stack from the ninth on, of which ELFv2's part starts at another place than ELFv1's.
+            let many = arguments("many", "%d %.1f");
+            let fields =
+                ["2->field_0x0", "3->field_0x0", "2->field_0x4", "2->field_0x8", "2->field_0xc", "3->field_0x8"];
+            let fields = fields.into_iter().chain(["2->field_0x10", "2->field_0x14", "2->field_0x18"]);
+            assert_eq!(many.len(), 9, "{name}: {many:?}");
+            for (argument, field) in many.iter().zip(fields) {
+                assert!(argument.ends_with(&format!("param_{field}")), "{name}: {many:?}");
+            }
+        }
     }
 }

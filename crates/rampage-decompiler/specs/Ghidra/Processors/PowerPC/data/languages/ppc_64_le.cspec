@@ -95,7 +95,8 @@
           <register name="r10"/>
         </pentry>
         <pentry minsize="1" maxsize="500" align="8">
-          <addr offset="112" space="stack"/>
+          <!-- rampage: ELFv2's frame header has 32 bytes, not ELFv1's 48 -->
+          <addr offset="96" space="stack"/>
         </pentry>
         <rule>
           <datatype name="homogeneous-float-aggregate" maxprimitives="1"/>

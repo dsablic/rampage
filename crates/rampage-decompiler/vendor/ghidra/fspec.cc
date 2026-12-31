@@ -5464,7 +5464,8 @@ void FuncCallSpecs::deindirect(Funcdata &data,Funcdata *newfd)
     if (isOverride())	// If we are overridden at the call-site
       return;		// Don't use the discovered function prototype
 
-    if (lateRestriction(newproto,newinput,newoutput)) {
+    // rampage: committing the inputs drops the trials of optional arguments, which are not collected again
+    if (!newproto.isDotdotdot() && lateRestriction(newproto,newinput,newoutput)) {
       commitNewInputs(data,newinput);
       commitNewOutputs(data,newoutput);
       return;	// We have successfully updated the prototype, don't restart

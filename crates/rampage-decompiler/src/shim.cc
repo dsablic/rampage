@@ -309,6 +309,25 @@ constexpr uintb maximumResumeDistance = 0x10000;
 // Most entries of a switch table discovery reads (rampage_arch::MAX_JUMP_TABLE_ENTRIES).
 constexpr size_t maximumSwitchCases = 4096;
 
+// Passes on the p-code of RISC-V with the source of `fmv.x.d` and `fmv.x.w` put right. The specification copies it to a
+// temporary and loads that by its offset, but from the registers: whichever is there, and never the one it names.
+class MoveEmit : public PcodeEmit {
+    const Translate &translator;
+    PcodeEmit &next;
+
+public:
+    MoveEmit(const Translate &translate, PcodeEmit &to) : translator(translate), next(to) {}
+    void dump(const Address &address, OpCode code, VarnodeData *output, VarnodeData *inputs, int4 count) override {
+        if (code == CPUI_LOAD && inputs[1].space == translator.getConstantSpace()
+            && inputs[0].getSpaceFromConst() == translator.getSpaceByName("register")) {
+            VarnodeData source{translator.getUniqueSpace(), inputs[1].offset, output->size};
+            next.dump(address, CPUI_COPY, output, &source, 1);
+            return;
+        }
+        next.dump(address, code, output, inputs, count);
+    }
+};
+
 // The translator, with calls that are jumps in truth emitted as the jump, and what a FlowWalk finds. The decompiler's
 // own code then needs to know nothing of them.
 class JumpSleigh : public Sleigh {
@@ -539,6 +558,7 @@ public:
     VarnodeData tableRegister{nullptr, 0, 0};
     // The register that always reads as 0, where the specification reads it as any other.
     VarnodeData zeroRegister{nullptr, 0, 0};
+    bool movesFloats = false;  // whether the p-code needs MoveEmit
     uintb table = 0;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
@@ -664,6 +684,10 @@ private:
     }
 
     int4 replaceCalls(PcodeEmit &emit, const Address &address) const {
+        if (movesFloats) {
+            MoveEmit moves(*this, emit);
+            return replaceKnown(moves, address);
+        }
         if (zeroRegister.space == nullptr) return replaceKnown(emit, address);
         ZeroEmit zeros(*this, emit);
         return replaceKnown(zeros, address);
@@ -756,7 +780,10 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         Architecture::postSpecFile();
         image->attachToSpace(getDefaultCodeSpace());
         // `jalr` clears the lowest bit of the address it goes to, which RISC-V's compiler specifications do not say.
-        if (archid.compare(0, 6, "RISCV:") == 0) funcptr_align = 1;
+        if (archid.compare(0, 6, "RISCV:") == 0) {
+            funcptr_align = 1;
+            jumpSleigh().movesFloats = true;
+        }
         jumpSleigh().pcThunks = archid.compare(0, 10, "x86:LE:32:") == 0;
         jumpSleigh().probes = jumpSleigh().pcThunks ? JumpSleigh::Probes::x86
             : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64
@@ -791,6 +818,23 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             passByKind({"RDI", "RSI", "RDX", "RCX", "R8", "R9"}, "XMM", 8);
         if (archid.compare(0, 11, "AARCH64:LE:") == 0 && compiler == "default")
             passByKind({"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"}, "d", 0);
+        // Floats among the optional arguments are in core registers, in order with the others.
+        const auto passWide = [&](std::vector<const char *> names, uintb stackStart) {
+            passInSlots(names, stackStart);
+            argumentSlots.aligned = false;
+            argumentSlots.size = 8;
+            longDoubleSize = 16;
+        };
+        const std::vector<const char *> eight = {"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"};
+        if (archid.compare(0, 11, "RISCV:LE:64") == 0) passWide(eight, 0);
+        if (archid.compare(0, 11, "RISCV:LE:32") == 0) {
+            passInSlots(eight, 0);
+            longDoubleSize = 16;
+        }
+        if (archid == "MIPS:BE:64:default:default" || archid == "MIPS:LE:64:default:default")
+            passWide({"a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"}, 0);
+        if (archid == "PowerPC:LE:64:default:default" || archid == "PowerPC:BE:64:default:default")
+            passWide({"r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"}, archid[8] == 'L' ? 96 : 112);
     }
 
 public:
@@ -1738,6 +1782,7 @@ struct DecodeHandle {
     std::string processorHelper;
     // Interpreting decoders keep context commits (ARM IT blocks); window decoders never do.
     bool contextCommits = false;
+    bool movesFloats = false;  // whether the p-code needs MoveEmit
 };
 
 void decodeError(char *output, const char *message) noexcept {
@@ -4220,6 +4265,7 @@ void *rampage_sleigh_open(const char *home, const char *sla, const char *pspec) 
         DocumentStorage store;
         store.registerTag(store.parseDocument(source)->getRoot());
         handle->sleigh->initialize(store);
+        handle->movesFloats = strstr(sla, "/riscv.") != nullptr;
         Document *processor = store.openDocument(pspec);
         for (const Element *child : processor->getRoot()->getChildren()) {
             if (child->getName() == "properties") {
@@ -4295,7 +4341,9 @@ static void decodeInto(void *pointer, uint64_t base, const uint8_t *bytes, size_
         if (handle->sleigh->printAssembly(assembly, address) != length)
             throw LowlevelError("Inconsistent assembly instruction length");
         DecodePcode pcode(*result, *handle->sleigh, extra, extraCapacity);
-        int4 extent = handle->sleigh->oneInstruction(pcode, address);
+        MoveEmit moves(*handle->sleigh, pcode);
+        int4 extent = handle->sleigh->oneInstruction(handle->movesFloats ? static_cast<PcodeEmit &>(moves) : pcode,
+                                                     address);
         result->contextMediatedFlow |= handle->sleigh->hasContextCommits(address);
         handle->image.require(extent, address);
         result->extent = uint32_t(extent);

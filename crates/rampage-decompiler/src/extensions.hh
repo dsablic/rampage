@@ -1028,10 +1028,13 @@ class RecoverArguments : public ghidra::ActionActiveParam {
             return slot < inRegisters ? slots.registers[size_t(slot)].getAddr()
                                       : Address(slots.stack, slots.stackStart + uintb(slots.size) * uintb(slot - inRegisters));
         };
-        // The slot an address is in; -1 for a float register.
+        // The slot an address is in; -1 for a float register. A big-endian register has a small value at its end.
         const auto slotOf = [&](const Address &address) {
-            for (int4 slot = 0; slot < inRegisters; ++slot)
-                if (place(slot) == address) return slot;
+            for (int4 slot = 0; slot < inRegisters; ++slot) {
+                const Address start = place(slot);
+                if (address.getSpace() == start.getSpace() && address.getOffset() >= start.getOffset()
+                    && address.getOffset() - start.getOffset() < uintb(slots.size)) return slot;
+            }
             if (address.getSpace() != slots.stack || address.getOffset() < slots.stackStart) return int4(-1);
             return inRegisters + int4((address.getOffset() - slots.stackStart) / uintb(slots.size));
         };
@@ -1071,14 +1074,14 @@ class RecoverArguments : public ghidra::ActionActiveParam {
             }
             if (size == 8 && slots.aligned) next += next % 2;
             const ParamTrial *trial = trialAt(place(next));
-            if (trial == nullptr || trial->getSize() > size) return false;
+            if (trial == nullptr || trial->getSize() > std::max(size, slots.size)) return false;
             arguments.push_back(place(next));
             if (size == 8 && trial->getSize() != 8) {
                 const ParamTrial *second = trialAt(place(next + 1));
                 if (trial->getSize() != 4 || second == nullptr || second->getSize() != 4) return false;
                 pairs.push_back(place(next));
             }
-            next += size / 4;
+            next += slots.size == 8 ? 1 : size / 4;
         }
         const std::vector<Address> seen = activeTrials(active);
         const auto contains = [](const std::vector<Address> &list, const Address &address) {

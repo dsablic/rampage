@@ -65,6 +65,14 @@ __attribute__((noinline)) void fortified(char *to, const int *count, const doubl
   share = value;
 }
 
+#ifdef MANY_ARGUMENTS
+// More than the registers hold.
+__attribute__((noinline)) void many(void *file, const int *counts, const double *parts) {
+  fprintf(file, "%d %.1f %d %d %d %.2f %d %d %d\n", counts[0], parts[0], counts[1], counts[2], counts[3], parts[1],
+          counts[4], counts[5], counts[6]);
+}
+#endif
+
 void _start(void) {
   char text[64];
   mixed(input(), text);
@@ -78,5 +86,11 @@ void _start(void) {
   int count = input();
   double part = share;
   fortified(text, &count, &part);
+#ifdef MANY_ARGUMENTS
+  int counts[7];
+  double parts[2] = {share, share};
+  for (int index = 0; index < 7; ++index) counts[index] = input();
+  many(text, counts, parts);
+#endif
 }
 #endif

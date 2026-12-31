@@ -1244,6 +1244,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `__isoc99_sscanf` have their prototypes. Of the calls with a format string in Debian's `xz`, `gzip` and `bc`, all 120
   for `amd64` have what it asks for in place of 87, all 149 for `arm64` in place of 83, 124 of 127 for `armel` in place
   of 94, 179 of 186 for `mipsel` in place of 158, and 98 of 99 for `i386`, whose calls showed no format string.
+- And so do those of programs for Linux on RISC-V and 64-bit little-endian PowerPC. A call through `auipc` and `jalr`
+  showed no argument after the format string.
+- `fmv.x.d` and `fmv.x.w` on RISC-V read as a move of the register they name. Ghidra's specification has them read
+  another place, so each `double` passed to `printf` was an `in_register_00000500`.
+- Arguments on the stack in 64-bit little-endian PowerPC code start 96 bytes above the stack pointer, as ELFv2 has them,
+  not 112 as in ELFv1: the first two were missing.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of
   `sub_20670(...)`: the first name was on the header of the stubs, and the others 4 bytes before theirs.
 
