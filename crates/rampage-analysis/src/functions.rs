@@ -411,7 +411,14 @@ where
                 names.push((stub_start, name));
                 named = true;
             }
-            if matches!(insn.flow, Flow::IndirectJump | Flow::Jump(_) | Flow::Return | Flow::Halt | Flow::Invalid) {
+            // The header of a MIPS PLT calls the resolver, and a jump's delay slot belongs to its stub.
+            let mips = matches!(binary.arch, Arch::Mips | Arch::Mips64);
+            if matches!(insn.flow, Flow::IndirectJump | Flow::Jump(_) | Flow::Return | Flow::Halt | Flow::Invalid)
+                || (mips && insn.flow == Flow::IndirectCall)
+            {
+                if mips {
+                    next += u64::from(insn.len);
+                }
                 stub_start = next;
                 named = false;
                 decoder.reset();
@@ -798,6 +805,18 @@ mod plt_tests {
         assert_eq!(i386_pic_stubs(&binary, [0x1012]), None);
         binary.arch = Arch::X86_64;
         assert_eq!(i386_pic_stubs(&binary, [0x1000]), None);
+    }
+
+    /// The first import's name was on the header, and the others' on the delay slot before their stub.
+    #[test]
+    fn mips_stubs_start_behind_the_header_and_the_delay_slot_of_the_one_before() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bin/import-stubs-mips.elf");
+        let binary = Binary::open(path).unwrap();
+        let start = binary.sections.iter().find(|section| section.name == ".plt").unwrap().address;
+        let expected = ["printf", "snprintf", "fprintf", "sscanf", "__snprintf_chk", "input"];
+        let expected = expected.iter().zip(2..).map(|(name, index)| (start + index * 16, format!("{name}@plt")));
+        assert_eq!(stub_names(&binary), expected.collect::<Vec<_>>());
     }
 
     /// The header of a PLT for a processor with Thumb alone ends with the same jump and word.

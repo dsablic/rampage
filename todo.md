@@ -2665,8 +2665,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   prototypes for the `_FORTIFY_SOURCE` functions. In Debian's `xz`, `gzip` and `bc` 670 of 681 calls show what the
   format asks for. Left: the 11 others (`"%-*s %s"` on ARM, a float among them on MIPS), MIPS64, PowerPC and RISC-V,
   Windows x64, `long double`, 32-bit iOS (doubles are not aligned there).
-- [ ] The import stubs LLD writes for MIPS programs that are not position-independent have their name on the header before
-  them (`printf@plt` at 0x20650, the stub at 0x20670 is `sub_20670`), so their callers call `sub_...`.
+- [x] (2026-12-31) The import stubs LLD writes for MIPS programs that are not position-independent had their name on the header
+  before them, so their callers called `sub_...`. Not tried: GNU ld's and 64-bit ones, which have the same shape.
 - [ ] `debug_control::the_largest_read_fits_the_result_budget_at_small_packet_sizes` fails under WSL 2 (Ubuntu 24.04), also
   alone and before any change here. Not looked into.
 - [ ] Decide: a function that ends with a call through a pointer (`object->table->destroy(object)`) says "Could not

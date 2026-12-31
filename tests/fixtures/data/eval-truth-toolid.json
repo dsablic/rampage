@@ -675,6 +675,7 @@
     "../bin/format-args-arm64.macho": "ARM64 Mach-O C with format strings, linked by lld (build-format-args.sh)",
     "../bin/format-args-mips.elf": "MIPS ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/format-args-x64.elf": "x86-64 ELF C with format strings, linked by lld (build-format-args-linux.sh)",
+    "../bin/import-stubs-mips.elf": "MIPS ELF C with a PLT, linked by lld (build-import-stubs.sh)",
     "../bin/format-args-x86.elf": "x86 ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/static-got-mips.elf": "MIPS C linked statically, reaching its data through an offset table (build-static-got.sh)",
     "../bin/static-got-mips64el.elf": "MIPS64 C linked statically, reaching its data through an offset table (build-static-got.sh)",
