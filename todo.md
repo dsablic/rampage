@@ -2665,12 +2665,14 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-31) Format strings elsewhere: x86, x86-64, ARM64, 32-bit ARM and MIPS o32 (`deriveSlotInputs`), with
   prototypes for the `_FORTIFY_SOURCE` functions. In Debian's `xz`, `gzip` and `bc` 670 of 681 calls show what the
   format asks for. Left: the 11 others (`"%-*s %s"` on ARM, a float among them on MIPS), 32-bit PowerPC,
-  Windows x64, `long double`, 32-bit iOS (doubles are not aligned there).
+  `long double`, 32-bit iOS (doubles are not aligned there). Windows needs nothing: the convention gets a test program right.
 - [x] (2026-12-31) The same on MIPS n64, RISC-V and 64-bit PowerPC. Found on the way: `fmv.x.d`/`fmv.x.w` read the wrong
   place (`MoveEmit`; a bug in Ghidra's specification), a call that becomes direct late lost its optional arguments, and
-  ELFv2's stack arguments were taken to start at 112. Not measured on real programs; ELFv1 has no fixture.
-- [ ] 64-bit PowerPC: code with VSX instructions (`mffprd`), which compilers emit for POWER8, the least that little-endian
-  systems run on, ends in `halt_baddata`: the bundled variant of the specification has no VSX. Ghidra's others do.
+  ELFv2's stack arguments were taken to start at 112. In Debian's `xz`, `gzip`
+  and `bc` 406 of 412 calls have what the format asks for, before 299 of 368. ELFv1 has no fixture.
+- [x] (2026-12-31) 64-bit PowerPC: code with VSX instructions (`mffprd`), which compilers emit for POWER8, the least that
+  little-endian systems run on, ended in `halt_baddata`. Little-endian code is read with Ghidra's `A2ALT` variant. Left:
+  POWER8 code for big-endian systems, which the default variant still reads, as older processors differ.
 - [x] (2026-12-31) The import stubs LLD writes for MIPS programs that are not position-independent had their name on the header
   before them, so their callers called `sub_...`. Not tried: GNU ld's and 64-bit ones, which have the same shape.
 - [ ] Decide: a function that ends with a call through a pointer (`object->table->destroy(object)`) says "Could not

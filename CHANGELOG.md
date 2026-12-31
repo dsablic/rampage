@@ -1250,6 +1250,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   another place, so each `double` passed to `printf` was an `in_register_00000500`.
 - Arguments on the stack in 64-bit little-endian PowerPC code start 96 bytes above the stack pointer, as ELFv2 has them,
   not 112 as in ELFv1: the first two were missing.
+- 64-bit little-endian PowerPC code is read with VSX instructions, which compilers use for any of it: the functions that
+  had one ended in `halt_baddata`, 74 in Debian's `xz`, `gzip` and `bc`, now 1.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of
   `sub_20670(...)`: the first name was on the header of the stubs, and the others 4 bytes before theirs.
 

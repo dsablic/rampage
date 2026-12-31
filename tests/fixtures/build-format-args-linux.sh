@@ -25,6 +25,6 @@ build x64 --target=x86_64-linux-gnu
 build arm64 --target=aarch64-linux-gnu
 build mips64 --target=mips64-linux-gnuabi64 -DMANY_ARGUMENTS
 build mips64el --target=mips64el-linux-gnuabi64 -DMANY_ARGUMENTS
-build ppc64le --target=powerpc64le-linux-gnu -mno-vsx -DMANY_ARGUMENTS
+build ppc64le --target=powerpc64le-linux-gnu -DMANY_ARGUMENTS
 build riscv32 --target=riscv32-linux-gnu -march=rv32gc -mabi=ilp32d -mno-relax -DMANY_ARGUMENTS
 build riscv64 --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d -mno-relax -DMANY_ARGUMENTS

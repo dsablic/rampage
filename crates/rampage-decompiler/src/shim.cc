@@ -833,7 +833,7 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         }
         if (archid == "MIPS:BE:64:default:default" || archid == "MIPS:LE:64:default:default")
             passWide({"a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"}, 0);
-        if (archid == "PowerPC:LE:64:default:default" || archid == "PowerPC:BE:64:default:default")
+        if (archid == "PowerPC:LE:64:A2ALT:default" || archid == "PowerPC:BE:64:default:default")
             passWide({"r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"}, archid[8] == 'L' ? 96 : 112);
     }
 

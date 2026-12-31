@@ -83,7 +83,7 @@ pub fn c_data_organization(language_id: &str) -> Option<DataOrganization> {
         | "AARCH64:LE:64:v8A:apple"
         | "MIPS:LE:64:default:default"
         | "MIPS:BE:64:default:default"
-        | "PowerPC:LE:64:default:default"
+        | "PowerPC:LE:64:A2ALT:default"
         | "PowerPC:BE:64:default:default"
         | "PowerPC:BE:64:default:macosx"
         | "RISCV:LE:64:default:gcc"
@@ -144,6 +144,8 @@ pub fn language_id_with_options(arch: Arch, big_endian: bool, options: &Decompil
         Arch::Mips => (format!("MIPS:{endian}:32:default"), "default"),
         Arch::Mips64 => (format!("MIPS:{endian}:64:default"), "default"),
         Arch::PowerPc => (format!("PowerPC:{endian}:32:default"), "default"),
+        // Little-endian systems need a POWER8, whose VSX instructions only this variant has.
+        Arch::PowerPc64 if !big_endian => ("PowerPC:LE:64:A2ALT".to_owned(), "default"),
         Arch::PowerPc64 => (format!("PowerPC:{endian}:64:default"), "default"),
         Arch::Riscv32 => ("RISCV:LE:32:default".to_owned(), "gcc"),
         Arch::Riscv64 => ("RISCV:LE:64:default".to_owned(), "gcc"),
