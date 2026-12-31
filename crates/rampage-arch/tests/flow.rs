@@ -102,6 +102,10 @@ fn a_call_to_the_next_instruction_is_a_call_unless_the_code_there_reads_the_link
         (big_endian(Arch::PowerPc), "480000057c0802a6", Flow::Call(0x1004)), // bl; mflr r0
         (big_endian(Arch::PowerPc), "480000057fc802a6", Flow::Next), // bl; mflr r30
         (big_endian(Arch::PowerPc), "4800000560000000", Flow::Call(0x1004)), // bl; nop
+        // bl; stw r3..r7, ..(r31); mflr r30
+        (big_endian(Arch::PowerPc), "48000005907f0018909f001c90bf002090df002490ff00287fc802a6", Flow::Next),
+        // bl; stw r3..r7, ..(r31); mflr r0
+        (big_endian(Arch::PowerPc), "48000005907f0018909f001c90bf002090df002490ff00287c0802a6", Flow::Call(0x1004)),
     ];
     for (target, hex, expected) in cases {
         let mut decoder = decoder(&target).unwrap();

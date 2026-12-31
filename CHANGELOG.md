@@ -1252,6 +1252,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   not 112 as in ELFv1: the first two were missing.
 - 64-bit little-endian PowerPC code is read with VSX instructions, which compilers use for any of it: the functions that
   had one ended in `halt_baddata`, 74 in Debian's `xz`, `gzip` and `bc`, now 1.
+- A function of position-independent 32-bit PowerPC code is no longer split where it asks for its own address (`bl` to the
+  next instruction) and reads it many instructions later, as musl's `printf_core` does.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of
   `sub_20670(...)`: the first name was on the header of the stubs, and the others 4 bytes before theirs.
 

@@ -89,7 +89,8 @@ impl CapstoneDisassembler {
     /// it runs with the link register already set. A callee saves it instead, or returns through it.
     fn reads_link(&self, bytes: &[u8], address: u64, length: usize) -> bool {
         let mut at = address.wrapping_add(length as u64);
-        for _ in 0..LINK_READ_WINDOW {
+        let window = if self.target.arch == Arch::PowerPc { LATE_LINK_READ_WINDOW } else { LINK_READ_WINDOW };
+        for _ in 0..window {
             let offset = at.checked_sub(address).and_then(|offset| usize::try_from(offset).ok());
             let Some(code) = offset.and_then(|offset| bytes.get(offset..)) else { return false };
             let Ok(instructions) = self.engine.disasm_count(code, at, 1) else { return false };
@@ -415,6 +416,8 @@ fn classify(arch: Arch, insn: &Insn, detail: &capstone::InsnDetail) -> (Flow, bo
 
 /// How many instructions at a call's target are searched for a read of the return address.
 const LINK_READ_WINDOW: usize = 4;
+/// The same on 32-bit PowerPC, where compilers move other instructions in between: 24 in musl's `printf_core`.
+const LATE_LINK_READ_WINDOW: usize = 32;
 
 /// What one instruction does with the return address in the link register, judged by its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

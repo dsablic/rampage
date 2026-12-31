@@ -2684,8 +2684,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%
   of the functions of an x86 one).
-- [ ] 32-bit PowerPC compiled without optimisation: a `bl` to the next instruction whose `mflr` comes more than four
-  instructions later counts as a call (`LINK_READ_WINDOW`), which makes one false start in musl's `printf_core`.
+- [x] (2026-12-31) 32-bit PowerPC: a `bl` to the next instruction whose `mflr` came more than four instructions later
+  counted as a call, which split musl's `printf_core` in two, with Clang 18 at -O1, -O2 and -Os (21 to 24 in between).
 - [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
   s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
   (0x80000).
