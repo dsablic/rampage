@@ -448,6 +448,9 @@ impl FakeStub {
             match accepted {
                 Some(stream) => {
                     stream.set_nonblocking(false).expect("blocking stream");
+                    // An acknowledgement and the reply are two writes: the second would wait for the client's kernel to
+                    // confirm the first, 40 ms on Linux.
+                    stream.set_nodelay(true).expect("no delay");
                     serve(stream, script)
                 }
                 None => Report { violations: vec!["no client connected".into()], ..Report::default() },

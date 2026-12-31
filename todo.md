@@ -2668,8 +2668,6 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   Windows x64, `long double`, 32-bit iOS (doubles are not aligned there).
 - [x] (2026-12-31) The import stubs LLD writes for MIPS programs that are not position-independent had their name on the header
   before them, so their callers called `sub_...`. Not tried: GNU ld's and 64-bit ones, which have the same shape.
-- [ ] `debug_control::the_largest_read_fits_the_result_budget_at_small_packet_sizes` fails under WSL 2 (Ubuntu 24.04), also
-  alone and before any change here. Not looked into.
 - [ ] Decide: a function that ends with a call through a pointer (`object->table->destroy(object)`) says "Could not
   recover jumptable" and "Treating indirect jump as call", as about 13% of the functions of a C++ program do, and hides
   the switches that are lost in truth. Where the target is a plain load and the frame is gone it is a call; the tests
