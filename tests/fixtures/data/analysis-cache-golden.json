@@ -1,5 +1,5 @@
 {
-  "version": 58,
+  "version": 59,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -85,7 +85,7 @@
     "bin/hello-go-x64.elf": "5e007a29764de379a475aae9ae82c2b8350a35e2c8c052df60918b0d0f00a4be",
     "bin/hello-mips.elf": "c28bd87e2dfea5e120507e40cf7ec8f907bd4f528aeeba97d8957d597d41e5d4",
     "bin/hello-mipsel.elf": "c28bd87e2dfea5e120507e40cf7ec8f907bd4f528aeeba97d8957d597d41e5d4",
-    "bin/hello-ppc.elf": "6fd862def230464d3455b934cad73b162a054b6e07c3a7bc35c0fe9da9b4dae0",
+    "bin/hello-ppc.elf": "00098800588f4c3052b670f371f0f81c96d3b1c651aa87169044ca3085d19a03",
     "bin/hello-ppc64le.elf": "de29a649f384dc44dba6d4606d3dcac8731b2397b45308ab36b3112b9c64ba82",
     "bin/hello-riscv64.elf": "e21dfb8b15da99389995006ed4d475100f80aa28569d60728608e6b6180cf569",
     "bin/hello-s390x.elf": "e499d4b1ef6acb8974ee45d57b975e7622a7834f786dd731975acc3c84bbc112",
@@ -160,7 +160,7 @@
     "bin/pe-metadata-x86.exe": "8fa9df74bd67739068385e9da8d5f4ab3ce171228da073febf698e1f4770a730",
     "bin/pop-return-arm.elf": "e7e02ca650ddf9f4b11a8efb9ba325b34b2e3e386d0c1436aa033bd2320ea730",
     "bin/pop-return-thumb.elf": "c24f86f3c0d5747815be1b892f69efc30ec84338bb06148fca2c09249fb57967",
-    "bin/ppc-firmware.elf": "b8c554584d07199a8b72e91b2d0795a725fa4d8ec97f3d1f1eb3d22d8d6e2892",
+    "bin/ppc-firmware.elf": "a62846e4708d051f853dfec5c58a46a9db1fc06c4fad8d9db5cf65cf6eeaadd6",
     "bin/pyinstaller-27.macho": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
     "bin/pyinstaller-312.elf": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
     "bin/relocated-tables-arm-symbols.so": "2b8658fef4ecc381a266653be1132b80ca1b52d309ca15ea013a02334e3c7615",

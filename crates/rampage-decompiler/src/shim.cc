@@ -559,6 +559,7 @@ public:
     // The register that always reads as 0, where the specification reads it as any other.
     VarnodeData zeroRegister{nullptr, 0, 0};
     bool movesFloats = false;  // whether the p-code needs MoveEmit
+    bool powerPC = false;
     bool isel = false;         // whether `isel` is translated here (see selects)
     uintb table = 0;
     // The walk through the function whose flow is being followed.
@@ -584,18 +585,35 @@ public:
     }
 
 private:
-    // PowerPC's `isel rD, rA, rB, bit` at `address`, which not every variant of the specification has.
-    bool selects(const Address &address, uint4 &word) const {
-        if (!isel || address.getSpace() != getDefaultCodeSpace()) return false;
+    // The instruction word at `address`; 0, which is none of PowerPC's, where there is none.
+    uint4 wordAt(uintb address) const {
         uint1 code[4];
         try {
-            image->loadFill(code, 4, address);
+            image->loadFill(code, 4, Address(getDefaultCodeSpace(), address));
         } catch (const LowlevelError &) {  // Not in the image
-            return false;
+            return 0;
         }
-        word = 0;
+        uint4 word = 0;
         for (int4 i = 0; i < 4; ++i) word = word << 8 | code[isBigEndian() ? i : 3 - i];
-        return (word & 0xfc00003f) == 0x7c00001e;
+        return word;
+    }
+
+    // PowerPC's `isel rD, rA, rB, bit`, which not every variant of the specification has.
+    static bool selects(uint4 word) { return (word & 0xfc00003f) == 0x7c00001e; }
+
+    // PowerPC's `bl 1f; .long ...; 1: mflr rN`, which takes the address of the word it jumps over. To save it, as a
+    // function does, it would be r0.
+    bool passesOverWord(uint4 word, uintb site) const {
+        if (word != 0x48000009) return false;
+        const uint4 target = wordAt(site + 8);
+        return (target & 0xfc1fffff) == 0x7c0802a6 && target != 0x7c0802a6;
+    }
+
+    void passOverWord(const Address &site, PcodeEmit &emit) const {
+        VarnodeData link = getRegister("LR"), held{getConstantSpace(), site.getOffset() + 4, link.size};
+        emit.dump(site, CPUI_COPY, &link, &held, 1);
+        VarnodeData target{getDefaultCodeSpace(), site.getOffset() + 8, getDefaultCodeSpace()->getAddrSize()};
+        emit.dump(site, CPUI_BRANCH, nullptr, &target, 1);
     }
 
     // `rD = bit ? (rA or 0) : rB`, as Ghidra's quicciii.sinc says it.
@@ -736,10 +754,16 @@ private:
     }
 
     int4 replaceKnown(PcodeEmit &emit, const Address &address) const {
-        uint4 word;
-        if (selects(address, word)) {
-            select(address, word, emit);
-            return 4;
+        if (powerPC && address.getSpace() == getDefaultCodeSpace()) {
+            const uint4 word = wordAt(address.getOffset());
+            if (passesOverWord(word, address.getOffset())) {
+                passOverWord(address, emit);
+                return 4;
+            }
+            if (isel && selects(word)) {
+                select(address, word, emit);
+                return 4;
+            }
         }
         if (tableRegister.space != nullptr && address.getSpace() == getDefaultCodeSpace()
             && reloadsTable(address.getOffset())) {
@@ -831,7 +855,8 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             funcptr_align = 1;
             jumpSleigh().movesFloats = true;
         }
-        jumpSleigh().isel = archid.compare(0, 8, "PowerPC:") == 0 && archid.find(":A2ALT") == string::npos;
+        jumpSleigh().powerPC = archid.compare(0, 8, "PowerPC:") == 0;
+        jumpSleigh().isel = jumpSleigh().powerPC && archid.find(":A2ALT") == string::npos;
         jumpSleigh().pcThunks = archid.compare(0, 10, "x86:LE:32:") == 0;
         jumpSleigh().probes = jumpSleigh().pcThunks ? JumpSleigh::Probes::x86
             : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64

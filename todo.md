@@ -2693,7 +2693,7 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-31) 32-bit PowerPC: format strings (`ArgumentSlots`: floats apart, 8 bytes in even pairs; a second try with
   floats in core registers for soft-float code), and LLD's stub symbols (`00000000.plt_pic32.printf`) read as `printf@plt`.
   Left: a call with eight `%s` whose stack arguments the model does not see, in OpenWrt's `busybox`.
-- [ ] 32-bit PowerPC: musl's `_start` calls over a data word (`bl 1f; .long ...; 1: mflr`), so it ends in `halt_baddata`.
+- [x] (2026-12-31) 32-bit PowerPC: musl's `_start` calls over a data word (`bl 1f; .long ...; 1: mflr`): a jump now.
 - [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
   s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
   (0x80000).

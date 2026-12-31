@@ -83,6 +83,16 @@ impl CapstoneDisassembler {
         }
     }
 
+    /// Whether the instruction at `address`, `offset` bytes into `bytes`, takes the return address as a value.
+    fn takes_link_first(&self, bytes: &[u8], address: u64, offset: usize) -> bool {
+        let Some(code) = bytes.get(offset..) else { return false };
+        let Ok(instructions) = self.engine.disasm_count(code, address, 1) else { return false };
+        instructions.iter().next().is_some_and(|insn| {
+            let (mnemonic, operands) = (insn.mnemonic().unwrap_or(""), insn.op_str().unwrap_or(""));
+            link_use(self.target.arch, mnemonic, operands) == LinkUse::Read
+        })
+    }
+
     /// Whether the code after the call at `address` (whose bytes start `bytes`, and which links to the instruction
     /// after it and its delay slot) takes the return address as a value: the get-PC idioms `bal 1f; nop; 1: addu
     /// $gp, $gp, $ra`, `bl 1f; 1: mflr r30` and `call 1f; nop; 1: add %o7, %l7, %l7`. The delay slot counts, as
@@ -486,6 +496,14 @@ impl Disassembler for CapstoneDisassembler {
                 Flow::Next
             }
             Flow::Call(target) if target == next && self.reads_link(bytes, address, insn.len()) => Flow::Next,
+            // `bl 1f; .long _DYNAMIC - .; 1: mflr r4` jumps over a word that it takes the address of.
+            Flow::Call(target)
+                if matches!(arch, Arch::PowerPc | Arch::PowerPc64)
+                    && target == next.wrapping_add(4)
+                    && self.takes_link_first(bytes, target, 8) =>
+            {
+                Flow::Jump(target)
+            }
             flow => flow,
         };
         let operands = track::operands(&detail);

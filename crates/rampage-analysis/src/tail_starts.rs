@@ -61,6 +61,14 @@ pub(crate) fn round(
     let symbols = SymbolExtents::of(binary);
     // MIPS16e code has no frame the judge reads.
     let mips16 = binary.mips16_ranges();
+    // PowerPC's `bl` over a word whose address it takes is a jump, which goes on in the same function.
+    let links = |from: u64| {
+        matches!(binary.arch, Arch::PowerPc | Arch::PowerPc64)
+            && binary.code_from(from).and_then(|code| code.first_chunk::<4>()).is_some_and(|&word| {
+                let word = if binary.big_endian { u32::from_be_bytes(word) } else { u32::from_le_bytes(word) };
+                word & 1 == 1
+            })
+    };
     let wanted = |to: u64| {
         !known.contains(&to)
             && !symbols.inside(to)
@@ -68,7 +76,8 @@ pub(crate) fn round(
             && unwind_allows(&binary.unwind_ranges, to)
             && mips16.iter().all(|range| !range.contains(&to))
     };
-    for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to)) {
+    for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to) && !links(xref.from))
+    {
         jumps.entry(xref.to).or_default().push(xref.from);
     }
     let modes: BTreeMap<u64, bool> = program.code_modes.iter().copied().collect();

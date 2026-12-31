@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// What router firmware for 32-bit PowerPC (e500) has: `isel`, and read-only data behind the code in the same segment.
+// What router firmware for 32-bit PowerPC (e500) has: `isel`, musl's entry point, and read-only data behind the code in the same segment.
 typedef unsigned int u32;
 
 __attribute__((noinline)) int pick(int a, int b, int c) { return a < b ? c : b; }
@@ -23,7 +23,13 @@ __attribute__((noinline)) u32 length(const char *text) {
 
 volatile u32 sink;
 
-void _start(void) {
+// musl's: it calls over a word to take that word's address.
+__asm__(".text\n.globl _start\n.type _start, @function\n_start:\n"
+        "bl 1f\n.long _DYNAMIC - .\n1: mflr 4\nlwz 3, 0(4)\nadd 4, 3, 4\nmr 3, 1\nclrrwi 1, 1, 4\nli 0, 0\n"
+        "stwu 1, -16(1)\nmtlr 0\nstw 0, 0(1)\nbl start\n.size _start, . - _start\n");
+
+__attribute__((noinline)) void start(const u32 *stack, const u32 *dynamic) {
+    sink = *stack + *dynamic;
     u32 value = mix(rounds, sink);
     value += length("Usage: firmware [-v]");
     sink = larger(value, (u32)pick((int)value, 7, 9)) + (u32)unless_equal((int)value, 3);

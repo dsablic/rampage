@@ -24,6 +24,20 @@ fn isel_is_a_choice_between_two_registers() {
     }
 }
 
+/// musl's `_start` begins with a `bl` over a word, whose address it takes from the link register.
+#[test]
+fn a_call_over_a_word_goes_on_in_the_same_function() {
+    let project = Project::new(Binary::open(FIRMWARE).unwrap());
+    let entry = project.binary.symbols.iter().find(|symbol| symbol.name == "_start").unwrap();
+    let functions = rampage_analysis::functions::analyze(&project.binary).unwrap().functions;
+    let inside = entry.address + 1..entry.address + entry.size;
+    assert!(functions.iter().all(|function| !inside.contains(&function.address)), "{functions:?}");
+    let code = project.decompile(entry.address).unwrap().code;
+    let dynamic = project.binary.sections.iter().find(|section| section.name == ".dynamic").unwrap().address;
+    assert!(code.contains("start(") && code.contains(&format!("{dynamic:#x});")), "{code}");
+    assert!(!code.contains("halt_baddata"), "{code}");
+}
+
 /// A table whose address the code forms is no function where the file has no section headers to say so: it lies behind
 /// `DT_FINI`, the last of the code.
 #[test]
