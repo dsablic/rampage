@@ -180,6 +180,9 @@ pub struct Binary {
     thumb1: crate::thumb1::Thumb1,
     #[serde(skip)]
     local_entries: crate::ppc64::Entries,
+    /// The function descriptors of an ELFv1 PowerPC64 image ([`Binary::function_descriptors`]).
+    #[serde(skip)]
+    descriptors: std::collections::BTreeMap<u64, u64>,
     /// An Xtensa image built for the call0 ABI ([`Binary::xtensa_call0`]).
     #[serde(skip)]
     xtensa_call0: bool,
@@ -377,6 +380,7 @@ impl Binary {
             elf_m_profile: false,
             thumb1: Default::default(),
             local_entries: Default::default(),
+            descriptors: Default::default(),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -677,6 +681,7 @@ impl Binary {
             elf_m_profile: false,
             thumb1: Default::default(),
             local_entries: Default::default(),
+            descriptors: Default::default(),
             xtensa_call0: false,
             undecoded_isa: None,
             mips16: false,
@@ -1466,6 +1471,7 @@ impl Binary {
             elf_m_profile,
             thumb1: Default::default(),
             local_entries: Default::default(),
+            descriptors: Default::default(),
             xtensa_call0,
             undecoded_isa,
             mips16,
@@ -1523,6 +1529,21 @@ impl Binary {
         binary.local_entries = crate::ppc64::find(&binary);
         binary.global_pointer = binary.local_entries.table.or(binary.global_pointer);
         function_starts.extend(binary.local_entries.starts.iter());
+        binary.descriptors = crate::ppc64::descriptors(&binary);
+        if !binary.descriptors.is_empty() {
+            let code = |address: u64| binary.descriptors.get(&address).copied().unwrap_or(address);
+            binary.entry = binary.entry.map(code);
+            for start in &mut function_starts {
+                *start = code(*start);
+            }
+            for symbol in binary.symbols.iter_mut().filter(|symbol| symbol.kind == SymbolKind::Function) {
+                symbol.address = code(symbol.address);
+            }
+            for initializer in &mut binary.initializers.entries {
+                initializer.address = code(initializer.address);
+            }
+            function_starts.extend(binary.descriptors.values());
+        }
         // musl's MIPS `_start` reaches `_start_c` only through a word after its `bal`, which discovery cannot follow.
         if let Some(pointer) = binary.musl_mips_start_c_pointer() {
             function_starts.push(pointer & !1);
@@ -1570,6 +1591,12 @@ impl Binary {
             binary.warnings.extend(swift.warnings);
         }
         Ok(binary)
+    }
+
+    /// The function descriptors of a PowerPC64 image of the ELFv1 ABI, by address, with the code each stands for: what a
+    /// pointer to a function points to there.
+    pub fn function_descriptors(&self) -> &std::collections::BTreeMap<u64, u64> {
+        &self.descriptors
     }
 
     /// What a decoder needs to read this image's code.

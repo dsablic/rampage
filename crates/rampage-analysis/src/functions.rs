@@ -433,7 +433,8 @@ where
 }
 
 /// Names the stubs through which PowerPC64 code calls imports, which the linker places among the code: `std r2,
-/// 24(r1)`, then `ld r12, lo(r2)`, or `addis r12, r2, hi; ld r12, lo(r12)` (r11 in some), `mtctr r12` and `bctr`.
+/// 24(r1)`, then `ld r12, lo(r2)`, or `addis r12, r2, hi; ld r12, lo(r12)` (r11 in some), `mtctr r12` and `bctr`. In
+/// ELFv1 r2 goes to 40(r1), and the callee's is loaded from the word behind the slot before the jump.
 fn ppc64_stub_names(binary: &Binary) -> Vec<(u64, String)> {
     let target = binary.target();
     let Some(table) = target.global_pointer.filter(|_| binary.arch == Arch::PowerPc64) else { return Vec::new() };
@@ -446,11 +447,13 @@ fn ppc64_stub_names(binary: &Binary) -> Vec<(u64, String)> {
         let start = range.start.next_multiple_of(4);
         let Some(code) = range.end.checked_sub(start).and_then(|size| binary.read(start, size)) else { continue };
         for (index, bytes) in code.chunks(4).enumerate().filter(|(_, bytes)| bytes.len() == 4) {
-            // `std r2, 24(r1)`.
-            if word(bytes) != 0xF841_0018 {
-                continue;
-            }
-            let words: Vec<u32> = code[index * 4 + 4..].chunks(4).take(4).map(&word).collect();
+            // `std r2, 24(r1)`, or 40.
+            let descriptor = match word(bytes) {
+                0xF841_0018 => false,
+                0xF841_0028 => true,
+                _ => continue,
+            };
+            let words: Vec<u32> = code[index * 4 + 4..].chunks(4).take(5).map(&word).collect();
             let displacement = |word: u32| i64::from(word as u16 as i16);
             let (offset, rest) = match *words {
                 [high, low, ref rest @ ..]
@@ -461,8 +464,17 @@ fn ppc64_stub_names(binary: &Binary) -> Vec<(u64, String)> {
                 [low, ref rest @ ..] if low >> 16 == 0xE982 && low & 3 == 0 => (displacement(low), rest),
                 _ => continue,
             };
-            // `mtctr r12; bctr`.
-            if !rest.starts_with(&[0x7D89_03A6, 0x4E80_0420]) {
+            let jumps = match *rest {
+                // `mtctr r12; bctr`.
+                [0x7D89_03A6, 0x4E80_0420, ..] => !descriptor,
+                // `mtctr r12; ld r2, lo+8(r11); bctr`, through the register that the slot was loaded through.
+                [0x7D89_03A6, next, 0x4E80_0420, ..] => {
+                    let load = words[words.len() - rest.len() - 1];
+                    descriptor && next == ((load & 0xFC1F_FFFF) | 2 << 21).wrapping_add(8)
+                }
+                _ => false,
+            };
+            if !jumps {
                 continue;
             }
             if let Some(slot) = binary.import_slot(table.wrapping_add_signed(offset)) {

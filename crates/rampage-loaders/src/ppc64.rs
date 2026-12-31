@@ -17,6 +17,30 @@ pub(crate) struct Entries {
     pub(crate) table: Option<u64>,
 }
 
+/// The function descriptors of an ELFv1 image, by address, with the code each stands for. There a pointer to a function
+/// (an exported symbol, the entry point, a callback) is the address of three words: the code's, the table of contents'
+/// and an environment pointer. A linker keeps them in `.opd`; the dynamic linker relocates the first two.
+pub(crate) fn descriptors(binary: &Binary) -> BTreeMap<u64, u64> {
+    let Some(table) = binary.target().global_pointer.filter(|_| binary.arch == Arch::PowerPc64) else {
+        return BTreeMap::new();
+    };
+    if binary.format != Format::Elf || binary.relocated().is_some() || !binary.big_endian {
+        return BTreeMap::new();
+    }
+    let mut words: BTreeMap<u64, u64> = BTreeMap::new();
+    for section in binary.sections.iter().filter(|section| section.name == ".opd") {
+        let bytes = binary.read(section.address, section.size).unwrap_or_default();
+        let stored = bytes.as_chunks::<8>().0.iter().map(|&word| u64::from_be_bytes(word));
+        words.extend((section.address..).step_by(8).zip(stored));
+    }
+    words.extend(binary.loaded_pointers().words);
+    let code = |address: u64| address.is_multiple_of(4) && binary.is_code(address);
+    let described = |(&at, &value): (&u64, &u64)| {
+        (code(value) && at.checked_add(8).and_then(|next| words.get(&next)) == Some(&table)).then_some((at, value))
+    };
+    words.iter().filter_map(described).collect()
+}
+
 /// Finds them in `binary`, whose table of contents is at `binary.global_pointer` if that is known.
 pub(crate) fn find(binary: &Binary) -> Entries {
     if binary.arch != Arch::PowerPc64 || binary.format != Format::Elf {

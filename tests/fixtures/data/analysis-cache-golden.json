@@ -1,5 +1,5 @@
 {
-  "version": 59,
+  "version": 60,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -27,6 +27,8 @@
     "bin/ctor-classes-arm.elf": "8590b4326a52ea20953c23c923e13bcdb9cc5e5ef3fb48c570efc35d2ab04f6f",
     "bin/debug-x64.elf": "746a50b9b3b65ab16286df082d5e08d0a8dd3e1c205a7157a933440e36bae812",
     "bin/debug-x64.macho": "20931084f969d2fb150b806a9482de97b686ac8c663bffe6d28959ee72e05537",
+    "bin/descriptors-ppc64-stripped.elf": "387a5871f7d8d3a510db6a3a59809252f420b632f3b63ec919f2f8b022230ab0",
+    "bin/descriptors-ppc64.elf": "387a5871f7d8d3a510db6a3a59809252f420b632f3b63ec919f2f8b022230ab0",
     "bin/double-args-arm.elf": "9775aacfe1787e6b1058990fe36241cbc885a045683ced59ca13e0c309ebe027",
     "bin/double-args-m4.elf": "6bd89939ddc912eb4988e91535763c326bc0e50f5e4acc1b8e503a4e2f5e3169",
     "bin/double-args-thumb.elf": "cafc2c8b4cd02b38d15cc314d6ba36f84ebc1eb3b6d6283b58c7514963c38b09",

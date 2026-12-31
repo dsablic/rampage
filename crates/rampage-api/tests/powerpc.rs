@@ -1,4 +1,5 @@
-//! 32-bit PowerPC firmware: an e500 program whose read-only data lies behind its code in one segment.
+//! 32-bit PowerPC firmware: an e500 program whose read-only data lies behind its code in one segment. And 64-bit
+//! programs of the ELFv1 ABI, where a pointer to a function is the address of its descriptor.
 
 use rampage_api::Project;
 use rampage_loaders::Binary;
@@ -54,4 +55,28 @@ fn data_behind_the_code_of_a_sectionless_program_is_no_function() {
     data[32..36].fill(0);
     data[48..52].fill(0);
     assert_eq!(starts(data), (0, expected));
+}
+
+/// In an ELFv1 program the entry point, function symbols and callbacks are addresses of descriptors, and an import's
+/// stub loads two words of its slot.
+#[test]
+fn function_descriptors_stand_for_the_code_they_name() {
+    for (file, names) in [
+        ("descriptors-ppc64", ["signal_stub", "exit_stub", "_start", "on_signal"]),
+        ("descriptors-ppc64-stripped", ["signal@plt", "_exit@plt", "entry", "sub_103d0"]),
+    ] {
+        let path = format!("{}/../../tests/fixtures/bin/{file}.elf", env!("CARGO_MANIFEST_DIR"));
+        let project = Project::new(Binary::open(&path).unwrap());
+        let functions = rampage_analysis::functions::analyze(&project.binary).unwrap().functions;
+        let found: Vec<u64> = functions.iter().map(|function| function.address).collect();
+        assert_eq!(found, [0x10360, 0x10380, 0x103a0, 0x103d0], "{file}");
+        assert_eq!(project.binary.entry, Some(0x103a0), "{file}");
+        let descriptors: Vec<(u64, u64)> =
+            project.binary.function_descriptors().iter().map(|(&at, &code)| (at, code)).collect();
+        assert_eq!(descriptors, [(0x304e0, 0x103a0), (0x304f8, 0x103d0)], "{file}");
+        let [signal, exit, _, handler] = names;
+        let code = project.decompile(0x103a0).unwrap().code;
+        assert!(code.contains(&format!("{signal}(2,{handler});")), "{file}: {code}");
+        assert!(code.contains(&format!("{exit}(0);")) && !code.contains("halt_baddata"), "{file}: {code}");
+    }
 }

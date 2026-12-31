@@ -2680,7 +2680,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   the switches that are lost in truth. Where the target is a plain load and the frame is gone it is a call; the tests
   `a_jump_to_an_unknown_address_keeps_its_warning` and `unresolved_wrapper_jump_remains_a_recovery_warning` ask for the
   warning.
-- [ ] PowerPC64 leftovers: ELFv1 function descriptors (`.opd`; no sample yet), images with several tables of contents,
+- [x] (2026-12-31) PowerPC64: ELFv1 function descriptors (`ppc64::descriptors`) and import stubs, on Debian's `ppc64` port.
+  Left: relocatable objects, whose `.opd` is not read, and references to a function through its descriptor.
+- [ ] PowerPC64 leftovers: images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%
   of the functions of an x86 one).

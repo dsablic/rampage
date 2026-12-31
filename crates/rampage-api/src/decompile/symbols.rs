@@ -258,6 +258,13 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
             });
         }
     }
+    // A pointer to a function is the address of its descriptor there.
+    for (&address, code) in binary.function_descriptors() {
+        if identities.contains_key(code) && !identities.contains_key(&address) {
+            let name = project.function_name_in(annotations, *code);
+            operations.push(WorkerOperation::Symbol { address, name });
+        }
+    }
     for slot in &binary.import_slots {
         let display = annotations.name(slot.address).unwrap_or(&slot.name).to_owned();
         operations.push(WorkerOperation::Import { slot: slot.address, target: None, name: display });

@@ -1267,6 +1267,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   functions and have 5.
 - The entry point of 32-bit PowerPC programs that use musl reads to its end: it calls over a word (`bl 1f; .long ...;
   1: mflr r4`) to take its address, which ended the function there and made another of the rest.
+- Big-endian 64-bit PowerPC programs of the ELFv1 ABI: a pointer to a function there is the address of a descriptor
+  (`.opd`), so the entry point, function symbols and callbacks led to data. They lead to the code now (`signal(2, on_signal)`),
+  and import stubs have their names. In Debian's `bc`, `gzip`, `patch` and `xz-utils` for `ppc64` all 385 imports are
+  named, none before; 2 functions end in `halt_baddata()`, before 277; and 244 of 245 calls with a format string have
+  what it asks for, where none showed one.
 - Data is no function in an ELF file without section headers when it lies behind the code (behind `DT_FINI`): OpenWrt's
   `busybox` for `powerpc_8548` had 583 functions made of tables and strings, `uci` 31 and `jshn` 18.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of
