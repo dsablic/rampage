@@ -559,6 +559,7 @@ public:
     // The register that always reads as 0, where the specification reads it as any other.
     VarnodeData zeroRegister{nullptr, 0, 0};
     bool movesFloats = false;  // whether the p-code needs MoveEmit
+    bool isel = false;         // whether `isel` is translated here (see selects)
     uintb table = 0;
     // The walk through the function whose flow is being followed.
     rampage::FlowWalk *walk = nullptr;
@@ -583,6 +584,47 @@ public:
     }
 
 private:
+    // PowerPC's `isel rD, rA, rB, bit` at `address`, which not every variant of the specification has.
+    bool selects(const Address &address, uint4 &word) const {
+        if (!isel || address.getSpace() != getDefaultCodeSpace()) return false;
+        uint1 code[4];
+        try {
+            image->loadFill(code, 4, address);
+        } catch (const LowlevelError &) {  // Not in the image
+            return false;
+        }
+        word = 0;
+        for (int4 i = 0; i < 4; ++i) word = word << 8 | code[isBigEndian() ? i : 3 - i];
+        return (word & 0xfc00003f) == 0x7c00001e;
+    }
+
+    // `rD = bit ? (rA or 0) : rB`, as Ghidra's quicciii.sinc says it.
+    void select(const Address &site, uint4 word, PcodeEmit &emit) const {
+        const auto general = [&](uint4 shift) {
+            return getRegister("r" + std::to_string(word >> shift & 31));
+        };
+        VarnodeData result = general(21), chosen = general(16), other = general(11);
+        if ((word >> 16 & 31) == 0) chosen = {getConstantSpace(), 0, chosen.size};
+        const VarnodeData field = getRegister("cr" + std::to_string(word >> 8 & 7));
+        const uintb temporary = getUniqueStart(Translate::INJECT);
+        const auto scratch = [&](uintb index, uint4 size) {
+            return VarnodeData{getUniqueSpace(), temporary + index * 0x10, size};
+        };
+        VarnodeData shifted = scratch(0, 1), bit = scratch(1, 1), clear = scratch(2, 1);
+        VarnodeData kept = scratch(3, result.size);
+        VarnodeData shift[] = {field, {getConstantSpace(), 3 - (word >> 6 & 3), 4}};
+        emit.dump(site, CPUI_INT_RIGHT, &shifted, shift, 2);
+        VarnodeData mask[] = {shifted, {getConstantSpace(), 1, 1}};
+        emit.dump(site, CPUI_INT_AND, &bit, mask, 2);
+        emit.dump(site, CPUI_COPY, &kept, &chosen, 1);
+        emit.dump(site, CPUI_COPY, &result, &other, 1);
+        emit.dump(site, CPUI_BOOL_NEGATE, &clear, &bit, 1);
+        VarnodeData branch[] = {
+            {getDefaultCodeSpace(), site.getOffset() + 4, getDefaultCodeSpace()->getAddrSize()}, clear};
+        emit.dump(site, CPUI_CBRANCH, nullptr, branch, 2);
+        emit.dump(site, CPUI_COPY, &result, &kept, 1);
+    }
+
     // `if (__builtin_setjmp() != 0) goto target;`
     void resume(const Address &site, uintb target, PcodeEmit &emit) const {
         const uintb temporary = getUniqueStart(Translate::INJECT);
@@ -694,6 +736,11 @@ private:
     }
 
     int4 replaceKnown(PcodeEmit &emit, const Address &address) const {
+        uint4 word;
+        if (selects(address, word)) {
+            select(address, word, emit);
+            return 4;
+        }
         if (tableRegister.space != nullptr && address.getSpace() == getDefaultCodeSpace()
             && reloadsTable(address.getOffset())) {
             const VarnodeData value{getConstantSpace(), table, tableRegister.size};
@@ -784,6 +831,7 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             funcptr_align = 1;
             jumpSleigh().movesFloats = true;
         }
+        jumpSleigh().isel = archid.compare(0, 8, "PowerPC:") == 0 && archid.find(":A2ALT") == string::npos;
         jumpSleigh().pcThunks = archid.compare(0, 10, "x86:LE:32:") == 0;
         jumpSleigh().probes = jumpSleigh().pcThunks ? JumpSleigh::Probes::x86
             : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64

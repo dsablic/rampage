@@ -683,6 +683,7 @@
     "../bin/import-stubs-mips.elf": "MIPS ELF C with a PLT, linked by lld (build-import-stubs.sh)",
     "../bin/import-stubs-ppc-pic.elf": "32-bit PowerPC position-independent ELF C, linked by lld (build-import-stubs.sh)",
     "../bin/import-stubs-ppc.elf": "32-bit PowerPC ELF C, linked by lld (build-import-stubs.sh)",
+    "../bin/ppc-firmware.elf": "32-bit PowerPC e500 ELF C, linked by lld (build-ppc-firmware.sh)",
     "../bin/format-args-x86.elf": "x86 ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/static-got-mips.elf": "MIPS C linked statically, reaching its data through an offset table (build-static-got.sh)",
     "../bin/static-got-mips64el.elf": "MIPS64 C linked statically, reaching its data through an offset table (build-static-got.sh)",

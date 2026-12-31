@@ -181,6 +181,11 @@ impl<'data> Image<'data> {
         Some(image)
     }
 
+    /// The destructor `DT_FINI` names.
+    pub(crate) fn fini(&self) -> Option<u64> {
+        self.value(DT_FINI).filter(|&address| address != 0)
+    }
+
     fn pointer_size(&self) -> u64 {
         if self.is_64 { 8 } else { 4 }
     }

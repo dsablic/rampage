@@ -1,5 +1,5 @@
 {
-  "version": 56,
+  "version": 57,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -158,6 +158,7 @@
     "bin/pe-metadata-x86.exe": "8fa9df74bd67739068385e9da8d5f4ab3ce171228da073febf698e1f4770a730",
     "bin/pop-return-arm.elf": "e7e02ca650ddf9f4b11a8efb9ba325b34b2e3e386d0c1436aa033bd2320ea730",
     "bin/pop-return-thumb.elf": "c24f86f3c0d5747815be1b892f69efc30ec84338bb06148fca2c09249fb57967",
+    "bin/ppc-firmware.elf": "b8c554584d07199a8b72e91b2d0795a725fa4d8ec97f3d1f1eb3d22d8d6e2892",
     "bin/pyinstaller-27.macho": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
     "bin/pyinstaller-312.elf": "d2fd47d537d34c89505ab69e89edd6f2ecc1a5cffc91014355a67d7cc53a5d33",
     "bin/relocated-tables-arm-symbols.so": "2b8658fef4ecc381a266653be1132b80ca1b52d309ca15ea013a02334e3c7615",

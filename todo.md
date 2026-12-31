@@ -2688,8 +2688,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   counted as a call, which split musl's `printf_core` in two, with Clang 18 at -O1, -O2 and -Os (21 to 24 in between).
 - [x] (2026-12-31) 32-bit PowerPC: import stubs among the code (`ppc32_stubs.rs`), and constants and `.got2` words fold.
   Stubs for `r30` set by a call into the offset table (`bl _GLOBAL_OFFSET_TABLE_@local-4`, the old BSS-PLT) are not tried.
-- [ ] 32-bit PowerPC: `isel` (e500 and later; OpenWrt's `mpc85xx`) ends in `halt_baddata`; the bundled variant lacks it.
-- [ ] OpenWrt's `busybox` for `powerpc_8548` (no section headers) has some 650 functions that look like data read as code.
+- [x] (2026-12-31) PowerPC: `isel` (`JumpSleigh::select`), and no functions behind `DT_FINI` in files without section
+  headers (`Binary::code_ends_after`). The single-instruction decoder (`sleigh_decode.rs`) still lacks `isel`.
+- [ ] 32-bit PowerPC: musl's `_start` calls over a data word (`bl 1f; .long ...; 1: mflr`), so it ends in `halt_baddata`.
 - [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
   s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
   (0x80000).

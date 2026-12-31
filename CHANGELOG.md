@@ -1258,6 +1258,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   place of `sub_10868(...)`): all 441 in OpenWrt's `busybox`, `jshn` and `uci`, and all 668 in Debian's position-independent
   `bc`, `gzip`, `patch` and `xz-utils`. Constants, strings and variables such code reaches by a table of addresses
   (`.got2`) read as what they are, not as `*(int4 *)(iRam00010614 + 0x863c)`.
+- `isel` no longer ends a PowerPC function in `halt_baddata()`: Ghidra's variants for 32-bit and for big-endian 64-bit
+  code lack it, and code for e500 and POWER7 is full of it. Nine of OpenWrt's `powerpc_8548` programs had 971 such
+  functions and have 5.
+- Data is no function in an ELF file without section headers when it lies behind the code (behind `DT_FINI`): OpenWrt's
+  `busybox` for `powerpc_8548` had 583 functions made of tables and strings, `uci` 31 and `jshn` 18.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of
   `sub_20670(...)`: the first name was on the header of the stubs, and the others 4 bytes before theirs.
 

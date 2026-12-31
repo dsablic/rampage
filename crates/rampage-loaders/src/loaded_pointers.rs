@@ -105,6 +105,17 @@ impl Binary {
         if self.format == Format::Elf { dynsym::sealed_range(self.image_bytes()) } else { None }
     }
 
+    /// Where the read-only data of an ELF image without section headers starts, at the earliest, if its dynamic section
+    /// says: linkers put it behind the code, whose last part is the destructor `DT_FINI` names. `None` where that lies
+    /// in no segment with code.
+    pub fn code_ends_after(&self) -> Option<u64> {
+        if self.format != Format::Elf || !self.sections.is_empty() {
+            return None;
+        }
+        let last = dynsym::Image::parse(self.image_bytes())?.fini()?;
+        self.segment_containing(last).filter(|segment| segment.perms.execute).map(|_| last)
+    }
+
     /// Whether this is an ELF file with a dynamic section, which names every symbol the image imports.
     pub fn has_dynamic_section(&self) -> bool {
         self.format == Format::Elf && dynsym::Image::parse(self.image_bytes()).is_some()

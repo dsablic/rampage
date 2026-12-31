@@ -85,6 +85,7 @@ mod plugin_triage;
 mod pointer_compare;
 mod pointer_observation;
 mod pop_return;
+mod powerpc;
 mod privacy_surface;
 mod project_workspace;
 mod proven_absence;

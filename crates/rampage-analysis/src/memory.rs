@@ -168,6 +168,10 @@ impl Memory for Binary {
         {
             return false;
         }
+        // The file has no section headers, and its strings and tables lie behind the code.
+        if self.code_ends_after().is_some_and(|last| Memory::code_address(self, address) > last) {
+            return false;
+        }
         // A constant such as 0x01010101 may lie in the code by its value.
         let aligned = match self.arch {
             Arch::Riscv32 | Arch::Riscv64 => address.is_multiple_of(2),
@@ -183,7 +187,7 @@ impl Memory for Binary {
         if self.mips16() {
             return (address & 1 == 1 || address & 3 == 0) && !starts_text(self, address);
         }
-        if matches!(self.arch, Arch::Mips | Arch::Mips64) {
+        if matches!(self.arch, Arch::Mips | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64) {
             return !starts_text(self, address);
         }
         if self.arch == Arch::Xtensa {
