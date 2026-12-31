@@ -2682,6 +2682,13 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   warning.
 - [x] (2026-12-31) PowerPC64: ELFv1 function descriptors (`ppc64::descriptors`) and import stubs, on Debian's `ppc64` port.
   Left: relocatable objects, whose `.opd` is not read, and references to a function through its descriptor.
+- [x] (2026-12-31) SPARC and m68k: discovery stopped at the entry code. Effective addresses (`m68k.rs`), the offset
+  table register (`Tracker::table_register`, `step_m68k`), switches (`switches.rs`, once MIPS's alone), pointers in
+  relocated data, format strings, and SPARC's window simulation folded (`WindowEmit`). Of 251 format calls in Debian's
+  `bc`, `gzip` and `xz` for SPARC 211 have what the format asks for, on m68k 157 of 173. Left: stack arguments in
+  functions with `alloca` (`bc`'s parser) and in `xz`'s lists; GOT words a SPARC file leaves zero (`R_SPARC_RELATIVE`)
+  in discovery.
+- [ ] Switches on PowerPC, RISC-V and s390x in discovery: `switches.rs` takes any machine's operations.
 - [ ] PowerPC64 leftovers: images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%

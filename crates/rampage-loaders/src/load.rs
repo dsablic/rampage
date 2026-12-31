@@ -1617,7 +1617,8 @@ impl Binary {
     }
 
     /// The ABI's global-pointer value: the linker's symbol for it, or else its conventional place relative to the
-    /// GOT (MIPS `_gp` is `.got + 0x7ff0`; the PowerPC64 TOC base is `.got + 0x8000`).
+    /// GOT (MIPS `_gp` is `.got + 0x7ff0`; the PowerPC64 TOC base is `.got + 0x8000`), or the address of the
+    /// GOT itself, which position-independent m68k and SPARC functions keep in a register.
     fn find_global_pointer(&self) -> Option<u64> {
         let symbol = |name: &str| self.symbol_by_name(name).map(|symbol| symbol.address);
         let got = |offset: u64| {
@@ -1630,6 +1631,7 @@ impl Binary {
             Arch::Mips | Arch::Mips64 => symbol("_gp").or_else(|| got(0x7ff0)).or_else(dynamic_got),
             Arch::PowerPc64 => symbol(".TOC.").or_else(|| got(0x8000)),
             Arch::Riscv32 | Arch::Riscv64 => symbol("__global_pointer$"),
+            Arch::M68k | Arch::Sparc | Arch::Sparc64 => symbol("_GLOBAL_OFFSET_TABLE_").or_else(|| got(0)),
             _ => None,
         }
     }

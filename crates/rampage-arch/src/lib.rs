@@ -7,13 +7,14 @@ mod cs;
 mod flow;
 pub mod hex;
 pub mod ir;
+mod m68k;
 mod mips;
 mod mips16;
-mod mips_switch;
 pub mod moves;
 mod mrs;
 mod operand;
 pub mod registers;
+mod switches;
 pub mod system_call;
 mod track;
 mod x86;
@@ -547,7 +548,7 @@ enum Facts {
     A64(Box<a64::flow::Addresses>),
     Xtensa(Box<xtensa::Registers>),
     Aarch32(Box<aarch32::Aarch32Registers>),
-    Mips(Box<mips_switch::Registers>),
+    Switches(Box<switches::Registers>),
 }
 
 impl RegisterFacts {
@@ -559,13 +560,13 @@ impl RegisterFacts {
         RegisterFacts(Facts::Aarch32(Box::new(registers)))
     }
 
-    fn mips(registers: mips_switch::Registers) -> Self {
-        RegisterFacts(Facts::Mips(Box::new(registers)))
+    fn switches(registers: switches::Registers) -> Self {
+        RegisterFacts(Facts::Switches(Box::new(registers)))
     }
 
-    fn mips_registers(&self) -> Option<&mips_switch::Registers> {
+    fn switch_registers(&self) -> Option<&switches::Registers> {
         match &self.0 {
-            Facts::Mips(registers) => Some(registers),
+            Facts::Switches(registers) => Some(registers),
             _ => None,
         }
     }
@@ -602,7 +603,7 @@ impl RegisterFacts {
             (Facts::A64(a), Facts::A64(b)) => RegisterFacts(Facts::A64(Box::new(a.meet(b)))),
             (Facts::Xtensa(a), Facts::Xtensa(b)) => RegisterFacts(Facts::Xtensa(Box::new(xtensa::meet(a, b)))),
             (Facts::Aarch32(a), Facts::Aarch32(b)) => RegisterFacts(Facts::Aarch32(Box::new(a.meet(b)))),
-            (Facts::Mips(a), Facts::Mips(b)) => RegisterFacts::mips(mips_switch::meet(a, b)),
+            (Facts::Switches(a), Facts::Switches(b)) => RegisterFacts::switches(switches::meet(a, b)),
             // Facts from different decoders share nothing.
             _ => RegisterFacts(Facts::X86(Box::default())),
         }

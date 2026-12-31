@@ -1,9 +1,12 @@
-//! What A32, AArch64, MIPS, RISC-V and PowerPC code may do with registers from a function's entry on, which tells an
+//! What A32, AArch64, MIPS, RISC-V, PowerPC, SPARC and m68k code may do with registers from a function's entry on,
+//! which tells an
 //! entry from code in the middle of a function: only the latter uses callee-saved registers nothing has saved, or
 //! reloads what it never stored, writes to a frame it never opened or closes one. [`ThumbFrame`] is the same for Thumb.
 
+mod m68k;
 mod ppc;
 mod riscv;
+mod sparc;
 
 use rampage_loaders::thumb_frame::ThumbFrame;
 
@@ -15,6 +18,8 @@ pub(crate) enum EntryFrame {
     A64(SavedA64),
     Riscv(riscv::Frame),
     Ppc(ppc::Frame),
+    Sparc(sparc::Frame),
+    M68k(m68k::Frame),
 }
 
 /// The same as [`Saved`] for AArch64, by the bits of [`rampage_arch::registers::RegisterAccess`].
@@ -68,6 +73,14 @@ impl EntryFrame {
         Self::Ppc(ppc::Frame::new(wide))
     }
 
+    pub(crate) fn sparc() -> Self {
+        Self::Sparc(sparc::Frame::default())
+    }
+
+    pub(crate) fn m68k() -> Self {
+        Self::M68k(m68k::Frame::default())
+    }
+
     pub(crate) fn a64() -> Self {
         Self::A64(SavedA64::default())
     }
@@ -92,6 +105,8 @@ impl EntryFrame {
             Self::A64(saved) => saved.opened,
             Self::Riscv(frame) => frame.opened,
             Self::Ppc(frame) => frame.opened,
+            Self::Sparc(frame) => frame.opened,
+            Self::M68k(frame) => frame.opened,
         }
     }
 
@@ -105,6 +120,8 @@ impl EntryFrame {
             Self::A64(saved) => saved.signed || saved.opened && saved.saved & A64_LINK != 0,
             Self::Riscv(frame) => frame.opened && frame.links(),
             Self::Ppc(frame) => frame.proven(),
+            Self::Sparc(frame) => frame.opened,
+            Self::M68k(frame) => frame.proven,
         }
     }
 
@@ -117,6 +134,9 @@ impl EntryFrame {
             Self::A64(saved) => saved.saved & A64_LINK != 0,
             Self::Riscv(frame) => frame.links(),
             Self::Ppc(frame) => frame.link_saved,
+            Self::Sparc(frame) => frame.opened,
+            // A call puts the return address on the stack.
+            Self::M68k(_) => true,
         }
     }
 
@@ -156,6 +176,8 @@ impl EntryFrame {
             Self::A64(saved) => a64(saved, first),
             Self::Riscv(frame) => frame.step(first),
             Self::Ppc(frame) => frame.step(first),
+            Self::Sparc(frame) => frame.step(first),
+            Self::M68k(frame) => frame.step(first),
         }
     }
 }

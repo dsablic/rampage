@@ -122,7 +122,7 @@ impl MipsDisassembler {
     ) -> Insn {
         let Some(decoded) = mips16::decode(bytes, address, self.target().big_endian, delay_slot_of) else {
             self.inner.tracker.reset();
-            self.inner.switches.iter_mut().for_each(crate::mips_switch::Switches::reset);
+            self.inner.switches.iter_mut().for_each(crate::switches::Switches::reset);
             self.sequential_mode = Some((address.wrapping_add(2), true));
             return Insn {
                 address,
@@ -184,7 +184,7 @@ impl MipsDisassembler {
     /// Follows a MIPS16e instruction towards a switch dispatch, in the switch facts MIPS32 instructions share. Its
     /// table's targets carry the ISA bit.
     fn step_switch(&mut self, decoded: &mips16::Decoded, address: u64) {
-        use crate::mips_switch::{Bound, Op};
+        use crate::switches::{Bound, Op};
         let id = |register: u8| self.registers[usize::from(register & 31)];
         let op = match (decoded.effect, decoded.control) {
             (_, Control::Call { .. } | Control::Register { link: true, .. }) => Op::Call,

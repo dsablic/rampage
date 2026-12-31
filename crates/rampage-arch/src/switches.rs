@@ -1,10 +1,12 @@
-//! Switch jump tables in 32-bit MIPS code, MIPS32 and MIPS16e alike, followed through registers within a
-//! straight-line run. A range check sets a flag (`sltiu $v0, $a0, N`, or MIPS16e `sltiu $a0, N` into `$t8`), a
-//! branch on it leaves for the default (`beqz $v0` or `bteqz`), so the index is below `N` where execution falls
-//! through; the index is scaled (`sll`), added to the table's address (`addu`) and an entry loaded (`lw`, `lh`,
-//! `lhu`). The jump goes to the entry itself (an absolute table) or to the entry plus a base (`addu` of the global
-//! pointer for GCC's `.gpword` tables, of the table's own address for MIPS16e's halfword tables, whose entries carry
-//! the ISA bit). Register numbers are the shared tracker's (Capstone's) ids in both modes.
+//! Switch jump tables in 32-bit MIPS (MIPS32 and MIPS16e alike), SPARC and m68k code, followed through registers within
+//! a straight-line run. On MIPS a range check sets a flag (`sltiu $v0, $a0, N`, or MIPS16e `sltiu $a0, N` into `$t8`),
+//! a branch on it leaves for the default (`beqz $v0` or `bteqz`), so the index is below `N` where execution falls
+//! through; the index is scaled (`sll`), added to the table's address (`addu`) and an entry loaded (`lw`, `lh`, `lhu`).
+//! The jump goes to the entry itself (an absolute table) or to the entry plus a base (`addu` of the global pointer for
+//! GCC's `.gpword` tables, of the table's own address for MIPS16e's halfword tables, whose entries carry the ISA bit).
+//! Register numbers are the shared tracker's (Capstone's) ids in both modes.
+//!
+//! SPARC and m68k compare, and branch on condition codes: those are registers here too, whose numbers no other has.
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
 
@@ -47,8 +49,22 @@ pub(crate) enum Op {
         size: u8,
         signed: bool,
     },
+    /// Loads entry `index << shift` bytes behind `base`.
+    LoadIndexed {
+        to: u16,
+        base: Base,
+        index: u16,
+        shift: u8,
+        size: u8,
+        signed: bool,
+    },
     /// `jr`/`jrc` through `register`: the dispatch.
     Jump {
+        register: u16,
+    },
+    /// The dispatch to the sum of `register` and `base`.
+    JumpFrom {
+        base: Base,
         register: u16,
     },
     Call,
@@ -59,7 +75,22 @@ pub(crate) enum Op {
 pub(crate) enum Bound {
     Immediate(u64),
     Register(u16),
+    /// One more than the register holds: the index may be equal.
+    Through(u16),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Base {
+    Address(u64),
+    Register { register: u16, disp: i64 },
+}
+
+/// The condition codes: whether the first operand of a comparison is not higher than the second, and whether it is not
+/// lower.
+pub(crate) const NOT_HIGHER: u16 = u16::MAX - 1;
+pub(crate) const NOT_LOWER: u16 = u16::MAX - 2;
+/// The number for `zero` where no register always reads zero.
+pub(crate) const NO_ZERO: u16 = u16::MAX - 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Known {
@@ -174,6 +205,30 @@ impl Switches {
         self.table = None;
     }
 
+    /// Whether the run has set `register` to a constant.
+    pub(crate) fn is_constant(&self, register: u16) -> bool {
+        matches!(get(&self.known, self.zero, register), Some(Known::Constant(_)))
+    }
+
+    /// Takes over what the address tracker found the instruction last stepped to put in `registers`, so that it holds
+    /// across joins too.
+    pub(crate) fn learn(&mut self, registers: &[u16], value: &dyn Fn(u16) -> Option<u64>) {
+        for &register in registers {
+            let Some(value) = value(register).filter(|&value| value <= u64::from(u32::MAX)) else { continue };
+            set(&mut self.known, self.zero, register, Known::Constant(value));
+            if let Some((taken, _)) = &mut self.taken {
+                set(taken, self.zero, register, Known::Constant(value));
+            }
+        }
+    }
+
+    /// Forgets the registers that `keep` does not name.
+    pub(crate) fn retain(&mut self, keep: impl Fn(u16) -> bool) {
+        self.known.retain(|(register, value)| {
+            keep(*register) && !matches!(value, Known::Below { index, .. } if !keep(*index))
+        });
+    }
+
     /// Follows the instruction at `address` before the address tracker steps it: `value` gives the registers'
     /// values before it. `writes` are the registers it changes. A jump's table has targets with the ISA bit when
     /// `isa_bit`, which must be `alignment`-aligned once it is cleared. A branch's `slots` are its delay slots.
@@ -262,6 +317,22 @@ fn apply(
         }
         _ => None,
     };
+    let base_of = |base| match base {
+        Base::Address(address) => Some(address),
+        Base::Register { register, disp } => {
+            value_of(known, zero, register, value).map(|value| value.wrapping_add(disp as u64) & 0xffff_ffff)
+        }
+    };
+    // Of two registers added, the one that is no constant is the index.
+    let ordered = |base, index| match base {
+        Base::Register { register, disp: 0 }
+            if !matches!(read(register), None | Some(Known::Constant(_)))
+                && matches!(read(index), None | Some(Known::Constant(_))) =>
+        {
+            (Base::Register { register: index, disp: 0 }, register)
+        }
+        _ => (base, index),
+    };
     let mut table = None;
     let result = match op {
         Op::Constant { to, value } => Some((to, Known::Constant(value & 0xffff_ffff))),
@@ -269,6 +340,7 @@ fn apply(
             let count = match bound {
                 Bound::Immediate(bound) => Some(bound & 0xffff_ffff),
                 Bound::Register(register) => value_of(known, zero, register, value),
+                Bound::Through(register) => value_of(known, zero, register, value).map(|last| last.wrapping_add(1)),
             };
             // A flag that replaces its index says nothing about the register afterwards.
             entries(count).filter(|_| to != index).map(|entries| (to, Known::Below { index, entries, guard: address }))
@@ -288,11 +360,36 @@ fn apply(
             }
             _ => None,
         },
-        Op::Jump { register } => {
-            let dispatch = match read(register) {
+        Op::LoadIndexed { to, base, index, shift, size, signed } => {
+            let (base, index) = ordered(base, index);
+            let scaled = match read(index) {
+                Some(Known::Bounded { entries, guard }) => Some((entries, guard, shift)),
+                Some(Known::Scaled { entries, guard, shift: before }) => Some((entries, guard, before + shift)),
+                _ => None,
+            };
+            let scaled = scaled.filter(|&(.., shift)| size >= 2 && u32::from(size) == 1 << shift);
+            scaled
+                .zip(base_of(base))
+                .map(|((entries, guard, _), table)| (to, Known::Entry { table, entries, guard, size, signed }))
+        }
+        Op::Jump { .. } | Op::JumpFrom { .. } => {
+            let target = match op {
+                Op::Jump { register } => read(register),
+                Op::JumpFrom { base, register } => {
+                    let (base, register) = ordered(base, register);
+                    match (read(register), base_of(base)) {
+                        (Some(Known::Entry { table, entries, guard, size, signed }), Some(base)) => {
+                            Some(Known::Relative { table, entries, guard, size, signed, base })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let dispatch = match target {
                 // An absolute table holds whole addresses.
-                Some(Known::Entry { table, entries, guard, size: 4, signed }) => {
-                    Some((table, entries, guard, 4, signed, None))
+                Some(Known::Entry { table, entries, guard, size: size @ (4 | 8), signed }) => {
+                    Some((table, entries, guard, size, signed, None))
                 }
                 Some(Known::Relative { table, entries, guard, size, signed, base }) => {
                     Some((table, entries, guard, size, signed, Some(base)))

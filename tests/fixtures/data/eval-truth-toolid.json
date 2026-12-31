@@ -670,6 +670,8 @@
     "../bin/used-results-arm.elf": "ARM C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-mips.elf": "MIPS C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-x86_64.elf": "x86-64 C whose callers show what it returns (build-used-results.sh)",
+    "../bin/offset-table-m68k.elf": "m68k ELF assembly with an offset table, laid out by hand (build-offset-table.sh)",
+    "../bin/offset-table-sparc64.elf": "SPARC V9 ELF assembly with an offset table, laid out by hand (build-offset-table.sh)",
     "../bin/descriptors-ppc64-stripped.elf": "64-bit PowerPC ELF assembly with function descriptors, linked by lld (build-descriptors-ppc64.sh)",
     "../bin/descriptors-ppc64.elf": "64-bit PowerPC ELF assembly with function descriptors, linked by lld (build-descriptors-ppc64.sh)",
     "../bin/format-args-arm.elf": "ARM ELF C with format strings, linked by lld (build-format-args-linux.sh)",

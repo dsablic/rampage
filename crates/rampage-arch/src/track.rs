@@ -53,13 +53,19 @@ pub(crate) struct Tracker {
     arch: Arch,
     register_width: Option<TargetWidth>,
     known: Vec<(u16, Value)>,
-    /// The global-pointer register and its value, when the image has one.
+    /// The global-pointer register ([`NO_REGISTER`] where each function picks one) and its value, when the image has
+    /// one.
     global_pointer: Option<(u16, u64)>,
     /// The instruction that formed the constant the last one added to an address.
     offset_site: Option<u64>,
     got: Option<Got>,
     /// Instructions left before a call made in a delay slot's shadow forgets every register.
     forget_after: Option<u8>,
+    /// SPARC: the call whose delay slot has not run yet.
+    called_at: Option<u64>,
+    /// Whether a function that may change registers has run after the instruction last stepped, a call's delay slot;
+    /// not one that only adds the code's own address to a register.
+    returned: Option<bool>,
     /// MIPS: `$t9`, which holds a function's address on entry under the PIC calling convention.
     entry_register: Option<u16>,
     /// MIPS: the registers a callee preserves (`$s0`-`$s7`, `$fp`).
@@ -127,6 +133,9 @@ pub(crate) fn register_named(engine: &Capstone, name: &str) -> Option<u16> {
     (1..1024u16).find(|&id| engine.reg_name(RegId(id)).as_deref() == Some(name))
 }
 
+/// No register's number.
+const NO_REGISTER: u16 = u16::MAX;
+
 /// Where a PowerPC64 function's frame keeps r2, in the ELFv2 and in the ELFv1 ABI.
 const PPC64_TABLE_SLOTS: [i64; 2] = [24, 40];
 
@@ -135,18 +144,20 @@ impl Tracker {
         let register = match arch {
             Arch::Mips | Arch::Mips64 | Arch::Riscv32 | Arch::Riscv64 => register_named(engine, "gp"),
             Arch::PowerPc64 => register_named(engine, "r2"),
+            Arch::M68k | Arch::Sparc | Arch::Sparc64 => Some(NO_REGISTER),
             _ => None,
         };
         let mips = matches!(arch, Arch::Mips | Arch::Mips64);
         let entry_register = if mips { register_named(engine, "t9") } else { None };
-        let callee_saved = if mips {
-            ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fp"]
-                .into_iter()
-                .filter_map(|name| register_named(engine, name))
-                .collect()
-        } else {
-            Vec::new()
+        let callee_saved: &[&str] = match arch {
+            _ if mips => &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fp"],
+            Arch::M68k => &["a2", "a3", "a4", "a5"],
+            Arch::Sparc | Arch::Sparc64 => {
+                &["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "i0", "i1", "i2", "i3", "i4", "i5"]
+            }
+            _ => &[],
         };
+        let callee_saved = callee_saved.iter().filter_map(|name| register_named(engine, name)).collect();
         let stack_registers: &[&str] = match arch {
             _ if mips => &["sp", "fp"],
             Arch::PowerPc64 => &["r1"],
@@ -160,6 +171,8 @@ impl Tracker {
             global_pointer: register.zip(global_pointer),
             got,
             forget_after: None,
+            called_at: None,
+            returned: None,
             entry_register,
             callee_saved,
             stack_registers,
@@ -182,6 +195,7 @@ impl Tracker {
         self.known.clear();
         self.slots.clear();
         self.forget_after = None;
+        self.called_at = None;
         self.known.extend(self.sticky.iter().copied());
     }
 
@@ -249,6 +263,17 @@ impl Tracker {
         found
     }
 
+    /// The registers a call leaves alone, and whether the instruction last stepped ends one that may change the others.
+    pub(crate) fn after_call(&self) -> (&[u16], Option<bool>) {
+        (&self.callee_saved, self.returned)
+    }
+
+    /// Forgets `registers`, which an instruction that did not run would have set.
+    pub(crate) fn forget(&mut self, registers: &[u16]) {
+        registers.iter().for_each(|&register| self.clear(register));
+        self.sticky.retain(|(register, _)| !registers.contains(register));
+    }
+
     /// A call without a delay slot (MIPS16e `jalrc`) has returned: caller-saved registers have changed already.
     pub(crate) fn call_returned(&mut self) {
         self.forget_after = None;
@@ -267,7 +292,7 @@ impl Tracker {
     /// Whether `value` is the global pointer, which a register keeps for the rest of the function.
     fn is_global_pointer(&self, value: Value) -> bool {
         value.address
-            && self.entry_register.is_some()
+            && (self.entry_register.is_some() || matches!(self.arch, Arch::M68k | Arch::Sparc | Arch::Sparc64))
             && self.global_pointer.is_some_and(|(_, global)| self.wrap(global) == Some(value.value))
     }
 
@@ -326,15 +351,25 @@ impl Tracker {
         }
         let mut found = Found::default();
         self.stepped = address;
+        self.returned = None;
         self.base_access = None;
         self.offset_site = None;
         // A load or store through a known base: its address.
         let mut access = None;
         for operand in operands {
-            if let Operand::Memory { base, index: 0, disp } = *operand
+            // SPARC code adds a register that holds the offset of a table's entry.
+            let index = match *operand {
+                Operand::Memory { index, .. } if index != 0 && matches!(self.arch, Arch::Sparc | Arch::Sparc64) => {
+                    let Some(index) = self.get(index) else { continue };
+                    index.value
+                }
+                Operand::Memory { index: 0, .. } => 0,
+                _ => continue,
+            };
+            if let Operand::Memory { base, disp, .. } = *operand
                 && let Some(base) = self.get(base)
             {
-                found.data_ref = self.wrap(base.value.wrapping_add(disp as u64));
+                found.data_ref = self.wrap(base.value.wrapping_add(disp as u64).wrapping_add(index));
                 found.accesses = found.data_ref.is_some();
                 access = base.site.zip(memory_access(self.arch, mnemonic)).map(|(site, (write, width))| {
                     (found.data_ref, BaseAccess { site, base: base.value, write, width })
@@ -426,7 +461,15 @@ impl Tracker {
         }
         // A call changes registers; with a delay slot, only after the slot's instruction.
         match self.forget_after.take() {
-            Some(0) => self.forget_call(),
+            Some(0) => {
+                let table = self.called_at.take().and_then(|at| self.table_register(at));
+                self.returned = Some(table.is_none());
+                self.forget_call();
+                if let (Some(register), Some((_, table))) = (table, self.global_pointer) {
+                    self.assign(register, table, true);
+                    found.immediate = None;
+                }
+            }
             Some(left) => self.forget_after = Some(left - 1),
             None => {}
         }
@@ -435,8 +478,25 @@ impl Tracker {
                 0 => self.forget_call(),
                 slots => self.forget_after = Some(slots - 1),
             }
+            self.called_at = matches!(self.arch, Arch::Sparc | Arch::Sparc64).then_some(address);
         }
         found
+    }
+
+    /// The address that the offset table's entry at `slot` holds in the file.
+    pub(crate) fn table_entry(&self, slot: u64) -> Option<u64> {
+        self.got.as_ref()?.value(slot, self.arch.default_pointer_size()?)
+    }
+
+    /// The register that holds the offset table's address after a call from `called_at`, if it held the distance from
+    /// the call to there: SPARC code calls a `retl; add %o7, %l7, %l7`.
+    fn table_register(&self, called_at: u64) -> Option<u16> {
+        let (_, table) = self.global_pointer?;
+        let distance = self.wrap(table.wrapping_sub(called_at))?;
+        self.callee_saved
+            .iter()
+            .copied()
+            .find(|&register| self.get(register).is_some_and(|value| !value.address && value.value == distance))
     }
 
     /// Follows the global pointer through the stack in a MIPS function: a pointer-sized store of it records its
@@ -500,6 +560,7 @@ impl Tracker {
     /// `addis` adds the high half of a TOC offset).
     fn complete(&self, mnemonic: &str) -> bool {
         !matches!(mnemonic, "lui" | "c.lui" | "lis" | "addis" | "sethi" | "auipc")
+            && !(mnemonic == "xor" && matches!(self.arch, Arch::Sparc | Arch::Sparc64))
     }
 
     /// The register the instruction sets to a known value, and that value.
@@ -619,6 +680,22 @@ impl Tracker {
             (Arch::Sparc | Arch::Sparc64, "sethi", &[I(value), R(rd)]) => Some((rd, constant((value as u64) << 10))),
             (Arch::Sparc | Arch::Sparc64, "or", &[R(rs), I(value), R(rd)]) => Some((rd, or(rs, value)?)),
             (Arch::Sparc | Arch::Sparc64, "add", &[R(rs), I(value), R(rd)]) => Some((rd, offset(self.get(rs)?, value))),
+
+            // The offsets of an offset table's entries from its address: `sethi %hix(…), rd; xor rd, %lox(…), rd`.
+            (Arch::Sparc | Arch::Sparc64, "xor", &[R(rs), I(value), R(rd)]) => {
+                let base = self.get(rs)?;
+                Some((rd, constant(self.wrap(base.value ^ value as u64)?)))
+            }
+            (Arch::Sparc | Arch::Sparc64, "add", &[R(rs), R(rt), R(rd)]) => {
+                let (left, right) = (self.get(rs)?, self.get(rt)?);
+                let value = self.wrap(left.value.wrapping_add(right.value))?;
+                Some((rd, Value { value, address: left.address || right.address, site: None }))
+            }
+            (Arch::Sparc | Arch::Sparc64, "sub", &[R(rs), R(rt), R(rd)]) => {
+                let (left, right) = (self.get(rs)?, self.get(rt).filter(|value| !value.address)?);
+                Some((rd, Value { value: self.wrap(left.value.wrapping_sub(right.value))?, site: None, ..left }))
+            }
+            (Arch::Sparc | Arch::Sparc64, "mov", &[R(rs), R(rd)]) => Some((rd, self.get(rs)?)),
 
             (Arch::S390x, "larl", &[R(rd), I(value)]) => {
                 Some((rd, Value { value: value as u64, address: true, site: None }))
@@ -782,6 +859,8 @@ mod width_tests {
             global_pointer: Some((2, 0x2000)),
             got: None,
             forget_after: Some(1),
+            called_at: None,
+            returned: None,
             entry_register: None,
             callee_saved: Vec::new(),
             stack_registers: Vec::new(),
@@ -812,6 +891,8 @@ mod width_tests {
             global_pointer: Some((2, u64::MAX)),
             got: None,
             forget_after: None,
+            called_at: None,
+            returned: None,
             entry_register: None,
             callee_saved: Vec::new(),
             stack_registers: Vec::new(),

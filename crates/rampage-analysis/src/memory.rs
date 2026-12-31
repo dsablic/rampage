@@ -174,8 +174,10 @@ impl Memory for Binary {
         }
         // A constant such as 0x01010101 may lie in the code by its value.
         let aligned = match self.arch {
-            Arch::Riscv32 | Arch::Riscv64 => address.is_multiple_of(2),
-            Arch::Aarch64 | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64 => address.is_multiple_of(4),
+            Arch::Riscv32 | Arch::Riscv64 | Arch::M68k => address.is_multiple_of(2),
+            Arch::Sparc | Arch::Sparc64 | Arch::Aarch64 | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64 => {
+                address.is_multiple_of(4)
+            }
             _ => true,
         };
         if !aligned {
@@ -189,6 +191,18 @@ impl Memory for Binary {
         }
         if matches!(self.arch, Arch::Mips | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64) {
             return !starts_text(self, address);
+        }
+        // A switch's table among the code: words of SPARC code whose high bits are clear are no instructions, and an
+        // m68k table lies behind the `jmp (2, pc, Dn)` through it.
+        if matches!(self.arch, Arch::Sparc | Arch::Sparc64) {
+            return self.read(address, 4).is_none_or(|word| word[0] != 0 || word[1] & 0xc0 != 0)
+                && text_length(self, address).is_none_or(|length| length < 4);
+        }
+        if self.arch == Arch::M68k {
+            let before = address.checked_sub(4).and_then(|before| self.read(before, 4));
+            let table = before.is_some_and(|jump| jump[..2] == [0x4e, 0xfb] && jump[2] & 0x87 == 0 && jump[3] == 2);
+            // `pea 5.w` reads as the text `Hx`.
+            return !table && text_length(self, address).is_none_or(|length| length < 4);
         }
         if self.arch == Arch::Xtensa {
             if !address.is_multiple_of(4) || starts_text(self, address) && crate::xtensa_starts::is_text(self, address)
@@ -272,11 +286,16 @@ fn a_profile_thumb(binary: &Binary) -> bool {
 
 /// Whether `address` holds at least one printable ASCII byte followed, within the run, by a NUL.
 pub(crate) fn starts_text(binary: &Binary, address: u64) -> bool {
+    text_length(binary, address).is_some()
+}
+
+/// The length of the printable ASCII text at `address` that a NUL ends.
+fn text_length(binary: &Binary, address: u64) -> Option<usize> {
     const LIMIT: usize = 256;
-    let Some(bytes) = binary.read_to_segment_end(address) else { return false };
+    let bytes = binary.read_to_segment_end(address)?;
     let printable = |byte: u8| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
     let run = bytes.iter().take(LIMIT).take_while(|&&byte| printable(byte)).count();
-    run > 0 && bytes.get(run) == Some(&0)
+    (run > 0 && bytes.get(run) == Some(&0)).then_some(run)
 }
 
 /// A single executable region, for tests and raw shellcode.

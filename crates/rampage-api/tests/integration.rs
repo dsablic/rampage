@@ -73,6 +73,7 @@ mod mips16;
 mod module_references;
 mod no_return;
 mod objects;
+mod offset_tables;
 mod out_args;
 mod own_calls;
 mod packs;

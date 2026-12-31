@@ -1272,6 +1272,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   and import stubs have their names. In Debian's `bc`, `gzip`, `patch` and `xz-utils` for `ppc64` all 385 imports are
   named, none before; 2 functions end in `halt_baddata()`, before 277; and 244 of 245 calls with a format string have
   what it asks for, where none showed one.
+- SPARC and m68k programs are analysed past their entry code: calls to absolute addresses, imports' stubs, and what the
+  offset table names, which SPARC functions find through `%l7` and m68k ones through an address register. The cases of
+  switches are followed, and functions that only relocated data names are found. Debian's `xz` for SPARC has 250
+  functions in place of 12, and for m68k 261 in place of 10. In decompiled SPARC code a call's result reaches what uses
+  it, strings and globals have their addresses, and each call no longer brings a warning about a removed block.
 - Data is no function in an ELF file without section headers when it lies behind the code (behind `DT_FINI`): OpenWrt's
   `busybox` for `powerpc_8548` had 583 functions made of tables and strings, `uci` 31 and `jshn` 18.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of

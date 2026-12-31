@@ -6,7 +6,7 @@
 use capstone::arch::{self, ArchOperand, BuildsCapstone, BuildsCapstoneEndian, BuildsCapstoneExtraMode};
 use capstone::{Capstone, Endian, Insn, InsnGroupType};
 
-use crate::mips_switch::{self, Switches};
+use crate::switches::{self, Switches};
 use crate::track::{self, Tracker};
 use crate::{Arch, Disassembler, Flow, Insn as Decoded, Target, UnsupportedArch};
 
@@ -15,8 +15,12 @@ pub struct CapstoneDisassembler {
     pub(crate) engine: Capstone,
     /// Register values known within a straight-line run.
     pub(crate) tracker: Tracker,
-    /// 32-bit MIPS: the switch tables the run's register-indirect jumps dispatch through.
+    /// 32-bit MIPS, SPARC, m68k: the switch tables the run's register-indirect jumps dispatch through.
     pub(crate) switches: Option<Switches>,
+    /// m68k: `a0` to `a7`.
+    address_registers: [Option<u16>; 8],
+    /// SPARC: the next instruction is a delay slot that only runs where the branch before it is taken.
+    annulled: bool,
 }
 
 fn engine(arch: Arch, big_endian: bool) -> Option<Capstone> {
@@ -70,9 +74,16 @@ impl CapstoneDisassembler {
     pub fn new(target: &Target) -> Result<Self, UnsupportedArch> {
         let engine = engine(target.arch, target.big_endian).ok_or(UnsupportedArch(target.arch))?;
         let tracker = Tracker::new(target.arch, &engine, target.global_pointer, target.got.clone());
-        let switches =
-            (target.arch == Arch::Mips).then(|| track::register_named(&engine, "zero")).flatten().map(Switches::new);
-        Ok(Self { target: target.clone(), engine, tracker, switches })
+        let switches = match target.arch {
+            Arch::Mips => track::register_named(&engine, "zero").map(Switches::new),
+            Arch::Sparc | Arch::Sparc64 => track::register_named(&engine, "g0").map(Switches::new),
+            Arch::M68k => Some(Switches::new(switches::NO_ZERO)),
+            _ => None,
+        };
+        let address_registers = std::array::from_fn(|number| {
+            (target.arch == Arch::M68k).then(|| track::register_named(&engine, &format!("a{number}"))).flatten()
+        });
+        Ok(Self { target: target.clone(), engine, tracker, switches, address_registers, annulled: false })
     }
 
     /// The smallest instruction, which is how far an undecodable one is skipped.
@@ -168,9 +179,9 @@ fn mips(mnemonic: &str, operands: &str, is_branch: bool) -> Option<Branch> {
     branch(kind, false)
 }
 
-/// What a MIPS32 instruction does towards a switch dispatch ([`mips_switch`]).
-fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero: u16) -> mips_switch::Op {
-    use mips_switch::{Bound, Op};
+/// What a MIPS32 instruction does towards a switch dispatch ([`crate::switches`]).
+fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero: u16) -> switches::Op {
+    use switches::{Bound, Op};
     use track::Operand::{Immediate as I, Memory as M, Register as R};
     let load = |size, signed| match *operands {
         [R(to), M { base, index: 0, disp }] => Op::Load { to, base, disp, size, signed },
@@ -201,6 +212,48 @@ fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zer
         ("lh", _) => load(2, true),
         ("lhu", _) => load(2, false),
         ("jr", &[R(register)]) if flow == Flow::IndirectJump => Op::Jump { register },
+        _ => Op::Other,
+    }
+}
+
+/// What a SPARC instruction does towards a switch dispatch: `cmp idx, N; bgu default; srl idx, 0, i; sllx i, 2, i; ldsw
+/// [table + i], e; jmp table + e`.
+fn sparc_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> switches::Op {
+    use switches::{Base, Bound, NOT_HIGHER, Op};
+    use track::Operand::{Immediate as I, Memory as M, Register as R};
+    let load = |size, signed| match *operands {
+        [M { base, index, disp: 0 }, R(to)] if index != 0 => {
+            // Either register may hold the table's address.
+            Op::LoadIndexed { to, base: Base::Register { register: base, disp: 0 }, index, shift: 0, size, signed }
+        }
+        [M { base, index: 0, disp }, R(to)] => Op::Load { to, base, disp, size, signed },
+        _ => Op::Other,
+    };
+    match (mnemonic, operands) {
+        ("cmp", &[R(index), I(last)]) if last >= 0 => {
+            Op::SetBelow { to: NOT_HIGHER, index, bound: Bound::Immediate(last as u64 + 1) }
+        }
+        ("cmp", &[R(index), R(last)]) => Op::SetBelow { to: NOT_HIGHER, index, bound: Bound::Through(last) },
+        // Where the slot is annulled it does not run on both paths.
+        _ if matches!(flow, Flow::ConditionalJump(_)) && !mnemonic.contains(",a") => match mnemonic.split(',').next() {
+            Some("bgu") => Op::Branch { flag: NOT_HIGHER, taken_if_zero: true },
+            Some("bleu") => Op::Branch { flag: NOT_HIGHER, taken_if_zero: false },
+            _ => Op::Other,
+        },
+        ("srl" | "sra", &[R(from), I(0), R(to)]) | ("mov", &[R(from), R(to)]) => Op::Move { to, from },
+        ("mov", &[I(value), R(to)]) => Op::Constant { to, value: value as u64 },
+        ("sll" | "sllx", &[R(from), I(amount), R(to)]) => {
+            u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount })
+        }
+        ("add", &[R(left), R(right), R(to)]) => Op::Add { to, left, right },
+        ("ldsw" | "ld" | "lduw", _) => load(4, mnemonic == "ldsw"),
+        ("ldx", _) => load(8, false),
+        ("ldsh", _) => load(2, true),
+        ("lduh", _) => load(2, false),
+        ("jmp", &[M { base, index, disp: 0 }]) if index != 0 => {
+            Op::JumpFrom { base: Base::Register { register: base, disp: 0 }, register: index }
+        }
+        ("jmp", &[M { base: register, index: 0, disp: 0 }] | &[R(register)]) => Op::Jump { register },
         _ => Op::Other,
     }
 }
@@ -467,6 +520,51 @@ fn link_use(arch: Arch, mnemonic: &str, operands: &str) -> LinkUse {
     if is_store || position == destination { LinkUse::Clobber } else { LinkUse::Read }
 }
 
+/// Follows an m68k instruction: what its effective addresses name, some through a register that holds the address of
+/// the offset table for the whole function (`lea (GOT, pc), a5`). An epilogue gives such a register its caller's
+/// value back, which only the rest of the run sees.
+fn step_m68k(
+    tracker: &mut Tracker,
+    registers: [Option<u16>; 8],
+    bytes: &[u8],
+    address: u64,
+    mnemonic: &str,
+    is_call: bool,
+) -> track::Found {
+    use crate::m68k::Reference;
+    let register = |number: u8| registers[usize::from(number & 7)];
+    let value = |number| register(number).and_then(|id| tracker.value(id)).map(|(value, sure)| (value as u32, sure));
+    let reference = crate::m68k::reference(bytes, address, value);
+    let written = crate::m68k::written_address_register(bytes).and_then(register);
+    let mut found = tracker.step_epilogue(mnemonic, &[], written.as_slice(), address, is_call);
+    let moves = bytes.first().is_some_and(|opcode| opcode >> 4 == 2);
+    match reference {
+        Some(Reference::Target(target)) => found.branch_target = Some(target),
+        Some(Reference::Access(at)) => {
+            // An entry of the offset table that the linker filled is the address that the code takes.
+            let entry = tracker.table_entry(at).filter(|_| moves);
+            (found.data_ref, found.accesses) = (entry.or(Some(at)), entry.is_none());
+            if let (Some(register), Some(entry)) = (written, entry) {
+                tracker.assign(register, entry, true);
+            }
+        }
+        Some(Reference::Forms { address, into }) => {
+            found.data_ref = Some(address);
+            if let Some(register) = into.and_then(register) {
+                tracker.assign(register, address, true);
+            }
+        }
+        Some(Reference::Constant(value)) => {
+            found.immediate = Some(value);
+            if let Some(register) = written {
+                tracker.assign(register, value, false);
+            }
+        }
+        None => {}
+    }
+    found
+}
+
 impl Disassembler for CapstoneDisassembler {
     fn decode(&mut self, bytes: &[u8], address: u64) -> Decoded {
         self.switches.iter_mut().for_each(Switches::clear_table);
@@ -509,24 +607,61 @@ impl Disassembler for CapstoneDisassembler {
         let operands = track::operands(&detail);
         let writes = track::written_registers(arch, mnemonic, &detail, &operands);
         let is_call = matches!(flow, Flow::Call(_) | Flow::IndirectCall);
-        if let Some(switches) = &mut self.switches {
-            let op = if is_call {
-                mips_switch::Op::Call
-            } else {
-                mips32_switch_op(mnemonic, &operands, flow, switches.zero())
+        let annulled = std::mem::take(&mut self.annulled);
+        if let Some(switches) = self.switches.as_mut().filter(|_| matches!(arch, Arch::Sparc | Arch::Sparc64)) {
+            let mut changed = writes.clone();
+            if mnemonic == "cmp" || mnemonic == "tst" || mnemonic == "btst" || mnemonic.ends_with("cc") {
+                changed.push(switches::NOT_HIGHER);
+            }
+            let op = if annulled { switches::Op::Other } else { sparc_switch_op(mnemonic, &operands, flow) };
+            self.annulled = flow != Flow::Next && mnemonic.contains(",a");
+            let value = |register| self.tracker.value(register).map(|(value, _)| value);
+            let value = |register| value(register).filter(|&value| value <= u64::from(u32::MAX));
+            switches.step(op, &changed, address, &value, false, 4, arch.delay_slots());
+        } else if let Some(switches) = self.switches.as_mut().filter(|_| arch == Arch::M68k) {
+            let (op, changed) = crate::m68k::switch_op(bytes, address, |register| switches.is_constant(register));
+            let registers = self.address_registers;
+            let value = |register: u16| {
+                let id = register.checked_sub(8).and_then(|number| *registers.get(usize::from(number))?)?;
+                self.tracker.value(id).map(|(value, _)| value)
             };
+            match changed {
+                Some(changed) => switches.step(op, &changed, address, &value, false, 2, 0),
+                None => switches.reset(),
+            }
+        } else if let Some(switches) = &mut self.switches {
+            let op =
+                if is_call { switches::Op::Call } else { mips32_switch_op(mnemonic, &operands, flow, switches.zero()) };
             let tracker = &self.tracker;
             let value = |register| tracker.value(register).map(|(value, _)| value);
             // In an image that also holds MIPS16e code, an odd target enters it.
             let isa_bit = self.target.mips16;
             switches.step(op, &writes, address, &value, isa_bit, if isa_bit { 2 } else { 4 }, arch.delay_slots());
         }
-        let found = self.tracker.step(mnemonic, &operands, &writes, address, is_call);
+        let found = if arch == Arch::M68k {
+            step_m68k(&mut self.tracker, self.address_registers, bytes, address, mnemonic, is_call)
+        } else {
+            self.tracker.step(mnemonic, &operands, &writes, address, is_call)
+        };
         let flow = match (flow, found.branch_target) {
             (Flow::IndirectCall, Some(target)) => Flow::Call(target),
             (Flow::IndirectJump, Some(target)) => Flow::Jump(target),
             (flow, _) => flow,
         };
+        if let Some(switches) = self.switches.as_mut().filter(|_| matches!(arch, Arch::Sparc | Arch::Sparc64)) {
+            if annulled {
+                self.tracker.forget(&writes);
+            }
+            let value = |register| self.tracker.value(register).map(|(value, _)| value);
+            switches.learn(&writes, &value);
+            let (kept, returned) = self.tracker.after_call();
+            if returned == Some(true) {
+                switches.retain(|register| kept.contains(&register));
+            }
+            if returned.is_some() {
+                switches.learn(kept, &value);
+            }
+        }
         let first = |target| self.target.first_entry(target);
         let flow = match flow {
             Flow::Call(target) => Flow::Call(first(target)),
@@ -585,6 +720,7 @@ impl Disassembler for CapstoneDisassembler {
     }
 
     fn reset(&mut self) {
+        self.annulled = false;
         self.tracker.reset();
         self.switches.iter_mut().for_each(Switches::reset);
     }
@@ -611,16 +747,16 @@ impl Disassembler for CapstoneDisassembler {
     }
 
     fn facts(&self) -> Option<crate::RegisterFacts> {
-        self.switches.as_ref().map(|switches| crate::RegisterFacts::mips(switches.facts()))
+        self.switches.as_ref().map(|switches| crate::RegisterFacts::switches(switches.facts()))
     }
 
     fn taken_facts(&self) -> Option<crate::RegisterFacts> {
-        self.switches.as_ref().map(|switches| crate::RegisterFacts::mips(switches.taken_facts()))
+        self.switches.as_ref().map(|switches| crate::RegisterFacts::switches(switches.taken_facts()))
     }
 
     fn assume(&mut self, facts: &crate::RegisterFacts) {
         if let Some(switches) = &mut self.switches {
-            switches.assume(facts.mips_registers().cloned().unwrap_or_default());
+            switches.assume(facts.switch_registers().cloned().unwrap_or_default());
         }
     }
 

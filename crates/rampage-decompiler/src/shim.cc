@@ -328,6 +328,42 @@ public:
     }
 };
 
+// Passes on the p-code of one SPARC instruction without the parts that never run. The specification simulates register
+// windows in memory for whoever interprets it, unless a register says that a decompiler reads it, and has every call
+// return at once if its delay slot restored the caller's window. Each such branch would be a block that Ghidra removes
+// with a warning above the function.
+class WindowEmit : public PcodeEmit {
+    const VarnodeData &decompiles, &restored;
+    PcodeEmit &next;
+    int4 passedOver = 0;       // how many operations are still to be left out
+    bool restores = false;     // whether the delay slot restored the window
+    uintb outcome = ~uintb(0);  // the temporary that tells so after a call
+
+public:
+    WindowEmit(const VarnodeData &decompilesRegister, const VarnodeData &restoredRegister, PcodeEmit &to)
+        : decompiles(decompilesRegister), restored(restoredRegister), next(to) {}
+    void dump(const Address &address, OpCode code, VarnodeData *output, VarnodeData *inputs, int4 count) override {
+        if (passedOver > 0) {
+            --passedOver;
+            return;
+        }
+        if (code == CPUI_CBRANCH && inputs[1] == decompiles && inputs[0].space->getType() == IPTR_CONSTANT) {
+            passedOver = int4(inputs[0].offset) - 1;
+            return;
+        }
+        if (code == CPUI_COPY && *output == restored) restores = inputs[0].offset != 0;
+        if (code == CPUI_INT_EQUAL && inputs[0] == restored) {
+            outcome = output->offset;
+            return;
+        }
+        if (code == CPUI_CBRANCH && inputs[1].space->getType() == IPTR_INTERNAL && inputs[1].offset == outcome) {
+            passedOver = restores ? 0 : 1;  // The return
+            return;
+        }
+        next.dump(address, code, output, inputs, count);
+    }
+};
+
 // The translator, with calls that are jumps in truth emitted as the jump, and what a FlowWalk finds. The decompiler's
 // own code then needs to know nothing of them.
 class JumpSleigh : public Sleigh {
@@ -460,6 +496,7 @@ class JumpSleigh : public Sleigh {
     // `site` does if that is at `target`. The compiler specification has fixups for these by name, which a stripped
     // file lacks, and Ghidra puts a warning above each function that uses one.
     bool takeAddress(const Address &site, const VarnodeData &target, PcodeEmit &emit) const {
+        if (sparc) return addAddress(site, target, emit);
         uint1 code[4];
         try {
             image->loadFill(code, sizeof(code), Address(target.space, target.offset));
@@ -476,6 +513,20 @@ class JumpSleigh : public Sleigh {
         emit.dump(site, CPUI_LOAD, &taken, pushed, 2);
         VarnodeData popped[] = {stack, {constants, 4, 4}};
         emit.dump(site, CPUI_INT_ADD, &stack, popped, 2);
+        return true;
+    }
+
+    // The same on SPARC, `retl; add %o7, reg, reg`: it adds the call's address, which the call left in %o7, to the
+    // distance from there that the register holds.
+    bool addAddress(const Address &site, const VarnodeData &target, PcodeEmit &emit) const {
+        if (!matches(target.offset, {0x81, 0xc3, 0xe0, 0x08})) return false;
+        const uint4 word = wordAt(target.offset + 4), number = word & 31;
+        if (word != (0x8003c000 | number << 25 | number) || number == 0) return false;
+        const char name[] = {"goli"[number >> 3], char('0' + (number & 7)), 0};
+        if (number == 14 || number == 30) return false;  // The stack and frame pointers
+        VarnodeData sum = getRegister(name);
+        VarnodeData terms[] = {getRegister("o7"), sum};
+        emit.dump(site, CPUI_INT_ADD, &sum, terms, 2);
         return true;
     }
 
@@ -532,7 +583,8 @@ public:
     // Functions that dispatch a switch, with their kind (rampage_decomp_switch_helper).
     std::map<uintb, uint32_t> switchHelpers;
     // Whether the code is 32-bit x86, where a call may only ask for its own address.
-    bool pcThunks = false;
+    bool pcThunks = false, sparc = false;
+    VarnodeData decompiles, restored;  // SPARC: what WindowEmit looks for
     // The code in which stackProbe looks for one.
     enum class Probes { none, x86, x64, arm64 } probes = Probes::none;
     // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
@@ -779,6 +831,10 @@ private:
         if (none || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
         JumpEmit jumps(*this, emit, probe);
+        if (sparc) {
+            WindowEmit windows(decompiles, restored, jumps);
+            return Sleigh::oneInstruction(windows, address);
+        }
         return Sleigh::oneInstruction(jumps, address);
     }
 };
@@ -857,8 +913,14 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
         }
         jumpSleigh().powerPC = archid.compare(0, 8, "PowerPC:") == 0;
         jumpSleigh().isel = jumpSleigh().powerPC && archid.find(":A2ALT") == string::npos;
-        jumpSleigh().pcThunks = archid.compare(0, 10, "x86:LE:32:") == 0;
-        jumpSleigh().probes = jumpSleigh().pcThunks ? JumpSleigh::Probes::x86
+        jumpSleigh().sparc = archid.compare(0, 9, "sparc:BE:") == 0;
+        if (jumpSleigh().sparc) {
+            jumpSleigh().decompiles = translate->getRegister("DECOMPILE_MODE");
+            jumpSleigh().restored = translate->getRegister("didrestore");
+        }
+        const bool x86 = archid.compare(0, 10, "x86:LE:32:") == 0;
+        jumpSleigh().pcThunks = x86 || jumpSleigh().sparc;
+        jumpSleigh().probes = x86 ? JumpSleigh::Probes::x86
             : archid.compare(0, 10, "x86:LE:64:") == 0 ? JumpSleigh::Probes::x64
             : archid.compare(0, 11, "AARCH64:LE:") == 0 ? JumpSleigh::Probes::arm64 : JumpSleigh::Probes::none;
         if (archid.compare(0, 5, "MIPS:") == 0) jumpSleigh().zeroRegister = translate->getRegister("zero");
@@ -914,6 +976,17 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             passWide({"a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"}, 0);
         if (archid == "PowerPC:LE:64:A2ALT:default" || archid == "PowerPC:BE:64:default:default")
             passWide({"r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"}, archid[8] == 'L' ? 96 : 112);
+        if (archid.compare(0, 9, "sparc:BE:") == 0) {
+            const bool wide = archid.compare(9, 3, "64:") == 0;
+            const std::vector<const char *> names = {"o0", "o1", "o2", "o3", "o4", "o5"};
+            if (wide) passWide(names, 2047 + 176);  // Behind the stack's bias, a window and the registers' own slots
+            else passInSlots(names, 92);
+            argumentSlots.aligned = false;
+        }
+        if (archid.compare(0, 9, "68000:BE:") == 0) {
+            passInSlots({}, 4);
+            longDoubleSize = 12;
+        }
     }
 
 public:

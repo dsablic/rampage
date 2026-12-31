@@ -214,9 +214,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   comes from `gettext`, shows the arguments in registers only. So does one after an `alloca`, where the stack pointer is
   not known: the arguments are stored in lines of their own before the call.
 - On other systems the format string says which registers and stack slots hold arguments on x86, x86-64 (not Windows),
-  ARM64, 32-bit ARM, MIPS o32 and n64, RISC-V and PowerPC, where the function called is known to take one, or, on
-  all but x86-64, ARM64 and 32-bit PowerPC, where all it asks for is there. Else, and with a `long double` other than on 32-bit ARM and
-  MIPS o32, the convention decides, which may leave out an argument or show one too many. A double in 32-bit ARM code for iOS is taken to be aligned, which it is not.
+  ARM64, 32-bit ARM, MIPS o32 and n64, RISC-V, PowerPC, SPARC and m68k, where the function called is known to take one,
+  or, on all but x86-64, ARM64 and 32-bit PowerPC, where all it asks for is there. Else, and with a `long double` other
+  than on 32-bit ARM and MIPS o32, the convention decides, which may leave out an argument or show one too many. A
+  double in 32-bit ARM code for iOS is taken to be aligned, which it is not.
 - What a function returns, where its own code does not say, comes from its callers. A function that stores its result
   too reads as `void` if no caller reads it, or if only pointers lead to it. A second register (`rdx`, `x1`, `r1`) that
   only holds what some computation left there still reads as half of a wider result in that case, and the real second
@@ -279,6 +280,11 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   is the call through it, so GOT calls in blocks discovery decodes after an epilogue are references to their imports.
   When such a load is followed by any other read (the register now holds data), later blocks no longer take it for the
   global pointer, even where another path still holds it there.
+- On SPARC and m68k a `switch` is followed where an unsigned comparison with a constant (`cmp` and `bgu`; `cmp.l` and
+  `bcs`, or `cmpi.l` and `bhi`) bounds the index and the table's address, index and entry reach the jump through
+  registers. PowerPC, RISC-V and s390x switches are not followed by discovery, though the decompiler shows most of them:
+  a function that only their cases call is found by its own code or not at all. The body of a SPARC import stub, which
+  the dynamic linker rewrites, reads as a trap.
 - ELF files without section headers (OpenWrt strips every program with `sstrip`) have their dynamic symbols,
   imports, exports and import slots read through `PT_DYNAMIC`. The symbol count comes from `DT_MIPS_SYMTABNO`,
   `DT_HASH` or `DT_GNU_HASH`; a file with none of them lists no dynamic symbols (the count is not guessed), and on

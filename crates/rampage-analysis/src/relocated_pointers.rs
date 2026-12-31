@@ -1,6 +1,7 @@
 //! Function starts only an image's relocated words name, where code mostly has no unwind table that lists its
 //! functions: method tables, callbacks in structures, the initialisers a runtime calls through a table. That is ELF on
-//! 32-bit ARM and MIPS, and PE on 32-bit x86, whose instructions hold relocated addresses too (`push offset f`). The
+//! 32-bit ARM, MIPS, SPARC and m68k, and PE on 32-bit x86, whose instructions hold relocated addresses too (`push
+//! offset f`). The
 //! relocations say which words hold addresses, so no number is taken for one, but a word may still point into the
 //! middle of a function (the labels of a computed `goto` or a `switch`, the handlers of a `__try`) or at data among
 //! the code.
@@ -20,6 +21,7 @@ use rampage_loaders::{Binary, Format, exidx_allows};
 
 use crate::discover::{Block, Program, XrefKind};
 use crate::entry_frame::EntryFrame;
+use crate::memory::Memory;
 use crate::vtable_writers::ends_flow;
 
 /// Rounds of discovery the pass may add starts to.
@@ -33,7 +35,8 @@ const MAX_WALK: usize = 256;
 pub(crate) fn applies(binary: &Binary) -> bool {
     match binary.format {
         Format::Elf => {
-            (binary.arch == Arch::Arm && !binary.m_profile() || binary.arch == Arch::Mips)
+            (binary.arch == Arch::Arm && !binary.m_profile()
+                || matches!(binary.arch, Arch::Mips | Arch::M68k | Arch::Sparc | Arch::Sparc64))
                 && binary.has_dynamic_section()
         }
         Format::Pe => binary.arch == Arch::X86,
@@ -81,12 +84,17 @@ impl RelocatedPass {
         for (slot, value) in binary.loaded_pointers().words {
             let thumb = arm && value & 1 != 0;
             let target = if thumb { value & !1 } else { value };
-            if !binary.is_code(target) || !thumb && !any_address && target & 3 != 0 {
+            let unit = if binary.arch == Arch::M68k { 2 } else { 4 };
+            if !binary.is_code(target) || !thumb && !any_address && !target.is_multiple_of(unit) {
+                continue;
+            }
+            let judged = matches!(binary.arch, Arch::M68k | Arch::Sparc | Arch::Sparc64);
+            if judged && !Memory::may_point_to_code(binary, target) {
                 continue;
             }
             // A MIPS GOT's local entries hold the pages addresses are formed from.
             let offset_table = binary.in_global_offset_table(slot);
-            if !arm && !any_address && offset_table || mips16.iter().any(|range| range.contains(&target)) {
+            if binary.arch == Arch::Mips && offset_table || mips16.iter().any(|range| range.contains(&target)) {
                 continue;
             }
             if previous != Some(slot.wrapping_sub(width)) {
@@ -223,6 +231,8 @@ impl Judge<'_> {
             (Arch::Aarch64, _) => EntryFrame::a64(),
             (arch @ (Arch::Riscv32 | Arch::Riscv64), _) => EntryFrame::riscv(arch == Arch::Riscv64),
             (arch @ (Arch::PowerPc | Arch::PowerPc64), _) => EntryFrame::ppc(arch == Arch::PowerPc64),
+            (Arch::Sparc | Arch::Sparc64, _) => EntryFrame::sparc(),
+            (Arch::M68k, _) => EntryFrame::m68k(),
             (_, true) => EntryFrame::thumb(),
             (_, false) => EntryFrame::a32(),
         };
@@ -244,8 +254,8 @@ impl Judge<'_> {
             at += len;
             unsure |= matches!(flow, Flow::Call(_) | Flow::IndirectCall) && !frame.may_call();
             let ends = ends_flow(flow, conditional);
-            // A MIPS branch runs the instruction after it.
-            if mips && (ends || flow != Flow::Next) {
+            // A MIPS or SPARC branch runs the instruction after it.
+            if self.delay_slot() != 0 && (ends || flow != Flow::Next) {
                 if !self.step(&mut frame, at, thumb, 4) {
                     return Verdict::Inside;
                 }
@@ -373,11 +383,11 @@ impl Judge<'_> {
         let unit = match self.binary.arch {
             // Instructions of any length cannot be read backwards.
             Arch::X86 | Arch::X86_64 => return false,
-            Arch::Riscv32 | Arch::Riscv64 => 2,
+            Arch::Riscv32 | Arch::Riscv64 | Arch::M68k => 2,
             _ if thumb => 2,
             _ => 4,
         };
-        let mips = self.mips();
+        let slot = self.delay_slot() != 0;
         let mut end = at;
         while let Some(previous) = end.checked_sub(unit).filter(|&at| self.padding(at, thumb) == Some(unit)) {
             end = previous;
@@ -387,13 +397,13 @@ impl Judge<'_> {
                 matches!(self.decode(call, thumb), Some((Flow::Call(_) | Flow::IndirectCall, false, 4)))
             })
         };
-        // The delay slot of a MIPS call may read as padding.
-        end != at && (calls(4) || mips && calls(8))
+        // The delay slot of a call may read as padding.
+        end != at && (calls(4) || slot && calls(8))
     }
 
     /// The bytes behind a jump that run with it.
     pub(crate) fn delay_slot(&self) -> u64 {
-        if self.mips() { 4 } else { 0 }
+        u64::from(self.binary.arch.delay_slots()) * 4
     }
 
     fn step(&self, frame: &mut EntryFrame, at: u64, thumb: bool, len: u64) -> bool {
@@ -424,6 +434,10 @@ impl Judge<'_> {
                 _ => None,
             };
         }
+        // `nop`, and what aligns a function to 4 bytes.
+        if self.binary.arch == Arch::M68k {
+            return self.halfword(at).filter(|half| matches!(half, 0 | 0x4E71)).map(|_| 2);
+        }
         if !thumb {
             let arch = self.binary.arch;
             // LLD fills the gaps of MIPS code with `sigrie 1`.
@@ -432,6 +446,7 @@ impl Judge<'_> {
                 0x0417_0001 => self.mips(),
                 0xE320_F000 | 0xE1A0_0000 => arch == Arch::Arm,
                 // `nop`, and the `trap` LLD fills gaps with.
+                0x0100_0000 => matches!(arch, Arch::Sparc | Arch::Sparc64),
                 0x6000_0000 | 0x7FE0_0008 => matches!(arch, Arch::PowerPc | Arch::PowerPc64),
                 // Before an `adr` it is what LLD made of an `adrp`, and code.
                 0xD503_201F => {

@@ -429,7 +429,23 @@ where
     names.extend(mips_stub_names(binary));
     names.extend(ppc64_stub_names(binary));
     names.extend(crate::ppc32_stubs::names(binary));
+    names.extend(sparc_stub_names(binary));
     Ok(names)
+}
+
+/// Names SPARC's import stubs, which are the slots themselves: the dynamic linker writes code there.
+fn sparc_stub_names(binary: &Binary) -> Vec<(u64, String)> {
+    if !matches!(binary.arch, Arch::Sparc | Arch::Sparc64) || binary.format != Format::Elf {
+        return Vec::new();
+    }
+    let stub = |address: u64| {
+        binary
+            .sections
+            .iter()
+            .any(|section| section.name == ".plt" && address.wrapping_sub(section.address) < section.size)
+    };
+    let slots = binary.import_slots.iter().filter(|slot| stub(slot.address));
+    slots.map(|slot| (slot.address, format!("{}@plt", slot.name))).collect()
 }
 
 /// Names the stubs through which PowerPC64 code calls imports, which the linker places among the code: `std r2,

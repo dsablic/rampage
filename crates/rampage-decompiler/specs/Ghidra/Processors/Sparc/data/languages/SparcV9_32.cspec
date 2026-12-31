@@ -99,11 +99,6 @@
       </output>
       <unaffected>
         <register name="g0"/>
-        <register name="g1"/>
-        <register name="g2"/>
-        <register name="g3"/>
-        <register name="g4"/>
-        <register name="g5"/>
         <register name="g6"/>
         <register name="g7"/>
         <register name="l0"/>
@@ -125,6 +120,36 @@
         <register name="sp"/>
         <register name="didrestore"/>
       </unaffected>
+      <!-- Modified for rampage: what a call may change, and g1 to g5 among it. -->
+      <killedbycall>
+        <register name="g1"/>
+        <register name="g2"/>
+        <register name="g3"/>
+        <register name="g4"/>
+        <register name="g5"/>
+        <register name="o0"/>
+        <register name="o1"/>
+        <register name="o2"/>
+        <register name="o3"/>
+        <register name="o4"/>
+        <register name="o5"/>
+        <register name="fd0"/>
+        <register name="fd2"/>
+        <register name="fd4"/>
+        <register name="fd6"/>
+        <register name="fd8"/>
+        <register name="fd10"/>
+        <register name="fd12"/>
+        <register name="fd14"/>
+        <register name="fd16"/>
+        <register name="fd18"/>
+        <register name="fd20"/>
+        <register name="fd22"/>
+        <register name="fd24"/>
+        <register name="fd26"/>
+        <register name="fd28"/>
+        <register name="fd30"/>
+      </killedbycall>
       <localrange>
         <range space="stack" first="0xfff0bdc1" last="0xffffffff"/>
         <range space="stack" first="0x0" last="0x5b"/>   <!-- Stack storage for register window -->

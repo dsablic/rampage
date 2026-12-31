@@ -62,6 +62,10 @@ fn fill(arch: Arch, kind: u32) -> Option<Fill> {
         (Arch::Riscv32, 1) | (Arch::Riscv64, 2) => Symbol,
         (Arch::Riscv32 | Arch::Riscv64, 5) => Slot,
         (Arch::Riscv32 | Arch::Riscv64, 3 | 58) => Relative,
+        (Arch::M68k, 1) | (Arch::Sparc | Arch::Sparc64, 3 | 23) | (Arch::Sparc64, 32 | 54) => Symbol,
+        // A SPARC import's stub is its slot, whose code the dynamic linker writes.
+        (Arch::M68k, 20 | 21) | (Arch::Sparc | Arch::Sparc64, 20) => Slot,
+        (Arch::M68k | Arch::Sparc | Arch::Sparc64, 22) => Relative,
         (Arch::S390x, 22) => Symbol,
         (Arch::S390x, 10 | 11) => Slot,
         (Arch::S390x, 12 | 61) => Relative,

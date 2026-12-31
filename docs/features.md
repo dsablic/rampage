@@ -102,15 +102,16 @@ Areas marked *experimental* are outside the [stability policy](stability.md).
   `.MIPS.stubs` are named (the section header must be present), `lui`/`addiu` and GOT page loads give string
   references, and the decompiler gets `$t9` and `$gp` at entry, so calls read `getenv("…")`; a shared library's
   calls to its own exported functions through their global GOT entries read by the function's name. PowerPC64 code
-  reaches both through r2 in the same way, and a function's second entry (ELFv2) counts as the function. MIPS16e, the
-  compressed instruction set most OpenWrt programs are built in, is decoded natively beside MIPS32 in a 32-bit ELF
-  whose header marks it: odd code addresses, `jalx` and jumps through registers holding odd addresses select it,
-  `EXTEND`ed and PC-relative instructions decode, `$gp` and GOT entries resolve in both modes, and `disassemble`,
+  reaches both through r2 in the same way, and a function's second entry (ELFv2) counts as the function. So does
+  SPARC code through `%l7` and m68k code through `a5` or another register that holds the offset table's address.
+  MIPS16e, the compressed instruction set most OpenWrt programs are built in, is decoded natively beside MIPS32 in a
+  32-bit ELF whose header marks it: odd code addresses, `jalx` and jumps through registers holding odd addresses select
+  it, `EXTEND`ed and PC-relative instructions decode, `$gp` and GOT entries resolve in both modes, and `disassemble`,
   `list_functions`, `xrefs`, `decompile` (Ghidra's `ISA_MODE`) and `evaluate_function` work on it. microMIPS is not
-  decoded: an ELF whose header marks it gets a `binary_info` warning and a `list_functions` note. `binary_info` gives
-  a MIPS ELF's ISA revision, ABI, floating point and extensions in `mips`. MIPS operands are
-  typed for constant search, and `find_main` follows glibc's and musl's `__start`. MIPS32 boot ROMs and bare-metal images open as Raw projects ([Raw
-  code](raw-code.md#mips-boot-roms-and-bare-metal-mips)). Native, specification-derived decoders are the preferred
+  decoded: an ELF whose header marks it gets a `binary_info` warning and a `list_functions` note. `binary_info` gives a
+  MIPS ELF's ISA revision, ABI, floating point and extensions in `mips`. MIPS operands are typed for constant search,
+  and `find_main` follows glibc's and musl's `__start`. MIPS32 boot ROMs and bare-metal images open as Raw projects
+  ([Raw code](raw-code.md#mips-boot-roms-and-bare-metal-mips)). Native, specification-derived decoders are the preferred
   direction where machine-readable specifications exist.
 - Xtensa (*experimental*) decodes natively: the ESP32's windowed code and the ESP8266's call0 code, as ELF files
   or as [ESP app images and flash dumps](raw-code.md#esp32-and-esp8266-firmware) (`format: esp`, with the chip,

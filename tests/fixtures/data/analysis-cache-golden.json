@@ -1,5 +1,5 @@
 {
-  "version": 60,
+  "version": 61,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -149,6 +149,8 @@
     "bin/objc-receivers-x64.macho": "493fc798581f6d0220f708b5af7408574c6ccc4324e02b342f61d6341f777789",
     "bin/objc-swift-names-stripped.macho": "7946fc8ecf398c9930fba56fcdc4877ef1d390552f46f9ed8bb1ce02a78027f0",
     "bin/objc-x64-stripped.macho": "0073b5b512f74fa8c543fcca86e6e660574a440d9339eb3392294ed762a97051",
+    "bin/offset-table-m68k.elf": "b6336f1325cddbd5bc34727cc7209bad2c9de021a9e0a890f4a3c3879b001cee",
+    "bin/offset-table-sparc64.elf": "b2950ed1014c41bbb59b09a9f72725da9f5becd0f9295d138ab5b485424f79f5",
     "bin/optional-args-arm.elf": "0eda036111137184966475e374addbbcd3399427dedf331b6581525c8a7aec0a",
     "bin/optional-args-arm64.elf": "6837e72d369ee1452043d3d3fb5423e5e586390c04f6da95aa27db2dd3dd0b5f",
     "bin/optional-args-mips.elf": "6bec0c4b848d56849622c5a6cf1ed55ca3c361480dddb8758510133fe7084931",

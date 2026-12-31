@@ -343,8 +343,70 @@ fn m68k() {
             ("4ed0", IndirectJump),                // jmp (a0)
             ("4e4f", Next),                        // trap #15
             ("4afc", Halt),                        // illegal
+            ("4eb900001008", Call(0x1008)),        // jsr 0x1008.l
+            ("4eba0006", Call(0x1008)),            // jsr 6(pc)
+            ("4ef81008", Jump(0x1008)),            // jmp 0x1008.w
+            ("4efb017100000100", IndirectJump),    // jmp ([0x100, pc])
         ],
     );
+}
+
+/// The table that the last of the instructions `hex` from 0x1000 dispatches through.
+fn switch_table(target: Target, hex: &str) -> Option<rampage_arch::JumpTable> {
+    let mut decoder = decoder(&target).unwrap();
+    let code = bytes(hex);
+    let mut offset = 0;
+    while offset < code.len() {
+        offset += usize::from(decoder.decode(&code[offset..], AT + offset as u64).len);
+    }
+    decoder.jump_table()
+}
+
+#[test]
+fn an_m68k_switch_reads_its_table_behind_the_jump() {
+    let layout = |hex: &str| {
+        let table = switch_table(big_endian(Arch::M68k), hex)?;
+        assert_eq!(table.target(0xfffe), Some(table.base.unwrap() - 2));
+        Some((table.guard, table.table, table.entries, table.entry_size, table.base))
+    };
+    // moveq #5, d1; cmp.l d0, d1; bcs.w; move.w (6, pc, d0.l * 2), d0; jmp (2, pc, d0.w)
+    let found = Some((0x1002, 0x1010, 6, 2, Some(0x1010)));
+    assert_eq!(layout("7205b2806500004c303b0a064efb0002"), found);
+    // cmpi.l #5, d0; bhi.w; add.l d0, d0; move.w (6, pc, d0.l), d0; jmp (2, pc, d0.w)
+    assert_eq!(layout("0c80000000056200004cd080303b08064efb0002"), Some((0x1000, 0x1014, 6, 2, Some(0x1014))));
+    // With `bcc` for `bcs` the index is not in range behind it, nor where it changes after the comparison.
+    assert_eq!(layout("7205b2806400004c303b0a064efb0002"), None);
+    assert_eq!(layout("7205b2805280 6500004c303b0a064efb0002".replace(' ', "").as_str()), None);
+}
+
+#[test]
+fn a_sparc_switch_adds_an_entry_to_its_tables_address() {
+    let layout = |hex: &str| {
+        let table = switch_table(big_endian(Arch::Sparc64), hex)?;
+        Some((table.guard, table.table, table.entries, table.entry_size, table.base))
+    };
+    // sethi %hi(0x2000), %g1; cmp %i0, 5; bgu,pn %icc; srl %i0, 0, %i0; sllx %i0, 2, %i0; ldsw [%g1 + %i0], %g2;
+    // jmp %g1 + %g2
+    let dispatch = "b1362000b12e3002c440401881c04002";
+    let found = Some((0x1004, 0x2000, 6, 4, Some(0x2000)));
+    assert_eq!(layout(&format!("0300000880a6200518400010{dispatch}")), found);
+    // `bgu,a,pn` runs its slot only where it is taken; `bleu` falls through where the index is out of range.
+    assert_eq!(layout(&format!("0300000880a6200538400010{dispatch}")), None);
+    assert_eq!(layout(&format!("0300000880a6200508400010{dispatch}")), None);
+}
+
+/// `%l7` holds the offset table's address for the whole function once a call has added the code's own to it.
+#[test]
+fn sparc_offset_table_register() {
+    let target = Target { global_pointer: Some(0x20_1000), ..big_endian(Arch::Sparc64) };
+    // sethi %hi(0x1ffffc), %l7; call; add %l7, 0x3fc, %l7; sethi 0, %o0; xor %o0, 8, %o0; ldx [%l7 + %o0], %o0
+    let found = run(target.clone(), "2f0007ff40000010ae05e3fc11000000901a2008d05dc008", &[4; 6]);
+    assert_eq!(found[1].0, Flow::Call(0x1044));
+    assert_eq!(found[2], (Flow::Next, None, None));
+    assert_eq!(found[5], (Flow::Next, Some(0x20_1008), None));
+    // A call after which it is not the table's address leaves nothing to add to.
+    let found = run(target, "2f0007ff40000010ae05e3f811000000901a2008d05dc008", &[4; 6]);
+    assert_eq!(found[5].1, None);
 }
 
 /// Decodes `hex` as consecutive instructions from 0x1000 with one decoder, like a straight-line run, and returns
