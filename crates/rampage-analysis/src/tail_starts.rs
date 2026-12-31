@@ -23,7 +23,7 @@ use crate::table_pointers::SymbolExtents;
 
 /// Rounds of discovery this pass and [`gap_starts`](crate::gap_starts) may add starts to: a function whose code ends
 /// in a jump to another found by it is judged once that one is known.
-pub(crate) const MAX_ROUNDS: usize = 8;
+pub(crate) const MAX_ROUNDS: usize = 24;
 /// Bytes from a function's start within which a jump over its literals is no jump over a literal pool placed in the
 /// middle of a long function: a 16-bit load reaches 1 KiB.
 const SHORT: u64 = 512;
@@ -69,6 +69,10 @@ pub(crate) fn round(
                 word & 1 == 1
             })
     };
+    // A `switch` leads to its cases by a jump through a register, as RISC-V code leaves for a function far away.
+    let dispatches: BTreeSet<u64> =
+        program.functions.iter().flat_map(|function| &function.switches).map(|switch| switch.jump).collect();
+    let wanted_from = |from: u64| !dispatches.contains(&from) && !links(from);
     let wanted = |to: u64| {
         !known.contains(&to)
             && !symbols.inside(to)
@@ -76,7 +80,8 @@ pub(crate) fn round(
             && unwind_allows(&binary.unwind_ranges, to)
             && mips16.iter().all(|range| !range.contains(&to))
     };
-    for xref in program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to) && !links(xref.from))
+    for xref in
+        program.xrefs.iter().filter(|xref| xref.kind == XrefKind::Jump && wanted(xref.to) && wanted_from(xref.from))
     {
         jumps.entry(xref.to).or_default().push(xref.from);
     }

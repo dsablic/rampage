@@ -1,4 +1,5 @@
-//! Switch jump tables in 32-bit MIPS (MIPS32 and MIPS16e alike), SPARC and m68k code, followed through registers within
+//! Switch jump tables in 32-bit MIPS (MIPS32 and MIPS16e alike), SPARC, m68k, PowerPC and RISC-V code, followed through
+//! registers within
 //! a straight-line run. On MIPS a range check sets a flag (`sltiu $v0, $a0, N`, or MIPS16e `sltiu $a0, N` into `$t8`),
 //! a branch on it leaves for the default (`beqz $v0` or `bteqz`), so the index is below `N` where execution falls
 //! through; the index is scaled (`sll`), added to the table's address (`addu`) and an entry loaded (`lw`, `lh`, `lhu`).
@@ -6,7 +7,8 @@
 //! GCC's `.gpword` tables, of the table's own address for MIPS16e's halfword tables, whose entries carry the ISA bit).
 //! Register numbers are the shared tracker's (Capstone's) ids in both modes.
 //!
-//! SPARC and m68k compare, and branch on condition codes: those are registers here too, whose numbers no other has.
+//! SPARC, m68k and PowerPC compare, and branch on condition codes: those are registers here too, whose numbers no other
+//! has. RISC-V compares and branches in one instruction, often a copy of the index.
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
 
@@ -28,7 +30,18 @@ pub(crate) enum Op {
         flag: u16,
         taken_if_zero: bool,
     },
+    /// A conditional branch taken where `left < right` (unsigned), or where not if `unless`: RISC-V's `bltu`, `bgeu`.
+    BranchBelow {
+        left: u16,
+        right: u16,
+        unless: bool,
+    },
     ShiftLeft {
+        to: u16,
+        from: u16,
+        amount: u8,
+    },
+    ShiftRight {
         to: u16,
         from: u16,
         amount: u8,
@@ -89,12 +102,19 @@ pub(crate) enum Base {
 /// lower.
 pub(crate) const NOT_HIGHER: u16 = u16::MAX - 1;
 pub(crate) const NOT_LOWER: u16 = u16::MAX - 2;
+/// The flag that condition register field `field` of a PowerPC holds after an unsigned comparison: [`NOT_HIGHER`]'s
+/// kind.
+pub(crate) const fn condition_field(field: u16) -> u16 {
+    u16::MAX - 16 - field
+}
 /// The number for `zero` where no register always reads zero.
 pub(crate) const NO_ZERO: u16 = u16::MAX - 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Known {
     Constant(u64),
+    /// The same number as in another register, at least in its low 32 bits: a range check of one bounds both.
+    SameAs(u16),
     /// Non-zero exactly when `index < entries`: the comparison at `guard`.
     Below {
         index: u16,
@@ -225,7 +245,7 @@ impl Switches {
     /// Forgets the registers that `keep` does not name.
     pub(crate) fn retain(&mut self, keep: impl Fn(u16) -> bool) {
         self.known.retain(|(register, value)| {
-            keep(*register) && !matches!(value, Known::Below { index, .. } if !keep(*index))
+            keep(*register) && !matches!(value, Known::Below { index, .. } | Known::SameAs(index) if !keep(*index))
         });
     }
 
@@ -258,12 +278,40 @@ impl Switches {
             if let Some(Known::Below { index, entries, guard }) = get(&self.known, zero, flag) {
                 // `beqz` falls through, and `bnez` is taken, where the flag is set: the index is in range.
                 let bounded = if taken_if_zero { &mut self.known } else { &mut taken };
-                set(bounded, zero, index, Known::Bounded { entries, guard });
+                bound(bounded, zero, index, entries, guard);
+            }
+            self.taken = Some((taken, slots));
+            return;
+        }
+        if let Op::BranchBelow { left, right, unless } = op {
+            let mut taken = self.known.clone();
+            let constant = |register| value_of(&self.known, zero, register, value);
+            // The index is in range where it is below its bound, or where the last index is not below it.
+            let (index, entries, below) = match (constant(left), constant(right)) {
+                (None, Some(count)) => (left, Some(count), true),
+                (Some(last), None) => (right, last.checked_add(1), false),
+                _ => (left, None, true),
+            };
+            if let Some(entries) = entries.filter(|&count| count > 0 && count <= MAX_JUMP_TABLE_ENTRIES) {
+                let bounded = if below != unless { &mut taken } else { &mut self.known };
+                bound(bounded, zero, index, entries, address);
             }
             self.taken = Some((taken, slots));
             return;
         }
         self.table = apply(&mut self.known, zero, op, writes, address, value, isa_bit, alignment);
+    }
+}
+
+/// Notes that `index`, and with it every register that holds the same, is below `entries`.
+fn bound(known: &mut Registers, zero: u16, index: u16, entries: u64, guard: u64) {
+    let origin = match get(known, zero, index) {
+        Some(Known::SameAs(origin)) => origin,
+        _ => index,
+    };
+    let same = known.iter().filter(|(_, value)| *value == Known::SameAs(origin)).map(|&(register, _)| register);
+    for register in same.chain([origin]).collect::<Vec<_>>() {
+        set(known, zero, register, Known::Bounded { entries, guard });
     }
 }
 
@@ -278,8 +326,8 @@ fn get(known: &Registers, zero: u16, register: u16) -> Option<Known> {
 fn value_of(known: &Registers, zero: u16, register: u16, value: &dyn Fn(u16) -> Option<u64>) -> Option<u64> {
     match get(known, zero, register) {
         Some(Known::Constant(constant)) => Some(constant),
+        None | Some(Known::SameAs(_)) => value(register),
         Some(_) => None,
-        None => value(register),
     }
 }
 
@@ -304,10 +352,10 @@ fn apply(
     alignment: u64,
 ) -> Option<JumpTable> {
     let entries = |count: Option<u64>| count.filter(|&count| count > 0 && count <= MAX_JUMP_TABLE_ENTRIES);
-    let read = |register| get(known, zero, register);
+    let read = |register| get(known, zero, register).filter(|known| !matches!(known, Known::SameAs(_)));
     // What `left + right` holds when `left` is a scaled index or a loaded entry and `right` a known address.
     let add = |left, right| match read(left)? {
-        Known::Scaled { entries, guard, shift } => {
+        Known::Scaled { entries, guard, shift: shift @ 0..=3 } => {
             let table = value_of(known, zero, right, value)?;
             Some(Known::Slot { table, entries, guard, shift })
         }
@@ -346,15 +394,29 @@ fn apply(
             entries(count).filter(|_| to != index).map(|entries| (to, Known::Below { index, entries, guard: address }))
         }
         Op::ShiftLeft { to, from, amount } => match read(from) {
-            Some(Known::Bounded { entries, guard }) if amount <= 3 => {
+            Some(Known::Bounded { entries, guard }) if amount <= 3 || amount == 32 => {
                 Some((to, Known::Scaled { entries, guard, shift: amount }))
             }
             _ => None,
         },
+        // `slli a5, a0, 32; srli a5, a5, 30` scales the low half of a register.
+        Op::ShiftRight { to, from, amount } => match read(from) {
+            Some(Known::Scaled { entries, guard, shift: 32 }) if amount == 32 => {
+                Some((to, Known::Bounded { entries, guard }))
+            }
+            Some(Known::Scaled { entries, guard, shift: 32 }) if (29..32).contains(&amount) => {
+                Some((to, Known::Scaled { entries, guard, shift: 32 - amount }))
+            }
+            _ => None,
+        },
         Op::Add { to, left, right } => add(left, right).or_else(|| add(right, left)).map(|known| (to, known)),
-        Op::Move { to, from } => read(from).map(|known| (to, known)),
+        Op::Move { to, from } => match get(known, zero, from) {
+            Some(known) => Some((to, known)),
+            None if to != from => Some((to, Known::SameAs(from))),
+            None => None,
+        },
         Op::Load { to, base, disp, size, signed } => match read(base) {
-            Some(Known::Slot { table, entries, guard, shift }) if u32::from(size) == 1 << shift && size >= 2 => {
+            Some(Known::Slot { table, entries, guard, shift }) if size >= 2 && size == 1 << shift => {
                 let table = table.wrapping_add(disp as u64) & 0xffff_ffff;
                 Some((to, Known::Entry { table, entries, guard, size, signed }))
             }
@@ -367,7 +429,7 @@ fn apply(
                 Some(Known::Scaled { entries, guard, shift: before }) => Some((entries, guard, before + shift)),
                 _ => None,
             };
-            let scaled = scaled.filter(|&(.., shift)| size >= 2 && u32::from(size) == 1 << shift);
+            let scaled = scaled.filter(|&(.., shift)| size >= 2 && shift <= 3 && size == 1 << shift);
             scaled
                 .zip(base_of(base))
                 .map(|((entries, guard, _), table)| (to, Known::Entry { table, entries, guard, size, signed }))
@@ -415,11 +477,15 @@ fn apply(
             known.clear();
             None
         }
-        Op::Branch { .. } | Op::Other => None,
+        Op::Branch { .. } | Op::BranchBelow { .. } | Op::Other => None,
     };
     // Forget the registers written, and range flags about them.
     known.retain(|(register, value)| {
-        !writes.contains(register) && !matches!(value, Known::Below { index, .. } if writes.contains(index))
+        let about = match value {
+            Known::Below { index, .. } | Known::SameAs(index) => Some(index),
+            _ => None,
+        };
+        !writes.contains(register) && about.is_none_or(|index| !writes.contains(index))
     });
     if let Some((register, value)) = result {
         set(known, zero, register, value);

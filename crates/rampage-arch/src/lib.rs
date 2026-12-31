@@ -564,6 +564,11 @@ impl RegisterFacts {
         RegisterFacts(Facts::Switches(Box::new(registers)))
     }
 
+    /// Whether these are the facts of a decoder that knows a table only with the bound of its index.
+    pub fn bounds_every_table(&self) -> bool {
+        self.switch_registers().is_some()
+    }
+
     fn switch_registers(&self) -> Option<&switches::Registers> {
         match &self.0 {
             Facts::Switches(registers) => Some(registers),

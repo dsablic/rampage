@@ -63,6 +63,12 @@ pub(crate) struct Tracker {
     forget_after: Option<u8>,
     /// SPARC: the call whose delay slot has not run yet.
     called_at: Option<u64>,
+    /// PowerPC: the address a branch to the next instruction left in the link register, until a call changes it.
+    link: Option<u64>,
+    /// PowerPC: the count register, through which code calls and jumps.
+    count_register: Option<u16>,
+    /// 32-bit PowerPC: `r30`, which holds a place in the address table throughout a position-independent function.
+    table_base: Option<u16>,
     /// Whether a function that may change registers has run after the instruction last stepped, a call's delay slot;
     /// not one that only adds the code's own address to a register.
     returned: Option<bool>,
@@ -151,6 +157,13 @@ impl Tracker {
         let entry_register = if mips { register_named(engine, "t9") } else { None };
         let callee_saved: &[&str] = match arch {
             _ if mips => &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fp"],
+            Arch::PowerPc | Arch::PowerPc64 => &[
+                "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27",
+                "r28", "r29", "r30", "r31",
+            ],
+            Arch::Riscv32 | Arch::Riscv64 => {
+                &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"]
+            }
             Arch::M68k => &["a2", "a3", "a4", "a5"],
             Arch::Sparc | Arch::Sparc64 => {
                 &["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "i0", "i1", "i2", "i3", "i4", "i5"]
@@ -160,12 +173,16 @@ impl Tracker {
         let callee_saved = callee_saved.iter().filter_map(|name| register_named(engine, name)).collect();
         let stack_registers: &[&str] = match arch {
             _ if mips => &["sp", "fp"],
-            Arch::PowerPc64 => &["r1"],
+            Arch::PowerPc | Arch::PowerPc64 => &["r1"],
             _ => &[],
         };
         let stack_registers = stack_registers.iter().filter_map(|name| register_named(engine, name)).collect();
+        let powerpc = matches!(arch, Arch::PowerPc | Arch::PowerPc64);
         Self {
             arch,
+            link: None,
+            count_register: if powerpc { register_named(engine, "ctr") } else { None },
+            table_base: if arch == Arch::PowerPc { register_named(engine, "r30") } else { None },
             register_width: native_register_width(arch),
             known: Vec::new(),
             global_pointer: register.zip(global_pointer),
@@ -196,6 +213,7 @@ impl Tracker {
         self.slots.clear();
         self.forget_after = None;
         self.called_at = None;
+        self.link = None;
         self.known.extend(self.sticky.iter().copied());
     }
 
@@ -242,6 +260,23 @@ impl Tracker {
                 self.sticky.push((register, value));
             }
         }
+    }
+
+    /// Records that the instruction about to be stepped leaves `address`, its own next one's, in the link register.
+    pub(crate) fn takes_own_address(&mut self, address: u64) {
+        self.link = Some(address);
+    }
+
+    /// Whether the instruction reads a register back from the stack that holds a function-wide value: the end of a
+    /// PowerPC function, which other blocks may follow.
+    pub(crate) fn restores_table_base(&self, operands: &[Operand]) -> bool {
+        matches!(operands, [Operand::Register(register), Operand::Memory { base, .. }]
+            if Some(*register) == self.table_base && self.stack_registers.contains(base))
+    }
+
+    /// Whether `register` holds the function's place in the address table.
+    fn is_table_base(&self, register: u16) -> bool {
+        Some(register) == self.table_base && self.sticky.iter().any(|(sticky, _)| *sticky == register)
     }
 
     /// [`Tracker::step`] for an epilogue that reloads callee-saved registers with the caller's values (MIPS16e
@@ -439,12 +474,14 @@ impl Tracker {
         });
         if let Some((register, value)) = result {
             self.set(register, value);
-            if self.is_global_pointer(value) {
+            // `mflr r30; addis r30, r30, hi; addi r30, r30, lo`.
+            let table_base = value.address && mnemonic == "addi" && Some(register) == self.table_base;
+            if self.is_global_pointer(value) || table_base {
                 self.sticky.push((register, value));
             }
             // Halves of an address (`lui` and its kin) are not reported, nor is a MIPS function's own global
             // pointer, which it computes or reloads and which references nothing.
-            if self.complete(mnemonic) && !self.is_global_pointer(value) {
+            if self.complete(mnemonic) && !self.is_global_pointer(value) && !table_base {
                 let value_found = self.wrap(value.value);
                 if value.address {
                     found.data_ref = found.data_ref.or(value_found);
@@ -474,8 +511,12 @@ impl Tracker {
             None => {}
         }
         if is_call {
+            self.link = None;
             match self.arch.delay_slots() {
-                0 => self.forget_call(),
+                0 => {
+                    self.forget_call();
+                    self.returned = Some(true);
+                }
                 slots => self.forget_after = Some(slots - 1),
             }
             self.called_at = matches!(self.arch, Arch::Sparc | Arch::Sparc64).then_some(address);
@@ -546,7 +587,13 @@ impl Tracker {
     /// For a MIPS load from a GOT entry the dynamic linker fills (an import's, zero in the file), the register
     /// loaded and the entry's address: a call through that register calls the import.
     fn filled_at_run_time(&self, mnemonic: &str, operands: &[Operand], slot: Option<u64>) -> Option<(u16, u64)> {
-        let got = self.got.as_ref().filter(|_| self.entry_register.is_some())?;
+        let powerpc = self.arch == Arch::PowerPc;
+        // A call moves the entry it loaded to the count register.
+        if let ("mtctr", [Operand::Register(from)], true) = (mnemonic, operands, powerpc) {
+            let &(_, slot) = self.slots.iter().find(|(register, _)| register == from)?;
+            return Some((self.count_register?, slot));
+        }
+        let got = self.got.as_ref().filter(|_| self.entry_register.is_some() || powerpc)?;
         let slot = slot.filter(|_| LOADS.contains(&mnemonic))?;
         let width = self.arch.default_pointer_size().filter(|width| matches!(width, 4 | 8))?;
         got.entry(slot, width)?;
@@ -559,7 +606,7 @@ impl Tracker {
     /// Whether `mnemonic` finishes forming a constant (rather than starting one, as `lui` does; PowerPC64's
     /// `addis` adds the high half of a TOC offset).
     fn complete(&self, mnemonic: &str) -> bool {
-        !matches!(mnemonic, "lui" | "c.lui" | "lis" | "addis" | "sethi" | "auipc")
+        !matches!(mnemonic, "lui" | "c.lui" | "lis" | "addis" | "sethi" | "auipc" | "mflr" | "mtctr")
             && !(mnemonic == "xor" && matches!(self.arch, Arch::Sparc | Arch::Sparc64))
     }
 
@@ -578,6 +625,9 @@ impl Tracker {
             && LOADS.contains(&mnemonic)
             && let Some(width) = self.arch.default_pointer_size().filter(|width| matches!(width, 4 | 8))
             && let Some(entry) = got.value(slot, width)
+            // Among 32-bit PowerPC's entries are variables, but none that code reads from the table's own register.
+            && (self.arch != Arch::PowerPc
+                || operands.iter().any(|operand| matches!(operand, M { base, .. } if self.is_table_base(*base))))
         {
             let destination = match self.arch {
                 Arch::Sparc | Arch::Sparc64 => operands.iter().rev().find_map(register),
@@ -586,7 +636,7 @@ impl Tracker {
             // A MIPS local entry holds a 64 KiB page that `%lo` offsets complete, or the address of a local
             // symbol itself (`lw $a0, %got(main)($gp)`): the latter is the address the code takes, as an x86
             // `lea` forms one, so it is what the instruction references.
-            if got.is_local(slot, width) && entry % 0x1_0000 != 0 {
+            if self.arch == Arch::PowerPc || got.is_local(slot, width) && entry % 0x1_0000 != 0 {
                 found.data_ref = Some(entry);
                 found.accesses = false;
             }
@@ -676,6 +726,21 @@ impl Tracker {
             }
             (Arch::PowerPc | Arch::PowerPc64, "ori", &[R(rd), R(ra), I(value)]) => Some((rd, or(ra, value)?)),
             (Arch::PowerPc | Arch::PowerPc64, "mr", &[R(rd), R(rs)]) => Some((rd, self.get(rs)?)),
+            (Arch::PowerPc | Arch::PowerPc64, "mflr", &[R(rd)]) => {
+                Some((rd, Value { value: self.link?, address: true, site: None }))
+            }
+            (Arch::PowerPc | Arch::PowerPc64, "mtctr", &[R(rs)]) => Some((self.count_register?, self.get(rs)?)),
+            // The bits of `lis` and `addi` that `mtctr` takes name the code called, and so does an import's entry.
+            (Arch::PowerPc | Arch::PowerPc64, "bctr" | "bctrl", &[]) => {
+                let count = self.count_register?;
+                if let Some(value) = self.get(count) {
+                    found.branch_target = Some(value.value);
+                } else if let Some(&(_, slot)) = self.slots.iter().find(|(register, _)| *register == count) {
+                    found.data_ref = Some(slot);
+                    found.accesses = true;
+                }
+                None
+            }
 
             (Arch::Sparc | Arch::Sparc64, "sethi", &[I(value), R(rd)]) => Some((rd, constant((value as u64) << 10))),
             (Arch::Sparc | Arch::Sparc64, "or", &[R(rs), I(value), R(rd)]) => Some((rd, or(rs, value)?)),
@@ -814,13 +879,26 @@ pub(crate) fn written_registers(arch: Arch, mnemonic: &str, detail: &InsnDetail,
     let mut registers = operands.iter().filter_map(register);
     let destination =
         if matches!(arch, Arch::Sparc | Arch::Sparc64) { registers.next_back() } else { registers.next() };
+    // Neither do PowerPC's and RISC-V's stores, comparisons and branches change it, nor what moves it elsewhere.
+    let bare = mnemonic.strip_prefix("c.").unwrap_or(mnemonic);
+    let reads = match arch {
+        Arch::PowerPc | Arch::PowerPc64 => {
+            bare.starts_with("st") || bare.starts_with("cmp") || bare.starts_with("mt") || bare.starts_with('b')
+        }
+        Arch::Riscv32 | Arch::Riscv64 => {
+            let branches = matches!(bare, "jr" | "beq" | "bne" | "beqz" | "bnez" | "blt" | "bge" | "bltu" | "bgeu");
+            let stores = ["sb", "sh", "sw", "sd", "swsp", "sdsp", "fsw", "fsd", "fswsp", "fsdsp"];
+            branches || matches!(bare, "bltz" | "bgez" | "blez" | "bgtz") || stores.contains(&bare)
+        }
+        _ => false,
+    };
     // A MIPS store reads its first register (a store-conditional also writes it, with the outcome): a value saved
     // to the stack stays known.
     let mips_store = matches!(arch, Arch::Mips | Arch::Mips64)
         && mnemonic.starts_with('s')
         && !matches!(mnemonic, "sc" | "scd")
         && operands.iter().any(|operand| matches!(operand, Operand::Memory { .. }));
-    written.extend(destination.filter(|_| !mips_store));
+    written.extend(destination.filter(|_| !mips_store && !reads));
     if matches!(arch, Arch::PowerPc | Arch::PowerPc64) && (mnemonic.ends_with('u') || mnemonic.ends_with("ux")) {
         written.extend(operands.iter().filter_map(|operand| match *operand {
             Operand::Memory { base, .. } => Some(base),
@@ -860,6 +938,9 @@ mod width_tests {
             got: None,
             forget_after: Some(1),
             called_at: None,
+            link: None,
+            count_register: None,
+            table_base: None,
             returned: None,
             entry_register: None,
             callee_saved: Vec::new(),
@@ -892,6 +973,9 @@ mod width_tests {
             got: None,
             forget_after: None,
             called_at: None,
+            link: None,
+            count_register: None,
+            table_base: None,
             returned: None,
             entry_register: None,
             callee_saved: Vec::new(),

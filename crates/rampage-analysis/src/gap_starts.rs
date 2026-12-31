@@ -4,19 +4,19 @@
 //! A gap is read from its start, where the code before it ends, past literals and padding. What follows is a function
 //! when it does nothing an entry may not (see [`EntryFrame`]) and all of its code is what a function holds: every
 //! instruction is valid, every jump and call leads into it, to a function or into another gap, and nothing between its
-//! instructions is left over. A function that pushes the return address may leave some over where it jumps through a
-//! register, since discovery finds the cases of its `switch` later. Behind a jump through a register discovery could not
-//! follow, only such a function counts: the cases of a `switch` read as small functions. The next function is looked for
+//! instructions is left over; the `nop` a linker puts behind a call for an instruction it no longer needs is none. A
+//! function that pushes the return address may leave some over where it jumps through a register, since discovery finds
+//! the cases of its `switch` later. Behind a jump through a register discovery could not follow, only such a function counts: the cases of a `switch` read as small functions. The next function is looked for
 //! behind the last; what is no function (data, or the rest of one discovery could not follow) ends the search of its gap.
 //!
 //! [`EntryFrame`]: crate::entry_frame::EntryFrame
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rampage_arch::{Arch, Disassembler, Flow};
+use rampage_arch::{Arch, Disassembler, Flow, JumpTable};
 use rampage_loaders::{Binary, exidx_allows, unwind_allows};
 
-use crate::discover::{Program, XrefKind};
+use crate::discover::{Program, XrefKind, switch_entry};
 use crate::relocated_pointers::{Judge, Verdict};
 use crate::table_pointers::SymbolExtents;
 use crate::vtable_writers::{Covered, ends_flow};
@@ -96,13 +96,18 @@ pub(crate) fn round(binary: &Binary, program: &Program, decoder: &mut dyn Disass
 }
 
 /// The ends of the blocks that end in a jump through a register, or a table, whose targets discovery did not find. A
-/// `bx` is a call through a pointer at a function's end instead.
+/// `bx` is a call through a pointer at a function's end instead, and a jump through an import's slot calls the import.
 fn unfollowed_jumps(judge: &mut Judge, program: &Program) -> BTreeSet<u64> {
     let mut ends = BTreeSet::new();
     let modes: BTreeMap<u64, bool> = program.code_modes.iter().copied().collect();
     let target = judge.binary.target();
+    let slots: BTreeSet<u64> = judge.binary.import_slots.iter().map(|slot| slot.address).collect();
+    let imports: BTreeSet<u64> =
+        program.xrefs.iter().filter(|xref| slots.contains(&xref.to)).map(|xref| xref.from).collect();
     for function in &program.functions {
-        let followed = |at: u64| function.switches.binary_search_by_key(&at, |switch| switch.jump).is_ok();
+        let followed = |at: u64| {
+            function.switches.binary_search_by_key(&at, |switch| switch.jump).is_ok() || imports.contains(&at)
+        };
         for block in &function.blocks {
             if let Arch::X86 | Arch::X86_64 | Arch::Riscv32 | Arch::Riscv64 = judge.binary.arch {
                 if let Some((at, Flow::IndirectJump)) = judge.last_instruction(block.start, block.end)
@@ -174,6 +179,11 @@ fn gaps(binary: &Binary, program: &Program) -> Vec<(u64, u64, bool)> {
     gaps
 }
 
+/// The cases of a `switch` that jumps through `table`; `None` when some entry is unreadable.
+fn cases(binary: &Binary, table: &JumpTable) -> Option<BTreeSet<u64>> {
+    (0..table.entries).map(|index| switch_entry(binary, table, index).map(|(target, _)| target)).collect()
+}
+
 /// All the code one start leads to.
 struct Body {
     /// The end of the code furthest on.
@@ -238,19 +248,52 @@ impl Reader<'_> {
         self.judge.known.contains(&to) || self.judge.binary.is_code(to) && !self.covered.contains(to)
     }
 
+    /// Where the code of a function goes on behind a call that padding follows, if it does: linkers fill the place of
+    /// instructions they no longer need with `nop`. It does where what follows is no function's start, or lies between
+    /// other parts of this one (`seen`).
+    fn resume(
+        &mut self,
+        start: u64,
+        limit: u64,
+        thumb: bool,
+        seen: &BTreeMap<u64, u64>,
+        literals: &BTreeSet<u64>,
+        paused: &mut BTreeSet<u64>,
+    ) -> Option<u64> {
+        while let Some(at) = paused.pop_first() {
+            let next = self.skip_filler(at, limit, thumb, literals);
+            if next >= limit || next <= start || seen.contains_key(&next) {
+                continue;
+            }
+            let goes_on = match self.judge.verdict(next, thumb) {
+                Verdict::Inside | Verdict::Unsure => true,
+                Verdict::Leaf => seen.last_key_value().is_some_and(|(&last, _)| next < last),
+                Verdict::Entry | Verdict::Proven => false,
+            };
+            if goes_on {
+                return Some(next);
+            }
+        }
+        None
+    }
+
     /// The code `start` leads to below `limit`; `None` when some of it is not what a function holds.
     fn body(&mut self, start: u64, limit: u64, thumb: bool) -> Option<Body> {
         let mut seen: BTreeMap<u64, u64> = BTreeMap::new();
         let mut literals = BTreeSet::new();
         let mut switches = false;
         let mut work = vec![start];
-        while let Some(mut at) = work.pop() {
+        // The calls with padding behind them, by where that starts: nothing says that they return.
+        let mut paused: BTreeSet<u64> = BTreeSet::new();
+        while let Some(mut at) = work.pop().or_else(|| self.resume(start, limit, thumb, &seen, &literals, &mut paused))
+        {
             self.judge.decoder.set_code_modes(&[(at, thumb)]);
             self.judge.decoder.begin_run();
             let mut called = false;
             while !seen.contains_key(&at) {
                 // A call that never returns ends the code before its literals and padding.
                 if called && (at >= limit || literals.contains(&at) || self.judge.padding(at, thumb).is_some()) {
+                    paused.insert(at);
                     break;
                 }
                 if at >= limit || seen.len() == MAX_INSTRUCTIONS {
@@ -285,6 +328,10 @@ impl Reader<'_> {
                     }
                     Flow::IndirectJump => {
                         switches = true;
+                        let table = self.judge.decoder.jump_table().filter(|table| !table.open_ended);
+                        let cases = table.and_then(|table| cases(self.judge.binary, &table));
+                        let own = |cases: &BTreeSet<u64>| cases.iter().all(|case| (start..limit).contains(case));
+                        work.extend(cases.filter(own).into_iter().flatten());
                         insn.conditional
                     }
                     _ => insn.conditional,

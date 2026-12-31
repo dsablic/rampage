@@ -1861,7 +1861,7 @@ fn joins_after_guard(table: &JumpTable, jump: u64, joins: &[u64]) -> bool {
 
 /// An entry of `table`: its target and the mode it says the target runs in. A table of addresses in
 /// position-independent code is written by the loader ([`Memory::read_sealed_pointer`]).
-fn switch_entry(memory: &impl Memory, table: &JumpTable, index: u64) -> Option<(u64, Option<bool>)> {
+pub(crate) fn switch_entry(memory: &impl Memory, table: &JumpTable, index: u64) -> Option<(u64, Option<bool>)> {
     table.entry(index, |slot, size| {
         let sealed = || memory.read_sealed_pointer(slot, size).filter(|_| table.base.is_none());
         memory.read_constant(slot, size).or_else(sealed)

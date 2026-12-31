@@ -1662,12 +1662,37 @@ impl Binary {
             (None, Some(section)) if self.is_static_mips() => {
                 (section.address, section.size, usize::try_from(section.size).ok()? / size)
             }
+            _ if self.arch == Arch::PowerPc => return self.powerpc_address_tables(),
             (None, Some(section)) => (section.address, section.size, 0),
             (None, None) => return None,
         };
         let bytes = self.read(address, length)?;
         let entries = bytes.chunks_exact(size).filter_map(|entry| read_uint(entry, 0, size, self.big_endian)).collect();
         Some(rampage_arch::Got { address, entries, local_entries })
+    }
+
+    /// The words that relocations fill in a position-independent 32-bit PowerPC program, with zero for all between them
+    /// and for imports' slots. Each object file has its own table of addresses there (`.got2`), which nothing marks
+    /// once the section headers are gone.
+    fn powerpc_address_tables(&self) -> Option<rampage_arch::Got> {
+        /// More than any program's data that relocations fill.
+        const MAX_WORDS: u64 = 1 << 22;
+        if self.format != Format::Elf || !self.has_dynamic_section() {
+            return None;
+        }
+        let words = self.loaded_pointers().words;
+        let slots = self.import_slots.iter().map(|slot| slot.address);
+        let (first, last) = words
+            .iter()
+            .map(|&(at, _)| at)
+            .chain(slots)
+            .fold((u64::MAX, 0), |(first, last), at| (first.min(at), last.max(at)));
+        let count = last.checked_sub(first)? / 4 + 1;
+        let mut entries = vec![0; usize::try_from(count).ok().filter(|_| count <= MAX_WORDS)?];
+        for (at, value) in words.into_iter().filter(|(at, _)| (at - first).is_multiple_of(4)) {
+            entries[((at - first) / 4) as usize] = value;
+        }
+        Some(rampage_arch::Got { address: first, entries: entries.into(), local_entries: 0 })
     }
 
     /// A decoder for this image's code.

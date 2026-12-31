@@ -2688,7 +2688,12 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   `bc`, `gzip` and `xz` for SPARC 211 have what the format asks for, on m68k 157 of 173. Left: stack arguments in
   functions with `alloca` (`bc`'s parser) and in `xz`'s lists; GOT words a SPARC file leaves zero (`R_SPARC_RELATIVE`)
   in discovery.
-- [ ] Switches on PowerPC, RISC-V and s390x in discovery: `switches.rs` takes any machine's operations.
+- [x] (2026-12-31) Switches on PowerPC and RISC-V in discovery (`powerpc_switch_op`, `riscv_switch_op`), 32-bit
+  PowerPC's table of addresses through `r30` (`Tracker::table_base`, `powerpc_address_tables`), and the search of gaps
+  past switches and past `nop` behind calls (`gap_starts::Reader::resume`). Left: some 24 KB of OpenWrt's `busybox`
+  that a function the search cannot judge hides, tables of assembly in `libcrypto` read as a dozen functions, functions
+  that a conditional branch tail-calls.
+- [ ] Switches on s390x in discovery: `switches.rs` takes any machine's operations.
 - [ ] PowerPC64 leftovers: images with several tables of contents,
   Power10's prefixed instructions (`pld`, `@notoc` calls and their stubs).
 - [ ] Functions nothing refers to in Windows programs, where jump tables and exception handlers lie among the code (2%

@@ -395,6 +395,59 @@ fn a_sparc_switch_adds_an_entry_to_its_tables_address() {
     assert_eq!(layout(&format!("0300000880a6200508400010{dispatch}")), None);
 }
 
+#[test]
+fn a_powerpc_switch_jumps_through_the_count_register() {
+    let layout = |hex: &str| {
+        let table = switch_table(big_endian(Arch::PowerPc), hex)?;
+        Some((table.guard, table.table, table.entries, table.entry_size, table.base))
+    };
+    // lis r9, 2; cmplwi r3, 5; bgt; slwi r3, r3, 2; lwzx r3, r3, r9; add r3, r3, r9; mtctr r3; bctr
+    let dispatch = "5463103a7c63482e7c634a147c6903a64e800420";
+    let found = Some((0x1004, 0x2_0000, 6, 4, Some(0x2_0000)));
+    assert_eq!(layout(&format!("3d2000022803000541810040{dispatch}")), found);
+    // In another field of the condition register: cmplwi cr7, r3, 5; bgt cr7.
+    assert_eq!(layout(&format!("3d2000022b830005419d0040{dispatch}")), found);
+    // A signed comparison, one in a field the branch does not read, and one that a second overwrites, bound nothing.
+    assert_eq!(layout(&format!("3d2000022c03000541810040{dispatch}")), None);
+    assert_eq!(layout(&format!("3d2000022b83000541810040{dispatch}")), None);
+    assert_eq!(layout(&format!("3d200002280300052c04000041810040{dispatch}")), None);
+}
+
+#[test]
+fn a_riscv_switch_compares_and_branches_at_once() {
+    let layout = |hex: &str| {
+        let table = switch_table(Target::new(Arch::Riscv64), hex)?;
+        Some((table.table, table.entries, table.entry_size, table.base))
+    };
+    // lui s1, 0x20; sext.w a4, a0; li a5, 20; bltu a5, a4; slli a5, a0, 32; srli a0, a5, 30; add a0, a0, s1;
+    // lw a5, 0(a0); add a5, a5, s1; jr a5
+    let dispatch = "9317050213d5e70126951c41a6978287";
+    let found = Some((0x2_0000, 21, 4, Some(0x2_0000)));
+    assert_eq!(layout(&format!("b70402001b070500d14763eae700{dispatch}")), found);
+    // `bgeu` falls through where the index is out of range.
+    assert_eq!(layout(&format!("b70402001b070500d14763fae700{dispatch}")), None);
+    // The copy compared is of the index no more once that changes: addiw a0, a0, -1.
+    assert_eq!(layout(&format!("b70402001b0705001b05f5ffd14763eae700{dispatch}")), None);
+}
+
+/// 32-bit PowerPC code finds its table of addresses from its own address, and keeps that in `r30`.
+#[test]
+fn powerpc_address_table_register() {
+    let got = rampage_arch::Got { address: 0x2_1000, entries: [0, 0, 0, 0x3000].into(), local_entries: 0 };
+    let target = Target { got: Some(got), ..big_endian(Arch::PowerPc) };
+    // bcl 20, 31, .+4; mflr r30; addis r30, r30, 2; addi r30, r30, 16; lwz r3, -8(r30); lwz r11, -20(r30); mtctr r11;
+    // bctrl; stw r30, 8(r1); lwz r4, -8(r30)
+    let code = "429f00057fc802a63fde00023bde0010807efff8817effec7d6903a64e80042193c10008809efff8";
+    let found = run(target, code, &[4; 10]);
+    assert!(found[..4].iter().all(|found| *found == (Flow::Next, None, None)), "{found:x?}");
+    assert_eq!(found[4], (Flow::Next, Some(0x3000), None));
+    assert_eq!(found[7], (Flow::IndirectCall, Some(0x2_1000), None));
+    assert_eq!(found[9], (Flow::Next, Some(0x3000), None));
+    // lis r11, 0x1234; mtctr r11; bctr
+    let found = run(big_endian(Arch::PowerPc), "3d6012347d6903a64e800420", &[4; 3]);
+    assert_eq!(found[2].0, Flow::Jump(0x1234_0000));
+}
+
 /// `%l7` holds the offset table's address for the whole function once a call has added the code's own to it.
 #[test]
 fn sparc_offset_table_register() {

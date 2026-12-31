@@ -103,6 +103,7 @@ mod search_wrapper;
 mod signature_import;
 mod sleigh_surface;
 mod slow_functions;
+mod switch_loops;
 mod system_calls;
 mod table_of_contents;
 mod tail_calls;

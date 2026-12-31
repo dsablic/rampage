@@ -1277,6 +1277,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   switches are followed, and functions that only relocated data names are found. Debian's `xz` for SPARC has 250
   functions in place of 12, and for m68k 261 in place of 10. In decompiled SPARC code a call's result reaches what uses
   it, strings and globals have their addresses, and each call no longer brings a warning about a removed block.
+- PowerPC and RISC-V switches are followed, so what only their cases call or refer to is found, and position-independent
+  32-bit PowerPC code finds its strings, globals and callbacks through `r30`. OpenWrt's `dnsmasq` has 318 functions in
+  place of 6, as its `main` is named only there.
+- More functions that nothing refers to are found in stripped programs: the search goes on behind functions with a
+  `switch` and behind calls that a linker has put `nop` after. OpenWrt's `busybox` for PowerPC has 1,428 functions in
+  place of 1,058, and its `libcrypto` 9,854 in place of 7,801.
 - Data is no function in an ELF file without section headers when it lies behind the code (behind `DT_FINI`): OpenWrt's
   `busybox` for `powerpc_8548` had 583 functions made of tables and strings, `uci` 31 and `jshn` 18.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of

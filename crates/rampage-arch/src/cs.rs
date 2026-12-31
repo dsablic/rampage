@@ -19,6 +19,9 @@ pub struct CapstoneDisassembler {
     pub(crate) switches: Option<Switches>,
     /// m68k: `a0` to `a7`.
     address_registers: [Option<u16>; 8],
+    /// PowerPC: Capstone's numbers for `cr0` to `cr7`, and for `ctr`.
+    condition_fields: [Option<u16>; 8],
+    count_register: Option<u16>,
     /// SPARC: the next instruction is a delay slot that only runs where the branch before it is taken.
     annulled: bool,
 }
@@ -77,13 +80,28 @@ impl CapstoneDisassembler {
         let switches = match target.arch {
             Arch::Mips => track::register_named(&engine, "zero").map(Switches::new),
             Arch::Sparc | Arch::Sparc64 => track::register_named(&engine, "g0").map(Switches::new),
-            Arch::M68k => Some(Switches::new(switches::NO_ZERO)),
+            Arch::Riscv32 | Arch::Riscv64 => track::register_named(&engine, "zero").map(Switches::new),
+            Arch::M68k | Arch::PowerPc | Arch::PowerPc64 => Some(Switches::new(switches::NO_ZERO)),
             _ => None,
         };
         let address_registers = std::array::from_fn(|number| {
             (target.arch == Arch::M68k).then(|| track::register_named(&engine, &format!("a{number}"))).flatten()
         });
-        Ok(Self { target: target.clone(), engine, tracker, switches, address_registers, annulled: false })
+        let powerpc = matches!(target.arch, Arch::PowerPc | Arch::PowerPc64);
+        let condition_fields = std::array::from_fn(|number| {
+            powerpc.then(|| track::register_named(&engine, &format!("cr{number}"))).flatten()
+        });
+        let count_register = if powerpc { track::register_named(&engine, "ctr") } else { None };
+        Ok(Self {
+            target: target.clone(),
+            engine,
+            tracker,
+            switches,
+            address_registers,
+            condition_fields,
+            count_register,
+            annulled: false,
+        })
     }
 
     /// The smallest instruction, which is how far an undecodable one is skipped.
@@ -254,6 +272,100 @@ fn sparc_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> s
             Op::JumpFrom { base: Base::Register { register: base, disp: 0 }, register: index }
         }
         ("jmp", &[M { base: register, index: 0, disp: 0 }] | &[R(register)]) => Op::Jump { register },
+        _ => Op::Other,
+    }
+}
+
+/// What a PowerPC instruction does towards a switch dispatch: `cmplwi idx, N; bgt default; slwi i, idx, 2; lwzx o,
+/// table, i; add o, o, table; mtctr o; bctr`. The comparison's outcome is in one of the condition register's fields, of
+/// which `field` tells the number.
+fn powerpc_switch_op(
+    mnemonic: &str,
+    operands: &[track::Operand],
+    flow: Flow,
+    count: u16,
+    field: impl Fn(u16) -> Option<u16>,
+) -> switches::Op {
+    use switches::{Base, Bound, Op, condition_field};
+    use track::Operand::{Immediate as I, Memory as M, Register as R};
+    let (condition, rest) = match *operands {
+        [R(first), ref rest @ ..] if field(first).is_some() => (condition_field(field(first).unwrap_or(0)), rest),
+        _ => (condition_field(0), operands),
+    };
+    let load = |size, signed| match *operands {
+        [R(to), M { base, index: 0, disp }] => Op::Load { to, base, disp, size, signed },
+        [R(to), R(base), R(index)] => {
+            Op::LoadIndexed { to, base: Base::Register { register: base, disp: 0 }, index, shift: 0, size, signed }
+        }
+        _ => Op::Other,
+    };
+    let shift = |to, from, amount| u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount });
+    match (mnemonic, operands) {
+        ("cmplwi" | "cmpldi", _) => match *rest {
+            [R(index), I(last)] => {
+                Op::SetBelow { to: condition, index, bound: Bound::Immediate((last as u64 & 0xffff) + 1) }
+            }
+            _ => Op::Other,
+        },
+        ("cmplw" | "cmpld", _) => match *rest {
+            [R(index), R(last)] => Op::SetBelow { to: condition, index, bound: Bound::Through(last) },
+            _ => Op::Other,
+        },
+        _ if matches!(flow, Flow::ConditionalJump(_)) => match mnemonic.trim_end_matches(['+', '-']) {
+            "bgt" => Op::Branch { flag: condition, taken_if_zero: true },
+            "ble" => Op::Branch { flag: condition, taken_if_zero: false },
+            _ => Op::Other,
+        },
+        ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
+        ("mr" | "extsw", &[R(to), R(from)]) | ("clrldi", &[R(to), R(from), I(32)]) => Op::Move { to, from },
+        ("slwi" | "sldi", &[R(to), R(from), I(amount)]) => shift(to, from, amount),
+        // The bits kept are all of an index in range.
+        ("rldic", &[R(to), R(from), I(amount), I(_)]) => shift(to, from, amount),
+        ("rlwinm", &[R(to), R(from), I(amount), I(_), I(last)]) if last == 31 - amount => shift(to, from, amount),
+        ("add", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
+        ("lwz" | "lwzx", _) => load(4, false),
+        ("lwa" | "lwax", _) => load(4, true),
+        ("ld" | "ldx", _) => load(8, false),
+        ("lha" | "lhax", _) => load(2, true),
+        ("lhz" | "lhzx", _) => load(2, false),
+        ("mtctr", &[R(from)]) => Op::Move { to: count, from },
+        ("bctr", _) if flow == Flow::IndirectJump => Op::Jump { register: count },
+        _ => Op::Other,
+    }
+}
+
+/// What a RISC-V instruction does towards a switch dispatch: `li n, N; bltu n, idx, default; slli i, idx, 2; add i, i,
+/// table; lw o, 0(i); add o, o, table; jr o`.
+fn riscv_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero: u16) -> switches::Op {
+    use switches::Op;
+    use track::Operand::{Immediate as I, Memory as M, Register as R};
+    let load = |size, signed| match *operands {
+        [R(to), M { base, index: 0, disp }] => Op::Load { to, base, disp, size, signed },
+        [R(to), I(disp), R(base)] => Op::Load { to, base, disp, size, signed },
+        _ => Op::Other,
+    };
+    let amount = |amount: i64| u8::try_from(amount).ok();
+    match (mnemonic.strip_prefix("c.").unwrap_or(mnemonic), operands) {
+        ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
+        ("addi", &[R(to), R(from), I(value)]) if from == zero => Op::Constant { to, value: value as u64 },
+        ("bltu" | "bgeu", &[R(left), R(right), ..]) if matches!(flow, Flow::ConditionalJump(_)) => {
+            Op::BranchBelow { left, right, unless: mnemonic == "bgeu" }
+        }
+        ("mv" | "sext.w" | "zext.w", &[R(to), R(from)]) | ("addiw", &[R(to), R(from), I(0)]) => Op::Move { to, from },
+        ("slli", &[R(to), R(from), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount }),
+        ("slli", &[R(to), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftLeft { to, from: to, amount }),
+        ("srli", &[R(to), R(from), I(by)]) => {
+            amount(by).map_or(Op::Other, |amount| Op::ShiftRight { to, from, amount })
+        }
+        ("srli", &[R(to), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftRight { to, from: to, amount }),
+        ("add", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
+        ("add", &[R(to), R(right)]) => Op::Add { to, left: to, right },
+        ("lw", _) => load(4, true),
+        ("lwu", _) => load(4, false),
+        ("ld", _) => load(8, false),
+        ("lh", _) => load(2, true),
+        ("lhu", _) => load(2, false),
+        ("jr", &[R(register)]) if flow == Flow::IndirectJump => Op::Jump { register },
         _ => Op::Other,
     }
 }
@@ -608,6 +720,8 @@ impl Disassembler for CapstoneDisassembler {
         let writes = track::written_registers(arch, mnemonic, &detail, &operands);
         let is_call = matches!(flow, Flow::Call(_) | Flow::IndirectCall);
         let annulled = std::mem::take(&mut self.annulled);
+        // Compilers keep a table's address in a register for as long as a loop runs.
+        let carries_constants = matches!(arch, Arch::PowerPc | Arch::PowerPc64 | Arch::Riscv32 | Arch::Riscv64);
         if let Some(switches) = self.switches.as_mut().filter(|_| matches!(arch, Arch::Sparc | Arch::Sparc64)) {
             let mut changed = writes.clone();
             if mnemonic == "cmp" || mnemonic == "tst" || mnemonic == "btst" || mnemonic.ends_with("cc") {
@@ -629,6 +743,39 @@ impl Disassembler for CapstoneDisassembler {
                 Some(changed) => switches.step(op, &changed, address, &value, false, 2, 0),
                 None => switches.reset(),
             }
+        } else if let Some(switches) = self.switches.as_mut().filter(|_| carries_constants) {
+            let mut changed = writes.clone();
+            let op = if matches!(arch, Arch::Riscv32 | Arch::Riscv64) {
+                riscv_switch_op(mnemonic, &operands, flow, switches.zero())
+            } else {
+                if mnemonic.starts_with("cmp")
+                    || mnemonic.starts_with("cr")
+                    || mnemonic.starts_with("mtcr")
+                    || mnemonic.starts_with("mtocr")
+                    || mnemonic.starts_with("fcmp")
+                    || mnemonic.ends_with('.')
+                {
+                    let fields = self.condition_fields;
+                    let field = |register| fields.iter().position(|&field| field == Some(register));
+                    match operands.first() {
+                        Some(&track::Operand::Register(first)) if field(first).is_some() => {
+                            changed.extend(field(first).map(|field| switches::condition_field(field as u16)));
+                        }
+                        _ if mnemonic.starts_with("cmp") || mnemonic.ends_with('.') => {
+                            changed.push(switches::condition_field(0));
+                        }
+                        _ => changed.extend((0..8).map(switches::condition_field)),
+                    }
+                }
+                let fields = self.condition_fields;
+                let field = |register| fields.iter().position(|&field| field == Some(register)).map(|at| at as u16);
+                self.count_register
+                    .map_or(switches::Op::Other, |count| powerpc_switch_op(mnemonic, &operands, flow, count, field))
+            };
+            let value = |register| self.tracker.value(register).map(|(value, _)| value);
+            let value = |register| value(register).filter(|&value| value <= u64::from(u32::MAX));
+            let alignment = if matches!(arch, Arch::Riscv32 | Arch::Riscv64) { 2 } else { 4 };
+            switches.step(op, &changed, address, &value, false, alignment, 0);
         } else if let Some(switches) = &mut self.switches {
             let op =
                 if is_call { switches::Op::Call } else { mips32_switch_op(mnemonic, &operands, flow, switches.zero()) };
@@ -638,8 +785,14 @@ impl Disassembler for CapstoneDisassembler {
             let isa_bit = self.target.mips16;
             switches.step(op, &writes, address, &value, isa_bit, if isa_bit { 2 } else { 4 }, arch.delay_slots());
         }
+        let own_address = matches!(classified, Flow::Call(_)) && !is_call;
+        if own_address && matches!(arch, Arch::PowerPc | Arch::PowerPc64) {
+            self.tracker.takes_own_address(next);
+        }
         let found = if arch == Arch::M68k {
             step_m68k(&mut self.tracker, self.address_registers, bytes, address, mnemonic, is_call)
+        } else if self.tracker.restores_table_base(&operands) && mnemonic == "lwz" {
+            self.tracker.step_epilogue(mnemonic, &operands, &writes, address, is_call)
         } else {
             self.tracker.step(mnemonic, &operands, &writes, address, is_call)
         };
@@ -648,7 +801,8 @@ impl Disassembler for CapstoneDisassembler {
             (Flow::IndirectJump, Some(target)) => Flow::Jump(target),
             (flow, _) => flow,
         };
-        if let Some(switches) = self.switches.as_mut().filter(|_| matches!(arch, Arch::Sparc | Arch::Sparc64)) {
+        let carries_constants = carries_constants || matches!(arch, Arch::Sparc | Arch::Sparc64);
+        if let Some(switches) = self.switches.as_mut().filter(|_| carries_constants) {
             if annulled {
                 self.tracker.forget(&writes);
             }

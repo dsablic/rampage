@@ -41,7 +41,7 @@ where
     F: Fn() -> Result<Box<dyn Disassembler>, E> + Sync,
     E: Send,
 {
-    let pending: Vec<(&Explored, Vec<u64>)> = results
+    let mut pending: Vec<(&Explored, Vec<u64>)> = results
         .values()
         .filter_map(|result| {
             let start = result.function.address;
@@ -53,8 +53,14 @@ where
     if pending.is_empty() {
         return Ok(Assumed::new());
     }
-    if new_decoder()?.facts().is_none() {
-        return Ok(Assumed::new());
+    let Some(facts) = new_decoder()?.facts() else { return Ok(Assumed::new()) };
+    if facts.bounds_every_table() {
+        // No table of these architectures is open-ended, so without joins the straight-line run has said it all: an
+        // import's stub, a thunk.
+        pending.retain(|(result, _)| result.function.blocks.len() > 1);
+        if pending.is_empty() {
+            return Ok(Assumed::new());
+        }
     }
     let modes = std::sync::Arc::new(modes.clone());
     let joins =
