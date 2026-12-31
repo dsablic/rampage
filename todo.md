@@ -2109,9 +2109,9 @@ From [the acceptance report](docs/benchmarks/acceptance-2026-11-20.md).
       (`libc_start_main_stage2(…, 0x205a9)` in `hello-thumb.elf`).
 - [ ] The probe loop on RISC-V, whose step and limit come from registers (`lui t2, 1; sub sp, sp, t2`), and the one for
       an over-aligned frame on AArch64, which only leaves a needless `while` in the C.
-- [ ] An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`, `cmp w10, #4`, then
-      `and x9, x9, #0xff` for the table) counts as one without a bound in discovery (`h2`'s `State::is_recv_headers`).
-      Rare (5 of 2,199 table jumps in three programs), and Ghidra finds the bound of those itself.
+- [x] (2027-01-01) An AArch64 switch whose bound is compared in another copy of the index (`and w10, w9, #0xff`,
+      `cmp w10, #4`, then `and x9, x9, #0xff` for the table) counted as one without a bound in discovery (`h2`'s
+      `State::is_recv_headers`; `flow::LowBits`). Left: the table's copy made before the compared one.
 - [x] (2026-12-27) Every function of a Mach-O image that imports `_time` failed: the name was replaced inside the
       `{time_t}` of its prototype.
 - [x] (2026-12-27) `<&str as Pattern>::is_contained_in` (Rust) did not decompile: `Unable to find unique hash for

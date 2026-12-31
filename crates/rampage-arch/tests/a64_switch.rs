@@ -500,3 +500,38 @@ fn offsets_are_a_table_without_a_comparison() {
     assert_eq!(table(0x7860_792b, 0xd61f_0140), Some((0x1008, 4096, 2, true))); // ldrh w11, [x9, x0, lsl #1]
     assert_eq!(table(0xf860_792b, 0xd61f_0160), None); // ldr x11, [x9, x0, lsl #3]; br x11
 }
+
+#[test]
+fn a_bound_of_masked_bits_holds_for_the_same_bits_masked_again() {
+    // and w10, w9, #0xff; cmp w10, #3; b.hi; then `again`, and a load with the index in x9 or x11.
+    let table = |between: &[u32], again: u32, index: u32| {
+        let mut decoder = decoder_for(Arch::Aarch64).unwrap();
+        for (at, word) in [0x1200_1d2a, 0x7100_0d5f, 0x5400_0808].into_iter().enumerate() {
+            decode(decoder.as_mut(), word, 0xffc + 4 * at as u64);
+        }
+        let again: Vec<u32> = between.iter().copied().chain([again]).collect();
+        dispatch(&decoder.facts().unwrap(), &again, LOAD_X_INDEX | index << 16)
+            .map(|table| (table.entries, table.guard))
+    };
+    for again in [
+        0x1200_1d29, // and w9, w9, #0xff
+        0x9240_1d29, // and x9, x9, #0xff
+        0x5300_1d29, // uxtb w9, w9
+        0xd340_1d29, // ubfx x9, x9, #0, #8
+    ] {
+        // `dispatch` puts the table's address in x9, so the index moves to x11 first.
+        let copied = [again, register_move(true, 11, 9)];
+        assert_eq!(table(&copied[..1], copied[1], 11), Some((4, 0x1000)), "{again:#x}");
+    }
+    assert_eq!(table(&[], 0x9240_1d2b, 11), Some((4, 0x1000))); // and x11, x9, #0xff
+    for (between, again) in [
+        (&[][..], 0x9240_192b),            // and x11, x9, #0x7f
+        (&[], 0x9240_1d0b),                // and x11, x8, #0xff
+        (&[], 0x927f_1d2b),                // and x11, x9, #0x1fe
+        (&[], 0x9200_1d2b),                // and x11, x9, #0xff000000ff
+        (&[0x1100_0529][..], 0x9240_1d2b), // add w9, w9, #1; and x11, x9, #0xff
+        (&[0x1100_054a], 0x9240_1d2b),     // add w10, w10, #1; and x11, x9, #0xff
+    ] {
+        assert_eq!(table(between, again, 11), None, "{between:x?} {again:#x}");
+    }
+}

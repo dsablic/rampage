@@ -29,6 +29,8 @@ pub struct Addresses {
     compare: Option<Compare>,
     /// Unsigned bounds proven on the current path by a comparison and conditional branch.
     bounds: [Option<Bound>; 31],
+    /// Registers holding the low bits of another register's present value, and nothing else.
+    low_bits: [Option<LowBits>; 31],
     /// Registers holding a switch-table entry, or a target formed from one.
     entries: [Option<Entry>; 31],
     pub memory_changed: bool,
@@ -61,6 +63,12 @@ impl Bound {
             self
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LowBits {
+    of: u64,
+    count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +133,10 @@ impl Addresses {
             self.upper_zero &= !(1 << register);
             self.bounds[register as usize] = None;
             self.entries[register as usize] = None;
+            self.low_bits[register as usize] = None;
+            for low in self.low_bits.iter_mut().filter(|low| low.is_some_and(|low| low.of == register)) {
+                *low = None;
+            }
             if self.compare.is_some_and(|compare| compare.register == register) {
                 self.compare = None;
             }
@@ -140,6 +152,13 @@ impl Addresses {
 
     fn bound(&self, register: u64) -> Option<Bound> {
         self.bounds.get(usize::try_from(register).ok()?).copied().flatten()
+    }
+
+    /// The bound of a register that holds the same low bits of the same value as `low` says.
+    fn bound_of_low_bits(&self, low: LowBits) -> Option<Bound> {
+        let alike = (0..31).filter(|&register| self.low_bits[register as usize] == Some(low));
+        // Both hold those bits alone, the whole register over.
+        alike.filter_map(|register| self.bound(register)).next().map(|bound| Bound { wide: true, ..bound })
     }
 
     fn entry(&self, register: u64) -> Option<Entry> {
@@ -198,6 +217,7 @@ impl Addresses {
             upper_zero: a.upper_zero & b.upper_zero,
             compare: equal(a.compare, b.compare),
             bounds: std::array::from_fn(|register| bound(a.bounds[register], b.bounds[register])),
+            low_bits: std::array::from_fn(|register| equal(a.low_bits[register], b.low_bits[register])),
             entries: std::array::from_fn(|register| equal(a.entries[register], b.entries[register])),
             memory_changed: a.memory_changed || b.memory_changed,
             taken_bound: None,
@@ -514,6 +534,21 @@ fn register_move(decoded: &Decoded) -> Option<(u64, u64, bool)> {
     Some((decoded.field("Rd")?, decoded.field("Rm")?, wide))
 }
 
+/// The register an instruction sets to the low bits of another, and which: `and w0, w1, #0xff`, `uxtb w0, w1`.
+fn low_bits(decoded: &Decoded) -> Option<(u64, LowBits)> {
+    if !matches!(decoded.encoding.name, "AND_32_log_imm" | "AND_64_log_imm" | "UBFM_32M_bitfield" | "UBFM_64M_bitfield")
+    {
+        return None;
+    }
+    // Ones from bit 0 up to bit `imms`; without `N`, only in elements of 32 bits, of which a W register has one.
+    let (last, wide) = (decoded.field("imms")?, decoded.field("N")? == 1);
+    if decoded.field("immr")? != 0 || !wide && (last >= 32 || decoded.field("sf")? == 1) {
+        return None;
+    }
+    let (to, of) = (decoded.field("Rd")?, decoded.field("Rn")?);
+    (to < 31 && of < 31).then_some((to, LowBits { of, count: last + 1 }))
+}
+
 /// Whether an offset register holding an entry loaded with `load`, extended by `extend` (bits and signedness;
 /// `None` for the whole register), is the entry sign-extended (`true`) or zero-extended (`false`). `None` when it
 /// is neither, such as a sign-extended byte read back zero-extended from 16 bits.
@@ -655,6 +690,9 @@ pub fn analyze(
     let moved_bound = moved.and_then(|(destination, source, wide)| {
         addresses.bound(source).map(|bound| (destination, Bound { wide: !wide || bound.wide, ..bound }))
     });
+    // A compiler may mask an index twice: once for the comparison, once for the table.
+    let low_bits = low_bits(decoded);
+    let masked_bound = low_bits.and_then(|(to, low)| Some((to, addresses.bound_of_low_bits(low)?)));
     let moved_upper_zero = moved
         .filter(|&(_, source, wide)| !wide || addresses.upper_zero & (1 << source) != 0)
         .map(|(destination, _, _)| destination);
@@ -762,7 +800,10 @@ pub fn analyze(
     if let (Some(base), Some(rd)) = (offset_from, destination) {
         addresses.set_derived(rd, base);
     }
-    if let Some((register, bound)) = moved_bound {
+    if let Some((register, low)) = low_bits.filter(|&(register, low)| register != low.of) {
+        addresses.low_bits[register as usize] = Some(low);
+    }
+    if let Some((register, bound)) = moved_bound.or(masked_bound) {
         addresses.bounds[register as usize] = Some(bound);
     }
     if let Some(register) = moved_upper_zero {
