@@ -1,5 +1,5 @@
 {
-  "version": 55,
+  "version": 56,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -98,6 +98,8 @@
     "bin/hello-x64.macho": "ef6b6f8de381c295d0f5ab9212336d523525f3071ce285ad0fb14c915c419ef8",
     "bin/hello-x64.o": "be58e3b092c97ae94f389d7bd1b0b7e45441dc1d64d1549b6159f22333eae2c2",
     "bin/import-stubs-mips.elf": "3722a9c41965d1e08affd8f97f22095ab11e30ffd6a0262df8271c680a18ef2e",
+    "bin/import-stubs-ppc-pic.elf": "a7d032e5664889ec8fea4845c87b84cc13b1ac5d6e2ab83c3de3f194b80e6b00",
+    "bin/import-stubs-ppc.elf": "8995cc336fa6efb66c6d5b47b3d55162e14eb6f04843f9825e13c8bd720b9415",
     "bin/libhelper-x64.so": "bf3eb6283a55774b6acc903952b93c145abaa3ccc0e40ce9f3e568cc053ea11e",
     "bin/libhelper-x86.so": "9237a129a3238d470e62860faf00cb0c2f8c63c1b2f8f2ac4ddbe709fb0f66ac",
     "bin/lone-tail-calls-aarch64-stripped.elf": "5db61310c1fa8dda1df875d4c2595462d6981527ec66902b6799c3d21acb26e1",

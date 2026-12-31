@@ -1254,6 +1254,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   had one ended in `halt_baddata`, 74 in Debian's `xz`, `gzip` and `bc`, now 1.
 - A function of position-independent 32-bit PowerPC code is no longer split where it asks for its own address (`bl` to the
   next instruction) and reads it many instructions later, as musl's `printf_core` does.
+- Imports have their names in 32-bit PowerPC programs, whose linkers put the stubs among the code (`printf@plt(...)` in
+  place of `sub_10868(...)`): all 441 in OpenWrt's `busybox`, `jshn` and `uci`, and all 668 in Debian's position-independent
+  `bc`, `gzip`, `patch` and `xz-utils`. Constants, strings and variables such code reaches by a table of addresses
+  (`.got2`) read as what they are, not as `*(int4 *)(iRam00010614 + 0x863c)`.
 - Calls of imports in MIPS programs that are not position-independent have the import's name, `printf@plt(...)` in place of
   `sub_20670(...)`: the first name was on the header of the stubs, and the others 4 bytes before theirs.
 

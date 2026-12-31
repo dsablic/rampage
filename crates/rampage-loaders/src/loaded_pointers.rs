@@ -99,6 +99,12 @@ impl Binary {
             })
     }
 
+    /// The addresses of an ELF image that the dynamic linker makes read-only once it has relocated them
+    /// (`PT_GNU_RELRO`), which a file without section headers says too.
+    pub fn sealed_range(&self) -> Option<Range<u64>> {
+        if self.format == Format::Elf { dynsym::sealed_range(self.image_bytes()) } else { None }
+    }
+
     /// Whether this is an ELF file with a dynamic section, which names every symbol the image imports.
     pub fn has_dynamic_section(&self) -> bool {
         self.format == Format::Elf && dynsym::Image::parse(self.image_bytes()).is_some()

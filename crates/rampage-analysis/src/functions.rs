@@ -428,6 +428,7 @@ where
     }
     names.extend(mips_stub_names(binary));
     names.extend(ppc64_stub_names(binary));
+    names.extend(crate::ppc32_stubs::names(binary));
     Ok(names)
 }
 

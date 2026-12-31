@@ -247,6 +247,24 @@ pub(crate) fn program_headers_end(data: &[u8]) -> Option<u64> {
     phoff.checked_add(phentsize.checked_mul(phnum)?)
 }
 
+/// The addresses an ELF file's `PT_GNU_RELRO` header names, which the dynamic linker makes read-only once it has
+/// relocated them.
+pub(crate) fn sealed_range(data: &[u8]) -> Option<std::ops::Range<u64>> {
+    const PT_GNU_RELRO: u64 = 0x6474_e552;
+    let image = Image { data, is_64: data.get(4)? == &2, big_endian: data.get(5)? == &2, ..Image::empty() };
+    let end = program_headers_end(data)?.min(data.len() as u64) as usize;
+    let (start, size) =
+        if image.is_64 { (image.uint(32, 8)?, image.uint(54, 2)?) } else { (image.uint(28, 4)?, image.uint(42, 2)?) };
+    let headers = (usize::try_from(start).ok()?..end).step_by(usize::try_from(size).ok()?.max(1));
+    let header = headers.into_iter().find(|&header| image.uint(header, 4) == Some(PT_GNU_RELRO))?;
+    let (address, length) = if image.is_64 {
+        (image.uint(header + 16, 8)?, image.uint(header + 40, 8)?)
+    } else {
+        (image.uint(header + 8, 4)?, image.uint(header + 20, 4)?)
+    };
+    Some(address..address.checked_add(length)?)
+}
+
 /// `base + index * scale`, or `None` when it would wrap around 2^64.
 fn element(base: u64, index: u64, scale: u64) -> Option<u64> {
     base.checked_add(index.checked_mul(scale)?)

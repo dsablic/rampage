@@ -13,6 +13,7 @@ pub mod language;
 pub mod memory;
 pub mod noreturn;
 pub mod objc_dispatch;
+mod ppc32_stubs;
 pub mod pseudocode;
 mod reaching_store;
 mod record_pointers;

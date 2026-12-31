@@ -308,6 +308,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     operations.extend(cortex_m_operations(project));
     operations.extend(mips_pic_operations(&project.binary));
     operations.extend(ppc64_operations(&project.binary));
+    operations.extend(ppc32_operations(&project.binary));
     if let Some((value, entries)) = rampage_analysis::functions::i386_pic_stubs(binary, stubs.keys().copied()) {
         operations.push(WorkerOperation::StubRegister {
             register: "EBX".to_owned(),
@@ -665,6 +666,38 @@ pub(super) fn arm_elf_operations(binary: &rampage_loaders::Binary) -> Vec<Worker
         && binary.relocated().is_none()
         && !cortex_m_firmware(binary);
     if arm_elf { vec![WorkerOperation::FoldReadOnly { enabled: true }] } else { Vec::new() }
+}
+
+/// A 32-bit PowerPC ELF executable or library: position-independent code finds its table of addresses (`.got2`) by a
+/// word before the function, the distance to it (`bl 1f; 1: mflr r30; lwz r0, -36(r30); add r30, r0, r30`), so loads
+/// from read-only mappings fold, as for ARM. The table's words are in writable memory, but only the dynamic linker
+/// writes them: those it fills with an address the file gives are read-only here, and so are all others it then seals.
+pub(super) fn ppc32_operations(binary: &rampage_loaders::Binary) -> Vec<WorkerOperation> {
+    if binary.arch != rampage_arch::Arch::PowerPc
+        || binary.format != rampage_loaders::Format::Elf
+        || binary.relocated().is_some()
+    {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    if !binary.has_dynamic_section() {
+        // The linker has filled the table in.
+        let tables = binary.sections.iter().filter(|section| section.name == ".got2" && section.size > 0);
+        ranges.extend(tables.map(|section| (section.address, section.address.saturating_add(section.size - 1))));
+    }
+    let sealed = binary.sealed_range().unwrap_or_default();
+    for (address, _) in binary.loaded_pointers().words {
+        if !binary.in_global_offset_table(address) && !sealed.contains(&address) {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == address => *last = address + 3,
+            _ => ranges.push((address, address + 3)),
+        }
+    }
+    let table = ranges.into_iter().take(MAX_LITERAL_RANGES);
+    let table = table.map(|(first, last)| WorkerOperation::ReadOnlyRange { first, last, read_only: true });
+    std::iter::once(WorkerOperation::FoldReadOnly { enabled: true }).chain(table).collect()
 }
 
 /// A MIPS image's global GOT entries for functions it defines: a shared library calls its exported functions

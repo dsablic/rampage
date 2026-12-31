@@ -93,3 +93,22 @@ fn a_format_string_says_which_registers_and_slots_are_arguments_on_linux() {
         }
     }
 }
+
+/// Position-independent 32-bit PowerPC code reaches imports, strings and variables from a register it sets from its own
+/// address, by words the dynamic linker fills in.
+#[test]
+fn stripped_powerpc_code_shows_its_imports_and_strings() {
+    for name in ["ppc", "ppc-pic"] {
+        let path = format!("{}/../../tests/fixtures/bin/import-stubs-{name}.elf", env!("CARGO_MANIFEST_DIR"));
+        let project = Project::new(rampage_loaders::Binary::open(&path).unwrap());
+        let functions = rampage_analysis::functions::analyze(&project.binary).unwrap().functions;
+        let code: String =
+            functions.iter().map(|function| project.decompile(function.address).unwrap().code).collect::<String>();
+        let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        for call in
+            ["printf@plt(\"%s\\n\",param_1);", "printf@plt(\"100%%\\n\");", "sscanf@plt(param_1,\"%d %*d %3[]x] %d\",&"]
+        {
+            assert!(code.contains(call), "{name}: {call}\n{code}");
+        }
+    }
+}
