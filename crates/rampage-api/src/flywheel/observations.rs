@@ -303,7 +303,9 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("rampage-observations-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let store = ObservationStore::new(directory.clone());
-        let binary = std::env::current_exe().unwrap();
+        // Not this test's executable, which a debug build makes larger than what is hashed.
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/bin");
+        let binary = std::path::Path::new(fixtures).join("hello-arm64.elf");
         let evidence = json!([{ "source": "debugger_stop", "detail": "stopped at 0x401000 after break main" }]);
         let ok = store
             .record(json!({ "path": binary, "kind": "function_start", "address": "0x401000", "evidence": evidence }))

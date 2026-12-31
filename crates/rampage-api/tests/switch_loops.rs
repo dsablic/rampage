@@ -1,6 +1,5 @@
-//! Switches and functions nothing refers to in stripped PowerPC, z/Architecture and RISC-V programs:
-//! tests/fixtures/src/switch-loop.c
-//! and unreferenced-ppc.s.
+//! Switches and functions nothing refers to in stripped 64-bit MIPS, PowerPC, z/Architecture and RISC-V programs:
+//! tests/fixtures/src/switch-loop.c and unreferenced-ppc.s.
 
 use std::collections::BTreeSet;
 
@@ -18,6 +17,7 @@ fn open(name: &str) -> Project {
 #[test]
 fn a_switch_in_a_loop_leads_to_the_calls_of_its_cases() {
     for (name, serve, called) in [
+        ("switch-loop-mips64el", 0x104f0, [0x10648, 0x106c0, 0x10738, 0x107b0, 0x10828, 0x108a0]),
         ("switch-loop-ppc", 0x102b4, [0x1037c, 0x103ec, 0x10460, 0x104d4, 0x10548, 0x105bc]),
         ("switch-loop-ppc64le", 0x10400, [0x104f0, 0x10580, 0x10620, 0x106c0, 0x10760, 0x10800]),
         ("switch-loop-s390x", 0x13c0, [0x1490, 0x14d0, 0x1510, 0x1550, 0x1590, 0x15d0]),

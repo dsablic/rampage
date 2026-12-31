@@ -433,6 +433,34 @@ fn a_powerpc_switch_jumps_through_the_count_register() {
 }
 
 #[test]
+fn a_mips64_switch_finds_its_table_and_index_in_the_stack_frame() {
+    let layout = |code: &[&str]| {
+        let table = switch_table(Target::new(Arch::Mips64), &code.concat())?;
+        Some((table.guard, table.table, table.entries, table.entry_size, table.base))
+    };
+    let set = "0200053c602ca264"; // lui $a1, 2; daddiu $v0, $a1, 0x2c60
+    let spill = "4800a2ff"; // sd $v0, 0x48($sp)
+    let compare = "0b00822c0f00401000000000"; // sltiu $v0, $a0, 11; beqz $v0; nop
+    let reload = "4800a3df"; // ld $v1, 0x48($sp)
+    // dsll $a0, $a0, 3; daddu $v0, $v1, $a0; ld $v0, 0($v0); jr $v0
+    let dispatch = "f82004002d106400000042dc08004000";
+    let found = Some((0x100c, 0x2_2c60, 11, 8, None));
+    assert_eq!(layout(&[set, spill, compare, reload, dispatch]), found);
+    // Something else is stored there, or in one of its bytes; the byte before it is another's.
+    for (store, expected) in [("4800a7ff", None), ("4f00a7a3", None), ("4700a7a3", found)] {
+        assert_eq!(layout(&[set, spill, compare, store, reload, dispatch]), expected, "{store}");
+    }
+    // andi $v0, $a0, 255; sltiu $v0, $v0, 5; beqz $v0; nop; andi $a0, $a0, 255: the flag replaces the copy compared.
+    let byte = "ff0082300500422c0f00401000000000ff008430";
+    assert_eq!(layout(&[set, spill, byte, reload, dispatch]), Some((0x1010, 0x2_2c60, 5, 8, None)));
+    // lbu $a0, 0($a2), compared or with a case for each value.
+    let load = "0000c490";
+    assert_eq!(layout(&[set, spill, load, compare, reload, dispatch]), Some((0x1010, 0x2_2c60, 11, 8, None)));
+    assert_eq!(layout(&[set, spill, load, reload, dispatch]), Some((0x1014, 0x2_2c60, 256, 8, None)));
+    assert_eq!(layout(&[set, spill, reload, dispatch]), None);
+}
+
+#[test]
 fn a_powerpc64_switch_masks_and_shifts_at_once() {
     let layout = |hex: &str| {
         let table = switch_table(big_endian(Arch::PowerPc64), hex)?;
@@ -443,6 +471,9 @@ fn a_powerpc64_switch_masks_and_shifts_at_once() {
     let dispatch = "7c691aaa7c634a147c6903a64e800420";
     let byte = format!("3d2000025464063e2804000541810040786315a8{dispatch}");
     assert_eq!(layout(&byte), Some((0x1008, 0x2_0000, 6, 4, Some(0x2_0000))));
+    // cmplwi r3, 5; bgtlr; sldi r3, r3, 2: the function returns where the index is out of range.
+    let returns = format!("3d200002280300054d81002078631764{dispatch}");
+    assert_eq!(layout(&returns), Some((0x1004, 0x2_0000, 6, 4, Some(0x2_0000))));
     // rldic r3, r3, 2, 59
     let bits = format!("3d200002786316e8{dispatch}");
     assert_eq!(layout(&bits), Some((0x1004, 0x2_0000, 8, 4, Some(0x2_0000))));

@@ -11,6 +11,9 @@
 //! SPARC, m68k, PowerPC and z/Architecture compare, and branch on condition codes: those are registers here too, whose
 //! numbers no other
 //! has. RISC-V compares and branches in one instruction, often a copy of the index.
+//!
+//! So are the words of the stack frame that 64-bit MIPS and PowerPC code keeps an index or a table's address in
+//! ([`stack_slot`]).
 
 use crate::{JumpTable, MAX_JUMP_TABLE_ENTRIES, TargetWidth};
 
@@ -77,6 +80,10 @@ pub(crate) enum Op {
         size: u8,
         signed: bool,
     },
+    /// Loads a byte and clears the rest of the register.
+    LoadByte {
+        to: u16,
+    },
     /// Loads entry `index << shift` bytes behind `base`.
     LoadIndexed {
         to: u16,
@@ -124,16 +131,37 @@ pub(crate) const LOADED: u16 = u16::MAX - 4;
 pub(crate) const fn condition_field(field: u16) -> u16 {
     u16::MAX - 16 - field
 }
+/// The numbers of the words in a stack frame, above every register's.
+const STACK_SLOTS: std::ops::Range<u16> = 0x2000..0xe000;
+/// How far from a stack register a word may lie to have a number.
+const FRAME: u16 = 0x6000;
+
+/// The number of the word whose low byte lies `offset` from stack register `which` (the first or the second).
+pub(crate) fn stack_slot(which: usize, offset: i64) -> Option<u16> {
+    let offset = u16::try_from(offset).ok().filter(|&offset| offset < FRAME)?;
+    Some(STACK_SLOTS.start + u16::try_from(which).ok().filter(|&which| which < 2)? * FRAME + offset)
+}
+
+/// Whether a number is that of a word in the stack frame.
+pub(crate) fn is_stack_slot(register: u16) -> bool {
+    STACK_SLOTS.contains(&register)
+}
+
 /// The number for `zero` where no register always reads zero.
 pub(crate) const NO_ZERO: u16 = u16::MAX - 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Known {
     Constant(u64),
+    /// A constant read back from the stack frame. A call may have changed it there, if it got the address: good enough
+    /// for a table, whose entries have to make sense, but not for an address the code refers to.
+    Reloaded(u64),
     /// The same number as in another register, at least in its low 32 bits: a range check of one bounds both.
     SameAs(u16),
     /// The low byte of another register: a range check of it bounds that one's low byte too.
     LowByteOf(u16),
+    /// A byte that was loaded, below 256: what a `switch` with a case for every value goes by.
+    Byte,
     /// Its low byte is below `entries`.
     LowByteBelow {
         entries: u64,
@@ -201,7 +229,7 @@ impl Known {
 
     /// Whether this says nothing of the register's value by itself.
     fn relates(&self) -> bool {
-        matches!(self, Known::SameAs(_) | Known::LowByteOf(_) | Known::LowByteBelow { .. })
+        matches!(self, Known::SameAs(_) | Known::LowByteOf(_) | Known::LowByteBelow { .. } | Known::Byte)
     }
 }
 
@@ -224,11 +252,23 @@ pub(crate) struct Switches {
     table: Option<JumpTable>,
     /// Capstone's id of `$zero`.
     zero: u16,
+    /// Addresses have 64 bits, not 32.
+    wide: bool,
 }
 
 impl Switches {
     pub(crate) fn new(zero: u16) -> Self {
-        Self { known: Vec::new(), taken: None, table: None, zero }
+        Self { known: Vec::new(), taken: None, table: None, zero, wide: false }
+    }
+
+    /// For code that may lie above the first 4 GB, as 64-bit MIPS programs do.
+    pub(crate) fn wide(self) -> Self {
+        Self { wide: true, ..self }
+    }
+
+    /// The highest address, which a register's value may not exceed.
+    pub(crate) fn highest(&self) -> u64 {
+        if self.wide { u64::MAX } else { u64::from(u32::MAX) }
     }
 
     /// Capstone's id of `$zero`, which always reads zero.
@@ -273,6 +313,11 @@ impl Switches {
         self.table = None;
     }
 
+    /// Forgets that `registers` hold a byte, as something this does not follow compares one.
+    pub(crate) fn forget_bytes(&mut self, registers: impl Iterator<Item = u16>) {
+        forget_bytes(&mut self.known, self.zero, registers);
+    }
+
     /// Whether the run has set `register` to a constant.
     pub(crate) fn is_constant(&self, register: u16) -> bool {
         matches!(get(&self.known, self.zero, register), Some(Known::Constant(_)))
@@ -289,13 +334,23 @@ impl Switches {
     /// Takes over what the address tracker found the instruction last stepped to put in `registers`, so that it holds
     /// across joins too.
     pub(crate) fn learn(&mut self, registers: &[u16], value: &dyn Fn(u16) -> Option<u64>) {
+        let highest = self.highest();
         for &register in registers {
-            let Some(value) = value(register).filter(|&value| value <= u64::from(u32::MAX)) else { continue };
+            let Some(value) = value(register).filter(|&value| value <= highest) else { continue };
             set(&mut self.known, self.zero, register, Known::Constant(value));
             if let Some((taken, _)) = &mut self.taken {
                 set(taken, self.zero, register, Known::Constant(value));
             }
         }
+    }
+
+    /// The words known in the stack frame whose low byte lies in `offsets` from stack register `which`.
+    pub(crate) fn stack_slots(&self, which: usize, offsets: std::ops::Range<i64>) -> Vec<u16> {
+        let first = STACK_SLOTS.start + which as u16 * FRAME;
+        let offset = |slot: u16| slot.checked_sub(first).filter(|&offset| offset < FRAME).map(i64::from);
+        let taken = self.taken.iter().flat_map(|(known, _)| known);
+        let known = self.known.iter().chain(taken).flat_map(|(register, known)| [Some(*register), known.about()]);
+        known.flatten().filter(|&slot| offset(slot).is_some_and(|offset| offsets.contains(&offset))).collect()
     }
 
     /// Forgets the registers that `keep` does not name.
@@ -319,10 +374,11 @@ impl Switches {
     ) {
         self.table = None;
         let zero = self.zero;
+        let mask = self.highest();
         // A delay slot runs on the taken path too; after the last one, the taken path has left the run.
         self.taken = match self.taken.take() {
             Some((mut taken, left)) if left > 0 => {
-                apply(&mut taken, zero, op, writes, address, value, isa_bit, alignment);
+                apply(&mut taken, zero, mask, op, writes, address, value, isa_bit, alignment);
                 Some((taken, left - 1))
             }
             _ => None,
@@ -353,11 +409,21 @@ impl Switches {
             if let Some(entries) = entries.filter(|&count| count > 0 && count <= MAX_JUMP_TABLE_ENTRIES) {
                 let bounded = if below != unless { &mut taken } else { &mut self.known };
                 bound(bounded, zero, index, entries, address);
+            } else {
+                // With a bound that some other block may set.
+                for known in [&mut self.known, &mut taken] {
+                    forget_bytes(known, zero, [left, right].into_iter());
+                }
             }
             self.taken = Some((taken, slots));
             return;
         }
-        self.table = apply(&mut self.known, zero, op, writes, address, value, isa_bit, alignment);
+        if let Op::SetBelow { index, bound: Bound::Register(last) | Bound::Through(last), .. } = op
+            && value_of(&self.known, zero, last, value).is_none()
+        {
+            self.forget_bytes([index, last].into_iter());
+        }
+        self.table = apply(&mut self.known, zero, mask, op, writes, address, value, isa_bit, alignment);
     }
 }
 
@@ -393,7 +459,32 @@ fn bound_low_byte(known: &mut Registers, zero: u16, index: u16, entries: u64, gu
     for register in bytes.collect::<Vec<_>>() {
         set(known, zero, register, Known::Bounded { entries, guard });
     }
-    set(known, zero, index, Known::LowByteBelow { entries, guard });
+    let whole = is_byte(known, zero, index);
+    set(
+        known,
+        zero,
+        index,
+        if whole { Known::Bounded { entries, guard } } else { Known::LowByteBelow { entries, guard } },
+    );
+}
+
+/// Forgets that `registers`, or what they are copies of, hold a byte.
+fn forget_bytes(known: &mut Registers, zero: u16, registers: impl Iterator<Item = u16>) {
+    for register in registers {
+        let origin = match get(known, zero, register) {
+            Some(Known::SameAs(origin)) => origin,
+            _ => register,
+        };
+        known.retain(|&(register, value)| register != origin || value != Known::Byte);
+    }
+}
+
+/// Whether `register` holds a byte that was loaded, or a copy of one.
+fn is_byte(known: &Registers, zero: u16, register: u16) -> bool {
+    match get(known, zero, register) {
+        Some(Known::SameAs(origin)) => get(known, zero, origin) == Some(Known::Byte),
+        known => known == Some(Known::Byte),
+    }
 }
 
 fn get(known: &Registers, zero: u16, register: u16) -> Option<Known> {
@@ -406,7 +497,7 @@ fn get(known: &Registers, zero: u16, register: u16) -> Option<Known> {
 /// A register's value: a constant this run set, else what `value` (the address tracker) knows.
 fn value_of(known: &Registers, zero: u16, register: u16, value: &dyn Fn(u16) -> Option<u64>) -> Option<u64> {
     match get(known, zero, register) {
-        Some(Known::Constant(constant)) => Some(constant),
+        Some(Known::Constant(constant) | Known::Reloaded(constant)) => Some(constant),
         None => value(register),
         Some(known) if known.relates() => value(register),
         Some(_) => None,
@@ -426,6 +517,7 @@ fn set(known: &mut Registers, zero: u16, register: u16, value: Known) {
 fn apply(
     known: &mut Registers,
     zero: u16,
+    mask: u64,
     op: Op,
     writes: &[u16],
     address: u64,
@@ -450,14 +542,14 @@ fn apply(
     let base_of = |base| match base {
         Base::Address(address) => Some(address),
         Base::Register { register, disp } => {
-            value_of(known, zero, register, value).map(|value| value.wrapping_add(disp as u64) & 0xffff_ffff)
+            value_of(known, zero, register, value).map(|value| value.wrapping_add(disp as u64) & mask)
         }
     };
     // Of two registers added, the one that is no constant is the index.
     let ordered = |base, index| match base {
         Base::Register { register, disp: 0 }
-            if !matches!(read(register), None | Some(Known::Constant(_)))
-                && matches!(read(index), None | Some(Known::Constant(_))) =>
+            if !matches!(read(register), None | Some(Known::Constant(_) | Known::Reloaded(_)))
+                && matches!(read(index), None | Some(Known::Constant(_) | Known::Reloaded(_))) =>
         {
             (Base::Register { register: index, disp: 0 }, register)
         }
@@ -465,15 +557,26 @@ fn apply(
     };
     let mut table = None;
     let result = match op {
-        Op::Constant { to, value } => Some((to, Known::Constant(value & 0xffff_ffff))),
+        Op::Constant { to, value } => Some((to, Known::Constant(value & mask))),
         Op::SetBelow { to, index, bound } => {
             let count = match bound {
                 Bound::Immediate(bound) => Some(bound & 0xffff_ffff),
                 Bound::Register(register) => value_of(known, zero, register, value),
                 Bound::Through(register) => value_of(known, zero, register, value).map(|last| last.wrapping_add(1)),
             };
-            // A flag that replaces its index says nothing about the register afterwards.
-            entries(count).filter(|_| to != index).map(|entries| (to, Known::Below { index, entries, guard: address }))
+            // What was read from the stack frame is compared for all that reads it, and the flag may replace a copy
+            // of the index. One that replaces the index itself says nothing about the register afterwards.
+            let guard = address;
+            entries(count).and_then(|entries| match get(known, zero, index) {
+                Some(Known::SameAs(origin)) if to == index || is_stack_slot(origin) => {
+                    Some((to, Known::Below { index: origin, entries, guard }))
+                }
+                Some(Known::LowByteOf(index)) if to != index && entries <= 256 => {
+                    Some((to, Known::LowByteTest { index, entries, guard }))
+                }
+                _ if to != index => Some((to, Known::Below { index, entries, guard })),
+                _ => None,
+            })
         }
         Op::SetLowByteBelow { to, index, entries: count } => {
             entries(Some(count)).map(|entries| (to, Known::LowByteTest { index, entries, guard: address }))
@@ -488,6 +591,13 @@ fn apply(
                 _ => None,
             };
             match (range, shift) {
+                (None, 0) if is_byte(known, zero, from) => match get(known, zero, from) {
+                    Some(Known::Byte) if to != from => Some((to, Known::SameAs(from))),
+                    same => same.map(|same| (to, same)),
+                },
+                (None, 1..=3) if is_byte(known, zero, from) => {
+                    Some((to, Known::Scaled { entries: 256, guard: address, shift }))
+                }
                 (Some((entries, guard)), 0) => Some((to, Known::Bounded { entries, guard })),
                 (Some((entries, guard)), 1..=3) => Some((to, Known::Scaled { entries, guard, shift })),
                 (None, 0) if to != from => Some((to, Known::LowByteOf(from))),
@@ -497,6 +607,9 @@ fn apply(
         Op::ShiftLeft { to, from, amount } => match read(from) {
             Some(Known::Bounded { entries, guard }) if amount <= 3 || amount == 32 => {
                 Some((to, Known::Scaled { entries, guard, shift: amount }))
+            }
+            None if (1..=3).contains(&amount) && is_byte(known, zero, from) => {
+                Some((to, Known::Scaled { entries: 256, guard: address, shift: amount }))
             }
             _ => None,
         },
@@ -512,13 +625,17 @@ fn apply(
         },
         Op::Add { to, left, right } => add(left, right).or_else(|| add(right, left)).map(|known| (to, known)),
         Op::Move { to, from } => match get(known, zero, from) {
+            Some(Known::SameAs(origin)) if origin == to => None,
+            Some(Known::Byte) if to != from => Some((to, Known::SameAs(from))),
+            Some(Known::Constant(value)) if is_stack_slot(from) => Some((to, Known::Reloaded(value))),
             Some(known) => Some((to, known)),
             None if to != from => Some((to, Known::SameAs(from))),
             None => None,
         },
+        Op::LoadByte { to } => Some((to, Known::Byte)),
         Op::Load { to, base, disp, size, signed } => match read(base) {
             Some(Known::Slot { table, entries, guard, shift }) if size >= 2 && size == 1 << shift => {
-                let table = table.wrapping_add(disp as u64) & 0xffff_ffff;
+                let table = table.wrapping_add(disp as u64) & mask;
                 Some((to, Known::Entry { table, entries, guard, size, signed }))
             }
             _ => None,
@@ -568,7 +685,7 @@ fn apply(
                 base,
                 shift: 0,
                 alignment,
-                target_width: TargetWidth::Bits32,
+                target_width: if mask == u64::MAX { TargetWidth::Bits64 } else { TargetWidth::Bits32 },
                 isa_bit,
                 open_ended: false,
             });

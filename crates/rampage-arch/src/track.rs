@@ -299,6 +299,11 @@ impl Tracker {
         found
     }
 
+    /// The registers through which a function's stack slots are addressed.
+    pub(crate) fn stack_registers(&self) -> &[u16] {
+        &self.stack_registers
+    }
+
     /// The registers a call leaves alone, and whether the instruction last stepped ends one that may change the others.
     pub(crate) fn after_call(&self) -> (&[u16], Option<bool>) {
         (&self.callee_saved, self.returned)

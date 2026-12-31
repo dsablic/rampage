@@ -2701,6 +2701,12 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-31) The decompiler gets every switch discovery followed (`WorkerOperation::SwitchCases`, before only
   those with a hidden bound), and masks bound an index (`Op::LowBits`). Left: tables GCC writes no comparison for, as it
   knows the range from what is assigned (three in `lrzip` for RISC-V, from `li t4, 7`).
+- [x] (2026-12-31) Switches on 64-bit MIPS in discovery, with table addresses and indexes in the stack frame
+  (`switches::stack_slot`), and bytes with a case for each value (`Known::Byte`), there and on PowerPC. Left: on 32-bit
+  MIPS the frame, masks and facts across calls; two dispatches in `patch` whose facts get lost at a join.
+- [ ] MIPS: a call through `$t9` in a block where paths join, each of which loaded the same import (`exit` in `xz`'s
+  `tuklib_exit`), stays an indirect call in discovery, so the function is not known to never return and its callers' C
+  runs on into the function behind them.
 - [x] (2026-12-31) Switches on s390x in discovery (`s390x_switch_op`): 27% more of Debian's `bc`. There is no
   specification to decompile it with.
 - [ ] PowerPC64 leftovers: images with several tables of contents,

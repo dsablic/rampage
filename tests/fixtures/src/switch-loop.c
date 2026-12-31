@@ -1,6 +1,6 @@
 // A program whose only function with work to do is passed on as a pointer, and jumps through a table to the calls it
-// makes: built for 32-bit PowerPC, 64-bit PowerPC and RISC-V by build-switch-loop.sh, position-independent and
-// stripped, with imports from a library made of the same source.
+// makes: built for 64-bit MIPS, both PowerPCs, RISC-V and z/Architecture by build-switch-loop.sh,
+// position-independent and stripped, with imports from a library made of the same source.
 
 #ifdef SUPPORT_LIBRARY
 

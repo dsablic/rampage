@@ -79,6 +79,7 @@ impl CapstoneDisassembler {
         let tracker = Tracker::new(target.arch, &engine, target.global_pointer, target.got.clone());
         let switches = match target.arch {
             Arch::Mips => track::register_named(&engine, "zero").map(Switches::new),
+            Arch::Mips64 => track::register_named(&engine, "zero").map(|zero| Switches::new(zero).wide()),
             Arch::Sparc | Arch::Sparc64 => track::register_named(&engine, "g0").map(Switches::new),
             Arch::Riscv32 | Arch::Riscv64 => track::register_named(&engine, "zero").map(Switches::new),
             Arch::M68k | Arch::PowerPc | Arch::PowerPc64 | Arch::S390x => Some(Switches::new(switches::NO_ZERO)),
@@ -197,14 +198,16 @@ fn mips(mnemonic: &str, operands: &str, is_branch: bool) -> Option<Branch> {
     branch(kind, false)
 }
 
-/// What a MIPS32 instruction does towards a switch dispatch ([`crate::switches`]).
-fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero: u16) -> switches::Op {
+/// What a MIPS instruction does towards a switch dispatch ([`crate::switches`]).
+fn mips_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero: u16) -> switches::Op {
     use switches::{Bound, Op};
     use track::Operand::{Immediate as I, Memory as M, Register as R};
     let load = |size, signed| match *operands {
         [R(to), M { base, index: 0, disp }] => Op::Load { to, base, disp, size, signed },
         _ => Op::Other,
     };
+    let shift = |to, from, amount| u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount });
+    let right = |to, from, amount| u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftRight { to, from, amount });
     match (mnemonic, operands) {
         ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
         ("sltiu", &[R(to), R(index), I(bound)]) => Op::SetBelow { to, index, bound: Bound::Immediate(bound as u64) },
@@ -219,14 +222,23 @@ fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zer
         {
             Op::Branch { flag: if left == zero { right } else { left }, taken_if_zero: mnemonic == "beq" }
         }
-        ("sll", &[R(to), R(from), I(amount)]) => {
-            u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount })
-        }
-        ("addu", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
+        ("sll", &[R(to), R(from), I(0)]) | ("dext", &[R(to), R(from), I(0), I(32)]) => Op::Move { to, from },
+        ("dext" | "ext", &[R(to), R(from), I(0), I(bits)]) => low_bits(to, from, bits, 0),
+        ("andi", &[R(to), R(from), I(mask)]) => switches::and(to, from, mask),
+        ("sll" | "dsll", &[R(to), R(from), I(amount)]) => shift(to, from, amount),
+        ("dsll32", &[R(to), R(from), I(amount)]) => shift(to, from, amount + 32),
+        ("dsrl", &[R(to), R(from), I(amount)]) => right(to, from, amount),
+        ("dsrl32", &[R(to), R(from), I(amount)]) => right(to, from, amount + 32),
+        ("addu" | "daddu", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
         // `addiu`/`ori` from `$zero` is how MIPS32 spells `li`.
-        ("addiu" | "ori", &[R(to), R(from), I(value)]) if from == zero => Op::Constant { to, value: value as u64 },
+        ("addiu" | "daddiu" | "ori", &[R(to), R(from), I(value)]) if from == zero => {
+            Op::Constant { to, value: value as u64 }
+        }
         ("move", &[R(to), R(from)]) => Op::Move { to, from },
+        ("lbu", &[R(to), ..]) => Op::LoadByte { to },
+        ("ld", _) => load(8, false),
         ("lw", _) => load(4, true),
+        ("lwu", _) => load(4, false),
         ("lh", _) => load(2, true),
         ("lhu", _) => load(2, false),
         ("jr", &[R(register)]) if flow == Flow::IndirectJump => Op::Jump { register },
@@ -234,11 +246,50 @@ fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zer
     }
 }
 
+/// What a load or store of a word in the stack frame does towards a switch dispatch, through which of the `stack`
+/// registers, and where the low bytes of the words lie that it changes.
+fn stack_access(
+    mnemonic: &str,
+    operands: &[track::Operand],
+    stack: &[u16],
+    big_endian: bool,
+) -> Option<(switches::Op, usize, std::ops::Range<i64>)> {
+    let &[track::Operand::Register(register), track::Operand::Memory { base, index: 0, disp }] = operands else {
+        return None;
+    };
+    let which = stack.iter().position(|&register| register == base)?;
+    let (stores, size) = match mnemonic {
+        "ld" => (false, 8),
+        "lw" | "lwu" | "lwz" | "lwa" => (false, 4),
+        "sd" | "sdc1" | "std" | "stdu" | "stfd" => (true, 8),
+        "sw" | "swc1" | "stw" | "stwu" | "stfs" => (true, 4),
+        "sh" | "sth" => (true, 2),
+        "sb" | "stb" => (true, 1),
+        // Vectors, and `stmw` of up to 32 registers.
+        _ if mnemonic.starts_with('s') => (true, 128),
+        _ => return None,
+    };
+    let slot = switches::stack_slot(which, if big_endian { disp.checked_add(size - 1)? } else { disp });
+    let copies = matches!(mnemonic, "sd" | "std" | "sw" | "stw");
+    let op = match slot {
+        Some(slot) if !stores => switches::Op::Move { to: register, from: slot },
+        Some(slot) if copies => switches::Op::Move { to: slot, from: register },
+        _ => switches::Op::Other,
+    };
+    // A word has up to 8 bytes.
+    let changed = match (stores, big_endian) {
+        (false, _) => 0..0,
+        (true, false) => disp.saturating_sub(7)..disp.saturating_add(size),
+        (true, true) => disp..disp.saturating_add(size + 7),
+    };
+    Some((op, which, changed))
+}
+
 /// Whether the known values of `arch`'s registers are kept across joins and calls: compilers keep a table's address in
 /// a register for as long as a loop runs.
 fn carries_constants(arch: Arch) -> bool {
-    use Arch::{PowerPc, PowerPc64, Riscv32, Riscv64, S390x, Sparc, Sparc64};
-    matches!(arch, PowerPc | PowerPc64 | Riscv32 | Riscv64 | S390x | Sparc | Sparc64)
+    use Arch::{Mips64, PowerPc, PowerPc64, Riscv32, Riscv64, S390x, Sparc, Sparc64};
+    matches!(arch, Mips64 | PowerPc | PowerPc64 | Riscv32 | Riscv64 | S390x | Sparc | Sparc64)
 }
 
 /// The operation of `to = (from & ((1 << bits) - 1)) << shift` for operands of an instruction that masks and shifts.
@@ -332,6 +383,8 @@ fn powerpc_switch_op(
             "ble" => Op::Branch { flag: condition, taken_if_zero: false },
             _ => Op::Other,
         },
+        // `if (x > 8) return;`
+        _ if mnemonic.trim_end_matches(['+', '-']) == "bgtlr" => Op::Branch { flag: condition, taken_if_zero: true },
         ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
         ("mr" | "extsw", &[R(to), R(from)]) | ("clrldi", &[R(to), R(from), I(32)]) => Op::Move { to, from },
         ("clrlwi", &[R(to), R(from), I(first)]) if first >= 24 => low_bits(to, from, 32 - first, 0),
@@ -347,6 +400,7 @@ fn powerpc_switch_op(
         ("rldic", &[R(to), R(from), I(amount), I(_)]) => shift(to, from, amount),
         ("rlwinm", &[R(to), R(from), I(amount), I(_), I(last)]) if last == 31 - amount => shift(to, from, amount),
         ("add", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
+        ("lbz" | "lbzx", &[R(to), ..]) => Op::LoadByte { to },
         ("lwz" | "lwzx", _) => load(4, false),
         ("lwa" | "lwax", _) => load(4, true),
         ("ld" | "ldx", _) => load(8, false),
@@ -385,6 +439,7 @@ fn riscv_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero
         ("srli", &[R(to), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftRight { to, from: to, amount }),
         ("add", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
         ("add", &[R(to), R(right)]) => Op::Add { to, left: to, right },
+        ("lbu", &[R(to), ..]) => Op::LoadByte { to },
         ("lw", _) => load(4, true),
         ("lwu", _) => load(4, false),
         ("ld", _) => load(8, false),
@@ -852,6 +907,8 @@ impl Disassembler for CapstoneDisassembler {
                 let first;
                 (first, second) = s390x_switch_op(mnemonic, &operands, flow);
                 first
+            } else if arch == Arch::Mips64 {
+                mips_switch_op(mnemonic, &operands, flow, switches.zero())
             } else {
                 if mnemonic.starts_with("cmp")
                     || mnemonic.starts_with("cr")
@@ -877,18 +934,38 @@ impl Disassembler for CapstoneDisassembler {
                 self.count_register
                     .map_or(switches::Op::Other, |count| powerpc_switch_op(mnemonic, &operands, flow, count, field))
             };
+            let highest = switches.highest();
             let value = |register| self.tracker.value(register).map(|(value, _)| value);
-            let value = |register| value(register).filter(|&value| value <= u64::from(u32::MAX));
-            let alignment = if matches!(arch, Arch::PowerPc | Arch::PowerPc64) { 4 } else { 2 };
+            let value = |register| value(register).filter(|&value| value <= highest);
+            // An index or a table's address kept in the stack frame.
+            let stack = self.tracker.stack_registers();
+            for (which, _) in stack.iter().enumerate().filter(|(_, register)| writes.contains(register)) {
+                changed.extend(switches.stack_slots(which, i64::MIN..i64::MAX));
+            }
+            if op == switches::Op::Other && !matches!(mnemonic, "beq" | "bne" | "beqz" | "bnez") {
+                switches.forget_bytes(operands.iter().filter_map(|operand| match *operand {
+                    track::Operand::Register(register) => Some(register),
+                    _ => None,
+                }));
+            }
+            let op = match stack_access(mnemonic, &operands, stack, self.target.big_endian) {
+                Some((op, which, stored)) => {
+                    changed.extend(switches.stack_slots(which, stored));
+                    op
+                }
+                None => op,
+            };
+            let alignment = if matches!(arch, Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64) { 4 } else { 2 };
+            let slots = arch.delay_slots();
             if let Some(second) = second {
                 switches.step(op, &[], address, &value, false, alignment, 0);
                 switches.step(second, &changed, address, &value, false, alignment, 0);
             } else {
-                switches.step(op, &changed, address, &value, false, alignment, 0);
+                switches.step(op, &changed, address, &value, false, alignment, slots);
             }
         } else if let Some(switches) = &mut self.switches {
             let op =
-                if is_call { switches::Op::Call } else { mips32_switch_op(mnemonic, &operands, flow, switches.zero()) };
+                if is_call { switches::Op::Call } else { mips_switch_op(mnemonic, &operands, flow, switches.zero()) };
             let tracker = &self.tracker;
             let value = |register| tracker.value(register).map(|(value, _)| value);
             // In an image that also holds MIPS16e code, an odd target enters it.
@@ -919,7 +996,7 @@ impl Disassembler for CapstoneDisassembler {
             switches.learn(&writes, &value);
             let (kept, returned) = self.tracker.after_call();
             if returned == Some(true) {
-                switches.retain(|register| kept.contains(&register));
+                switches.retain(|register| kept.contains(&register) || switches::is_stack_slot(register));
             }
             if returned.is_some() {
                 switches.learn(kept, &value);

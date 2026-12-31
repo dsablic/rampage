@@ -670,6 +670,7 @@
     "../bin/used-results-arm.elf": "ARM C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-mips.elf": "MIPS C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-x86_64.elf": "x86-64 C whose callers show what it returns (build-used-results.sh)",
+    "../bin/switch-loop-mips64el.elf": "clang 18 -O2, mips64el-linux-gnuabi64, stripped (build-switch-loop.sh)",
     "../bin/switch-loop-ppc.elf": "clang 18 -O2, powerpc-linux-gnu, stripped (build-switch-loop.sh)",
     "../bin/switch-loop-ppc64le.elf": "clang 18 -O2, powerpc64le-linux-gnu, stripped (build-switch-loop.sh)",
     "../bin/switch-loop-riscv64.elf": "clang 18 -O2, riscv64-linux-gnu, stripped (build-switch-loop.sh)",

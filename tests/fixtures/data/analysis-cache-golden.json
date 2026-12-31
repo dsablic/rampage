@@ -1,5 +1,5 @@
 {
-  "version": 65,
+  "version": 66,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -183,8 +183,9 @@
     "bin/startup-init-thumb.elf": "4e2d7ed5e41e5098ce04b8ef3e28f8a5f5d533e1da076714db5538681cfa8395",
     "bin/startup-init-x64-pie.elf": "3fc2499030cf9dacb5c72fd0378ad7d4faf793512e69aeafa75e34e440dfdc58",
     "bin/static-got-mips.elf": "f80fee2d98a9e9c7677d002fbbf11f2d27bd7a3cd7b05114fce0526c033d8810",
-    "bin/static-got-mips64el.elf": "ff66ab3c700088bece0d2d430361bd1513050aa5198d879dd5fbdc238e1f2d7f",
+    "bin/static-got-mips64el.elf": "f2ae7007996f74c04f800104e4dfef153dc58baead29a1e457ba5663fc4e91be",
     "bin/switch-inverse-arm64.so": "408dae4208a8664fa8be9d415677b20a541d0ae4fbeeffd52772c30f73802c25",
+    "bin/switch-loop-mips64el.elf": "894ddd91fb69794d9005ee2e4a53358e769fc6624bc44edd3e0654315f5be16a",
     "bin/switch-loop-ppc.elf": "0942a7ef1d1ef1605e84ebf1ae88a4490fff19ca6b82e1f8d93b03a4b0de1de7",
     "bin/switch-loop-ppc64le.elf": "57b7cd24b26e503e4d80025f7e37208c6978961928918199b0a6fb72fa428d12",
     "bin/switch-loop-riscv64.elf": "12a7680c228dfe6c1ff73fe9b88b3158d2f84336f9552eb76419f768b07da6d5",
