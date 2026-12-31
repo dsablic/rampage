@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rampage_analysis::discover::{Program, XrefKind};
 use rampage_analysis::functions::stub_names;
 use rampage_arch::{Arch, LOCAL_ENTRY};
-use rampage_decompiler::worker::WorkerOperation;
+use rampage_decompiler::worker::{WorkerOperation, pack_addresses};
 use rampage_loaders::Binary;
 
 use super::context;
@@ -18,6 +18,8 @@ use crate::{Project, annotations::Annotations};
 pub(super) struct CallTargets {
     stubs: Vec<(u64, u64)>,
     sites: Vec<(u64, u64)>,
+    /// The calls through a register of an import that never returns.
+    last: Vec<u64>,
 }
 
 impl CallTargets {
@@ -27,9 +29,11 @@ impl CallTargets {
         self.sites.iter().map(|&(_, target)| target)
     }
 
-    pub(super) fn operation(self) -> Option<WorkerOperation> {
-        let Self { stubs, sites } = self;
-        (!stubs.is_empty() || !sites.is_empty()).then_some(WorkerOperation::CallTargets { stubs, sites })
+    pub(super) fn operations(self) -> impl Iterator<Item = WorkerOperation> {
+        let Self { stubs, sites, last } = self;
+        let targets = (!stubs.is_empty() || !sites.is_empty()).then_some(WorkerOperation::CallTargets { stubs, sites });
+        let last = (!last.is_empty()).then(|| WorkerOperation::FinalCalls { packed: pack_addresses(&last) });
+        targets.into_iter().chain(last)
     }
 }
 
@@ -48,7 +52,8 @@ pub(super) fn known(
     stubs.extend(binary.target().local_entries.iter().map(|&first| (first + LOCAL_ENTRY, first)));
     stubs.sort_unstable();
     stubs.dedup_by_key(|&mut (from, _)| from);
-    CallTargets { stubs, sites: register_calls(binary, program, functions) }
+    let (sites, last) = register_calls(binary, program, functions);
+    CallTargets { stubs, sites, last }
 }
 
 /// The PLT stubs of functions the image itself exports, with the function, in address order.
@@ -69,10 +74,15 @@ fn own_stubs(binary: &Binary, functions: &BTreeMap<u64, String>) -> Vec<(u64, u6
 }
 
 /// Calls and jumps through a register with the function discovery found each to go to, in address order: MIPS's through
-/// the one that holds the callee's address in position-independent code, and RISC-V's `auipc` and `jalr`.
-fn register_calls(binary: &Binary, program: &Program, functions: &BTreeMap<u64, String>) -> Vec<(u64, u64)> {
-    if !matches!(binary.arch, Arch::Mips | Arch::Riscv32 | Arch::Riscv64) {
-        return Vec::new();
+/// the one that holds the callee's address in position-independent code, and RISC-V's `auipc` and `jalr`. Those of
+/// imports are left out; the second list has the ones among them that never return.
+fn register_calls(
+    binary: &Binary,
+    program: &Program,
+    functions: &BTreeMap<u64, String>,
+) -> (Vec<(u64, u64)>, Vec<u64>) {
+    if !matches!(binary.arch, Arch::Mips | Arch::Mips64 | Arch::Riscv32 | Arch::Riscv64) {
+        return (Vec::new(), Vec::new());
     }
     let mut targets: BTreeMap<u64, Option<u64>> = BTreeMap::new();
     for xref in program.xrefs.iter().filter(|xref| matches!(xref.kind, XrefKind::Call | XrefKind::Jump)) {
@@ -82,16 +92,22 @@ fn register_calls(binary: &Binary, program: &Program, functions: &BTreeMap<u64, 
     let stubs: BTreeSet<u64> = stub_names(binary).into_iter().map(|(address, _)| address).collect();
     let replaced = replaced_entries(binary);
     let context_target = binary.target();
-    targets
+    let mut calls: Vec<(u64, u64)> = targets
         .into_iter()
         .filter_map(|(site, target)| Some((site, target?)))
-        .filter(|(site, target)| {
-            functions.contains_key(target)
-                && !stubs.contains(target)
-                && !replaced.contains(target)
-                && through_register(binary, *site, context::mode_at(&context_target, &program.code_modes, *site))
+        .filter(|(site, _)| {
+            through_register(binary, *site, context::mode_at(&context_target, &program.code_modes, *site))
         })
-        .collect()
+        .collect();
+    // An import is left for Ghidra to find, which names it by its slot. That is too late for one that never returns: the
+    // code behind the call has been followed by then.
+    let last = calls
+        .iter()
+        .filter(|(_, target)| stubs.contains(target) && program.noreturn.binary_search(target).is_ok())
+        .map(|&(site, _)| site)
+        .collect();
+    calls.retain(|(_, target)| functions.contains_key(target) && !stubs.contains(target) && !replaced.contains(target));
+    (calls, last)
 }
 
 /// What the global entries of a MIPS global offset table hold in the file, where their symbol is not that function. The
@@ -126,7 +142,7 @@ fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
         true => u32::from_be_bytes(bytes),
         false => u32::from_le_bytes(bytes),
     });
-    if binary.arch != Arch::Mips {
+    if !matches!(binary.arch, Arch::Mips | Arch::Mips64) {
         // `jalr rd, imm(rs1)`, with an argument in x10 to x17.
         return word.is_some_and(|word| word & 0x707f == 0x67 && !(10..=17).contains(&(word >> 15 & 31)));
     }

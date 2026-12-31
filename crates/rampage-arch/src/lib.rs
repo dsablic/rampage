@@ -656,6 +656,12 @@ pub trait Disassembler {
         None
     }
 
+    /// Whether code calls functions of its own program, or imports, through a register that an earlier block may have
+    /// loaded: worth following the register facts across blocks for.
+    fn calls_through_registers(&self) -> bool {
+        false
+    }
+
     /// Decodes one instruction. Undecodable bytes yield a `Flow::Invalid` instruction.
     ///
     /// Decoders may carry state from one instruction to the next within a straight-line run (AArch64 builds

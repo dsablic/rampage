@@ -589,6 +589,8 @@ public:
     enum class Probes { none, x86, x64, arm64 } probes = Probes::none;
     // Functions behind stubs, and where calls and jumps through a register go (rampage_decomp_call_targets).
     std::map<uintb, uintb> stubTargets, knownTargets;
+    // Calls through a register that never return, in ascending order (rampage_decomp_final_calls).
+    std::vector<uintb> finalCalls;
     // A `__builtin_setjmp`: the instruction that puts the stack pointer aside, the call or branch behind it, and where
     // it resumes (rampage_decomp_resumes).
     struct Resume {
@@ -869,6 +871,11 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             return CommentDatabaseInternal::addCommentNoDuplicate(type, function, address, text);
         }
     };
+
+    bool neverReturns(const Address &address) const override {
+        const std::vector<uintb> &calls = jumpSleigh().finalCalls;
+        return std::binary_search(calls.begin(), calls.end(), address.getOffset());
+    }
 
     Scope *buildDatabase(DocumentStorage &store) override {
         symboltab = new Database(this, true);
@@ -5016,6 +5023,16 @@ const char *rampage_decomp_far_jumps(void *h, const uint64_t *sites, size_t coun
         checkEntries(handle, sites, count);
         nativeMutation = true;
         handle->arch->jumpSleigh().farJumps.assign(sites, sites + count);
+    });
+}
+
+// Says which calls through a register never return, `count` addresses in ascending order. Replaces those given before.
+const char *rampage_decomp_final_calls(void *h, const uint64_t *sites, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        checkEntries(handle, sites, count);
+        nativeMutation = true;
+        handle->arch->jumpSleigh().finalCalls.assign(sites, sites + count);
     });
 }
 

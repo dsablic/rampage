@@ -1277,6 +1277,15 @@ see the [stability policy](docs/stability.md) for what the version promises.
   switches are followed, and functions that only relocated data names are found. Debian's `xz` for SPARC has 250
   functions in place of 12, and for m68k 261 in place of 10. In decompiled SPARC code a call's result reaches what uses
   it, strings and globals have their addresses, and each call no longer brings a warning about a removed block.
+- MIPS: a call through a register that each path to it loaded with the same function is a call of that function, not one
+  through a pointer. Functions that end in such a call of `exit` are known not to return, and the C of their callers no
+  longer runs on into the function behind them. Debian's `lrzip` for `mipsel` shows a sixth more code, as `switch`
+  tables whose address is kept across calls are followed there too; `patch` has 15 functions more.
+- MIPS: the C of a function that ends in a call of an imported function that never returns, as `__stack_chk_fail`, stops
+  there. It ran on into the functions behind it, one after the other: the C of Debian's `xz` for `mips64el` is a quarter
+  shorter, and takes 3.5 seconds instead of 21.
+- MIPS16e: the calls in the cases of a `switch` that go through a copy of the global pointer are calls of their
+  functions, and have their arguments.
 - 64-bit MIPS programs: `switch` tables are followed, and with them the code only their cases lead to: a third more of
   Debian's `bc`, a fifth more of `lrzip`. Also there and on PowerPC: tables whose address or index is kept in the stack
   frame, a `switch` with a case for each value of a byte, and one that returns at once where the value is out of range.

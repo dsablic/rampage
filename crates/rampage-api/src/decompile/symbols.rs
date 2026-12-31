@@ -203,7 +203,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     called.extend(targets.through_registers());
     called.sort_unstable();
     called.dedup();
-    operations.extend(targets.operation());
+    operations.extend(targets.operations());
     let separate = super::tail_calls::separate_functions(binary, &called, &identities);
     operations.push(WorkerOperation::CalledFunctions { packed: rampage_decompiler::worker::pack_addresses(&called) });
     operations
@@ -1380,6 +1380,10 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::FarJumps { packed } => {
                 let sites = rampage_decompiler::worker::unpack_addresses(&packed);
                 engine.set_far_jumps(&sites).map_err(|error| failure(0, "set far jumps", error))?
+            }
+            WorkerOperation::FinalCalls { packed } => {
+                let sites = rampage_decompiler::worker::unpack_addresses(&packed);
+                engine.set_final_calls(&sites).map_err(|error| failure(0, "set calls that never return", error))?
             }
             WorkerOperation::SwitchHelper { address, helper } => engine
                 .set_switch_helper(address, helper)

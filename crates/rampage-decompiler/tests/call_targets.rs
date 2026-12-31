@@ -61,6 +61,27 @@ fn a_call_through_a_register_becomes_a_direct_one() {
     assert!(code.contains("= sum(param_1,param_2,param_3);"), "{code}");
 }
 
+/// Ghidra finds out what the call goes to only once it has followed the code behind, here another function's.
+#[test]
+fn nothing_behind_a_last_call_through_a_register_is_followed() {
+    let caller = [
+        0x8f19_0000, // lw $t9, 0($t8)
+        0x0320_f809, // jalr $t9
+        0x0000_0000, // nop
+        0xac80_0000, // sw $zero, 0($a0)
+        0x03e0_0008, // jr $ra
+        0x0000_0000, // nop
+    ];
+    for (calls, followed) in [(&[][..], true), (&[0x1004][..], false)] {
+        let regions = [region(0x1000, words(&caller))];
+        let mut decompiler = Decompiler::open_regions(Arch::Mips, true, &regions).unwrap();
+        decompiler.set_final_calls(calls).unwrap();
+        let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+        assert_eq!(code.contains(" = 0;"), followed, "{code}");
+        assert_eq!(code.contains("Subroutine does not return"), !followed, "{code}");
+    }
+}
+
 #[test]
 fn a_call_to_a_stub_becomes_one_to_its_function() {
     let caller = vec![0xe8, 0xfb, 0x0f, 0, 0, 0xff, 0xc0, 0xc3]; // call 0x2000; inc eax; ret
@@ -86,6 +107,8 @@ fn targets_out_of_order_or_out_of_the_code_space_are_refused() {
         assert!(decompiler.set_call_targets(&[], &pairs).is_err());
     }
     assert!(decompiler.set_call_targets(&[], &[(0x1000, 1 << 32)]).is_err());
+    assert!(decompiler.set_final_calls(&[0x1004, 0x1000]).is_err());
+    assert!(decompiler.set_final_calls(&[1 << 32]).is_err());
 }
 
 /// A jump to a function after `add sp, sp, #n`, whose constant (shifted or not) the p-code computes in a temporary.

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use joined_switches::Assumed;
+use joined_switches::{Assumed, Proven};
 use rampage_arch::{BaseAccess, DecodeGate, Disassembler, Flow, JumpTable, MAX_JUMP_TABLE_ENTRIES};
 use rampage_loaders::Binary;
 use rayon::prelude::*;
@@ -689,6 +689,7 @@ where
     // still proves them; one that is not is never assumed again, so this settles.
     let mut assumed = Assumed::new();
     let mut rejected = BTreeSet::new();
+    let mut memo = joined_switches::Memo::default();
     let mut false_starts = BTreeSet::new();
     let mut dropped: BTreeSet<u64> = BTreeSet::new();
     let mut kept: BTreeSet<u64> = BTreeSet::new();
@@ -728,10 +729,13 @@ where
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
-        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
+        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes, &mut memo)?;
         // Code found since may refer to what follows a table with no bound of its own, which then ends there.
-        let shorter = |proven: &JumpTable, table: &JumpTable| {
-            table.open_ended && *proven == JumpTable { entries: proven.entries.min(table.entries), ..*table }
+        let shorter = |proven: &Proven, assumed: &Proven| match (proven, assumed) {
+            (Proven::Table(proven), Proven::Table(table)) => {
+                table.open_ended && *proven == JumpTable { entries: proven.entries.min(table.entries), ..*table }
+            }
+            _ => false,
         };
         let holds = |jump, table| proven.get(jump).is_some_and(|proven| shorter(proven, table) || proven == table);
         rejected.extend(assumed.iter().filter(|&(jump, table)| !holds(jump, table)).map(|(&jump, _)| jump));
@@ -1021,6 +1025,8 @@ struct Explored {
     exits: Exits,
     /// Register-indirect jumps left without successors, and dispatches under a condition left without cases.
     unresolved_jumps: Vec<u64>,
+    /// Calls through a register whose value the straight-line run does not know, if the function is more than one run.
+    unresolved_calls: Vec<u64>,
     /// The jump tables its switches dispatch through: data, never function starts.
     switch_tables: Vec<SwitchTable>,
 }
@@ -1188,6 +1194,7 @@ fn explore(
     let mut switches = Vec::new();
     let mut switch_tables = Vec::new();
     let mut unresolved_jumps = Vec::new();
+    let mut unresolved_calls = Vec::new();
     let mut decode_gates = Vec::new();
     // Words the function's own instructions load (literal-pool entries among them), as they are decoded.
     let mut loaded: BTreeSet<u64> = BTreeSet::new();
@@ -1272,7 +1279,15 @@ fn explore(
             if address != block_start && joins_run(address) {
                 decoder.join();
             }
-            let insn = decoder.decode_with_memory(bytes, address, &|at, size| memory.read_pointer(at, size));
+            let mut insn = decoder.decode_with_memory(bytes, address, &|at, size| memory.read_pointer(at, size));
+            if !insn.conditional && matches!(insn.flow, Flow::IndirectCall | Flow::IndirectJump) {
+                match assumed.get(&(start, address)).and_then(|proven| proven.target()) {
+                    Some(target) if insn.flow == Flow::IndirectCall => insn.flow = Flow::Call(target),
+                    Some(target) => insn.flow = Flow::Jump(target),
+                    None if insn.flow == Flow::IndirectCall => unresolved_calls.push(address),
+                    None => {}
+                }
+            }
             // Zeros up to the start of another function, or to code this one branches to, are padding where they make
             // no instruction of their own, and the call before them does not come back: evidence of a callee that
             // never returns, as a literal pool there is.
@@ -1397,12 +1412,14 @@ fn explore(
                     .filter(|table| !(table.open_ended && table.base.is_some()))
                     .filter(|table| all_branch_targets.is_some_and(|joins| !joins_after_guard(table, address, joins)));
                 let by_assumption = straight.is_none();
-                straight.or_else(|| assumed.get(&(start, address)).copied()).and_then(|table| {
-                    let labels =
-                        |targets: &BTreeSet<u64>| labels_of(start, targets, |at| known.range(at..).next().copied());
-                    let (table, entries) = switch_targets(memory, decoder, &table, own_mode, labels)?;
-                    Some((table, entries, by_assumption))
-                })
+                straight.or_else(|| assumed.get(&(start, address)).and_then(|proven| proven.table())).and_then(
+                    |table| {
+                        let labels =
+                            |targets: &BTreeSet<u64>| labels_of(start, targets, |at| known.range(at..).next().copied());
+                        let (table, entries) = switch_targets(memory, decoder, &table, own_mode, labels)?;
+                        Some((table, entries, by_assumption))
+                    },
+                )
             } else {
                 None
             };
@@ -1622,6 +1639,7 @@ fn explore(
         noreturn_calls,
         exits,
         unresolved_jumps,
+        unresolved_calls,
         switch_tables,
     }
 }

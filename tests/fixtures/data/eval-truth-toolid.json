@@ -529,6 +529,8 @@
     }
   },
   "excluded": {
+    "../bin/joined-calls-mips.elf": "clang 18 assembler, mips-linux-gnu, stripped (build-joined-calls.sh)",
+    "../bin/joined-calls-mips64el.elf": "clang 18 assembler, mips64el-linux-gnuabi64, stripped (build-joined-calls.sh)",
     "../bin/objc-swift-names-stripped.macho": "Objective-C classes with the runtime names of Swift ones, built like objc-arm64-stripped.macho, through which that toolchain is scored",
     "../../../crates/rampage-api/tests/fixtures/arm-start": "the sources and build script of start-arm*.elf",
     "../../../crates/rampage-api/tests/fixtures/start-arm.elf": "a find_main fixture whose hand-written _start mimics glibc's ARM start.S, built with clang and ld.lld against a stub libc and no runtime, so it carries no toolchain's own startup code to score",
@@ -670,6 +672,7 @@
     "../bin/used-results-arm.elf": "ARM C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-mips.elf": "MIPS C whose callers show what it returns (build-used-results.sh)",
     "../bin/used-results-x86_64.elf": "x86-64 C whose callers show what it returns (build-used-results.sh)",
+    "../bin/switch-loop-mips.elf": "clang 18 -O2, mips-linux-gnu, stripped (build-switch-loop.sh)",
     "../bin/switch-loop-mips64el.elf": "clang 18 -O2, mips64el-linux-gnuabi64, stripped (build-switch-loop.sh)",
     "../bin/switch-loop-ppc.elf": "clang 18 -O2, powerpc-linux-gnu, stripped (build-switch-loop.sh)",
     "../bin/switch-loop-ppc64le.elf": "clang 18 -O2, powerpc64le-linux-gnu, stripped (build-switch-loop.sh)",

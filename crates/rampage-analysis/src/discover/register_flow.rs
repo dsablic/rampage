@@ -8,7 +8,7 @@
 //! established inside the function on every path survive. A block that ends without a known exit (a decode gate,
 //! undecodable bytes) gives nothing to the block after it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rampage_arch::{Disassembler, Flow, Insn, RegisterFacts};
 
@@ -22,9 +22,9 @@ const VISITS_PER_BLOCK: usize = 32;
 /// What the rest of the program says about a function's edges: where paths from outside may join it (the branches that
 /// reach each branch target, and the block starts more than one function holds), and which calls never return.
 pub(super) struct Joins {
-    entries: HashMap<u64, Vec<u64>>,
+    entries: BTreeMap<u64, Vec<u64>>,
     shared: HashSet<u64>,
-    noreturn_calls: HashSet<u64>,
+    noreturn_calls: BTreeSet<u64>,
 }
 
 impl Joins {
@@ -33,7 +33,7 @@ impl Joins {
         xrefs: impl IntoIterator<Item = &'a Xref>,
         noreturn_calls: impl IntoIterator<Item = &'a u64>,
     ) -> Self {
-        let mut entries: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut entries: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for xref in xrefs.into_iter().filter(|xref| xref.kind == XrefKind::Jump) {
             entries.entry(xref.to).or_default().push(xref.from);
         }
@@ -47,6 +47,19 @@ impl Joins {
             }
         }
         Joins { entries, shared, noreturn_calls: noreturn_calls.into_iter().copied().collect() }
+    }
+
+    /// All that [`walk`] takes from here for `function`: where paths from outside join it, and its calls that never
+    /// return.
+    pub(super) fn of(&self, function: &DiscoveredFunction) -> (Vec<u64>, Vec<u64>) {
+        let (mut entered, mut noreturn) = (Vec::new(), Vec::new());
+        for block in &function.blocks {
+            entered.extend(self.shared.get(&block.start));
+            let joined = self.entries.range(block.start..block.end).map(|(&at, _)| at);
+            entered.extend(joined.filter(|&at| self.entered_from_outside(function, at)));
+            noreturn.extend(self.noreturn_calls.range(block.start..block.end));
+        }
+        (entered, noreturn)
     }
 
     /// Whether a path from outside `function` may reach `address`.
@@ -84,7 +97,7 @@ pub(super) fn walk(
     joins: &Joins,
     mut visit: impl FnMut(usize, &RegisterFacts, &Insn, &dyn Disassembler),
 ) -> bool {
-    decoder.begin_run();
+    decoder.begin_function(function.address);
     decoder.reset();
     let Some(nothing) = decoder.facts() else { return false };
     let blocks = &function.blocks;

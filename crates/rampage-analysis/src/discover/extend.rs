@@ -269,6 +269,7 @@ where
     };
     let mut assumed = base_assumed(&active);
     let mut rejected = BTreeSet::new();
+    let mut memo = joined_switches::Memo::default();
     let mut false_starts = BTreeSet::new();
     let seeds: BTreeSet<u64> = finished.seeds.iter().chain(starts).copied().collect();
     let (mut results, modes) = loop {
@@ -309,7 +310,7 @@ where
         targets.sort_unstable();
         targets.dedup();
         let explored = known.len();
-        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes)?;
+        let mut proven = joined_switches::resolve(memory, new_decoder, &results, &assumed, &code_modes, &mut memo)?;
         rejected.extend(assumed.iter().filter(|&(jump, table)| proven.get(jump) != Some(table)).map(|(&jump, _)| jump));
         proven.retain(|jump, _| !rejected.contains(jump));
         // As in a full round: starts inside a switch table, and odd literals inside an instruction of the other mode

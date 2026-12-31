@@ -501,3 +501,31 @@ fn a_brief_counts_calls_through_the_got_without_section_headers() {
         }
     }
 }
+
+/// Two blocks load the address of the function that a third calls. That one never returns, so its caller does not
+/// either, and neither goes on into the function behind it (tests/fixtures/src/joined-calls-mips.S).
+#[test]
+fn a_call_of_what_each_path_loaded_is_a_call_of_that_function() {
+    for (name, call, stop, behind) in
+        [("joined-calls-mips", 0x20184, 0x20194, 0x2018c), ("joined-calls-mips64el", 0x2024c, 0x2025c, 0x20254)]
+    {
+        let project = Project::new(Binary::open(format!("{DIR}../bin/{name}.elf")).unwrap());
+        let program = rampage_analysis::functions::analyze(&project.binary).unwrap();
+        assert!(program.xrefs.iter().any(|xref| (xref.from, xref.to) == (call, stop)), "{name}");
+        let leave = program.functions.iter().find(|function| function.blocks.iter().any(|block| block.end == behind));
+        assert!(leave.is_some_and(|leave| program.noreturn.contains(&leave.address)), "{name}");
+        let entry = project.decompile(project.binary.entry.unwrap()).unwrap().code;
+        assert!(entry.contains("Subroutine does not return") && !entry.contains("if ("), "{name}: {entry}");
+    }
+}
+
+/// GCC's MIPS16e code copies the global pointer before the switch, and each case calls through the copy
+/// (tests/fixtures/mips/switch.c).
+#[test]
+fn mips16_cases_call_their_functions_through_a_copy_of_the_global_pointer() {
+    let project = project("switch16-gnu-mips-sym");
+    let code = project.decompile(truth("switch16-gnu-mips", "dispatch")).unwrap().code;
+    for mode in ["xor", "mul", "sub", "or", "and", "shl", "shr", "neg"] {
+        assert!(code.contains(&format!("mode_{mode}(param_2)")), "{mode}: {code}");
+    }
+}

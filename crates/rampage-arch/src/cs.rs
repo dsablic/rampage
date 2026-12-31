@@ -288,8 +288,8 @@ fn stack_access(
 /// Whether the known values of `arch`'s registers are kept across joins and calls: compilers keep a table's address in
 /// a register for as long as a loop runs.
 fn carries_constants(arch: Arch) -> bool {
-    use Arch::{Mips64, PowerPc, PowerPc64, Riscv32, Riscv64, S390x, Sparc, Sparc64};
-    matches!(arch, Mips64 | PowerPc | PowerPc64 | Riscv32 | Riscv64 | S390x | Sparc | Sparc64)
+    use Arch::{Mips, Mips64, PowerPc, PowerPc64, Riscv32, Riscv64, S390x, Sparc, Sparc64};
+    matches!(arch, Mips | Mips64 | PowerPc | PowerPc64 | Riscv32 | Riscv64 | S390x | Sparc | Sparc64)
 }
 
 /// The operation of `to = (from & ((1 << bits) - 1)) << shift` for operands of an instruction that masks and shifts.
@@ -830,6 +830,20 @@ fn step_m68k(
     found
 }
 
+/// Tells the switch tracker the constants that the instruction the address tracker last stepped left in `writes`, and
+/// what a call it ended leaves alone.
+pub(crate) fn learn_constants(switches: &mut Switches, tracker: &Tracker, writes: &[u16]) {
+    let value = |register| tracker.value(register).map(|(value, _)| value);
+    switches.learn(writes, &value);
+    let (kept, returned) = tracker.after_call();
+    if returned == Some(true) {
+        switches.retain(|register| kept.contains(&register) || switches::is_stack_slot(register));
+    }
+    if returned.is_some() {
+        switches.learn(kept, &value);
+    }
+}
+
 impl Disassembler for CapstoneDisassembler {
     fn decode(&mut self, bytes: &[u8], address: u64) -> Decoded {
         self.switches.iter_mut().for_each(Switches::clear_table);
@@ -907,7 +921,7 @@ impl Disassembler for CapstoneDisassembler {
                 let first;
                 (first, second) = s390x_switch_op(mnemonic, &operands, flow);
                 first
-            } else if arch == Arch::Mips64 {
+            } else if matches!(arch, Arch::Mips | Arch::Mips64) {
                 mips_switch_op(mnemonic, &operands, flow, switches.zero())
             } else {
                 if mnemonic.starts_with("cmp")
@@ -955,22 +969,17 @@ impl Disassembler for CapstoneDisassembler {
                 }
                 None => op,
             };
-            let alignment = if matches!(arch, Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64) { 4 } else { 2 };
+            // In an image that also holds MIPS16e code, an odd target enters it.
+            let isa_bit = arch == Arch::Mips && self.target.mips16;
+            let words = matches!(arch, Arch::Mips | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64);
+            let alignment = if words && !isa_bit { 4 } else { 2 };
             let slots = arch.delay_slots();
             if let Some(second) = second {
-                switches.step(op, &[], address, &value, false, alignment, 0);
-                switches.step(second, &changed, address, &value, false, alignment, 0);
+                switches.step(op, &[], address, &value, isa_bit, alignment, 0);
+                switches.step(second, &changed, address, &value, isa_bit, alignment, 0);
             } else {
-                switches.step(op, &changed, address, &value, false, alignment, slots);
+                switches.step(op, &changed, address, &value, isa_bit, alignment, slots);
             }
-        } else if let Some(switches) = &mut self.switches {
-            let op =
-                if is_call { switches::Op::Call } else { mips_switch_op(mnemonic, &operands, flow, switches.zero()) };
-            let tracker = &self.tracker;
-            let value = |register| tracker.value(register).map(|(value, _)| value);
-            // In an image that also holds MIPS16e code, an odd target enters it.
-            let isa_bit = self.target.mips16;
-            switches.step(op, &writes, address, &value, isa_bit, if isa_bit { 2 } else { 4 }, arch.delay_slots());
         }
         let own_address = matches!(classified, Flow::Call(_)) && !is_call;
         if own_address && matches!(arch, Arch::PowerPc | Arch::PowerPc64) {
@@ -992,15 +1001,7 @@ impl Disassembler for CapstoneDisassembler {
             if annulled {
                 self.tracker.forget(&writes);
             }
-            let value = |register| self.tracker.value(register).map(|(value, _)| value);
-            switches.learn(&writes, &value);
-            let (kept, returned) = self.tracker.after_call();
-            if returned == Some(true) {
-                switches.retain(|register| kept.contains(&register) || switches::is_stack_slot(register));
-            }
-            if returned.is_some() {
-                switches.learn(kept, &value);
-            }
+            learn_constants(switches, &self.tracker, &writes);
         }
         let first = |target| self.target.first_entry(target);
         let flow = match flow {
@@ -1102,6 +1103,10 @@ impl Disassembler for CapstoneDisassembler {
                 switches.constants().for_each(|(register, value)| self.tracker.assign(register, value, false));
             }
         }
+    }
+
+    fn calls_through_registers(&self) -> bool {
+        matches!(self.target.arch, Arch::Mips | Arch::Mips64)
     }
 
     fn delay_slots(&self) -> u8 {

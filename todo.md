@@ -2702,11 +2702,14 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   those with a hidden bound), and masks bound an index (`Op::LowBits`). Left: tables GCC writes no comparison for, as it
   knows the range from what is assigned (three in `lrzip` for RISC-V, from `li t4, 7`).
 - [x] (2026-12-31) Switches on 64-bit MIPS in discovery, with table addresses and indexes in the stack frame
-  (`switches::stack_slot`), and bytes with a case for each value (`Known::Byte`), there and on PowerPC. Left: on 32-bit
-  MIPS the frame, masks and facts across calls; two dispatches in `patch` whose facts get lost at a join.
-- [ ] MIPS: a call through `$t9` in a block where paths join, each of which loaded the same import (`exit` in `xz`'s
-  `tuklib_exit`), stays an indirect call in discovery, so the function is not known to never return and its callers' C
-  runs on into the function behind them.
+  (`switches::stack_slot`), and bytes with a case for each value (`Known::Byte`), there and on PowerPC. Left: two
+  dispatches in `patch` whose facts get lost at a join.
+- [x] (2026-12-31) MIPS: a call through `$t9` in a block where paths join, each of which loaded the same import (`exit`
+  in `xz`'s `tuklib_exit`), stayed an indirect call in discovery, so the function was not known to never return and its
+  callers' C ran on into the function behind them (`joined_switches::Proven::Target`). The decompiler, too, learned
+  that a call goes to an import that never returns only after it had followed the code behind (`FinalCalls`). On other
+  architectures hardly any call is of that kind, but m68k's (`jsr (a2)`, 134 in `gzip`) are not tried: no constants
+  cross its blocks.
 - [x] (2026-12-31) Switches on s390x in discovery (`s390x_switch_op`): 27% more of Debian's `bc`. There is no
   specification to decompile it with.
 - [ ] PowerPC64 leftovers: images with several tables of contents,

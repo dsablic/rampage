@@ -319,6 +319,7 @@ impl Tracker {
     pub(crate) fn call_returned(&mut self) {
         self.forget_after = None;
         self.forget_call();
+        self.returned = Some(true);
     }
 
     /// A call: caller-saved registers change, so only the callee-saved function-wide values stay.

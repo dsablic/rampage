@@ -187,7 +187,6 @@ impl MipsDisassembler {
         use crate::switches::{Bound, Op};
         let id = |register: u8| self.registers[usize::from(register & 31)];
         let op = match (decoded.effect, decoded.control) {
-            (_, Control::Call { .. } | Control::Register { link: true, .. }) => Op::Call,
             (_, Control::Register { register, link: false }) => Op::Jump { register: id(register) },
             // MIPS16e `sltiu`/`sltu` set only `$t8`, so a range check branches with `bteqz`/`btnez`; `beqz`/`bnez rx`
             // on a flag copied out of `$t8` is not followed and leaves the index unbounded.
@@ -275,6 +274,9 @@ impl MipsDisassembler {
         }
         if is_call && decoded.delay_slots == 0 {
             self.inner.tracker.call_returned();
+        }
+        if let Some(switches) = &mut self.inner.switches {
+            crate::cs::learn_constants(switches, &self.inner.tracker, &writes);
         }
         found
     }
@@ -401,6 +403,10 @@ impl Disassembler for MipsDisassembler {
 
     fn code_mode_at(&self, address: u64) -> Option<bool> {
         Some(self.is_mips16(address))
+    }
+
+    fn calls_through_registers(&self) -> bool {
+        true
     }
 
     fn delay_slots(&self) -> u8 {

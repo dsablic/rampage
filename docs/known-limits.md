@@ -267,14 +267,13 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   (`loaded_constant`); other sequences are not matched. `integrity_checks` takes a 16-bit CRC polynomial immediate as
   evidence only in a function that also shifts by one bit and XORs, so a table-driven CRC-16 without a table in the
   image is not found. Switch tables are followed when an unsigned range check (`sltiu`/`sltu` with `beqz`/`bnez`, or
-  `beq`/`bne` against `$zero`; MIPS16e `sltiu` with `bteqz`/`btnez`) bounds the index and the scaled index, table address and entry load reach the `jr`
-  through registers: absolute word tables, `.gpword` tables added to `$gp`, and MIPS16e halfword tables relative to
-  themselves, whose entries carry the ISA bit. The facts carry across a function's blocks, but not through memory or
-  across calls (on 64-bit MIPS both, where the memory is the stack frame), and other range checks (a signed compare, a bound loaded from memory, a branch-likely `beqzl`/`bnezl`,
-  MIPS16e `beqz`/`bnez` on a flag copied out of `$t8`) leave the switch unresolved.
-  Case code that calls through a copy of the global pointer made before the dispatch (MIPS16e `move $v1, $gp`) has
-  no references to its callees, and a helper that cases reach only by a tail jump (`j f`) is taken for part of the
-  switch's function. MIPS16e code copies the
+  `beq`/`bne` against `$zero`; MIPS16e `sltiu` with `bteqz`/`btnez`) bounds the index and the scaled index, table
+  address and entry load reach the `jr` through registers: absolute word tables, `.gpword` tables added to `$gp`, and
+  MIPS16e halfword tables relative to themselves, whose entries carry the ISA bit. The facts carry across a function's
+  blocks and calls, but not through memory other than the stack frame (in MIPS16e code not through that either), and
+  other range checks (a signed compare, a bound loaded from memory, a branch-likely `beqzl`/`bnezl`, MIPS16e
+  `beqz`/`bnez` on a flag copied out of `$t8`) leave the switch unresolved. A helper that cases reach only by a tail
+  jump (`j f`) is taken for part of the switch's function. MIPS16e code copies the
   global pointer into a callee-saved register (`move $s0, $gp`); that copy stays known in the function's later blocks
   past `restore` and past a load through it into itself (`lw $s0, %call16(f)($s0)`) when the next read of the register
   is the call through it, so GOT calls in blocks discovery decodes after an epilogue are references to their imports.

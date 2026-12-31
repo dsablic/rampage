@@ -577,6 +577,7 @@ unsafe extern "C" {
     fn rampage_decomp_called_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_separate_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_switch_helper(handle: *mut Opaque, addr: u64, kind: u32) -> *const c_char;
+    fn rampage_decomp_final_calls(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_call_targets(
         handle: *mut Opaque,
         stubs: *const u64,
@@ -1062,6 +1063,15 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: as in `set_called_functions`.
         ffi_result(unsafe { rampage_decomp_far_jumps(self.handle, sites.as_ptr(), sites.len()) })
+    }
+
+    /// Says which calls through a register never return, by address in ascending order: nothing after them is followed.
+    /// Which function each calls is left to the analysis to find, which it may only do once it has followed the code
+    /// behind the call. Replaces the addresses given before.
+    pub fn set_final_calls(&mut self, sites: &[u64]) -> Result<(), Error> {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: as in `set_called_functions`.
+        ffi_result(unsafe { rampage_decomp_final_calls(self.handle, sites.as_ptr(), sites.len()) })
     }
 
     /// Says where calls and jumps go, as pairs of addresses in ascending order of the first: `stubs` with the function

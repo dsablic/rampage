@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for rampage: the architecture may know that a call through a pointer never returns (setupCallindSpecs).
 #include "flow.hh"
 
 namespace ghidra {
@@ -713,6 +714,8 @@ bool FlowInfo::setupCallindSpecs(PcodeOp *op,FuncCallSpecs *fc)
     res->setAddress(Address()); // Cancel any indirect override
   data.getOverride().applyPrototype(data,*res);
   queryCall(*res);
+  if (glb->neverReturns(op->getAddr()))	// rampage
+    res->setNoReturn(true);
 
   if (!res->getEntryAddress().isInvalid()) {	// If we are overridden to a direct call
     // Change indirect pcode call into a normal pcode call

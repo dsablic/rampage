@@ -13,7 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: a hook for the data-type that inference starts a Varnode with (startingType).
+// Modified for rampage: a hook for the data-type that inference starts a Varnode with (startingType), and one
+// for the calls through a pointer that never return (neverReturns).
 /// \file architecture.hh
 /// \brief Architecture and associated classes that help manage a single processor architecture and load image
 #ifndef __ARCHITECTURE_HH__
@@ -254,6 +255,8 @@ public:
   virtual void nameFunction(const Address &addr,string &name) const;	///< Pick a default name for a function
   /// rampage: the data-type inference starts \b vn with, where its own uses say \b ct
   virtual Datatype *startingType(const Funcdata &data,Varnode *vn,Datatype *ct,bool &needsBlock) const { return ct; }
+  /// rampage: whether the call through a pointer at \b addr is known not to return
+  virtual bool neverReturns(const Address &addr) const { return false; }
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream
   void printDebug(const string &message) const { *debugstream << message << endl; }	///< Print message to the debug stream

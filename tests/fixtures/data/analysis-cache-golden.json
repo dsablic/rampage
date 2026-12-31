@@ -1,5 +1,5 @@
 {
-  "version": 66,
+  "version": 67,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -104,6 +104,8 @@
     "bin/import-stubs-mips.elf": "3722a9c41965d1e08affd8f97f22095ab11e30ffd6a0262df8271c680a18ef2e",
     "bin/import-stubs-ppc-pic.elf": "259cfcf2239922285448caf7be18727be9ef1317ab684395bba3a96eb3fd1653",
     "bin/import-stubs-ppc.elf": "4a871ee8a3bf70f7451a4709c3d689dc5f6dc46ab8ec5f4135c25b23bd72b9b4",
+    "bin/joined-calls-mips.elf": "f3300b4ace1ff6c563cbe547fc7b2f4ccb2f3e439538906d3c3f4645dccd5078",
+    "bin/joined-calls-mips64el.elf": "6a935d2a33feae13c837c6e82f05ea4eabe8938785d7ada1f07fb21b07805cba",
     "bin/libhelper-x64.so": "bf3eb6283a55774b6acc903952b93c145abaa3ccc0e40ce9f3e568cc053ea11e",
     "bin/libhelper-x86.so": "9237a129a3238d470e62860faf00cb0c2f8c63c1b2f8f2ac4ddbe709fb0f66ac",
     "bin/lone-tail-calls-aarch64-stripped.elf": "5db61310c1fa8dda1df875d4c2595462d6981527ec66902b6799c3d21acb26e1",
@@ -185,6 +187,7 @@
     "bin/static-got-mips.elf": "f80fee2d98a9e9c7677d002fbbf11f2d27bd7a3cd7b05114fce0526c033d8810",
     "bin/static-got-mips64el.elf": "f2ae7007996f74c04f800104e4dfef153dc58baead29a1e457ba5663fc4e91be",
     "bin/switch-inverse-arm64.so": "408dae4208a8664fa8be9d415677b20a541d0ae4fbeeffd52772c30f73802c25",
+    "bin/switch-loop-mips.elf": "9a568add1f60ed8c915d63d8caad79c1e89d50d9c066d83d753b5c8498d154de",
     "bin/switch-loop-mips64el.elf": "894ddd91fb69794d9005ee2e4a53358e769fc6624bc44edd3e0654315f5be16a",
     "bin/switch-loop-ppc.elf": "0942a7ef1d1ef1605e84ebf1ae88a4490fff19ca6b82e1f8d93b03a4b0de1de7",
     "bin/switch-loop-ppc64le.elf": "57b7cd24b26e503e4d80025f7e37208c6978961928918199b0a6fb72fa428d12",
