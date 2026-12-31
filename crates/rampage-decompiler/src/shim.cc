@@ -855,6 +855,12 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             passInSlots({}, 4);
             if (compiler == "gcc") longDoubleSize = 12;
         }
+        if (archid == "PowerPC:BE:32:default:default") {
+            passInSlots({"r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"}, 8);
+            for (const char *name : {"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"})
+                argumentSlots.floats.push_back(translate->getRegister(name));
+            longDoubleSize = 16;
+        }
         const auto passByKind = [&](std::vector<const char *> names, const std::string &floats, uintb stackStart) {
             passInSlots(names, stackStart);
             for (char number = '0'; number < '8'; ++number)

@@ -676,6 +676,8 @@
     "../bin/format-args-mips.elf": "MIPS ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/format-args-mips64.elf": "64-bit MIPS ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/format-args-mips64el.elf": "64-bit little-endian MIPS ELF C with format strings, linked by lld (build-format-args-linux.sh)",
+    "../bin/format-args-ppc-soft.elf": "32-bit soft-float PowerPC ELF C with format strings, linked by lld (build-format-args-linux.sh)",
+    "../bin/format-args-ppc.elf": "32-bit PowerPC ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/format-args-ppc64le.elf": "64-bit little-endian PowerPC ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/format-args-riscv32.elf": "32-bit RISC-V ELF C with format strings, linked by lld (build-format-args-linux.sh)",
     "../bin/format-args-riscv64.elf": "64-bit RISC-V ELF C with format strings, linked by lld (build-format-args-linux.sh)",

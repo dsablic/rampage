@@ -1057,32 +1057,57 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         }
         if (format < 0 || (!locked && asked.empty()) || (byKind && format >= inRegisters)) return false;
         std::vector<Address> arguments, pairs;
-        int4 next = format + 1;
-        int4 nextFloat = 0, nextStack = inRegisters;
-        for (const FormatArgument &argument : asked) {
-            const int4 size = argument.size;
-            if (size != 4 && size != 8) return false;
-            if (byKind) {
-                const bool isFloat = argument.isFloat;
-                const Address at = isFloat && nextFloat < int4(slots.floats.size())
-                    ? slots.floats[size_t(nextFloat++)].getAddr()
-                    : place(!isFloat && next < inRegisters ? next++ : nextStack++);
-                const ParamTrial *trial = trialAt(at);
-                if (trial == nullptr || trial->getSize() > 8) return false;
-                arguments.push_back(at);
-                continue;
+        int4 next = 0;
+        // Finds the argument for each value asked for. Code for a processor without float registers passes floats as it
+        // does integers of their size.
+        const auto placeAll = [&](bool floatRegisters) {
+            arguments.clear();
+            pairs.clear();
+            next = format + 1;
+            int4 nextFloat = 0, nextStack = inRegisters;
+            for (const FormatArgument &argument : asked) {
+                const int4 size = argument.size;
+                if (size != 4 && size != 8) return false;
+                if (byKind) {
+                    const bool isFloat = argument.isFloat && floatRegisters;
+                    const int4 width = size > slots.size ? 2 : 1;
+                    Address at;
+                    if (isFloat && nextFloat < int4(slots.floats.size())) {
+                        at = slots.floats[size_t(nextFloat++)].getAddr();
+                    } else {
+                        // Two slots are an even pair, and once one is on the stack so is all that follows.
+                        if (!isFloat && width == 2) next += next % 2;
+                        const bool fits = !isFloat && next + width <= inRegisters;
+                        if (!isFloat && !fits) next = inRegisters;
+                        if (!fits && width == 2) nextStack += (nextStack - inRegisters) % 2;
+                        int4 &from = fits ? next : nextStack;
+                        at = place(from);
+                        from += width;
+                    }
+                    const ParamTrial *trial = trialAt(at);
+                    if (trial == nullptr || trial->getSize() > 8) return false;
+                    arguments.push_back(at);
+                    if (width == 2 && trial->getSize() != 8) {
+                        const ParamTrial *second = slotOf(at) < 0 ? nullptr : trialAt(place(slotOf(at) + 1));
+                        if (trial->getSize() != 4 || second == nullptr || second->getSize() != 4) return false;
+                        pairs.push_back(at);
+                    }
+                    continue;
+                }
+                if (size == 8 && slots.aligned) next += next % 2;
+                const ParamTrial *trial = trialAt(place(next));
+                if (trial == nullptr || trial->getSize() > std::max(size, slots.size)) return false;
+                arguments.push_back(place(next));
+                if (size == 8 && trial->getSize() != 8) {
+                    const ParamTrial *second = trialAt(place(next + 1));
+                    if (trial->getSize() != 4 || second == nullptr || second->getSize() != 4) return false;
+                    pairs.push_back(place(next));
+                }
+                next += slots.size == 8 ? 1 : size / 4;
             }
-            if (size == 8 && slots.aligned) next += next % 2;
-            const ParamTrial *trial = trialAt(place(next));
-            if (trial == nullptr || trial->getSize() > std::max(size, slots.size)) return false;
-            arguments.push_back(place(next));
-            if (size == 8 && trial->getSize() != 8) {
-                const ParamTrial *second = trialAt(place(next + 1));
-                if (trial->getSize() != 4 || second == nullptr || second->getSize() != 4) return false;
-                pairs.push_back(place(next));
-            }
-            next += slots.size == 8 ? 1 : size / 4;
-        }
+            return true;
+        };
+        if (!placeAll(true) && (!byKind || slots.size != 4 || !placeAll(false))) return false;
         const std::vector<Address> seen = activeTrials(active);
         const auto contains = [](const std::vector<Address> &list, const Address &address) {
             return std::find(list.begin(), list.end(), address) != list.end();

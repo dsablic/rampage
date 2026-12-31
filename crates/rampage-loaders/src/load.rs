@@ -1151,8 +1151,14 @@ impl Binary {
                 }
                 let code = symbol.kind() == object::SymbolKind::Text;
                 let address = place(&symbol)?;
+                let stub = match arch {
+                    Arch::PowerPc if code => ppc32_stub_import(name),
+                    // LLD's
+                    Arch::PowerPc64 if code => name.strip_prefix("__plt_").filter(|import| !import.is_empty()),
+                    _ => None,
+                };
                 Some(Symbol {
-                    name: name.to_owned(),
+                    name: stub.map_or_else(|| name.to_owned(), |import| format!("{import}@plt")),
                     address: if code { code_address(address) } else { address },
                     size: symbol.size(),
                     kind: symbol_kind_of(symbol.kind()),
@@ -2635,6 +2641,15 @@ fn elf_cpu(parsed: &object::File, warnings: &mut Vec<String>) -> Option<crate::a
     }
 }
 
+/// The import that a 32-bit PowerPC linker's own symbol names the stub of: `00000000.plt_pic32.printf`,
+/// `00008000.got2.plt_pic32.printf` (the addend, and GNU ld's section) and `00000000.plt_call32.printf`.
+fn ppc32_stub_import(name: &str) -> Option<&str> {
+    let (addend, rest) = name.split_at_checked(8)?;
+    let rest = rest.strip_prefix(".got2").unwrap_or(rest);
+    let import = rest.strip_prefix(".plt_pic32.").or_else(|| rest.strip_prefix(".plt_call32."))?;
+    (addend.bytes().all(|byte| byte.is_ascii_hexdigit()) && !import.is_empty()).then_some(import)
+}
+
 /// The address ranges of Thumb code. A `$t` mapping symbol starts a range that runs to the next mapping symbol or
 /// the end of its section. Thumb functions add theirs: ELF marks them with the low address bit, Mach-O with
 /// `N_ARM_THUMB_DEF` or an odd `LC_FUNCTION_STARTS` entry, and one without a size runs to the next function.
@@ -2791,6 +2806,16 @@ mod tests {
 
     /// A table of at least four odd pointers into code seeds MIPS16e functions; shorter runs, pointers outside code
     /// and pointers to strings do not.
+    #[test]
+    fn a_powerpc_linkers_stub_symbols_name_their_import() {
+        for name in ["00000000.plt_pic32.printf", "00008000.got2.plt_pic32.printf", "0000fff0.plt_call32.printf"] {
+            assert_eq!(ppc32_stub_import(name), Some("printf"), "{name}");
+        }
+        for name in ["printf", "00000000.plt_pic32.", "function.plt_pic32.printf", "00000000.printf", "é0000000é"] {
+            assert_eq!(ppc32_stub_import(name), None, "{name}");
+        }
+    }
+
     #[test]
     fn mips16_pointer_tables_need_runs_of_code_pointers() {
         let mut image = vec![0u8; 0x200];

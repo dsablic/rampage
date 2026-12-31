@@ -1246,6 +1246,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   of 94, 179 of 186 for `mipsel` in place of 158, and 98 of 99 for `i386`, whose calls showed no format string.
 - And so do those of programs for Linux on RISC-V and 64-bit little-endian PowerPC. A call through `auipc` and `jalr`
   showed no argument after the format string.
+- And those of 32-bit PowerPC programs, with floats in registers of their own or, for processors without any, in pairs
+  of core registers: of 499 calls in fourteen programs of OpenWrt and Debian 497 have what the format asks for, before 404.
+- Import stubs in PowerPC programs linked by LLD and not stripped are `printf@plt`, as elsewhere, not `__plt_printf` or
+  `00000000.plt_pic32.printf`.
 - `fmv.x.d` and `fmv.x.w` on RISC-V read as a move of the register they name. Ghidra's specification has them read
   another place, so each `double` passed to `printf` was an `in_register_00000500`.
 - Arguments on the stack in 64-bit little-endian PowerPC code start 96 bytes above the stack pointer, as ELFv2 has them,

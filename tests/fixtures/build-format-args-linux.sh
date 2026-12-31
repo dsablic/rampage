@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 build() {
   local name=format-args-$1
   shift
-  local flags=("$@" -O2 -fPIC -ffreestanding -fno-builtin -nostdlib -fuse-ld=lld -fno-asynchronous-unwind-tables
+  local flags=(-fPIC "$@" -O2 -ffreestanding -fno-builtin -nostdlib -fuse-ld=lld -fno-asynchronous-unwind-tables
     "-ffile-prefix-map=$PWD=.")
   "$llvm/clang" "${flags[@]}" -DSUPPORT_LIBRARY -shared -Wl,-soname,libc.so.6 -o "$work/libc.so" src/format-args-linux.c
   "$llvm/clang" "${flags[@]}" -pie -Wl,-e,_start -Wl,--build-id=none -o "bin/$name.elf" src/format-args-linux.c \
@@ -28,3 +28,6 @@ build mips64el --target=mips64el-linux-gnuabi64 -DMANY_ARGUMENTS
 build ppc64le --target=powerpc64le-linux-gnu -DMANY_ARGUMENTS
 build riscv32 --target=riscv32-linux-gnu -march=rv32gc -mabi=ilp32d -mno-relax -DMANY_ARGUMENTS
 build riscv64 --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d -mno-relax -DMANY_ARGUMENTS
+# LLD's stubs go with the small model (-fpic) only.
+build ppc --target=powerpc-linux-gnu -msecure-plt -fpic -DMANY_ARGUMENTS
+build ppc-soft --target=powerpc-linux-gnu -msecure-plt -fpic -msoft-float -DMANY_ARGUMENTS

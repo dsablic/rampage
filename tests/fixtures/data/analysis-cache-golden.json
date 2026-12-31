@@ -1,5 +1,5 @@
 {
-  "version": 57,
+  "version": 58,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -55,6 +55,8 @@
     "bin/format-args-mips.elf": "b947f5f213dfe26a91edd80dbc109885e5d3db9e21ba6b10dbcdabfe01b4a5a9",
     "bin/format-args-mips64.elf": "1be984b3d04b19b8ca102df1dd086faef52805e40b57d04f1a504f22bd033c28",
     "bin/format-args-mips64el.elf": "1be984b3d04b19b8ca102df1dd086faef52805e40b57d04f1a504f22bd033c28",
+    "bin/format-args-ppc-soft.elf": "659997fcef0bbdb1d377de7c8b3ee797125af86500bd0f5271a7f784850830ae",
+    "bin/format-args-ppc.elf": "1570545f3bfac1afb22ac140bfefd10e322ee30e01fdb2e5f4518c9a1aef2255",
     "bin/format-args-ppc64le.elf": "f6e71a8e45ef0b58e85008575e91476ec64444fd64033b718472d5d8e8270c66",
     "bin/format-args-riscv32.elf": "fad56f84a85b4df71a085c897967096159b6d5f61be3095a0e7c48516b2434d8",
     "bin/format-args-riscv64.elf": "d0181c9bb1a78cc381ffee6578c40aebafdb70d36250cc5061e454ec139084fe",

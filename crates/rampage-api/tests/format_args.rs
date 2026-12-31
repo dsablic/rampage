@@ -54,12 +54,12 @@ fn after_format(project: &Project, function: &str, format: &str) -> Vec<String> 
 
 #[test]
 fn a_format_string_says_which_registers_and_slots_are_arguments_on_linux() {
-    const LATER: [&str; 5] = ["mips64", "mips64el", "ppc64le", "riscv32", "riscv64"];
+    const LATER: [&str; 7] = ["mips64", "mips64el", "ppc", "ppc-soft", "ppc64le", "riscv32", "riscv64"];
     for name in ["arm", "mips", "x86", "x64", "arm64"].into_iter().chain(LATER) {
         let path = format!("{}/../../tests/fixtures/bin/format-args-{name}.elf", env!("CARGO_MANIFEST_DIR"));
         let project = Project::new(rampage_loaders::Binary::open(&path).unwrap());
         let arguments = |function: &str, format: &str| after_format(&project, function, format);
-        // 32-bit ARM and MIPS pass over the register before a double, which is one argument in two registers or slots.
+        // 32-bit ARM, MIPS and soft-float PowerPC pass over the register before a double, which is one argument in two registers or slots.
         let mixed = arguments("mixed", "%g");
         assert_eq!(mixed.len(), 3, "{name}: {mixed:?}");
         assert_eq!(mixed[1..], ["param_1", "param_2"], "{name}");
@@ -80,6 +80,10 @@ fn a_format_string_says_which_registers_and_slots_are_arguments_on_linux() {
         assert_eq!(arguments("fortified", "J%1d").len(), 2, "{name}");
         // RISC-V moves the double to a core register, from one that is no argument.
         assert!(!code(&project, "fortified").contains("in_register"), "{name}");
+        if name.starts_with("ppc") {
+            // The linker's own symbols name its stubs (`__plt_printf`, `00000000.plt_pic32.printf`).
+            assert!(code(&project, "mixed").contains(" printf@plt("), "{name}: {}", code(&project, "mixed"));
+        }
         if LATER.contains(&name) {
             // On the stack from the ninth on, of which ELFv2's part starts at another place than ELFv1's.
             let many = arguments("many", "%d %.1f");
