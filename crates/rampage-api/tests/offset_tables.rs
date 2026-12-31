@@ -23,7 +23,7 @@ fn code(project: &Project, address: u64) -> String {
 #[test]
 fn functions_an_m68k_program_names_through_its_offset_table() {
     let project = open("m68k");
-    let expected: [u64; 14] = [
+    let expected: [u64; 17] = [
         0x8000_0124,
         0x8000_0138,
         0x8000_014c,
@@ -38,6 +38,9 @@ fn functions_an_m68k_program_names_through_its_offset_table() {
         0x8000_021a,
         0x8000_0228,
         0x8000_023c,
+        0x8000_0250,
+        0x8000_0290,
+        0x8000_0294,
     ];
     assert_eq!(functions(&project), expected);
     let main = code(&project, 0x8000_018a);
@@ -58,14 +61,15 @@ fn functions_a_sparc_program_names_through_its_offset_table() {
     let project = open("sparc64");
     let functions = functions(&project);
     let code_starts: Vec<u64> = functions.iter().copied().filter(|&address| address < 0x10_0000).collect();
-    let expected: [u64; 12] = [0x238, 0x264, 0x26c, 0x30c, 0x320, 0x328, 0x330, 0x338, 0x340, 0x348, 0x35c, 0x384];
+    let expected: [u64; 15] =
+        [0x288, 0x2b4, 0x2bc, 0x35c, 0x370, 0x378, 0x380, 0x388, 0x390, 0x398, 0x3ac, 0x3d4, 0x3e8, 0x468, 0x470];
     assert_eq!(code_starts, expected);
-    let main = code(&project, 0x26c);
+    let main = code(&project, 0x2bc);
     for part in [
         "puts@plt(\"offset table\"); switch(param_1) {",
-        "case 0: sub_320();",
-        "case 1: case 5: sub_328();",
-        "case 4: sub_338(); }",
+        "case 0: sub_370();",
+        "case 1: case 5: sub_378();",
+        "case 4: sub_388(); }",
     ] {
         assert!(main.contains(part), "{part}: {main}");
     }
@@ -77,8 +81,32 @@ fn functions_a_sparc_program_names_through_its_offset_table() {
 #[test]
 fn a_sparc_call_returns_its_result() {
     let project = open("sparc64");
-    let caller = code(&project, 0x384);
-    assert!(caller.contains("Var1 = sub_348(param_1); return"), "{caller}");
-    let caller = code(&project, 0x348);
+    let caller = code(&project, 0x3d4);
+    assert!(caller.contains("Var1 = sub_398(param_1); return"), "{caller}");
+    let caller = code(&project, 0x398);
     assert!(caller.contains("Var1 = (*param_1)(3); return"), "{caller}");
+}
+
+/// Nothing refers to these functions, and their `switch` compares the low byte of a register. On SPARC the table's
+/// address is formed behind a join and stays in a register for as long as the loop runs, except on the way to `exit`,
+/// which no code follows.
+#[test]
+fn a_switch_on_a_byte_in_a_function_nothing_refers_to() {
+    for (arch, address) in [("sparc64", 0x3e8), ("m68k", 0x8000_0250)] {
+        let program = rampage_analysis::functions::analyze(&open(arch).binary).unwrap();
+        let listener = program.function_at(address).unwrap();
+        assert_eq!(listener.switches.iter().map(|switch| switch.cases.len()).collect::<Vec<_>>(), [3], "{arch}");
+    }
+    let project = open("sparc64");
+    let listener = code(&project, 0x3e8);
+    for part in [
+        "switch(*param_1) { case 0: case 3: sub_468();",
+        "case 1: /* WARNING: Subroutine does not return */ exit@plt(2); case 2: sub_470(); return",
+    ] {
+        assert!(listener.contains(part), "{part}: {listener}");
+    }
+    let listener = code(&open("m68k"), 0x8000_0250);
+    for part in ["switch(*param_1) { case 0x61: sub_80000290(); break;", "case 99: sub_80000294();"] {
+        assert!(listener.contains(part), "{part}: {listener}");
+    }
 }

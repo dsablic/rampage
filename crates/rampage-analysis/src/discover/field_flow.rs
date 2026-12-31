@@ -33,7 +33,7 @@ where
     if !new_decoder()?.facts().is_some_and(|facts| facts.carries_bases()) {
         return Ok(Vec::new());
     }
-    let joins = Joins::new(&program.functions, &program.xrefs);
+    let joins = Joins::new(&program.functions, &program.xrefs, &program.noreturn_calls);
     // One map shared by every decoder: building a large program's modes per rayon job cost more than the dataflow.
     let modes: std::sync::Arc<std::collections::BTreeMap<u64, bool>> =
         std::sync::Arc::new(program.code_modes.iter().copied().collect());

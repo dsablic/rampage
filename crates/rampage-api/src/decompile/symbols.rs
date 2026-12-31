@@ -290,9 +290,12 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     let noreturn: std::collections::BTreeSet<u64> =
         analysis.program.noreturn.iter().copied().chain(identified.map(|(&address, _)| address)).collect();
     for address in noreturn {
-        let indirect = slots.contains(&address);
-        if indirect || identities.contains_key(&address) {
-            operations.push(WorkerOperation::NoReturn { address, indirect });
+        // Code calls a SPARC import slot itself, which is a function's address and a slot's at once.
+        if slots.contains(&address) {
+            operations.push(WorkerOperation::NoReturn { address, indirect: true });
+        }
+        if identities.contains_key(&address) {
+            operations.push(WorkerOperation::NoReturn { address, indirect: false });
         }
     }
     for &(address, helper) in binary.target().switch_helpers.iter() {

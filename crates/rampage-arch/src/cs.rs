@@ -234,6 +234,13 @@ fn mips32_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zer
     }
 }
 
+/// Whether the known values of `arch`'s registers are kept across joins and calls: compilers keep a table's address in
+/// a register for as long as a loop runs.
+fn carries_constants(arch: Arch) -> bool {
+    use Arch::{PowerPc, PowerPc64, Riscv32, Riscv64, S390x, Sparc, Sparc64};
+    matches!(arch, PowerPc | PowerPc64 | Riscv32 | Riscv64 | S390x | Sparc | Sparc64)
+}
+
 /// What a SPARC instruction does towards a switch dispatch: `cmp idx, N; bgu default; srl idx, 0, i; sllx i, 2, i; ldsw
 /// [table + i], e; jmp table + e`.
 fn sparc_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> switches::Op {
@@ -259,6 +266,7 @@ fn sparc_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> s
             _ => Op::Other,
         },
         ("srl" | "sra", &[R(from), I(0), R(to)]) | ("mov", &[R(from), R(to)]) => Op::Move { to, from },
+        ("and", &[R(from), I(0xff), R(to)]) => Op::LowByte { to, from },
         ("mov", &[I(value), R(to)]) => Op::Constant { to, value: value as u64 },
         ("sll" | "sllx", &[R(from), I(amount), R(to)]) => {
             u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount })
@@ -318,6 +326,7 @@ fn powerpc_switch_op(
         },
         ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
         ("mr" | "extsw", &[R(to), R(from)]) | ("clrldi", &[R(to), R(from), I(32)]) => Op::Move { to, from },
+        ("clrlwi", &[R(to), R(from), I(24)]) | ("clrldi", &[R(to), R(from), I(56)]) => Op::LowByte { to, from },
         ("slwi" | "sldi", &[R(to), R(from), I(amount)]) => shift(to, from, amount),
         // The bits kept are all of an index in range.
         ("rldic", &[R(to), R(from), I(amount), I(_)]) => shift(to, from, amount),
@@ -352,6 +361,7 @@ fn riscv_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero
             Op::BranchBelow { left, right, unless: mnemonic == "bgeu" }
         }
         ("mv" | "sext.w" | "zext.w", &[R(to), R(from)]) | ("addiw", &[R(to), R(from), I(0)]) => Op::Move { to, from },
+        ("andi", &[R(to), R(from), I(0xff)]) => Op::LowByte { to, from },
         ("slli", &[R(to), R(from), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount }),
         ("slli", &[R(to), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftLeft { to, from: to, amount }),
         ("srli", &[R(to), R(from), I(by)]) => {
@@ -400,6 +410,7 @@ fn s390x_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> (
         // A conditional return.
         ("bhr", _) => branch(true),
         ("lgr" | "lr" | "llgfr" | "lgfr", &[R(to), R(from)]) => Op::Move { to, from },
+        ("llgcr" | "llcr", &[R(to), R(from)]) => Op::LowByte { to, from },
         ("sllg", &[R(to), R(from), I(amount) | M { base: 0, index: 0, disp: amount }]) => shift(to, from, amount),
         // The low 32 bits shifted, zero elsewhere.
         ("risbg" | "risbgn", &[R(to), R(from), I(_), I(last), I(amount)]) if last == 128 + 63 - amount => {
@@ -787,9 +798,7 @@ impl Disassembler for CapstoneDisassembler {
         let writes = track::written_registers(arch, mnemonic, &detail, &operands);
         let is_call = matches!(flow, Flow::Call(_) | Flow::IndirectCall);
         let annulled = std::mem::take(&mut self.annulled);
-        // Compilers keep a table's address in a register for as long as a loop runs.
-        let carries_constants =
-            matches!(arch, Arch::PowerPc | Arch::PowerPc64 | Arch::Riscv32 | Arch::Riscv64 | Arch::S390x);
+        let carries_constants = carries_constants(arch);
         if let Some(switches) = self.switches.as_mut().filter(|_| matches!(arch, Arch::Sparc | Arch::Sparc64)) {
             let mut changed = writes.clone();
             if mnemonic == "cmp" || mnemonic == "tst" || mnemonic == "btst" || mnemonic.ends_with("cc") {
@@ -882,7 +891,6 @@ impl Disassembler for CapstoneDisassembler {
             (Flow::IndirectJump, Some(target)) => Flow::Jump(target),
             (flow, _) => flow,
         };
-        let carries_constants = carries_constants || matches!(arch, Arch::Sparc | Arch::Sparc64);
         if let Some(switches) = self.switches.as_mut().filter(|_| carries_constants) {
             if annulled {
                 self.tracker.forget(&writes);
@@ -992,6 +1000,10 @@ impl Disassembler for CapstoneDisassembler {
     fn assume(&mut self, facts: &crate::RegisterFacts) {
         if let Some(switches) = &mut self.switches {
             switches.assume(facts.switch_registers().cloned().unwrap_or_default());
+            // Addresses are formed from the constants of earlier blocks too.
+            if carries_constants(self.target.arch) {
+                switches.constants().for_each(|(register, value)| self.tracker.assign(register, value, false));
+            }
         }
     }
 

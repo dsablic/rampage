@@ -282,7 +282,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   global pointer, even where another path still holds it there.
 - On SPARC, m68k, PowerPC, z/Architecture and RISC-V a `switch` is followed where an unsigned comparison with a constant
   (`cmp` and `bgu`; `cmp.l` and `bcs`, or `cmpi.l` and `bhi`; `cmplwi` and `bgt`; `clfi` and `jh`; `bltu`) bounds the
-  index and the table's address, index and entry reach the jump through registers. The body of a SPARC import stub,
+  index, or on SPARC, m68k, PowerPC, z/Architecture and RISC-V its low byte alone where that is what the code goes on
+  with, and the table's address, index and entry reach the jump through registers. The body of a SPARC import stub,
   which the dynamic linker rewrites, reads as a trap.
 - ELF files without section headers (OpenWrt strips every program with `sstrip`) have their dynamic symbols,
   imports, exports and import slots read through `PT_DYNAMIC`. The symbol count comes from `DT_MIPS_SYMTABNO`,

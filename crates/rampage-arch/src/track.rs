@@ -880,12 +880,18 @@ pub(crate) fn written_registers(arch: Arch, mnemonic: &str, detail: &InsnDetail,
     let mut registers = operands.iter().filter_map(register);
     let destination =
         if matches!(arch, Arch::Sparc | Arch::Sparc64) { registers.next_back() } else { registers.next() };
-    // Neither do PowerPC's, RISC-V's and z/Architecture's stores, comparisons and branches change it, nor what moves it
-    // elsewhere.
+    // Neither do PowerPC's, RISC-V's, SPARC's and z/Architecture's stores, comparisons and branches change it, nor what
+    // moves it elsewhere.
     let bare = mnemonic.strip_prefix("c.").unwrap_or(mnemonic);
     let reads = match arch {
         Arch::PowerPc | Arch::PowerPc64 => {
             bare.starts_with("st") || bare.starts_with("cmp") || bare.starts_with("mt") || bare.starts_with('b')
+        }
+        Arch::Sparc | Arch::Sparc64 => {
+            matches!(bare, "cmp" | "tst" | "btst")
+                || bare.starts_with("st")
+                || bare.starts_with("fcmp")
+                || bare.starts_with("br") && !bare.starts_with("bre")
         }
         Arch::Riscv32 | Arch::Riscv64 => {
             let branches = matches!(bare, "jr" | "beq" | "bne" | "beqz" | "bnez" | "blt" | "bge" | "bltu" | "bgeu");

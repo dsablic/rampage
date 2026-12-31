@@ -374,6 +374,11 @@ fn an_m68k_switch_reads_its_table_behind_the_jump() {
     assert_eq!(layout("7205b2806500004c303b0a064efb0002"), found);
     // cmpi.l #5, d0; bhi.w; add.l d0, d0; move.w (6, pc, d0.l), d0; jmp (2, pc, d0.w)
     assert_eq!(layout("0c80000000056200004cd080303b08064efb0002"), Some((0x1000, 0x1014, 6, 2, Some(0x1014))));
+    // cmpi.b #5, d0; bhi.w; andi.l #255, d0; add.l d0, d0; move.w (6, pc, d0.l), d0; jmp (2, pc, d0.w)
+    let byte = "0c0000056200004c0280000000ffd080303b08064efb0002";
+    assert_eq!(layout(byte), Some((0x1000, 0x1018, 6, 2, Some(0x1018))));
+    // Without `andi.l` the rest of the register may hold anything.
+    assert_eq!(layout("0c0000056200004cd080303b08064efb0002"), None);
     // With `bcc` for `bcs` the index is not in range behind it, nor where it changes after the comparison.
     assert_eq!(layout("7205b2806400004c303b0a064efb0002"), None);
     assert_eq!(layout("7205b2805280 6500004c303b0a064efb0002".replace(' ', "").as_str()), None);
@@ -390,6 +395,12 @@ fn a_sparc_switch_adds_an_entry_to_its_tables_address() {
     let dispatch = "b1362000b12e3002c440401881c04002";
     let found = Some((0x1004, 0x2000, 6, 4, Some(0x2000)));
     assert_eq!(layout(&format!("0300000880a6200518400010{dispatch}")), found);
+    // sethi; and %g1, 0xff, %g3; cmp %g3, 5; bgu,pn; and %g1, 0xff, %g1; sllx %g1, 2, %g1; ldsw [%g2 + %g1], %g1;
+    // jmp %g2 + %g1
+    let byte = |slot: &str| format!("05000008860860ff80a0e00518400010{slot}83287002c240800181c08001");
+    assert_eq!(layout(&byte("820860ff")), Some((0x1008, 0x2000, 6, 4, Some(0x2000))));
+    // With a `nop` in the slot only %g3 is in range.
+    assert_eq!(layout(&byte("01000000")), None);
     // `bgu,a,pn` runs its slot only where it is taken; `bleu` falls through where the index is out of range.
     assert_eq!(layout(&format!("0300000880a6200538400010{dispatch}")), None);
     assert_eq!(layout(&format!("0300000880a6200508400010{dispatch}")), None);

@@ -1277,6 +1277,12 @@ see the [stability policy](docs/stability.md) for what the version promises.
   switches are followed, and functions that only relocated data names are found. Debian's `xz` for SPARC has 250
   functions in place of 12, and for m68k 261 in place of 10. In decompiled SPARC code a call's result reaches what uses
   it, strings and globals have their addresses, and each call no longer brings a warning about a removed block.
+- Decompiled SPARC code ends at calls to `exit`, `__stack_chk_fail` and other imports that never return, where it went
+  on into the functions behind them.
+- Functions nothing refers to are looked for in SPARC and m68k programs too, and switches that compare the low byte of
+  their index are followed there: Debian's `bc` has 194 functions in place of 114 for SPARC and of 120 for m68k.
+- A `switch` in a loop is followed where one of its cases ends in a call that never returns, on every architecture: such
+  a call no longer passes what it changes on to the code behind it.
 - PowerPC, RISC-V and z/Architecture switches are followed, so what only their cases call or refer to is found, and
   position-independent 32-bit PowerPC code finds its strings, globals and callbacks through `r30`. OpenWrt's `dnsmasq`
   has 318 functions in place of 6, as its `main` is named only there.

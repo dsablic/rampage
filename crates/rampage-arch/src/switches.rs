@@ -27,6 +27,17 @@ pub(crate) enum Op {
         index: u16,
         bound: Bound,
     },
+    /// `to = the low byte of index < entries` (unsigned).
+    SetLowByteBelow {
+        to: u16,
+        index: u16,
+        entries: u64,
+    },
+    /// `to = from & 0xff`.
+    LowByte {
+        to: u16,
+        from: u16,
+    },
     /// A conditional branch on `flag`: `beqz`/`bteqz` (`taken_if_zero`) or `bnez`/`btnez`.
     Branch {
         flag: u16,
@@ -119,6 +130,19 @@ pub(crate) enum Known {
     Constant(u64),
     /// The same number as in another register, at least in its low 32 bits: a range check of one bounds both.
     SameAs(u16),
+    /// The low byte of another register: a range check of it bounds that one's low byte too.
+    LowByteOf(u16),
+    /// Its low byte is below `entries`.
+    LowByteBelow {
+        entries: u64,
+        guard: u64,
+    },
+    /// Non-zero exactly when the low byte of `index` is below `entries`.
+    LowByteTest {
+        index: u16,
+        entries: u64,
+        guard: u64,
+    },
     /// Non-zero exactly when `index < entries`: the comparison at `guard`.
     Below {
         index: u16,
@@ -159,6 +183,24 @@ pub(crate) enum Known {
         signed: bool,
         base: u64,
     },
+}
+
+impl Known {
+    /// The register whose change makes this untrue.
+    fn about(&self) -> Option<u16> {
+        match *self {
+            Known::Below { index, .. }
+            | Known::LowByteTest { index, .. }
+            | Known::SameAs(index)
+            | Known::LowByteOf(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Whether this says nothing of the register's value by itself.
+    fn relates(&self) -> bool {
+        matches!(self, Known::SameAs(_) | Known::LowByteOf(_) | Known::LowByteBelow { .. })
+    }
 }
 
 /// What a run knows about registers at one point, sorted by register: the facts [`crate::RegisterFacts`] carries
@@ -234,6 +276,14 @@ impl Switches {
         matches!(get(&self.known, self.zero, register), Some(Known::Constant(_)))
     }
 
+    /// The registers known to hold a constant.
+    pub(crate) fn constants(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
+        self.known.iter().filter_map(|&(register, known)| match known {
+            Known::Constant(value) => Some((register, value)),
+            _ => None,
+        })
+    }
+
     /// Takes over what the address tracker found the instruction last stepped to put in `registers`, so that it holds
     /// across joins too.
     pub(crate) fn learn(&mut self, registers: &[u16], value: &dyn Fn(u16) -> Option<u64>) {
@@ -248,9 +298,7 @@ impl Switches {
 
     /// Forgets the registers that `keep` does not name.
     pub(crate) fn retain(&mut self, keep: impl Fn(u16) -> bool) {
-        self.known.retain(|(register, value)| {
-            keep(*register) && !matches!(value, Known::Below { index, .. } | Known::SameAs(index) if !keep(*index))
-        });
+        self.known.retain(|(register, value)| keep(*register) && value.about().is_none_or(&keep));
     }
 
     /// Follows the instruction at `address` before the address tracker steps it: `value` gives the registers'
@@ -284,6 +332,10 @@ impl Switches {
                 let bounded = if taken_if_zero { &mut self.known } else { &mut taken };
                 bound(bounded, zero, index, entries, guard);
             }
+            if let Some(Known::LowByteTest { index, entries, guard }) = get(&self.known, zero, flag) {
+                let bounded = if taken_if_zero { &mut self.known } else { &mut taken };
+                bound_low_byte(bounded, zero, index, entries, guard);
+            }
             self.taken = Some((taken, slots));
             return;
         }
@@ -311,12 +363,25 @@ impl Switches {
 fn bound(known: &mut Registers, zero: u16, index: u16, entries: u64, guard: u64) {
     let origin = match get(known, zero, index) {
         Some(Known::SameAs(origin)) => origin,
+        Some(Known::LowByteOf(origin)) => {
+            bound_low_byte(known, zero, origin, entries, guard);
+            index
+        }
         _ => index,
     };
     let same = known.iter().filter(|(_, value)| *value == Known::SameAs(origin)).map(|&(register, _)| register);
     for register in same.chain([origin]).collect::<Vec<_>>() {
         set(known, zero, register, Known::Bounded { entries, guard });
     }
+}
+
+/// Notes that the low byte of `index` is below `entries`, and with it every register that holds only that.
+fn bound_low_byte(known: &mut Registers, zero: u16, index: u16, entries: u64, guard: u64) {
+    let bytes = known.iter().filter(|(_, value)| *value == Known::LowByteOf(index)).map(|&(register, _)| register);
+    for register in bytes.collect::<Vec<_>>() {
+        set(known, zero, register, Known::Bounded { entries, guard });
+    }
+    set(known, zero, index, Known::LowByteBelow { entries, guard });
 }
 
 fn get(known: &Registers, zero: u16, register: u16) -> Option<Known> {
@@ -330,7 +395,8 @@ fn get(known: &Registers, zero: u16, register: u16) -> Option<Known> {
 fn value_of(known: &Registers, zero: u16, register: u16, value: &dyn Fn(u16) -> Option<u64>) -> Option<u64> {
     match get(known, zero, register) {
         Some(Known::Constant(constant)) => Some(constant),
-        None | Some(Known::SameAs(_)) => value(register),
+        None => value(register),
+        Some(known) if known.relates() => value(register),
         Some(_) => None,
     }
 }
@@ -356,7 +422,7 @@ fn apply(
     alignment: u64,
 ) -> Option<JumpTable> {
     let entries = |count: Option<u64>| count.filter(|&count| count > 0 && count <= MAX_JUMP_TABLE_ENTRIES);
-    let read = |register| get(known, zero, register).filter(|known| !matches!(known, Known::SameAs(_)));
+    let read = |register| get(known, zero, register).filter(|known| !known.relates());
     // What `left + right` holds when `left` is a scaled index or a loaded entry and `right` a known address.
     let add = |left, right| match read(left)? {
         Known::Scaled { entries, guard, shift: shift @ 0..=3 } => {
@@ -397,6 +463,16 @@ fn apply(
             // A flag that replaces its index says nothing about the register afterwards.
             entries(count).filter(|_| to != index).map(|entries| (to, Known::Below { index, entries, guard: address }))
         }
+        Op::SetLowByteBelow { to, index, entries: count } => {
+            entries(Some(count)).map(|entries| (to, Known::LowByteTest { index, entries, guard: address }))
+        }
+        Op::LowByte { to, from } => match get(known, zero, from) {
+            Some(Known::LowByteBelow { entries, guard } | Known::Bounded { entries, guard }) => {
+                Some((to, Known::Bounded { entries, guard }))
+            }
+            _ if to != from => Some((to, Known::LowByteOf(from))),
+            _ => None,
+        },
         Op::ShiftLeft { to, from, amount } => match read(from) {
             Some(Known::Bounded { entries, guard }) if amount <= 3 || amount == 32 => {
                 Some((to, Known::Scaled { entries, guard, shift: amount }))
@@ -485,11 +561,7 @@ fn apply(
     };
     // Forget the registers written, and range flags about them.
     known.retain(|(register, value)| {
-        let about = match value {
-            Known::Below { index, .. } | Known::SameAs(index) => Some(index),
-            _ => None,
-        };
-        !writes.contains(register) && about.is_none_or(|index| !writes.contains(index))
+        !writes.contains(register) && value.about().is_none_or(|index| !writes.contains(&index))
     });
     if let Some((register, value)) = result {
         set(known, zero, register, value);

@@ -19,17 +19,19 @@ use crate::memory::Memory;
 /// before this.
 const VISITS_PER_BLOCK: usize = 32;
 
-/// Where paths from outside a function may join it: the branches that reach each branch target, and the block
-/// starts more than one function holds.
+/// What the rest of the program says about a function's edges: where paths from outside may join it (the branches that
+/// reach each branch target, and the block starts more than one function holds), and which calls never return.
 pub(super) struct Joins {
     entries: HashMap<u64, Vec<u64>>,
     shared: HashSet<u64>,
+    noreturn_calls: HashSet<u64>,
 }
 
 impl Joins {
     pub(super) fn new<'a>(
         functions: impl IntoIterator<Item = &'a DiscoveredFunction>,
         xrefs: impl IntoIterator<Item = &'a Xref>,
+        noreturn_calls: impl IntoIterator<Item = &'a u64>,
     ) -> Self {
         let mut entries: HashMap<u64, Vec<u64>> = HashMap::new();
         for xref in xrefs.into_iter().filter(|xref| xref.kind == XrefKind::Jump) {
@@ -44,7 +46,7 @@ impl Joins {
                 }
             }
         }
-        Joins { entries, shared }
+        Joins { entries, shared, noreturn_calls: noreturn_calls.into_iter().copied().collect() }
     }
 
     /// Whether a path from outside `function` may reach `address`.
@@ -142,7 +144,7 @@ pub(super) fn walk(
             address = end;
         }
         let edges = match &exit {
-            Some(exit) => successors(function, exit),
+            Some(exit) => successors(function, joins, exit),
             // Without a known exit, the block after it may still be reached from it, with nothing known.
             None => vec![(block.end, Some(&nothing))],
         };
@@ -163,7 +165,11 @@ pub(super) fn walk(
 
 /// The blocks a block's last instruction can continue at inside `function`, with the facts on each edge. Edges to
 /// addresses that start no block of the function lead elsewhere and are dropped by the caller.
-fn successors<'a>(function: &DiscoveredFunction, exit: &'a Exit) -> Vec<(u64, Option<&'a RegisterFacts>)> {
+fn successors<'a>(
+    function: &DiscoveredFunction,
+    joins: &Joins,
+    exit: &'a Exit,
+) -> Vec<(u64, Option<&'a RegisterFacts>)> {
     let fall_through = exit.fall_through.as_ref();
     match exit.flow {
         Flow::ConditionalJump(target) => vec![(target, exit.taken.as_ref()), (exit.end, fall_through)],
@@ -172,13 +178,14 @@ fn successors<'a>(function: &DiscoveredFunction, exit: &'a Exit) -> Vec<(u64, Op
             let cases = function.switch_cases(exit.address).unwrap_or_default();
             cases.iter().map(|&case| (case, fall_through)).collect()
         }
-        // A block also ends where another starts, or after a call that does not return; the edge to the next block
-        // in the latter case only weakens the facts there.
-        // A conditional switch dispatch (A32 `ldrls pc, ...`) also goes to its cases.
+        // A block also ends where another starts. A conditional switch dispatch (A32 `ldrls pc, ...`) also goes to its
+        // cases.
         Flow::Next => {
             let cases = function.switch_cases(exit.address).unwrap_or_default();
             cases.iter().chain([&exit.end]).map(|&next| (next, fall_through)).collect()
         }
+        // The block behind a call that never returns is entered from elsewhere, if at all.
+        Flow::Call(_) | Flow::IndirectCall if joins.noreturn_calls.contains(&exit.address) => Vec::new(),
         Flow::Call(_) | Flow::IndirectCall => vec![(exit.end, fall_through)],
         Flow::Return | Flow::Halt | Flow::Invalid => Vec::new(),
     }
@@ -200,12 +207,12 @@ mod tests {
         let first = function(0x10, &[(0x10, 0x20), (0x30, 0x40)]);
         let second = function(0x50, &[(0x30, 0x40), (0x50, 0x60)]);
         let inside = Xref { to: 0x18, from: 0x14, kind: XrefKind::Jump };
-        let joins = Joins::new([&first, &second], [&inside]);
+        let joins = Joins::new([&first, &second], [&inside], []);
         assert!(joins.entered_from_outside(&first, 0x30));
         assert!(!joins.entered_from_outside(&first, 0x18));
         // A branch from outside the function's blocks also enters it.
         let outside = Xref { to: 0x18, from: 0x54, kind: XrefKind::Jump };
-        let joins = Joins::new([&first, &second], [&outside]);
+        let joins = Joins::new([&first, &second], [&outside], []);
         assert!(joins.entered_from_outside(&first, 0x18));
     }
 }

@@ -28,6 +28,7 @@ enum Place {
     Immediate(u32),
 }
 
+#[derive(Clone)]
 struct Reader<'a> {
     code: &'a [u8],
     /// Where the next extension word is.
@@ -270,6 +271,16 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
             index: DATA + register,
             bound: Bound::Immediate(u64::from(last) + 1),
         }),
+        // `cmpi.b`, and `andi.l #255`.
+        0 if opcode & 0xfff8 == 0x0c00 => reader.word().map_or(Op::Other, |last| Op::SetLowByteBelow {
+            to: NOT_HIGHER,
+            index: DATA + register,
+            entries: u64::from(last & 0xff) + 1,
+        }),
+        0 if opcode & 0xfff8 == 0x0280 && reader.clone().long() == Some(0xff) => {
+            changed.push(DATA + register);
+            Op::LowByte { to: DATA + register, from: DATA + register }
+        }
         0 => {
             // `movep` loads its register.
             changed.extend(own().filter(|_| mode == 0));

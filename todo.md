@@ -2693,6 +2693,12 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   past switches and past `nop` behind calls (`gap_starts::Reader::resume`). Left: some 24 KB of OpenWrt's `busybox`
   that a function the search cannot judge hides, tables of assembly in `libcrypto` read as a dozen functions, functions
   that a conditional branch tail-calls.
+- [x] (2026-12-31) SPARC and m68k once more: the search of gaps (`tail_starts::applies`), byte comparisons
+  (`Op::LowByte`, `Op::SetLowByteBelow`), constants of earlier blocks in the address tracker (`Disassembler::assume`),
+  SPARC imports that never return in the decompiler, and no facts past such calls (`Joins::noreturn_calls`). Of
+  `bc`, `gzip` and `xz` some 2% of the code is left over, tables among it. Left: a byte compared in memory
+  (`cmpi.b #32, (a2)`), and SPARC switches on a parameter's low half (`cmp %i0, 10; sllx %i0, 2, %i0`), which discovery
+  follows and the decompiler cannot bound (`sub_a9f0` of `xz`).
 - [x] (2026-12-31) Switches on s390x in discovery (`s390x_switch_op`): 27% more of Debian's `bc`. There is no
   specification to decompile it with.
 - [ ] PowerPC64 leftovers: images with several tables of contents,

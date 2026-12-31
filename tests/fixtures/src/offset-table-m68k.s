@@ -137,6 +137,30 @@ second_handler:
     .short 0x242f, 12, 0x2602       ! move.l 12(sp), d2; move.l d2, d3
     .short 0xd483, 0x2002           ! add.l d3, d2; move.l d2, d0
     .short 0x4cdf, 0x000c, 0x4e75   ! movem.l (sp)+, d2-d3; rts
+! Nothing refers to it. Every command is a byte.
+listener:
+    .short 0x4e56, 0                ! link.w a6, #0
+    .short 0x206e, 8, 0x1010        ! movea.l 8(a6), a0; move.b (a0), d0
+    .short 0x0600, -97, 0x0c00, 2   ! addi.b #-97, d0; cmpi.b #2, d0
+    .short 0x6200, ignored - .      ! bhi.w ignored
+    .short 0x0280, 0, 255, 0xd080   ! andi.l #255, d0; add.l d0, d0
+    .short 0x303b, 0x0806           ! move.w (commands, pc, d0.l), d0
+    .short 0x4efb, 0x0002           ! jmp (commands, pc, d0.w)
+commands:
+    .short first - commands, ignored - commands, third - commands
+first:
+    .short 0x4eb9
+    .long BASE + command_first - file
+ignored:
+    .short 0x4e5e, 0x4e75           ! unlk a6; rts
+third:
+    .short 0x4eb9
+    .long BASE + command_third - file
+    .short 0x4e5e, 0x4e75
+command_first:
+    .short 0x7005, 0x4e75
+command_third:
+    .short 0x7006, 0x4e75
 message:
     .asciz "offset table"
     .balign 4

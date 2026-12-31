@@ -63,8 +63,11 @@ where
         }
     }
     let modes = std::sync::Arc::new(modes.clone());
-    let joins =
-        Joins::new(results.values().map(|result| &result.function), results.values().flat_map(|result| &result.xrefs));
+    let joins = Joins::new(
+        results.values().map(|result| &result.function),
+        results.values().flat_map(|result| &result.xrefs),
+        results.values().flat_map(|result| &result.noreturn_calls),
+    );
     let references = std::sync::OnceLock::new();
     let next_reference = |at: u64| {
         let references: &Vec<u64> = references.get_or_init(|| {

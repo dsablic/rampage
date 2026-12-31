@@ -45,7 +45,7 @@ segments:
     .word 2, 6
     .xword dynamic - file, BASE + dynamic - file, BASE + dynamic - file, got - dynamic, got - dynamic, 8
 hash:
-    .word 1, 3, 1, 0, 2, 0
+    .word 1, 4, 1, 0, 2, 3, 0, 0
 symbols:
     .zero 24
     .word 1
@@ -56,8 +56,12 @@ symbols:
     .byte 0x12, 0
     .short 0
     .xword 0, 0
+    .word 24
+    .byte 0x12, 0
+    .short 0
+    .xword 0, 0
 strings:
-    .asciz "\0puts\0__libc_start_main"
+    .asciz "\0puts\0__libc_start_main\0exit"
     .balign 8
 relocations:
     .xword BASE + main_entry - file, 22, main - file                    ! R_SPARC_RELATIVE
@@ -66,6 +70,7 @@ relocations:
 stub_relocations:
     .xword BASE + puts_stub - file, 0x100000015, 0                      ! R_SPARC_JMP_SLOT
     .xword BASE + start_stub - file, 0x200000015, 0
+    .xword BASE + exit_stub - file, 0x300000015, 0
 stub_relocations_end:
 
     .balign 32
@@ -73,6 +78,9 @@ code:
 ! The table through which `main` dispatches, whose words read as `unimp`.
 cases:
     .word zero - cases, one - cases, two - cases, default - cases, four - cases, one - cases
+! The one of `listener`.
+commands:
+    .word first - commands, second - commands, third - commands, first - commands
 _start:
     .word 0x82102000                ! mov 0, %g1
     table
@@ -154,6 +162,42 @@ second_handler:
     call_to call_back
     .word 0x90100018                ! mov %i0, %o0
     .word 0x81c7e008, 0x91e80008
+! Nothing refers to it. Every command is a byte; %i5 holds the table's address and %l7 that of TABLE, except where the
+! program ends. The loop does not keep %o1.
+listener:
+    .word 0x9de3bf50
+    table
+    .word 0x92102001                ! mov 1, %o1
+restart:
+    offset commands - file, 29
+    address 29
+listen:
+    .word 0xc20e0000                ! ldub [%i0], %g1
+    .word 0x840860ff, 0x80a0a003    ! and %g1, 0xff, %g2; cmp %g2, 3
+3:  .word 0x18400000 | (ignored - 3b) >> 2               ! bgu,pn %icc, ignored
+    .word 0x820860ff, 0x83287002    ! and %g1, 0xff, %g1; sllx %g1, 2, %g1
+    .word 0xc2474001                ! ldsw [%i5 + %g1], %g1
+    .word 0x81c74001, 0x01000000    ! jmp %i5 + %g1; nop
+second:
+    .word 0xba102000, 0xae102000    ! mov 0, %i5; mov 0, %l7
+    call_stub exit_stub
+    .word 0x90102002                ! mov 2, %o0
+ignored:
+    .word 0xb0062001                ! add %i0, 1, %i0
+4:  .word 0x10680000 | ((listen - 4b) >> 2 & 0x7ffff), 0x01000000
+first:
+    call_to command_first
+    .word 0x01000000
+4:  .word 0x10680000 | ((restart - 4b) >> 2 & 0x7ffff)   ! ba,pt %xcc, restart
+    .word 0xb0062001                ! add %i0, 1, %i0
+third:
+    call_to command_third
+    .word 0x01000000
+    .word 0x81c7e008, 0x81e80000
+command_first:
+    .word 0x81c3e008, 0x90102005    ! retl; mov 5, %o0
+command_third:
+    .word 0x81c3e008, 0x90102006
 message:
     .asciz "offset table"
     .balign 8
@@ -180,6 +224,9 @@ puts_stub:
     .word 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000
 start_stub:
     .word 0x030000a0, 0x306fffdf
+    .word 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000
+exit_stub:
+    .word 0x030000c0, 0x306fffd7
     .word 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000
 stubs_end:
 names:
