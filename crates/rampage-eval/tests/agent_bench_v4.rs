@@ -74,6 +74,9 @@ fn suite_v4_covers_its_manifests_with_categories_scoring_and_neutral_prompts() {
             .map(|companion| (companion.name.clone(), format!("/tmp/work/{}", companion.name)))
             .collect();
         let prompt = suite.prompt_with(task, "/tmp/work/fixture.bin", &companions);
+        for field in task.answer.fields() {
+            assert!(prompt.contains(&format!("\"{field}\":...")), "{}: the example lacks {field}", task.id);
+        }
         // Neither server's tool names or concepts (rampage's, then REA's), nor a hint at either's route.
         for word in [
             "rampage",

@@ -179,7 +179,8 @@ checker defined before any run, no task that only rampage's documentation makes 
   `{"result":42}` against `{"status":"ok","result":42}` as the example: agents had copied the shape of the
   `{"status":"unknown",…}` fallback around right values on four releases. It applies to every suite and server.
   Passes before 1.20.0's follow-ups ran without it; compare strict scores across that line with care (lenient
-  scoring already accepted the wrapped value).
+  scoring already accepted the wrapped value). From 2026-12-31 the example shows the fields the task itself asks for
+  (`{"text":...}`), as agents had copied `"result"` from it where another field was asked for.
 - **REA's route exists for every task.** REA was run with Rizin 0.9.1 installed in v3, and v4 keeps that setup.
   Spot checks without a model: Rizin disassembles the raw Thumb images (`e asm.bits=16`), reads the S-record and
   SVD files, and its shell escape (`!python3 …`, `!cat …`) works through `execute_rizin_command`. Per category:

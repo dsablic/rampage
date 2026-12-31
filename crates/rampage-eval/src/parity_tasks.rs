@@ -89,6 +89,16 @@ pub enum AnswerContract {
     },
 }
 
+impl AnswerContract {
+    /// The names of the answer's fields.
+    pub fn fields(&self) -> Vec<&str> {
+        match self {
+            Self::Exact { fields, .. } => fields.keys().map(String::as_str).collect(),
+            Self::StringSet { field, .. } | Self::TupleSet { field, .. } => vec![field],
+        }
+    }
+}
+
 /// Runner-supplied disposition. Runtime/tool errors are failures, not unsupported capabilities.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskAttempt {

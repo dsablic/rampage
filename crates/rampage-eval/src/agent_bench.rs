@@ -198,12 +198,21 @@ impl NeutralSuite {
         if let Some(output) = &neutral.output {
             question = question.replace(OUTPUT_PLACEHOLDER, &quote(&Self::output_path(opened_path, output)));
         }
+        // The fields the question asks for, as it names them: an example with others gets those answered.
+        let fields: Vec<String> = task
+            .answer
+            .fields()
+            .into_iter()
+            .filter(|field| question.contains(*field))
+            .map(|field| format!("\"{field}\":..."))
+            .collect();
+        let fields = fields.join(",");
         format!(
             "Analyze the binary at {path}.{also} Use only the tools of the connected MCP server; there is no \
              other way to read {read}.\n\n{}\n\n\
              Finish with only one JSON object, without prose or code fences, holding exactly the requested \
-             fields and no others: an answer has no \"status\" field (asked for a \"result\", finish with \
-             {{\"result\":42}}, not {{\"status\":\"ok\",\"result\":42}}). If the evidence is insufficient, finish \
+             fields and no others: {{{fields}}}, not {{\"status\":\"ok\",{fields}}}, as an answer has no \
+             \"status\" field. If the evidence is insufficient, finish \
              with {{\"status\":\"unknown\",\"reason\":\"...\"}}; \
              if the server cannot do what the question needs, finish with \
              {{\"status\":\"unsupported\",\"reason\":\"...\"}}.",

@@ -68,8 +68,9 @@ under `"result"` where the task asks for `"text"`: the closing instruction added
 `{"result":42}`, and Haiku copied its key. libid-names-m0-elf gave up (`unknown`, 37 calls). emulate-mix-x64-elf and
 lock-rollback-cm4-raw, the 1.20.0 misses, are right. The first attempt stopped every run at isolation: Claude Code
 2.1.335 ships a built-in `cc-plugin-verbs`, now allowlisted in `tools/agent-bench/claude-runner.py`.
-- [ ] The closing instruction's `{"result":42}` example leads agents to answer under `"result"` whatever field the
-  task names: show the task's own field in the example (or a neutral placeholder), then recheck the strings tasks.
+- [x] (2026-12-31) The closing instruction's `{"result":42}` example led agents to answer under `"result"` whatever field the
+  task names: it now shows the task's own fields, `{"text":...}`.
+- [ ] Recheck the strings tasks with that instruction in the next Haiku pass (it costs model usage).
 
 ## Haiku suite v4 pass for 1.20.0 (2026-11-27)
 

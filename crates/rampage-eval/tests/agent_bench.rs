@@ -54,6 +54,9 @@ fn neutral_prompts_name_no_rampage_tool_or_concept() {
     let suite = NeutralSuite::from_toml(NEUTRAL).unwrap();
     for task in canonical() {
         let prompt = suite.prompt(&task, "/tmp/work/fixture.bin");
+        for field in task.answer.fields() {
+            assert!(prompt.contains(&format!("\"{field}\":...")), "{}: the example lacks {field}", task.id);
+        }
         for word in
             ["rampage", "enable_tools", "enableable", "groups", "find_main", "class_evidence", "language_metadata"]
         {
@@ -248,6 +251,13 @@ fn suite_v2_covers_its_manifests_with_categories_scoring_and_neutral_prompts() {
             .map(|companion| (companion.name.clone(), format!("/tmp/work/{}", companion.name)))
             .collect();
         let prompt = suite.prompt_with(task, "/tmp/work/fixture.bin", &companions).to_lowercase();
+        for field in task.answer.fields() {
+            assert!(
+                prompt.contains(&format!("\"{}\":...", field.to_lowercase())),
+                "{}: the example lacks {field}",
+                task.id
+            );
+        }
         // Neither server's tool names or concepts: rampage's, then REA's.
         for word in [
             "rampage",
@@ -309,6 +319,13 @@ fn suite_v3_covers_its_manifests_with_categories_scoring_and_neutral_prompts() {
         assert!(neutral.scoring.as_deref().is_some_and(|text| !text.trim().is_empty()), "{}", task.id);
         assert_eq!(neutral.question.trim(), task.question.trim(), "{}: the manifest holds the asked wording", task.id);
         let prompt = suite.prompt(task, "/tmp/work/fixture.bin").to_lowercase();
+        for field in task.answer.fields() {
+            assert!(
+                prompt.contains(&format!("\"{}\":...", field.to_lowercase())),
+                "{}: the example lacks {field}",
+                task.id
+            );
+        }
         // Neither server's tool names or concepts: rampage's, then REA's.
         for word in [
             "rampage",
