@@ -2661,9 +2661,14 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-28) Apple ARM64 calls with a format string: their arguments on the stack (`deriveFormatInputs`). Left:
   variadic functions without a format string (`open`'s mode, `execl`, `objc_msgSend` with a list), a format from
   `gettext`, doubles typed as such, and calls in code the compiler moved into a shared `OUTLINED_FUNCTION`.
-- [ ] Format strings elsewhere: 28 of 36 such calls in programs for Linux show what the format asks for. Doubles on MIPS
-  and ARM go in aligned pairs of core registers and on the stack, and `printf("%g %ld %s")` of an OpenWrt program shows
-  none; x86 and ARM ones show one too many now and then. The format says the layout there as well.
+- [x] (2026-12-31) Format strings elsewhere: x86, x86-64, ARM64, 32-bit ARM and MIPS o32 (`deriveSlotInputs`), with
+  prototypes for the `_FORTIFY_SOURCE` functions. In Debian's `xz`, `gzip` and `bc` 670 of 681 calls show what the
+  format asks for. Left: the 11 others (`"%-*s %s"` on ARM, a float among them on MIPS), MIPS64, PowerPC and RISC-V,
+  Windows x64, `long double`, 32-bit iOS (doubles are not aligned there).
+- [ ] The import stubs LLD writes for MIPS programs that are not position-independent have their name on the header before
+  them (`printf@plt` at 0x20650, the stub at 0x20670 is `sub_20670`), so their callers call `sub_...`.
+- [ ] `debug_control::the_largest_read_fits_the_result_budget_at_small_packet_sizes` fails under WSL 2 (Ubuntu 24.04), also
+  alone and before any change here. Not looked into.
 - [ ] Decide: a function that ends with a call through a pointer (`object->table->destroy(object)`) says "Could not
   recover jumptable" and "Treating indirect jump as call", as about 13% of the functions of a C++ program do, and hides
   the switches that are lost in truth. Where the target is a plain load and the frame is gone it is a call; the tests

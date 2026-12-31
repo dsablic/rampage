@@ -213,6 +213,10 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   register holds a format string known to the analysis; a call without one (`open` with a mode, `execl`), or whose format
   comes from `gettext`, shows the arguments in registers only. So does one after an `alloca`, where the stack pointer is
   not known: the arguments are stored in lines of their own before the call.
+- On other systems the format string says which registers and stack slots hold arguments on x86, x86-64 (not Windows),
+  ARM64, 32-bit ARM and MIPS o32, where the function called is known to take one, or, on ARM and MIPS, where all it asks
+  for is there. Else, and with a `long double` on x86, x86-64 or ARM64, the convention decides, which may leave out an
+  argument or show one too many. A double in 32-bit ARM code for iOS is taken to be aligned, which it is not.
 - What a function returns, where its own code does not say, comes from its callers. A function that stores its result
   too reads as `void` if no caller reads it, or if only pointers lead to it. A second register (`rdx`, `x1`, `r1`) that
   only holds what some computation left there still reads as half of a wider result in that case, and the real second

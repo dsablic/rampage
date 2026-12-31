@@ -1237,6 +1237,13 @@ see the [stability policy](docs/stability.md) for what the version promises.
   read as `printf("%s: %d\n")`, as Apple's convention passes them on the stack. The format string says how many there
   are and which are 32 bits wide; those of `sscanf` are pointers. None of 446 calls with one in `xz`, `tmux` and `zstd`
   had them all, nearly all do now, and functions that only pass a parameter on to such a call have that parameter.
+- So do those of programs for Linux on x86, x86-64, ARM64, 32-bit ARM and 32-bit MIPS. A double on ARM and MIPS takes an
+  even register and the next: the one passed over was shown as an argument (`printf("%g %s", param_2, low, high,
+  param_1)`), and the double as two. On x86-64 and ARM64 an argument the caller also uses for something else was missing.
+  `__printf_chk` and the others that `_FORTIFY_SOURCE` puts in place of `printf`, `asprintf`, `syslog` and glibc's
+  `__isoc99_sscanf` have their prototypes. Of the calls with a format string in Debian's `xz`, `gzip` and `bc`, all 120
+  for `amd64` have what it asks for in place of 87, all 149 for `arm64` in place of 83, 124 of 127 for `armel` in place
+  of 94, 179 of 186 for `mipsel` in place of 158, and 98 of 99 for `i386`, whose calls showed no format string.
 
 ## 1.22.1 (2026-12-05)
 

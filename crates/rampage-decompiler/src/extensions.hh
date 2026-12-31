@@ -55,6 +55,13 @@ public:
     void opCall(const ghidra::PcodeOp *op) override;
 };
 
+// What a format string asks for: the size it is passed in, and whether as a float.
+struct FormatArgument {
+    ghidra::int4 size;
+    bool isFloat;
+    bool operator==(const FormatArgument &other) const { return size == other.size && isFloat == other.isFloat; }
+};
+
 class ExtendedArchitecture : public ghidra::SleighArchitecture, public FunctionEntries {
     void buildInstructions(ghidra::DocumentStorage &store) override;
     void buildAction(ghidra::DocumentStorage &store) override;
@@ -124,13 +131,24 @@ public:
     // How many arguments a variadic call passes at most after the fixed ones, whose trials `active` holds, or -1 for
     // any number.
     virtual ghidra::int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const = 0;
-    // The sizes of the arguments that the format string asks for that `format`, the last argument register set for a
-    // call, points to; false where it is none.
+    // The arguments that the format string asks for that `format`, an argument of a call, points to; false where it is
+    // none.
     virtual bool formatArguments(const ghidra::FuncCallSpecs &call, const ghidra::Varnode *format,
-                                 std::vector<ghidra::int4> &sizes) const = 0;
+                                 std::vector<FormatArgument> &asked) const = 0;
     // The core registers for arguments, where the convention passes optional ones on the stack though registers are left
     // (Apple's on ARM64); else none.
     std::vector<ghidra::VarnodeData> formatRegisters;
+    // Where a call passes its optional arguments: in slots of `size` bytes, `registers` and then the stack from
+    // `stackStart`. 32-bit systems take them in order, whatever their type: one of 8 bytes takes two slots, the first of
+    // them even where the convention aligns it. With `floats`, floats have registers of their own. No stack: another
+    // convention.
+    struct ArgumentSlots {
+        std::vector<ghidra::VarnodeData> registers, floats;
+        ghidra::int4 size = 4;
+        ghidra::AddrSpace *stack = nullptr;
+        ghidra::uintb stackStart = 0;
+        bool aligned = false;
+    } argumentSlots;
     // Whether a function returns a value of one register in the given storage.
     virtual bool isResultRegister(const ghidra::Address &loc, ghidra::int4 size) const = 0;
     // The registers callers of the function at `entry` read as its result, where that is known.
@@ -710,6 +728,27 @@ inline void dropGaps(std::vector<ghidra::Address> &doubles, const std::vector<gh
     }
 }
 
+// Whether `vn` is the global pointer on some path, also where calls came in between.
+inline bool mayBeGlobalPointer(const ghidra::Varnode *vn, ghidra::uintb pointer) {
+    using namespace ghidra;
+    std::set<const Varnode *> visited{vn};
+    std::vector<const Varnode *> pending{vn};
+    while (!pending.empty() && visited.size() <= 256) {
+        const Varnode *value = pending.back();
+        pending.pop_back();
+        if (value->isConstant() && value->getOffset() == pointer) return true;
+        if (!value->isWritten()) continue;
+        const PcodeOp *def = value->getDef();
+        int4 count = 0;
+        if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
+        else if (def->code() == CPUI_COPY) count = 1;
+        else if (def->code() == CPUI_INDIRECT && !def->isIndirectCreation()) count = 1;
+        for (int4 i = 0; i < count; ++i)
+            if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+    }
+    return false;
+}
+
 // Keeps the arguments a callee is known to read, and leaves out those a call cannot pass.
 class RecoverArguments : public ghidra::ActionActiveParam {
     // Makes moves of a half of two registers that were written one at a time (`vmov s0, s17`, `s17` half of `d8`) moves
@@ -868,27 +907,6 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         return false;
     }
 
-    // Whether `vn` is the global pointer on some path, also where calls came in between.
-    static bool mayBeGlobalPointer(const ghidra::Varnode *vn, ghidra::uintb pointer) {
-        using namespace ghidra;
-        std::set<const Varnode *> visited{vn};
-        std::vector<const Varnode *> pending{vn};
-        while (!pending.empty() && visited.size() <= 256) {
-            const Varnode *value = pending.back();
-            pending.pop_back();
-            if (value->isConstant() && value->getOffset() == pointer) return true;
-            if (!value->isWritten()) continue;
-            const PcodeOp *def = value->getDef();
-            int4 count = 0;
-            if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
-            else if (def->code() == CPUI_COPY) count = 1;
-            else if (def->code() == CPUI_INDIRECT && !def->isIndirectCreation()) count = 1;
-            for (int4 i = 0; i < count; ++i)
-                if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
-        }
-        return false;
-    }
-
     // Records the argument register that holds the address an indirect call goes to. Ghidra starts over once it knows
     // the function called, and the address then looks like something the caller put there for it.
     static void recordCallRegister(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) {
@@ -969,8 +987,8 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         }
         // Behind the last register the model takes what is on the stack itself.
         if (format == nullptr || last + 1 == int4(arch.formatRegisters.size())) return false;
-        std::vector<int4> sizes;
-        if (!arch.formatArguments(*call, format, sizes)) return false;
+        std::vector<FormatArgument> asked;
+        if (!arch.formatArguments(*call, format, asked)) return false;
         deriveInputMap(*call, *active);  // Sorts them: the stack in order
         uintb next = 0;
         for (int4 i = 0; i < active->getNumTrials(); ++i) {
@@ -981,14 +999,124 @@ class RecoverArguments : public ghidra::ActionActiveParam {
                 continue;
             }
             const uintb offset = trial.getAddress().getOffset();
-            if (wasSeen(trial) && offset == next && offset < 8 * sizes.size()) {
+            if (wasSeen(trial) && offset == next && offset < 8 * asked.size()) {
                 trial.markUsed();
                 next = (offset + uintb(trial.getSize()) + 7) & ~uintb(7);
                 // An `int` is stored with whatever the rest of its register holds.
-                if (trial.getSize() == 8 && sizes[size_t(offset / 8)] == 4) trial.setAddress(trial.getAddress(), 4);
+                if (trial.getSize() == 8 && asked[size_t(offset / 8)].size == 4) trial.setAddress(trial.getAddress(), 4);
             } else {
                 trial.markNoUse();
             }
+        }
+        return true;
+    }
+
+    // Derives the inputs of a call with a format string where it says which slots hold what it asks for
+    // (ArgumentSlots). The model takes the register that a double passes over for an argument, or nothing after it. A
+    // call that lacks one of them is left to the model, and so is what an unlocked one has behind the last.
+    static bool deriveSlotInputs(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call, ghidra::ParamActive *active) {
+        using namespace ghidra;
+        const ExtendedArchitecture &arch = extended(data.getArch());
+        const auto &slots = arch.argumentSlots;
+        const bool locked = call->isInputLocked();
+        if (slots.stack == nullptr || (locked && (!call->isDotdotdot() || call->numParams() == 0))) return false;
+        PcodeOp *op = call->getOp();
+        const int4 inRegisters = int4(slots.registers.size());
+        const bool byKind = !slots.floats.empty();
+        if (byKind && !locked) return false;
+        const auto place = [&](int4 slot) {
+            return slot < inRegisters ? slots.registers[size_t(slot)].getAddr()
+                                      : Address(slots.stack, slots.stackStart + uintb(slots.size) * uintb(slot - inRegisters));
+        };
+        // The slot an address is in; -1 for a float register.
+        const auto slotOf = [&](const Address &address) {
+            for (int4 slot = 0; slot < inRegisters; ++slot)
+                if (place(slot) == address) return slot;
+            if (address.getSpace() != slots.stack || address.getOffset() < slots.stackStart) return int4(-1);
+            return inRegisters + int4((address.getOffset() - slots.stackStart) / uintb(slots.size));
+        };
+        const auto trialAt = [&](const Address &address) -> ParamTrial * {
+            for (int4 i = 0; i < active->getNumTrials(); ++i) {
+                ParamTrial &trial = active->getTrial(i);
+                if (trial.getAddress() == address && !trial.isUnref()
+                    && (locked ? !trial.isDefinitelyNotUsed() : trial.isActive())) return &trial;
+            }
+            return nullptr;
+        };
+        int4 format = -1;
+        std::vector<FormatArgument> asked;
+        const int4 first = locked ? slotOf(call->getParam(call->numParams() - 1)->getAddress()) : 0;
+        if (first < 0) return false;
+        for (int4 slot = first; format < 0 && slot < (locked ? first + 1 : inRegisters); ++slot) {
+            const ParamTrial *trial = trialAt(place(slot));
+            asked.clear();
+            if (trial != nullptr && arch.formatArguments(*call, op->getIn(trial->getSlot()), asked)) format = slot;
+        }
+        if (format < 0 || (!locked && asked.empty()) || (byKind && format >= inRegisters)) return false;
+        std::vector<Address> arguments, pairs;
+        int4 next = format + 1;
+        int4 nextFloat = 0, nextStack = inRegisters;
+        for (const FormatArgument &argument : asked) {
+            const int4 size = argument.size;
+            if (size != 4 && size != 8) return false;
+            if (byKind) {
+                const bool isFloat = argument.isFloat;
+                const Address at = isFloat && nextFloat < int4(slots.floats.size())
+                    ? slots.floats[size_t(nextFloat++)].getAddr()
+                    : place(!isFloat && next < inRegisters ? next++ : nextStack++);
+                const ParamTrial *trial = trialAt(at);
+                if (trial == nullptr || trial->getSize() > 8) return false;
+                arguments.push_back(at);
+                continue;
+            }
+            if (size == 8 && slots.aligned) next += next % 2;
+            const ParamTrial *trial = trialAt(place(next));
+            if (trial == nullptr || trial->getSize() > size) return false;
+            arguments.push_back(place(next));
+            if (size == 8 && trial->getSize() != 8) {
+                const ParamTrial *second = trialAt(place(next + 1));
+                if (trial->getSize() != 4 || second == nullptr || second->getSize() != 4) return false;
+                pairs.push_back(place(next));
+            }
+            next += size / 4;
+        }
+        const std::vector<Address> seen = activeTrials(active);
+        const auto contains = [](const std::vector<Address> &list, const Address &address) {
+            return std::find(list.begin(), list.end(), address) != list.end();
+        };
+        // It may take a float before the format string, and then is no variadic function.
+        if (!locked && std::any_of(seen.begin(), seen.end(), [&](const Address &at) { return slotOf(at) < 0; }))
+            return false;
+        deriveInputMap(*call, *active);  // Sorts them
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            ParamTrial &trial = active->getTrial(i);
+            const int4 slot = slotOf(trial.getAddress());
+            if (slot >= 0 && slot <= format) continue;
+            const auto found = std::find(arguments.begin(), arguments.end(), trial.getAddress());
+            if (found != arguments.end()) {
+                trial.markUsed();
+                // Listed as the format string has them, not by kind
+                if (byKind) trial.setFixedPosition(call->numParams() + int4(found - arguments.begin()));
+            }
+            else if (locked || slot < next || !contains(seen, trial.getAddress())) trial.markNoUse();
+        }
+        for (const Address &low : pairs) {
+            ParamTrial *halves[] = {nullptr, nullptr};
+            const Address high = place(slotOf(low) + 1);
+            for (int4 i = 0; i < active->getNumTrials(); ++i) {
+                if (active->getTrial(i).getAddress() == low) halves[0] = &active->getTrial(i);
+                if (active->getTrial(i).getAddress() == high) halves[1] = &active->getTrial(i);
+            }
+            const int4 most = low.isBigEndian() ? 0 : 1;
+            PcodeOp *join = data.newOp(2, op->getAddr());
+            data.opSetOpcode(join, CPUI_PIECE);
+            data.newUniqueOut(8, join);
+            data.opSetInput(join, op->getIn(halves[most]->getSlot()), 0);
+            data.opSetInput(join, op->getIn(halves[1 - most]->getSlot()), 1);
+            data.opInsertBefore(join, op);
+            data.opSetInput(op, join->getOut(), halves[0]->getSlot());
+            data.opSetInput(op, data.newConstant(4, 0), halves[1]->getSlot());
+            halves[0]->setAddress(low, 8);
         }
         return true;
     }
@@ -1039,6 +1167,7 @@ protected:
     void deriveArguments(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) override {
         ghidra::ParamActive *active = call->getActiveInput();
         dropCallRegister(data, call, active);
+        if (deriveSlotInputs(data, call, active)) return;
         joinHalves(data, call);
         const std::vector<ghidra::Address> doubles = splitDoubles(call, active);
         const std::vector<ghidra::Address> seen = activeTrials(active);

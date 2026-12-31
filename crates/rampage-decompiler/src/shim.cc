@@ -700,6 +700,8 @@ bool resultStorage(const FuncProto &proto, VarnodeData &storage) {
     return true;
 }
 
+using rampage::FormatArgument;
+
 // Mirrors RawBinaryArchitecture, but takes its bytes from a MemImage we own until init hands it over.
 class MemArchitecture : public rampage::ExtendedArchitecture {
     MemImage *image;
@@ -764,6 +766,31 @@ class MemArchitecture : public rampage::ExtendedArchitecture {
             for (const char *name : {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"})
                 formatRegisters.push_back(translate->getRegister(name));
         }
+        const std::string compiler = archid.substr(archid.rfind(':') + 1);
+        const auto passInSlots = [&](std::vector<const char *> names, uintb stackStart) {
+            for (const char *name : names) argumentSlots.registers.push_back(translate->getRegister(name));
+            argumentSlots.stack = getStackSpace();
+            argumentSlots.stackStart = stackStart;
+            argumentSlots.aligned = !names.empty();
+        };
+        if (archid.compare(0, 3, "ARM") == 0 && compiler != "apcs") passInSlots({"r0", "r1", "r2", "r3"}, 0);
+        if ((archid.compare(0, 11, "MIPS:BE:32:") == 0 || archid.compare(0, 11, "MIPS:LE:32:") == 0)
+            && compiler != "eabi") passInSlots({"a0", "a1", "a2", "a3"}, 16);
+        if (archid.compare(0, 10, "x86:LE:32:") == 0) {
+            passInSlots({}, 4);
+            if (compiler == "gcc") longDoubleSize = 12;
+        }
+        const auto passByKind = [&](std::vector<const char *> names, const std::string &floats, uintb stackStart) {
+            passInSlots(names, stackStart);
+            for (char number = '0'; number < '8'; ++number)
+                argumentSlots.floats.push_back(translate->getRegister(floats + number + (floats == "d" ? "" : "_Qa")));
+            argumentSlots.size = 8;
+            longDoubleSize = 16;
+        };
+        if (archid.compare(0, 10, "x86:LE:64:") == 0 && compiler == "gcc")
+            passByKind({"RDI", "RSI", "RDX", "RCX", "R8", "R9"}, "XMM", 8);
+        if (archid.compare(0, 11, "AARCH64:LE:") == 0 && compiler == "default")
+            passByKind({"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"}, "d", 0);
     }
 
 public:
@@ -835,8 +862,10 @@ public:
     bool libraryPrototype(const Address &callee) const override { return runtimePrototypes.count(callee) != 0; }
     int4 optionalArguments(const ghidra::FuncCallSpecs &call, ghidra::ParamActive &active) const override;
     bool formatArguments(const ghidra::FuncCallSpecs &call, const Varnode *format,
-                         std::vector<int4> &sizes) const override;
-    bool readFormat(uintb address, bool scans, std::vector<int4> &sizes) const;
+                         std::vector<FormatArgument> &asked) const override;
+    bool readFormat(uintb address, bool scans, std::vector<FormatArgument> &asked) const;
+    int4 longDoubleSize = 8;  // As an argument
+    bool addressValue(const Varnode *vn, uintb &value, int4 depth = 0) const;
 
     // Where the default convention returns a value one register holds.
     std::vector<VarnodeData> resultRegisters;
@@ -1032,8 +1061,9 @@ struct FlowFacts {
     bool undecoded = true;
 };
 
-// The sizes of the arguments a format string asks for; false where it is none.
-bool parseFormat(const std::string &text, std::vector<int4> &sizes) {
+// The arguments a format string asks for, where pointers and `long` have `word` bytes; false where it is
+// none.
+bool parseFormat(const std::string &text, int4 word, int4 longDouble, std::vector<FormatArgument> &asked) {
     bool found = false;
     for (size_t at = 0; (at = text.find('%', at)) != std::string::npos; ++at) {
         found = true;
@@ -1044,7 +1074,7 @@ bool parseFormat(const std::string &text, std::vector<int4> &sizes) {
             return text.substr(first, at + 1 - first);
         };
         const auto width = [&]() {  // `*` is an int of its own
-            if (skip("*0123456789").find('*') != std::string::npos) sizes.push_back(4);
+            if (skip("*0123456789").find('*') != std::string::npos) asked.push_back({4, false});
         };
         skip("-+ #0'");
         width();
@@ -1057,14 +1087,16 @@ bool parseFormat(const std::string &text, std::vector<int4> &sizes) {
         if (at >= text.size()) return false;
         if (text[at] == '%' || text[at] == 'm') continue;
         if (std::strchr("diouxXDOUeEfFgGaAcCsSpn@", text[at]) == nullptr) return false;
-        const bool narrow = std::strchr("diouxXc", text[at]) != nullptr && (length.empty() || length[0] == 'h');
-        sizes.push_back(narrow ? 4 : 8);
+        if (std::strchr("eEfFgGaA", text[at]) != nullptr) asked.push_back({length == "L" ? longDouble : 8, true});
+        else if (std::strchr("diouxXc", text[at]) == nullptr) asked.push_back({word, false});
+        else if (length.empty() || length[0] == 'h') asked.push_back({4, false});
+        else asked.push_back({length == "ll" || std::strchr("Lqj", length[0]) != nullptr ? 8 : word, false});
     }
     return found;
 }
 
 // The same for one that `scanf` reads by.
-bool parseScan(const std::string &text, std::vector<int4> &sizes) {
+bool parseScan(const std::string &text, int4 word, std::vector<FormatArgument> &asked) {
     bool found = false;
     for (size_t at = 0; (at = text.find('%', at)) != std::string::npos; ++at) {
         found = true;
@@ -1080,19 +1112,21 @@ bool parseScan(const std::string &text, std::vector<int4> &sizes) {
             at = at == std::string::npos ? at : text.find(']', at + 1);
             if (at == std::string::npos) return false;
         }
-        if (!skipped) sizes.push_back(8);
+        if (!skipped) asked.push_back({word, false});
     }
     return found;
 }
 
-bool MemArchitecture::readFormat(uintb address, bool scans, std::vector<int4> &sizes) const {
+bool MemArchitecture::readFormat(uintb address, bool scans, std::vector<FormatArgument> &asked) const {
     std::string text;
+    const int4 word = int4(getDefaultDataSpace()->getAddrSize());
     try {
         for (Address at(getDefaultDataSpace(), address); text.size() < 4096; at = at + 1) {
             if ((symboltab->getProperty(at) & Varnode::readonly) == 0) return false;
             uint1 byte = 0;
             loader->loadFill(&byte, 1, at);
-            if (byte == 0) return scans ? parseScan(text, sizes) : parseFormat(text, sizes);
+            if (byte == 0)
+                return scans ? parseScan(text, word, asked) : parseFormat(text, word, longDoubleSize, asked);
             text += char(byte);
         }
     } catch (const LowlevelError &) {  // Not mapped
@@ -1100,8 +1134,56 @@ bool MemArchitecture::readFormat(uintb address, bool scans, std::vector<int4> &s
     return false;
 }
 
+// The address `vn` holds, where position-independent code makes it from what the image holds and Ghidra has not worked it
+// out yet when a call's arguments are decided on: `add r1, pc, r1`, or an entry of the offset table plus a number.
+bool MemArchitecture::addressValue(const Varnode *vn, uintb &value, int4 depth) const {
+    const int4 size = vn->getSize();
+    const auto read = [&](const Address &at) {
+        uint1 bytes[sizeof(uintb)];
+        if (size > int4(sizeof(bytes))) return false;
+        try {
+            loader->loadFill(bytes, size, at);
+        } catch (const LowlevelError &) {
+            return false;
+        }
+        value = 0;
+        for (int4 i = 0; i < size; ++i) value = value << 8 | bytes[at.isBigEndian() ? i : size - 1 - i];
+        return true;
+    };
+    if (vn->isConstant()) {
+        value = vn->getOffset();
+        return true;
+    }
+    if (depth > 8) return false;
+    if (globalPointerRegister.space != nullptr && rampage::mayBeGlobalPointer(vn, globalPointer)) {
+        value = globalPointer;
+        return true;
+    }
+    if (!vn->isWritten()) return vn->isReadOnly() && read(vn->getAddr());
+    const PcodeOp *def = vn->getDef();
+    uintb other = 0;
+    switch (def->code()) {
+        case CPUI_COPY:
+            return addressValue(def->getIn(0), value, depth + 1);
+        case CPUI_INT_ADD:
+            if (!addressValue(def->getIn(0), other, depth + 1) || !addressValue(def->getIn(1), value, depth + 1))
+                return false;
+            value = (value + other) & calc_mask(size);
+            return true;
+        case CPUI_LOAD: {
+            if (!addressValue(def->getIn(1), other, depth + 1)) return false;
+            const Address at(def->getIn(0)->getSpaceFromConst(), other);
+            // The loader fills in the offset table, which the program does not write.
+            const bool table = globalPointerRegister.space != nullptr && other + 0x8000 - globalPointer < 0x10000;
+            return (table || (symboltab->getProperty(at) & Varnode::readonly) != 0) && read(at);
+        }
+        default:
+            return false;
+    }
+}
+
 bool MemArchitecture::formatArguments(const ghidra::FuncCallSpecs &call, const Varnode *format,
-                                      std::vector<int4> &sizes) const {
+                                      std::vector<FormatArgument> &asked) const {
     // Those that read by a format string take pointers, and none for what `*` says to skip.
     const bool scans = call.getName().find("scanf") != std::string::npos;
     // Those that translate a format string take nothing else.
@@ -1114,10 +1196,11 @@ bool MemArchitecture::formatArguments(const ghidra::FuncCallSpecs &call, const V
         const Varnode *value = pending.back();
         pending.pop_back();
         if (visited.size() > 16) return false;
-        if (value->isConstant()) {
-            std::vector<int4> found;
-            if (!readFormat(value->getOffset(), scans, found) || (!first && found != sizes)) return false;
-            sizes = found;
+        uintb address = 0;
+        if (addressValue(value, address)) {
+            std::vector<FormatArgument> found;
+            if (!readFormat(address, scans, found) || (!first && found != asked)) return false;
+            asked = found;
             first = false;
             continue;
         }
