@@ -2697,8 +2697,10 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   (`Op::LowByte`, `Op::SetLowByteBelow`), constants of earlier blocks in the address tracker (`Disassembler::assume`),
   SPARC imports that never return in the decompiler, and no facts past such calls (`Joins::noreturn_calls`). Of
   `bc`, `gzip` and `xz` some 2% of the code is left over, tables among it. Left: a byte compared in memory
-  (`cmpi.b #32, (a2)`), and SPARC switches on a parameter's low half (`cmp %i0, 10; sllx %i0, 2, %i0`), which discovery
-  follows and the decompiler cannot bound (`sub_a9f0` of `xz`).
+  (`cmpi.b #32, (a2)`).
+- [x] (2026-12-31) The decompiler gets every switch discovery followed (`WorkerOperation::SwitchCases`, before only
+  those with a hidden bound), and masks bound an index (`Op::LowBits`). Left: tables GCC writes no comparison for, as it
+  knows the range from what is assigned (three in `lrzip` for RISC-V, from `li t4, 7`).
 - [x] (2026-12-31) Switches on s390x in discovery (`s390x_switch_op`): 27% more of Debian's `bc`. There is no
   specification to decompile it with.
 - [ ] PowerPC64 leftovers: images with several tables of contents,

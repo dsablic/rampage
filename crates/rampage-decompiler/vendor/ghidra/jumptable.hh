@@ -579,6 +579,7 @@ private:
   bool partialTable;		///< Set to \b true if \b this table is incomplete and needs additional recovery steps
   bool collectloads;		///< Set to \b true if information about in-memory model data is/should be collected
   bool defaultIsFolded;		///< The \e default block is the target of a folded CBRANCH (and cannot have a label)
+  bool endKnown = false;	///< rampage: the addresses of an override are certainly all of the table
   void saveModel(void);		///< Save off current model (if any) and prepare for instantiating a new model
   void restoreSavedModel(void);	///< Restore any saved model as the current model
   void clearSavedModel(void);	///< Clear any saved model
@@ -591,6 +592,7 @@ public:
   JumpTable(Address ad=Address());			///< Constructor
   JumpTable(const JumpTable *op2);			///< Copy constructor
   ~JumpTable(void);					///< Destructor
+  void setEndKnown(void) { endKnown = true; }		///< rampage: say that an override has the whole table
   bool isRecovered(void) const { return !addresstable.empty(); }	///< Return \b true if a model has been recovered
   bool isLabelled(void) const { return !label.empty(); }		///< Return \b true if \e case labels are computed
   bool isOverride(void) const;				///< Return \b true if \b this table was manually overridden

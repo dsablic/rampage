@@ -198,6 +198,27 @@ command_first:
     .word 0x81c3e008, 0x90102005    ! retl; mov 5, %o0
 command_third:
     .word 0x81c3e008, 0x90102006
+! Nothing refers to it. It compares the low half of its argument and uses all of it, as the caller extends it.
+chooser:
+    .word 0x9de3bf50
+    table
+    .word 0x80a62003                ! cmp %i0, 3
+3:  .word 0x18400000 | (neither - 3b) >> 2               ! bgu,pn %icc, neither
+    .word 0xb12e3002                ! sllx %i0, 2, %i0
+    offset choices - file, 1
+    address 1
+    .word 0xc4404018                ! ldsw [%g1 + %i0], %g2
+    .word 0x81c04002, 0x01000000    ! jmp %g1 + %g2; nop
+red:
+    .word 0x81c7e008, 0x91e82011    ! ret; restore %g0, 17, %o0
+green:
+    .word 0x81c7e008, 0x91e82022
+blue:
+    .word 0x81c7e008, 0x91e82033
+neither:
+    .word 0x81c7e008, 0x91e82000
+choices:
+    .word red - choices, green - choices, blue - choices, red - choices
 message:
     .asciz "offset table"
     .balign 8

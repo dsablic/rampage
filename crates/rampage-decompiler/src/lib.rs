@@ -834,6 +834,19 @@ pub struct ClassRecord {
     pub members: Vec<ClassMember>,
 }
 
+/// The cases of one switch, for [`Decompiler::set_switch_cases`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SwitchCases {
+    /// The entry of the function it is in.
+    pub function: u64,
+    /// The indirect jump.
+    pub jump: u64,
+    /// Something bounds the index, so that these are all entries of the table. The C warns of the others.
+    pub bounded: bool,
+    /// The target of each table entry in table order, or the jump's own address for an entry that is no case.
+    pub targets: Vec<u64>,
+}
+
 /// Where an operating system's calls take and return values, by the names the processor's specification gives the
 /// registers; lists are separated by spaces.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1077,14 +1090,12 @@ impl Decompiler {
         ffi_result(unsafe { rampage_decomp_resumes(self.handle, words.as_ptr(), sites.len()) })
     }
 
-    /// Gives the cases of switches that no comparison bounds, or one that Ghidra may not see: the function's entry, the
-    /// indirect jump and the target of each table entry in table order, or the jump's own address for an entry that is
-    /// no case. They hold where Ghidra finds no table for the jump, or one with other targets. Replaces those given
+    /// Gives the cases of switches whose table Ghidra may not find or see the end of. They hold where Ghidra finds no table for the jump, or one with other targets. Replaces those given
     /// before, but not in functions decompiled with them.
-    pub fn set_switch_cases(&mut self, switches: &[(u64, u64, Vec<u64>)]) -> Result<(), Error> {
+    pub fn set_switch_cases(&mut self, switches: &[SwitchCases]) -> Result<(), Error> {
         let mut words = Vec::new();
-        for (function, jump, targets) in switches {
-            words.extend([*function, *jump, targets.len() as u64]);
+        for SwitchCases { function, jump, bounded, targets } in switches {
+            words.extend([*function, *jump, u64::from(*bounded), targets.len() as u64]);
             words.extend(targets);
         }
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());

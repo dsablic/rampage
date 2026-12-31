@@ -1,7 +1,7 @@
 //! Switches that Ghidra finds the cases of in more than one round.
 
 use rampage_arch::Arch;
-use rampage_decompiler::{Decompiler, EntryRegisters, MemoryRegion};
+use rampage_decompiler::{Decompiler, EntryRegisters, MemoryRegion, SwitchCases};
 
 const GLOBAL_POINTER: u32 = 0x28000;
 
@@ -228,6 +228,11 @@ fn unbounded_switch() -> Decompiler {
         .unwrap()
 }
 
+/// Cases of a switch in the function at 0x1000 that nothing is known to bound.
+fn cases(jump: u64, targets: &[u64]) -> SwitchCases {
+    SwitchCases { function: 0x1000, jump, bounded: false, targets: targets.to_vec() }
+}
+
 /// Ghidra stops at the last target it has not seen before, one entry short here, unless it is told how many there are.
 #[test]
 fn the_cases_given_for_a_switch_are_the_whole_table() {
@@ -243,13 +248,19 @@ fn the_cases_given_for_a_switch_are_the_whole_table() {
     };
     let mut decompiler = unbounded_switch();
     assert_ne!(targets(&mut decompiler), [[0x1020, 0x1030, 0x1020]]);
-    decompiler.set_switch_cases(&[(0x1000, 0x1003, vec![0x1020, 0x1030, 0x1020])]).unwrap();
+    decompiler.set_switch_cases(&[cases(0x1003, &[0x1020, 0x1030, 0x1020])]).unwrap();
     assert_eq!(targets(&mut decompiler), [[0x1020, 0x1030, 0x1020]]);
     let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
     assert!(code.contains("0x22") && !code.contains("0x33"), "{code}");
+    assert!(code.contains("No bound of this switch is known here"), "{code}");
+    let mut decompiler = unbounded_switch();
+    let bounded = SwitchCases { bounded: true, ..cases(0x1003, &[0x1020, 0x1030, 0x1020]) };
+    decompiler.set_switch_cases(&[bounded]).unwrap();
+    let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+    assert!(code.contains("0x22") && !code.contains("No bound"), "{code}");
     // The jump's own address: a value the source rules out.
     let mut decompiler = unbounded_switch();
-    decompiler.set_switch_cases(&[(0x1000, 0x1003, vec![0x1020, 0x1003, 0x1020, 0x1040])]).unwrap();
+    decompiler.set_switch_cases(&[cases(0x1003, &[0x1020, 0x1003, 0x1020, 0x1040])]).unwrap();
     assert_eq!(targets(&mut decompiler), [[0x1020, 0x1020, 0x1040]]);
     let table = &decompiler.structured_result().unwrap().jump_tables[0];
     assert_eq!(table.case_values, [Some(0), Some(2), Some(3)]);
@@ -260,8 +271,8 @@ fn the_cases_given_for_a_switch_are_the_whole_table() {
 fn cases_given_for_a_switch_ghidra_finds_change_nothing() {
     let mut decompiler = unbounded_switch();
     let own = decompiler.decompile(0x1000, "fixture", false).unwrap();
-    let all = vec![0x1020, 0x1030, 0x1020, 0x1040];
-    decompiler.set_switch_cases(&[(0x1000, 0x1003, all), (0x1000, 0x1020, vec![0x1030])]).unwrap();
+    let all = [0x1020, 0x1030, 0x1020, 0x1040];
+    decompiler.set_switch_cases(&[cases(0x1003, &all), cases(0x1020, &[0x1030])]).unwrap();
     let given = decompiler.decompile(0x1000, "fixture", false).unwrap();
     assert!(own.contains("0x33"), "{own}");
     assert_eq!(own, given);
@@ -293,7 +304,7 @@ fn a_table_read_past_its_end_is_not_followed() {
     let table: Vec<u8> = table.into_iter().flat_map(u64::to_le_bytes).collect();
     let regions = [region(0x1000, code.leak(), true), region(0x8000, table.leak(), false)];
     let mut decompiler = Decompiler::open_regions(Arch::X86_64, false, &regions).unwrap();
-    decompiler.set_switch_cases(&[(0x1000, 0x1004, vec![0x1020, 0x1030])]).unwrap();
+    decompiler.set_switch_cases(&[cases(0x1004, &[0x1020, 0x1030])]).unwrap();
     let start = std::time::Instant::now();
     decompiler.decompile(0x1000, "fixture", false).unwrap();
     let elapsed = start.elapsed();
@@ -304,8 +315,8 @@ fn a_table_read_past_its_end_is_not_followed() {
 #[test]
 fn unusable_switch_cases_are_refused() {
     let mut decompiler = unbounded_switch();
-    for cases in [(0x1000, 0x1003, vec![]), (0x1000, 0x1003, vec![0x1020; 4097])] {
-        assert!(decompiler.set_switch_cases(&[cases]).is_err());
+    for targets in [vec![], vec![0x1020; 4097]] {
+        assert!(decompiler.set_switch_cases(&[cases(0x1003, &targets)]).is_err());
     }
     assert!(decompiler.decompile(0x1000, "fixture", false).is_ok());
 }

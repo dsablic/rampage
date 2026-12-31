@@ -33,10 +33,12 @@ pub(crate) enum Op {
         index: u16,
         entries: u64,
     },
-    /// `to = from & 0xff`.
-    LowByte {
+    /// `to = (from & ((1 << bits) - 1)) << shift`, with `bits` up to 8.
+    LowBits {
         to: u16,
         from: u16,
+        bits: u8,
+        shift: u8,
     },
     /// A conditional branch on `flag`: `beqz`/`bteqz` (`taken_if_zero`) or `bnez`/`btnez`.
     Branch {
@@ -375,6 +377,16 @@ fn bound(known: &mut Registers, zero: u16, index: u16, entries: u64, guard: u64)
     }
 }
 
+/// The operation of `to = from & mask` where that keeps the low bits of a small index.
+pub(crate) fn and(to: u16, from: u16, mask: i64) -> Op {
+    match mask {
+        1..=0xff if (mask as u64 + 1).is_power_of_two() => {
+            Op::LowBits { to, from, bits: mask.trailing_ones() as u8, shift: 0 }
+        }
+        _ => Op::Other,
+    }
+}
+
 /// Notes that the low byte of `index` is below `entries`, and with it every register that holds only that.
 fn bound_low_byte(known: &mut Registers, zero: u16, index: u16, entries: u64, guard: u64) {
     let bytes = known.iter().filter(|(_, value)| *value == Known::LowByteOf(index)).map(|&(register, _)| register);
@@ -466,13 +478,22 @@ fn apply(
         Op::SetLowByteBelow { to, index, entries: count } => {
             entries(Some(count)).map(|entries| (to, Known::LowByteTest { index, entries, guard: address }))
         }
-        Op::LowByte { to, from } => match get(known, zero, from) {
-            Some(Known::LowByteBelow { entries, guard } | Known::Bounded { entries, guard }) => {
-                Some((to, Known::Bounded { entries, guard }))
+        Op::LowBits { to, from, bits, shift } => {
+            let all = 1 << bits;
+            let range = match get(known, zero, from) {
+                Some(Known::LowByteBelow { entries, guard }) if bits == 8 => Some((entries, guard)),
+                Some(Known::Bounded { entries, guard }) if entries <= all => Some((entries, guard)),
+                // A `switch` on fewer bits needs no comparison; one on a byte may have its comparison ahead.
+                _ if bits < 8 => Some((all, address)),
+                _ => None,
+            };
+            match (range, shift) {
+                (Some((entries, guard)), 0) => Some((to, Known::Bounded { entries, guard })),
+                (Some((entries, guard)), 1..=3) => Some((to, Known::Scaled { entries, guard, shift })),
+                (None, 0) if to != from => Some((to, Known::LowByteOf(from))),
+                _ => None,
             }
-            _ if to != from => Some((to, Known::LowByteOf(from))),
-            _ => None,
-        },
+        }
         Op::ShiftLeft { to, from, amount } => match read(from) {
             Some(Known::Bounded { entries, guard }) if amount <= 3 || amount == 32 => {
                 Some((to, Known::Scaled { entries, guard, shift: amount }))

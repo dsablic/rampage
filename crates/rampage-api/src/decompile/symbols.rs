@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use rampage_analysis::discover::{DiscoveredFunction, Switch};
 use rampage_analysis::functions::{stub_names, thunk_names};
 use rampage_decompiler::Decompiler;
 use rampage_decompiler::worker::WorkerOperation;
@@ -85,13 +84,28 @@ fn failure(address: u64, operation: &str, error: impl std::fmt::Display) -> ApiE
     ApiError::Unavailable(format!("{operation} at {address:#x}: {error}"))
 }
 
-/// Whether Ghidra may not see what ends a switch's table: no comparison does, or one further back than the block before
-/// the jump's.
-fn bound_is_hidden(function: &DiscoveredFunction, switch: &Switch) -> bool {
-    let block_of = |address: u64| function.blocks.iter().find(|block| (block.start..block.end).contains(&address));
-    let (guard, jump) = (block_of(switch.guard), block_of(switch.jump));
-    let near = guard.zip(jump).is_some_and(|(guard, jump)| guard.start == jump.start || guard.end == jump.start);
-    switch.layout.open_ended || !near
+/// The cases of every switch discovery followed. Ghidra goes by its own table where it finds one with the same targets.
+fn switch_cases(
+    binary: &rampage_loaders::Binary,
+    functions: &[rampage_analysis::discover::DiscoveredFunction],
+) -> Result<Vec<rampage_decompiler::SwitchCases>, ApiError> {
+    let mut decoder = binary.decoder()?;
+    let mut switches = Vec::new();
+    for (index, function) in functions.iter().enumerate() {
+        let next = functions.get(index + 1).map(|next| next.address);
+        switches.extend(function.switches.iter().map(|switch| {
+            let case = |&target: &u64| {
+                if only_padding(binary, decoder.as_mut(), target, next) { switch.jump } else { target }
+            };
+            rampage_decompiler::SwitchCases {
+                function: function.address,
+                jump: switch.jump,
+                bounded: !switch.layout.open_ended,
+                targets: switch.table.iter().map(case).collect(),
+            }
+        }));
+    }
+    Ok(switches)
 }
 
 /// Whether nothing but nops lies between `at` and the next function: where the compiler sends the values of a switch
@@ -204,24 +218,8 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
     if !sites.is_empty() {
         operations.push(WorkerOperation::Resumes { sites: sites.into_iter().collect() });
     }
-    let hidden = analysis.program.functions.iter().flat_map(|function| {
-        let switches = function.switches.iter().filter(|switch| bound_is_hidden(function, switch));
-        switches.map(move |switch| (function.address, switch.jump, switch.table.clone()))
-    });
-    let mut switches: Vec<_> = hidden.collect();
-    if !switches.is_empty() {
-        let mut decoder = binary.decoder()?;
-        for (function, jump, targets) in &mut switches {
-            let functions = &analysis.program.functions;
-            let next = functions.get(functions.partition_point(|other| other.address <= *function));
-            let next = next.map(|next| next.address);
-            targets
-                .iter_mut()
-                .filter(|target| only_padding(binary, decoder.as_mut(), **target, next))
-                .for_each(|target| *target = *jump);
-        }
-    }
-    if !switches.is_empty() {
+    if analysis.program.functions.iter().any(|function| !function.switches.is_empty()) {
+        let switches = switch_cases(binary, &analysis.program.functions)?;
         operations.push(WorkerOperation::SwitchCases { switches });
     }
     operations.extend(super::system_calls::operation(project)?);

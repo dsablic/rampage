@@ -1277,6 +1277,11 @@ see the [stability policy](docs/stability.md) for what the version promises.
   switches are followed, and functions that only relocated data names are found. Debian's `xz` for SPARC has 250
   functions in place of 12, and for m68k 261 in place of 10. In decompiled SPARC code a call's result reaches what uses
   it, strings and globals have their addresses, and each call no longer brings a warning about a removed block.
+- The decompiler gets the cases of every `switch` that discovery followed, and shows them where it finds no table itself
+  ("Could not recover jumptable" before). In 71 Debian and OpenWrt programs that brings back 34 switches, most of them
+  on 64-bit PowerPC and m68k; the one of `bc`'s parser of input among them.
+- Switches that mask their index, with a comparison of the masked value or none, are followed on PowerPC,
+  z/Architecture, RISC-V, SPARC and m68k: 20% more of the code of Debian's `lrzip` for `ppc64el`.
 - Decompiled SPARC code ends at calls to `exit`, `__stack_chk_fail` and other imports that never return, where it went
   on into the functions behind them.
 - Functions nothing refers to are looked for in SPARC and m68k programs too, and switches that compare the low byte of

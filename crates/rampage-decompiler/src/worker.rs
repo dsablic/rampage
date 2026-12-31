@@ -39,7 +39,7 @@ pub const MAX_BATCH_FUNCTIONS: usize = 256;
 /// leaves any out: their size is not bounded by their number.
 pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -523,9 +523,9 @@ pub enum WorkerOperation {
         sites: Vec<(u64, u64, u64)>,
     },
     /// The cases of switches that Ghidra may not find the end of (see `Decompiler::set_switch_cases`); since protocol
-    /// 34.
+    /// 34, as here since 36.
     SwitchCases {
-        switches: Vec<(u64, u64, Vec<u64>)>,
+        switches: Vec<crate::SwitchCases>,
     },
     /// The instructions that call the operating system (see `Decompiler::set_system_calls`); since protocol 35.
     SystemCalls {

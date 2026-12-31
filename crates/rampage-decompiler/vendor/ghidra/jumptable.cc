@@ -2456,6 +2456,7 @@ JumpTable::JumpTable(const JumpTable *op2)
   addresstable = op2->addresstable;
   loadpoints = op2->loadpoints;
   opaddress = op2->opaddress;
+  endKnown = op2->endKnown;
   if (op2->jmodel != (JumpModel *)0)
     jmodel = op2->jmodel->clone(this);
 }
@@ -2730,7 +2731,8 @@ void JumpTable::matchModel(Funcdata *fd)
       saveModel();
     else {
       clearSavedModel();
-      fd->warning("No bound of this switch is known here: its cases are those discovery found in the table",opaddress);
+      if (!endKnown)
+        fd->warning("No bound of this switch is known here: its cases are those discovery found in the table",opaddress);
     }
   }
   recoverModel(fd);		// Create a current instance of the model

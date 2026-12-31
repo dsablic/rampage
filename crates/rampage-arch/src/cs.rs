@@ -241,6 +241,14 @@ fn carries_constants(arch: Arch) -> bool {
     matches!(arch, PowerPc | PowerPc64 | Riscv32 | Riscv64 | S390x | Sparc | Sparc64)
 }
 
+/// The operation of `to = (from & ((1 << bits) - 1)) << shift` for operands of an instruction that masks and shifts.
+fn low_bits(to: u16, from: u16, bits: i64, shift: i64) -> switches::Op {
+    match (u8::try_from(bits), u8::try_from(shift)) {
+        (Ok(bits @ 1..=8), Ok(shift)) => switches::Op::LowBits { to, from, bits, shift },
+        _ => switches::Op::Other,
+    }
+}
+
 /// What a SPARC instruction does towards a switch dispatch: `cmp idx, N; bgu default; srl idx, 0, i; sllx i, 2, i; ldsw
 /// [table + i], e; jmp table + e`.
 fn sparc_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> switches::Op {
@@ -266,7 +274,7 @@ fn sparc_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> s
             _ => Op::Other,
         },
         ("srl" | "sra", &[R(from), I(0), R(to)]) | ("mov", &[R(from), R(to)]) => Op::Move { to, from },
-        ("and", &[R(from), I(0xff), R(to)]) => Op::LowByte { to, from },
+        ("and", &[R(from), I(mask), R(to)]) => switches::and(to, from, mask),
         ("mov", &[I(value), R(to)]) => Op::Constant { to, value: value as u64 },
         ("sll" | "sllx", &[R(from), I(amount), R(to)]) => {
             u8::try_from(amount).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount })
@@ -326,7 +334,14 @@ fn powerpc_switch_op(
         },
         ("li", &[R(to), I(value)]) => Op::Constant { to, value: value as u64 },
         ("mr" | "extsw", &[R(to), R(from)]) | ("clrldi", &[R(to), R(from), I(32)]) => Op::Move { to, from },
-        ("clrlwi", &[R(to), R(from), I(24)]) | ("clrldi", &[R(to), R(from), I(56)]) => Op::LowByte { to, from },
+        ("clrlwi", &[R(to), R(from), I(first)]) if first >= 24 => low_bits(to, from, 32 - first, 0),
+        ("clrldi", &[R(to), R(from), I(first)]) if first >= 56 => low_bits(to, from, 64 - first, 0),
+        ("rldic", &[R(to), R(from), I(amount), I(first)]) if first + amount >= 56 => {
+            low_bits(to, from, 64 - first - amount, amount)
+        }
+        ("rlwinm", &[R(to), R(from), I(amount), I(first), I(last)]) if last == 31 - amount && first + amount >= 24 => {
+            low_bits(to, from, 32 - first - amount, amount)
+        }
         ("slwi" | "sldi", &[R(to), R(from), I(amount)]) => shift(to, from, amount),
         // The bits kept are all of an index in range.
         ("rldic", &[R(to), R(from), I(amount), I(_)]) => shift(to, from, amount),
@@ -361,7 +376,7 @@ fn riscv_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero
             Op::BranchBelow { left, right, unless: mnemonic == "bgeu" }
         }
         ("mv" | "sext.w" | "zext.w", &[R(to), R(from)]) | ("addiw", &[R(to), R(from), I(0)]) => Op::Move { to, from },
-        ("andi", &[R(to), R(from), I(0xff)]) => Op::LowByte { to, from },
+        ("andi", &[R(to), R(from), I(mask)]) => switches::and(to, from, mask),
         ("slli", &[R(to), R(from), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftLeft { to, from, amount }),
         ("slli", &[R(to), I(by)]) => amount(by).map_or(Op::Other, |amount| Op::ShiftLeft { to, from: to, amount }),
         ("srli", &[R(to), R(from), I(by)]) => {
@@ -410,7 +425,12 @@ fn s390x_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow) -> (
         // A conditional return.
         ("bhr", _) => branch(true),
         ("lgr" | "lr" | "llgfr" | "lgfr", &[R(to), R(from)]) => Op::Move { to, from },
-        ("llgcr" | "llcr", &[R(to), R(from)]) => Op::LowByte { to, from },
+        ("llgcr" | "llcr", &[R(to), R(from)]) => low_bits(to, from, 8, 0),
+        ("risbg" | "risbgn", &[R(to), R(from), I(first), I(last), I(amount)])
+            if last == 128 + 63 - amount && first + amount >= 56 =>
+        {
+            low_bits(to, from, 64 - first - amount, amount)
+        }
         ("sllg", &[R(to), R(from), I(amount) | M { base: 0, index: 0, disp: amount }]) => shift(to, from, amount),
         // The low 32 bits shifted, zero elsewhere.
         ("risbg" | "risbgn", &[R(to), R(from), I(_), I(last), I(amount)]) if last == 128 + 63 - amount => {

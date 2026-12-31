@@ -284,7 +284,8 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   (`cmp` and `bgu`; `cmp.l` and `bcs`, or `cmpi.l` and `bhi`; `cmplwi` and `bgt`; `clfi` and `jh`; `bltu`) bounds the
   index, or on SPARC, m68k, PowerPC, z/Architecture and RISC-V its low byte alone where that is what the code goes on
   with, and the table's address, index and entry reach the jump through registers. The body of a SPARC import stub,
-  which the dynamic linker rewrites, reads as a trap.
+  which the dynamic linker rewrites, reads as a trap. A mask of up to seven bits (`rldic r, r, 2, 59`) bounds the index
+  as well; a table whose compiler proved the range from what the function assigns has no bound here.
 - ELF files without section headers (OpenWrt strips every program with `sstrip`) have their dynamic symbols,
   imports, exports and import slots read through `PT_DYNAMIC`. The symbol count comes from `DT_MIPS_SYMTABNO`,
   `DT_HASH` or `DT_GNU_HASH`; a file with none of them lists no dynamic symbols (the count is not guessed), and on

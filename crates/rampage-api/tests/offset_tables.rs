@@ -61,8 +61,9 @@ fn functions_a_sparc_program_names_through_its_offset_table() {
     let project = open("sparc64");
     let functions = functions(&project);
     let code_starts: Vec<u64> = functions.iter().copied().filter(|&address| address < 0x10_0000).collect();
-    let expected: [u64; 15] =
-        [0x288, 0x2b4, 0x2bc, 0x35c, 0x370, 0x378, 0x380, 0x388, 0x390, 0x398, 0x3ac, 0x3d4, 0x3e8, 0x468, 0x470];
+    let expected: [u64; 16] = [
+        0x288, 0x2b4, 0x2bc, 0x35c, 0x370, 0x378, 0x380, 0x388, 0x390, 0x398, 0x3ac, 0x3d4, 0x3e8, 0x468, 0x470, 0x478,
+    ];
     assert_eq!(code_starts, expected);
     let main = code(&project, 0x2bc);
     for part in [
@@ -109,4 +110,14 @@ fn a_switch_on_a_byte_in_a_function_nothing_refers_to() {
     for part in ["switch(*param_1) { case 0x61: sub_80000290(); break;", "case 99: sub_80000294();"] {
         assert!(listener.contains(part), "{part}: {listener}");
     }
+}
+
+/// Discovery knows where the table ends, which Ghidra does not see, as the comparison is of the index's low half alone.
+#[test]
+fn the_decompiler_gets_the_cases_discovery_found() {
+    let chooser = code(&open("sparc64"), 0x478);
+    for part in ["switch(param_1) {", "return 0x11;", "case 1: return 0x22; case 2: return 0x33;"] {
+        assert!(chooser.contains(part), "{part}: {chooser}");
+    }
+    assert!(!chooser.contains("WARNING"), "{chooser}");
 }

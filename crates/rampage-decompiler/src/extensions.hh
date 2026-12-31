@@ -202,6 +202,7 @@ public:
     // An entry equal to the jump's own address is no case.
     struct SwitchCases {
         ghidra::uintb jump;
+        bool bounded;  // Something bounds the index, so the table ends here.
         std::vector<ghidra::uintb> targets;
     };
     std::map<ghidra::uintb, std::vector<SwitchCases>> switchCases;
@@ -275,7 +276,11 @@ inline bool giveSwitchCases(ghidra::Funcdata &data, const ExtendedArchitecture &
     // To recover one switch, Ghidra works on a copy of the flow so far.
     if (switches == arch.switchCases.end() || data.isJumptableRecoveryOn()) return false;
     AddrSpace *code = data.getAddress().getSpace();
-    std::map<Address, std::vector<Address>> wanted;
+    struct Wanted {
+        bool bounded;
+        std::vector<Address> targets;
+    };
+    std::map<Address, Wanted> wanted;
     for (const ExtendedArchitecture::SwitchCases &cases : switches->second) {
         const Address jump(code, cases.jump);
         if (given.count(jump) != 0) continue;
@@ -288,12 +293,14 @@ inline bool giveSwitchCases(ghidra::Funcdata &data, const ExtendedArchitecture &
             const JumpTable *table = data.getJumpTable(i);
             if (table->getOpAddress() == jump) agrees = ExtendedArchitecture::agrees(cases, *table);
         }
-        if (!agrees) wanted.emplace(jump, std::move(targets));
+        if (!agrees) wanted.emplace(jump, Wanted{cases.bounded, std::move(targets)});
     }
     if (wanted.empty()) return false;
     data.getArch()->clearAnalysis(&data);
     for (const auto &cases : wanted) {
-        data.installJumpTable(cases.first)->setOverride(cases.second, Address(), 0, 0);
+        JumpTable *table = data.installJumpTable(cases.first);
+        table->setOverride(cases.second.targets, Address(), 0, 0);
+        if (cases.second.bounded) table->setEndKnown();
         given.insert(cases.first);
     }
     return true;

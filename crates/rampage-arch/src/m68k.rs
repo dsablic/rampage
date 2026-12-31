@@ -1,7 +1,7 @@
 //! What m68k instructions refer to, read from their effective addresses: Capstone decodes and renders them, but gives
 //! no absolute address as an operand and garbles the 68020's long forms (`([bd, pc])`).
 
-use crate::switches::{Base, Bound, NOT_HIGHER, NOT_LOWER, Op};
+use crate::switches::{Base, Bound, NOT_HIGHER, NOT_LOWER, Op, and};
 
 /// What an instruction does with the address it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,6 @@ enum Place {
     Immediate(u32),
 }
 
-#[derive(Clone)]
 struct Reader<'a> {
     code: &'a [u8],
     /// Where the next extension word is.
@@ -277,9 +276,9 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
             index: DATA + register,
             entries: u64::from(last & 0xff) + 1,
         }),
-        0 if opcode & 0xfff8 == 0x0280 && reader.clone().long() == Some(0xff) => {
+        0 if opcode & 0xfff8 == 0x0280 => {
             changed.push(DATA + register);
-            Op::LowByte { to: DATA + register, from: DATA + register }
+            reader.long().map_or(Op::Other, |mask| and(DATA + register, DATA + register, mask.into()))
         }
         0 => {
             // `movep` loads its register.

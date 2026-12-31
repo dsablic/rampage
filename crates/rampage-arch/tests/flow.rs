@@ -422,6 +422,30 @@ fn a_powerpc_switch_jumps_through_the_count_register() {
     assert_eq!(layout(&format!("3d2000022c03000541810040{dispatch}")), None);
     assert_eq!(layout(&format!("3d2000022b83000541810040{dispatch}")), None);
     assert_eq!(layout(&format!("3d200002280300052c04000041810040{dispatch}")), None);
+    // lis r9, 2; clrlwi r4, r3, 24; cmplwi r4, 5; bgt; rlwinm r3, r3, 2, 22, 29; lwzx r3, r3, r9; ...
+    let dispatch = "7c63482e7c634a147c6903a64e800420";
+    let byte = format!("3d2000025464063e2804000541810040546315ba{dispatch}");
+    assert_eq!(layout(&byte), Some((0x1008, 0x2_0000, 6, 4, Some(0x2_0000))));
+    // rlwinm r3, r3, 2, 27, 29: three bits make eight cases, and need no comparison. A byte without one is no switch.
+    let bits = format!("3d200002546316fa{dispatch}");
+    assert_eq!(layout(&bits), Some((0x1004, 0x2_0000, 8, 4, Some(0x2_0000))));
+    assert_eq!(layout(&format!("3d200002546315ba{dispatch}")), None);
+}
+
+#[test]
+fn a_powerpc64_switch_masks_and_shifts_at_once() {
+    let layout = |hex: &str| {
+        let table = switch_table(big_endian(Arch::PowerPc64), hex)?;
+        Some((table.guard, table.table, table.entries, table.entry_size, table.base))
+    };
+    // lis r9, 2; clrlwi r4, r3, 24; cmplwi r4, 5; bgt; rldic r3, r3, 2, 54; lwax r3, r9, r3; add r3, r3, r9; mtctr r3;
+    // bctr
+    let dispatch = "7c691aaa7c634a147c6903a64e800420";
+    let byte = format!("3d2000025464063e2804000541810040786315a8{dispatch}");
+    assert_eq!(layout(&byte), Some((0x1008, 0x2_0000, 6, 4, Some(0x2_0000))));
+    // rldic r3, r3, 2, 59
+    let bits = format!("3d200002786316e8{dispatch}");
+    assert_eq!(layout(&bits), Some((0x1004, 0x2_0000, 8, 4, Some(0x2_0000))));
 }
 
 #[test]
@@ -437,6 +461,8 @@ fn a_riscv_switch_compares_and_branches_at_once() {
     assert_eq!(layout(&format!("b70402001b070500d14763eae700{dispatch}")), found);
     // `bgeu` falls through where the index is out of range.
     assert_eq!(layout(&format!("b70402001b070500d14763fae700{dispatch}")), None);
+    // andi a4, a0, 255; li a5, 20; bltu a5, a4; andi a0, a0, 255; ...
+    assert_eq!(layout(&format!("b70402001377f50fd14763eae7001375f50f{dispatch}")), found);
     // The copy compared is of the index no more once that changes: addiw a0, a0, -1.
     assert_eq!(layout(&format!("b70402001b0705001b05f5ffd14763eae700{dispatch}")), None);
 }
@@ -452,6 +478,10 @@ fn a_z_architecture_switch_branches_to_a_sum() {
     let table = 0x1010 + 2 * 0x6596;
     let found = Some((0x1000, table, 4, 8, Some(table)));
     assert_eq!(layout(&format!("c2bf00000003a724ff71{dispatch}")), found);
+    // risbg %r10, %r11, 58, 188, 3: three bits make eight cases, and need no comparison.
+    let table = 0x1006 + 2 * 0x6596;
+    let bits = "ecab3abc0355c05000006596e3ea5000000447fe5000";
+    assert_eq!(layout(bits), Some((0x1000, table, 8, 8, Some(table))));
     // `jhe` lets one less through than the comparison is read for, and `ar %r1, %r1` sets the condition code anew.
     assert_eq!(layout(&format!("c2bf00000003a7a4ff71{dispatch}")), None);
     assert_eq!(layout(&format!("c2bf000000031a11a724ff71{dispatch}")), None);

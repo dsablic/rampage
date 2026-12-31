@@ -5067,8 +5067,9 @@ const char *rampage_decomp_resumes(void *h, const uint64_t *sites, size_t count)
     });
 }
 
-// Gives the cases of switches that no comparison bounds, or one Ghidra may not see: for each the function's entry, the
-// indirect jump, the number of table entries and their targets in table order, `count` words in all. An entry that is
+// Gives the cases of switches whose table Ghidra may not find or see the end of: for each the function's entry, the
+// indirect jump, whether something bounds its index, the number of table entries and their targets in table order,
+// `count` words in all. An entry that is
 // no case has the jump's own address. They hold where Ghidra finds no table or other targets (giveSwitchCases).
 // Replaces those given before, but a function decompiled with them keeps them.
 const char *rampage_decomp_switch_cases(void *h, const uint64_t *words, size_t count) noexcept {
@@ -5077,15 +5078,15 @@ const char *rampage_decomp_switch_cases(void *h, const uint64_t *words, size_t c
         const uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
         std::map<uintb, std::vector<rampage::ExtendedArchitecture::SwitchCases>> switches;
         for (size_t at = 0; at < count;) {
-            if (count - at < 3 || words[at + 2] > count - at - 3) throw LowlevelError("Incomplete switch cases");
-            const uint64_t *targets = words + at + 3;
-            const size_t length = words[at + 2];
+            if (count - at < 4 || words[at + 3] > count - at - 4) throw LowlevelError("Incomplete switch cases");
+            const uint64_t *targets = words + at + 4;
+            const size_t length = words[at + 3];
             if (length == 0 || length > maximumSwitchCases) throw LowlevelError("Unusable number of switch cases");
             if (words[at] > highest || words[at + 1] > highest
                 || std::any_of(targets, targets + length, [&](uint64_t target) { return target > highest; }))
                 throw LowlevelError("Switch case exceeds the code space");
-            switches[words[at]].push_back({words[at + 1], {targets, targets + length}});
-            at += 3 + length;
+            switches[words[at]].push_back({words[at + 1], words[at + 2] != 0, {targets, targets + length}});
+            at += 4 + length;
         }
         nativeMutation = true;
         handle->arch->switchCases = std::move(switches);

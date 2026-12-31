@@ -27,7 +27,8 @@ from, though that has fewer values: the guard may turn some of what is loaded aw
 loop enters its switch with a value it knows, is recovered again once the rest of the loop is there, whatever the size
 of that part (`matchModel`, `checkForMultistage`; Ghidra does so for one entry only, and mislabels the cases of others).
 Given switch cases: `jumptable.cc`/`jumptable.hh` (`JumpBasicOverride`) take the addresses of an override for a whole
-table, with repeated entries and entries that are no case, and keep it when the analysis asks for another stage;
+table, with repeated entries and entries that are no case, and keep it when the analysis asks for another stage, with a
+warning unless the table is known to end there (`setEndKnown`);
 `funcdata_block.cc` (`switchOverJumpTables`) drops an override whose jump the flow does not reach.
 Stack buffers: `varmap.cc`/`varmap.hh` (`AliasChecker::gatherOffset`, `gatherStep`) take a step back from a pointer for
 one below a stack array only as far as its index has not added it; the array's start moved lower in each round of the
