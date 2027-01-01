@@ -1023,6 +1023,13 @@ public:
     }
     bool backedCode(uintb address) const { return image->backedCode(address); }
 
+    // Names of globals whose address the program's code makes.
+    std::map<uintb, std::string> addressedNames;
+    const std::string *addressedName(uintb value) const override {
+        auto found = addressedNames.find(value);
+        return found == addressedNames.end() ? nullptr : &found->second;
+    }
+
     // Constants from this value up that a derived integer parameter takes as a string's address (see
     // integerPointerArgument); none until known strings say otherwise.
     bool stringIntegers = false;
@@ -5154,8 +5161,9 @@ const char *rampage_decomp_switch_helper(void *h, uint64_t addr, uint32_t kind) 
     });
 }
 
-// Names the global at a data address that has no typed symbol, without locking its type or size.
-const char *rampage_decomp_data_name(void *h, uint64_t addr, const char *name) noexcept {
+// Names the global at a data address that has no typed symbol, without locking its type or size. With `addressed`, the
+// program's code makes the address, and a constant equal to it reads as `&name`.
+const char *rampage_decomp_data_name(void *h, uint64_t addr, const char *name, uint8_t addressed) noexcept {
     Handle *handle = static_cast<Handle *>(h);
     return mutate(handle, [&](bool &nativeMutation) {
         if (!identifier(name)) throw LowlevelError("Data name must be a C identifier");
@@ -5164,6 +5172,10 @@ const char *rampage_decomp_data_name(void *h, uint64_t addr, const char *name) n
         NamedGlobalScope &scope = namedGlobals(handle);
         nativeMutation = true;
         scope.addLabel(addr, name);
+        if (addressed != 0)
+            handle->arch->addressedNames[addr] = name;
+        else
+            handle->arch->addressedNames.erase(addr);
     });
 }
 

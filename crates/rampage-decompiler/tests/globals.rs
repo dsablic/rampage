@@ -84,7 +84,7 @@ fn unnamed_globals_take_a_data_name_or_their_region_prefix() {
 
     let mut engine = pools();
     engine.add_data_region(0x2000_0000, 0x3fff_ffff, "ram").unwrap();
-    engine.set_data_name(0x2000_0004, "boot_count").unwrap();
+    engine.set_data_name(0x2000_0004, "boot_count", false).unwrap();
     let code = engine.decompile(0x1000, "read_ram", true).unwrap();
     assert!(code.contains("return boot_count;"), "{code}");
 
@@ -92,7 +92,7 @@ fn unnamed_globals_take_a_data_name_or_their_region_prefix() {
     assert!(engine.add_data_region(0x1000_0000, 0x2000_0000, "overlap").is_err());
     assert!(engine.add_data_region(0x5000_0000, 0x4000_0000, "reversed").is_err());
     assert!(engine.add_data_region(0x6000_0000, 0x6fff_ffff, "not-an-identifier").is_err());
-    assert!(engine.set_data_name(0x2000_0008, "9lives").is_err());
-    assert!(engine.set_data_name(0x2000_0008, "").is_err());
-    assert!(engine.set_data_name(0x1_0000_0000, "beyond").is_err());
+    assert!(engine.set_data_name(0x2000_0008, "9lives", false).is_err());
+    assert!(engine.set_data_name(0x2000_0008, "", false).is_err());
+    assert!(engine.set_data_name(0x1_0000_0000, "beyond", false).is_err());
 }

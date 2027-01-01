@@ -311,7 +311,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
             _ => None,
         }))
         .collect();
-    operations.extend(data_names(project, annotations, &identities, &named_slots));
+    operations.extend(data_names(project, annotations, &identities, &named_slots, &analysis.program));
     operations.extend(got_functions);
     operations.extend(cortex_m_operations(project));
     operations.extend(mips_pic_operations(&project.binary));
@@ -1255,6 +1255,7 @@ fn data_names(
     annotations: &Annotations,
     functions: &BTreeMap<u64, String>,
     slots: &std::collections::BTreeSet<u64>,
+    program: &rampage_analysis::discover::Program,
 ) -> Vec<WorkerOperation> {
     // The decompiler refuses a name beyond its data space (and with it the whole engine), so such names are left
     // out: an analyst may name any address. The data space is as wide as a pointer; the Raw profiles with a C
@@ -1296,8 +1297,13 @@ fn data_names(
             names.insert(*address, name.clone());
         }
     }
-    let mut operations: Vec<_> =
-        names.into_iter().map(|(address, name)| WorkerOperation::DataName { address, name }).collect();
+    let mut operations: Vec<_> = {
+        let data = program.xrefs.iter().filter(|xref| xref.kind == rampage_analysis::discover::XrefKind::Data);
+        let referenced: std::collections::BTreeSet<u64> = data.map(|xref| xref.to).collect();
+        let named =
+            |(address, name)| WorkerOperation::DataName { address, name, addressed: referenced.contains(&address) };
+        names.into_iter().map(named).collect()
+    };
     if cortex_m_firmware(&project.binary) {
         operations.extend(CORTEX_M_REGIONS.iter().map(|&(first, last, prefix)| WorkerOperation::DataRegion {
             first,
@@ -1432,8 +1438,8 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
             WorkerOperation::SystemCalls { registers, calls } => {
                 engine.set_system_calls(&registers, &calls).map_err(|error| failure(0, "set system calls", error))?
             }
-            WorkerOperation::DataName { address, name } => {
-                engine.set_data_name(address, &name).map_err(|error| failure(address, "name data", error))?
+            WorkerOperation::DataName { address, name, addressed } => {
+                engine.set_data_name(address, &name, addressed).map_err(|error| failure(address, "name data", error))?
             }
             WorkerOperation::DataRegion { first, last, prefix } => engine
                 .add_data_region(first, last, &prefix)

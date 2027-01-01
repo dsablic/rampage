@@ -1283,6 +1283,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Decompiled C keeps what a function writes to global variables before or in a loop that never ends, as fault handlers
   do (`fault = 7; for (;;) {}`). It left such writes out, and the function's parameters with them, so that callers did
   not show the message they pass either.
+- The address of a named global reads as `&name` in C where it is passed, stored, returned or compared:
+  `bus_retry(&sensor_bus)`, `sscanf(text, "%ld", &count)`. It was a number. Names are the program's symbols and those
+  an analyst gives; only addresses that the code makes count, not equal numbers.
 - RISC-V, MIPS, PowerPC, SPARC, s390x and m68k: a switch is followed whose index no instruction compares, as each path
   gives it a constant (`li t4, 7`) or a masked value. That finds the cases of three more in `lrzip` for RISC-V.
 - A function that only loops is known never to return when the code of a caller ends at its call, or another function

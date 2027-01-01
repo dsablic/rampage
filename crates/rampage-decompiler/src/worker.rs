@@ -39,7 +39,7 @@ pub const MAX_BATCH_FUNCTIONS: usize = 256;
 /// leaves any out: their size is not bounded by their number.
 pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 38;
+pub const PROTOCOL_VERSION: u32 = 39;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -545,6 +545,8 @@ pub enum WorkerOperation {
     DataName {
         address: u64,
         name: String,
+        /// The program's code makes the address; since protocol 39.
+        addressed: bool,
     },
     /// Known strings (see `Decompiler::add_strings`), packed by [`pack_strings`]: each string's address as the
     /// distance from the previous one's, then its length with the terminator; since protocol 21.
@@ -1688,7 +1690,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::Resumes { sites } => engine.set_resumes(&sites),
             WorkerOperation::SwitchCases { switches } => engine.set_switch_cases(&switches),
             WorkerOperation::SystemCalls { registers, calls } => engine.set_system_calls(&registers, &calls),
-            WorkerOperation::DataName { address, name } => engine.set_data_name(address, &name),
+            WorkerOperation::DataName { address, name, addressed } => engine.set_data_name(address, &name, addressed),
             WorkerOperation::DataRegion { first, last, prefix } => engine.add_data_region(first, last, &prefix),
             WorkerOperation::Strings { packed, integer_floor } => {
                 unpack_strings(&packed).and_then(|strings| engine.add_strings(&strings, integer_floor))

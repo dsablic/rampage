@@ -529,6 +529,9 @@
     }
   },
   "excluded": {
+    "../bin/addresses-arm64.elf": "clang 18, aarch64-linux-gnu, -O1 (build-addresses.sh)",
+    "../bin/addresses-thumb.elf": "clang 18, armv7-linux-gnueabihf, -mthumb -O1 (build-addresses.sh)",
+    "../bin/addresses-x64.elf": "clang 18, x86_64-linux-gnu, -O1 (build-addresses.sh)",
     "../bin/endless-loops-arm64.elf": "clang 18, aarch64-linux-gnu, -O1 (build-endless-loops.sh)",
     "../bin/endless-loops-thumb.elf": "clang 18, armv7-linux-gnueabihf, -mthumb -O1 (build-endless-loops.sh)",
     "../bin/endless-loops-x64.elf": "clang 18, x86_64-linux-gnu, -O1 (build-endless-loops.sh)",

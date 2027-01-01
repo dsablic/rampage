@@ -46,6 +46,8 @@ class Printer : public ghidra::PrintC {
 protected:
     std::string genericFunctionName(const ghidra::Address &addr) override;
     void pushAnnotation(const ghidra::Varnode *vn, const ghidra::PcodeOp *op) override;
+    void pushConstant(ghidra::uintb value, const ghidra::Datatype *type, tagtype tag, const ghidra::Varnode *vn,
+                      const ghidra::PcodeOp *op, ghidra::uint4 displayFormat) override;
 
 public:
     explicit Printer(ghidra::Architecture *arch) : PrintC(arch) {}
@@ -125,6 +127,8 @@ public:
     // Whether a direct call may pass the argument recovered at `trial` on the stack (its address is an offset from the
     // stack pointer at the callee's entry).
     virtual bool allowsStackArgument(const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) const = 0;
+    // The name of the global at a constant's value, if the program's code makes that address; null for none.
+    virtual const std::string *addressedName(ghidra::uintb value) const = 0;
     // Comments to print before and after each argument of a direct call (empty for none), by argument.
     virtual void argumentComments(const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
                                   std::vector<std::string> &after) const = 0;
@@ -2269,6 +2273,55 @@ public:
         return 1;
     }
 };
+
+// Whether `op` takes the constant `vn` as a whole value, so that it can be an address by itself.
+inline bool takesWholeValue(const ghidra::PcodeOp *op, const ghidra::Varnode *vn) {
+    using namespace ghidra;
+    switch (op->code()) {
+        case CPUI_CALL:
+        case CPUI_CALLIND:
+        case CPUI_RETURN:
+            return op->getIn(0) != vn;
+        case CPUI_STORE:
+            return op->getIn(2) == vn;
+        case CPUI_COPY:
+            // One that is not written out goes by what takes it: in a calculation the type matters.
+            return !op->getOut()->isImplied()
+                || (op->getOut()->loneDescend() != nullptr && takesWholeValue(op->getOut()->loneDescend(), op->getOut()));
+        case CPUI_INDIRECT:
+        case CPUI_MULTIEQUAL:
+        case CPUI_INT_EQUAL:
+        case CPUI_INT_NOTEQUAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// `f(&counter)` rather than `f(0x20000010)`: Ghidra names an address by the symbol there, and a global that is only
+// named has none.
+inline void Printer::pushConstant(ghidra::uintb value, const ghidra::Datatype *type, tagtype tag,
+                                  const ghidra::Varnode *vn, const ghidra::PcodeOp *op, ghidra::uint4 displayFormat) {
+    using namespace ghidra;
+    const type_metatype meta = type->getMetatype();
+    const bool integer = (meta == TYPE_INT || meta == TYPE_UINT) && !type->isCharPrint() && !type->isEnumType();
+    const bool pointer = meta == TYPE_PTR
+        && static_cast<const TypePointer *>(type)->getPtrTo()->getMetatype() != TYPE_CODE;
+    if (tag == vartoken && vn != nullptr && op != nullptr && displayFormat == 0
+        && (integer || pointer || meta == TYPE_UNKNOWN)
+        && type->getSize() == int4(glb->getDefaultDataSpace()->getAddrSize()) && takesWholeValue(op, vn)) {
+        const std::string *name = static_cast<const ExtendedArchitecture *>(glb)->addressedName(value);
+        if (name != nullptr) {
+            // Constant text says more than its name.
+            const TypePointer *text = pointer ? static_cast<const TypePointer *>(type) : nullptr;
+            if (text != nullptr && text->getPtrTo()->isCharPrint() && pushPtrCharConstant(value, text, vn, op)) return;
+            pushOp(&addressof, op);
+            pushAtom(Atom(*name, vartoken, EmitMarkup::var_color, op, vn));
+            return;
+        }
+    }
+    PrintC::pushConstant(value, type, tag, vn, op, displayFormat);
+}
 
 // Adds a rule to each pool of `action` called `name`; returns how many there are.
 template <typename Added> int addRule(ghidra::Action *action, const std::string &name, const std::string &group) {

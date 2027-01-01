@@ -1,7 +1,10 @@
 {
-  "version": 79,
+  "version": 80,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
+    "bin/addresses-arm64.elf": "51cdc7902a72ab0cb861e62ee09f582561120d12335a1ed9f7360a438bf59543",
+    "bin/addresses-thumb.elf": "a96b3799713df8d3e846cc12f86156c12d9be191fe75e91f5d161779e990627f",
+    "bin/addresses-x64.elf": "b589440487529ad65721fdb151918f4490262113a62aa5892a71ff6cbfc03299",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
     "bin/auditable-arm64.macho": "4041bd740b69d045b9bcfc3ad4485240e07c0bd91a6b1db54d497dee8d8f3237",
     "bin/auditable-x64.elf": "f5eef9a99193a2874f6a105ec704dfcb9f187ec4311a5e5a72b6aacc759025bb",

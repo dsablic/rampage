@@ -607,7 +607,7 @@ unsafe extern "C" {
         count: usize,
     ) -> *const c_char;
     fn rampage_decomp_far_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
-    fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char) -> *const c_char;
+    fn rampage_decomp_data_name(handle: *mut Opaque, addr: u64, name: *const c_char, addressed: u8) -> *const c_char;
     fn rampage_decomp_strings(
         handle: *mut Opaque,
         pairs: *const u64,
@@ -1182,12 +1182,14 @@ impl Decompiler {
     }
 
     /// Names the global at a data address that has no typed symbol, so its uses print `name` rather than Ghidra's
-    /// default (`iRam20000004`). Only the name: the data type and size stay inferred.
-    pub fn set_data_name(&mut self, address: u64, name: &str) -> Result<(), Error> {
+    /// default (`iRam20000004`). Only the name: the data type and size stay inferred. With `addressed`, the program's
+    /// code makes the address, and a constant equal to it prints as `&name` where it is passed, stored, returned or
+    /// compared.
+    pub fn set_data_name(&mut self, address: u64, name: &str, addressed: bool) -> Result<(), Error> {
         let name = CString::new(name).map_err(|_| Error::Ghidra("data name contains NUL".to_owned()))?;
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: valid serialized handle and a live C string; the returned error belongs to the handle.
-        ffi_result(unsafe { rampage_decomp_data_name(self.handle, address, name.as_ptr()) })
+        ffi_result(unsafe { rampage_decomp_data_name(self.handle, address, name.as_ptr(), u8::from(addressed)) })
     }
 
     /// Registers known strings, `(address, length)` with the terminator counted and at most 4096 bytes, in one

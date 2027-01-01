@@ -94,3 +94,28 @@ fn start_code_that_ends_in_a_call_of_an_endless_loop_decompiles() {
         assert!(code.code.contains("Subroutine does not return"), "{file}: {}", code.code);
     }
 }
+
+/// The address of a global that the code passes, stores or returns reads as `&name` (tests/fixtures/src/addresses.c),
+/// and as a number where it is a part of a calculation or lies inside another global.
+#[test]
+fn the_address_of_a_named_global_shows_its_name() {
+    for name in ["x64", "arm64", "thumb"] {
+        let path = format!("{}/../../tests/fixtures/bin/addresses-{name}.elf", env!("CARGO_MANIFEST_DIR"));
+        let project = rampage_api::Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let code = |function: &str| {
+            let symbol = project.binary.symbols.iter().find(|symbol| symbol.name == function).unwrap();
+            project.decompile(symbol.address & !1).unwrap().code
+        };
+        for (function, shown) in [
+            ("passed", "take(&counter)"),
+            ("several", "(2,&table,&pair"),
+            ("returned", "return &counter;"),
+            ("stored", "= &counter;"),
+        ] {
+            let code = code(function);
+            assert!(code.contains(shown), "{name}: {code}");
+        }
+        let indexed = code("indexed");
+        assert!(!indexed.contains("&table +"), "{name}: {indexed}");
+    }
+}

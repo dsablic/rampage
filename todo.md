@@ -2743,7 +2743,11 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   the values of relocations; `through_register` knows `c.jr` and `c.jalr`).
 - [x] (2027-01-01) ARM, AArch64 and RISC-V: variables reached through the offset table show in C, not the table's word
   (`offset_table_operations`).
-- [ ] The address of a global among variable arguments shows as a number, `sscanf(text, "%d", 0x30910)`, not `&sink`.
+- [x] (2027-01-01) The address of a named global shows as `&name` (`Printer::pushConstant`), not as a number.
+- [ ] The address of a field or element of a named global, `&pair.b`, still shows as a number, as do those of globals
+  without a name (60 to 180 in each stripped `gzip`).
+- [ ] AArch64: `counter = 4; f(3, &counter)` with one register for both addresses loses the second argument where `f` is
+  an import.
 - [ ] Ghidra's "Heritage AFTER dead removal" shows in 4 more of about 3,900 functions since then. It starts the analysis
   over once for such a variable; the C of those four lost nothing. Starting over twice may remove the note.
 - [ ] Rare false starts left on ARM: round numbers that name code (0x80000).
