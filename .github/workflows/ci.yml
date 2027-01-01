@@ -58,8 +58,7 @@ env:
   TZ: UTC
   NEXTEST_PROFILE: ${{ inputs.full && 'full' || 'default' }}
   # sccache caches Rust dependency crates and, because cc-rs adopts a sccache RUSTC_WRAPPER as its C/C++ wrapper,
-  # every object of the embedded Ghidra decompiler. Entries are content-addressed in the GitHub Actions cache.
-  SCCACHE_GHA_ENABLED: "true"
+  # every object of the embedded Ghidra decompiler. .github/actions/compiler-cache keeps its directory between runs.
   RUSTC_WRAPPER: sccache
 
 jobs:
@@ -136,13 +135,26 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          kind: clippy
       - name: Require the decompiler's C/C++ toolchain and zlib
         timeout-minutes: 5
         run: bash tools/ci/apt-install.sh build-essential zlib1g-dev
       - name: Warnings-denied workspace Clippy
         timeout-minutes: 35
         run: time cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Finish writing the compiler cache
+        if: steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats
@@ -163,13 +175,26 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          kind: clippy
       - name: Require the decompiler's C/C++ toolchain and zlib
         timeout-minutes: 5
         run: bash tools/ci/apt-install.sh build-essential zlib1g-dev
       - name: Warnings-denied workspace Clippy
         timeout-minutes: 35
         run: time cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Finish writing the compiler cache
+        if: steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats
@@ -190,10 +215,23 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          kind: clippy
       - name: Warnings-denied workspace Clippy
         timeout-minutes: 35
         run: time cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Finish writing the compiler cache
+        if: steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats
@@ -202,7 +240,7 @@ jobs:
     name: Linux x86-64 workspace tests and gates (${{ matrix.shard }}/2)
     needs: hygiene
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     # Each shard builds the tests and runs its share of them. Shard 2, usually the lightest, also runs the gates below.
     strategy:
       fail-fast: false
@@ -217,7 +255,11 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
           targets: wasm32-unknown-unknown
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          kind: tests
       - name: Require the decompiler's C/C++ toolchain, zlib and fixture tools
         timeout-minutes: 5
         env:
@@ -233,14 +275,27 @@ jobs:
       - name: Install checksum-pinned cargo-nextest
         timeout-minutes: 3
         run: bash tools/ci/install-nextest.sh
+      - name: Build the workspace tests
+        timeout-minutes: 50
+        run: |
+          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" --no-run
+          # The workspace test build also builds the CLI and worker binaries, with the same features.
+          test -x "$PWD/target/debug/rampage"
+          test -x "$PWD/target/debug/rampage-worker"
+      - name: Finish writing the compiler cache
+        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Workspace tests (nextest)
         timeout-minutes: 40
         run: |
           time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" \
             --partition "slice:${{ matrix.shard }}/2"
-          # The workspace test build also builds the CLI and worker binaries, with the same features.
-          test -x "$PWD/target/debug/rampage"
-          test -x "$PWD/target/debug/rampage-worker"
       - name: Owned x86-64 ELF layout constants and field-use oracle
         if: matrix.shard == 2
         timeout-minutes: 5
@@ -297,7 +352,11 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
           targets: wasm32-unknown-unknown
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          kind: tests
       - name: Require native ARM64, the decompiler's C/C++ toolchain, zlib and fixture tools
         timeout-minutes: 5
         env:
@@ -313,14 +372,27 @@ jobs:
       - name: Install checksum-pinned cargo-nextest
         timeout-minutes: 3
         run: bash tools/ci/install-nextest.sh
+      - name: Build the workspace tests
+        timeout-minutes: 50
+        run: |
+          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" --no-run
+          # The workspace test build also builds the CLI and worker binaries, with the same features.
+          test -x "$PWD/target/debug/rampage"
+          test -x "$PWD/target/debug/rampage-worker"
+      - name: Finish writing the compiler cache
+        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Workspace tests (nextest)
         timeout-minutes: 40
         run: |
           time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" \
             --partition "slice:${{ matrix.shard }}/2"
-          # The workspace test build also builds the CLI and worker binaries, with the same features.
-          test -x "$PWD/target/debug/rampage"
-          test -x "$PWD/target/debug/rampage-worker"
       # The ELF layout and DWARF oracles cross-compile x86-64 fixtures with clang and link them with rust-lld, so
       # they run on an ARM64 host. Ubuntu's ARM64 binutils cannot read x86-64 ELF, so they use the toolchain's
       # rust-objcopy, as the macOS job does.
@@ -375,7 +447,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.macos) || startsWith(github.ref, 'refs/tags/') ||
       (github.event_name != 'workflow_dispatch' && github.event.repository.private == false)
     runs-on: macos-15
-    timeout-minutes: 75
+    timeout-minutes: 90
     # Each shard builds the tests and runs its share of them. Shard 2, usually the lightest, also runs the gates below.
     strategy:
       fail-fast: false
@@ -390,7 +462,11 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
           targets: wasm32-unknown-unknown
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          kind: tests
       - name: Require native ARM64 compiler and macOS SDK
         timeout-minutes: 2
         run: |
@@ -407,14 +483,27 @@ jobs:
       - name: Install checksum-pinned cargo-nextest
         timeout-minutes: 3
         run: bash tools/ci/install-nextest.sh
+      - name: Build the workspace tests
+        timeout-minutes: 50
+        run: |
+          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" --no-run
+          # The workspace test build also builds the CLI and worker binaries, with the same features.
+          test -x "$PWD/target/debug/rampage"
+          test -x "$PWD/target/debug/rampage-worker"
+      - name: Finish writing the compiler cache
+        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Workspace tests including offscreen UI snapshots and the accuracy gate (nextest)
         timeout-minutes: 30
         run: |
           time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" \
             --partition "slice:${{ matrix.shard }}/3"
-          # The workspace test build also builds the CLI and worker binaries, with the same features.
-          test -x "$PWD/target/debug/rampage"
-          test -x "$PWD/target/debug/rampage-worker"
       - name: Controlled supervised decompiler assertions and recovery gates
         if: matrix.shard == 2
         timeout-minutes: 3

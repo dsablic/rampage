@@ -122,9 +122,13 @@ the job's other gates. To run what one shard ran, pass its `--partition` locally
 beyond that wait.
 
 All other jobs wait for `hygiene`, so a formatting or secret-scan failure costs seconds, not a build. All Rust jobs
-use [sccache](https://github.com/mozilla/sccache) with the GitHub Actions cache. cc-rs adopts the
-sccache `RUSTC_WRAPPER` as its C/C++ wrapper, so the embedded Ghidra decompiler's 92 C++ files are cached as well;
-each job prints `sccache --show-stats` at the end.
+use [sccache](https://github.com/mozilla/sccache). cc-rs adopts the sccache `RUSTC_WRAPPER` as its C/C++ wrapper, so
+the embedded Ghidra decompiler's 92 C++ files are cached as well; each job prints `sccache --show-stats` at the end.
+`.github/actions/compiler-cache` restores sccache's directory as one GitHub Actions cache entry per operating system,
+architecture and kind of job (Clippy or tests). sccache's own GitHub backend looks up every object by itself, and the
+parallel jobs of a push together exceeded the 1,500 downloads a minute GitHub allows a repository. Runs on `main` save
+a new entry when `Cargo.lock`, `Cargo.toml`, the compiler or the decompiler's C++ sources change; until then the old
+one serves what it still can. All six entries have to fit in the 10 GB GitHub keeps for a repository.
 
 **Triggers.** Manual runs (`workflow_dispatch`) and `v*` tags always run. `push` to `main` and `pull_request` are
 declared, but every job checks `github.event.repository.private == false` for those events, so they run only while

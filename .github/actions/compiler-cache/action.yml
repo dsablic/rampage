@@ -1,0 +1,40 @@
+name: Compiler cache
+description: >-
+  Install sccache and restore its local cache from one GitHub Actions cache entry. The `gha` backend of sccache looks
+  up every object by itself, about 800 a build, and the parallel jobs of a push together exceed the 1,500 downloads a
+  minute GitHub allows a repository.
+inputs:
+  kind:
+    description: What the job compiles (clippy or tests); their objects differ
+    required: true
+outputs:
+  key:
+    description: The key to save the cache under
+    value: ${{ steps.key.outputs.key }}
+  save:
+    description: Whether the job should save the cache (on main, when no entry has this key yet)
+    value: ${{ github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true' }}
+runs:
+  using: composite
+  steps:
+    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+    # An entry never changes once saved, so the key names all that the dependency crates and the decompiler's C++
+    # objects are built from. The workspace's own crates change with every commit and are mostly compiled anew.
+    - id: key
+      shell: bash
+      env:
+        PREFIX: sccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.kind }}-
+        SOURCES: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/rampage-decompiler/build.rs', 'crates/rampage-decompiler/src/*.cc', 'crates/rampage-decompiler/src/*.hh', 'crates/rampage-decompiler/vendor/**') }}
+      run: |
+        compiler=$(rustc --version --verbose | sed -n 's/^commit-hash: //p')
+        echo "key=$PREFIX${compiler:0:12}-${SOURCES:0:24}" >> "$GITHUB_OUTPUT"
+        echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+        # Six caches of this size stay within the 10 GB GitHub keeps for a repository.
+        echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=1200M" >> "$GITHUB_ENV"
+    - id: restore
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
