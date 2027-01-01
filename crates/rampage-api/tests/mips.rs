@@ -81,6 +81,10 @@ fn lazy_binding_stubs_are_named_after_their_imports() {
         let stubs_section = project.binary.sections.iter().find(|section| section.name == ".MIPS.stubs").unwrap();
         assert!(getenv.0 >= stubs_section.address && getenv.0 < stubs_section.address + stubs_section.size);
         assert_eq!(project.function_name(getenv.0), "getenv@plt", "{name}");
+        // The dynamic linker that the stub calls enters the import, and never comes back to run into the next stub.
+        let code = project.decompile(getenv.0).unwrap().code;
+        assert_eq!((code.matches("getenv(").count(), code.matches(")(").count()), (1, 0), "{name}: {code}");
+        assert!(!code.contains("WARNING"), "{name}: {code}");
     }
 }
 

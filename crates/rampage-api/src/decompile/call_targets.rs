@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rampage_analysis::discover::{Program, XrefKind};
-use rampage_analysis::functions::stub_names;
+use rampage_analysis::functions::{mips_stub_jumps, stub_names};
 use rampage_arch::{Arch, LOCAL_ENTRY};
 use rampage_decompiler::worker::{WorkerOperation, pack_addresses};
 use rampage_loaders::Binary;
@@ -20,6 +20,8 @@ pub(super) struct CallTargets {
     sites: Vec<(u64, u64)>,
     /// The calls through a register of an import that never returns.
     last: Vec<u64>,
+    /// The calls of MIPS's lazy-binding stubs, each with its import's slot.
+    slots: Vec<(u64, u64)>,
 }
 
 impl CallTargets {
@@ -30,10 +32,11 @@ impl CallTargets {
     }
 
     pub(super) fn operations(self) -> impl Iterator<Item = WorkerOperation> {
-        let Self { stubs, sites, last } = self;
+        let Self { stubs, sites, last, slots } = self;
         let targets = (!stubs.is_empty() || !sites.is_empty()).then_some(WorkerOperation::CallTargets { stubs, sites });
         let last = (!last.is_empty()).then(|| WorkerOperation::FinalCalls { packed: pack_addresses(&last) });
-        targets.into_iter().chain(last)
+        let slots = (!slots.is_empty()).then_some(WorkerOperation::SlotJumps { sites: slots });
+        targets.into_iter().chain(last).chain(slots)
     }
 }
 
@@ -53,7 +56,7 @@ pub(super) fn known(
     stubs.sort_unstable();
     stubs.dedup_by_key(|&mut (from, _)| from);
     let (sites, last) = register_calls(binary, program, functions);
-    CallTargets { stubs, sites, last }
+    CallTargets { stubs, sites, last, slots: mips_stub_jumps(binary) }
 }
 
 /// The PLT stubs of functions the image itself exports, with the function, in address order.

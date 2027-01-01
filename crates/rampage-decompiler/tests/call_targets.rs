@@ -82,6 +82,30 @@ fn nothing_behind_a_last_call_through_a_register_is_followed() {
     }
 }
 
+/// A MIPS lazy-binding stub calls the dynamic linker, which enters the import: its result is the stub's, and the next
+/// stub is none of its business.
+#[test]
+fn a_call_that_only_jumps_through_a_slot_ends_its_function() {
+    let stubs = [
+        0x8f99_8010, // lw $t9, -0x7ff0($gp)
+        0x03e0_7825, // move $t7, $ra
+        0x0320_f809, // jalr $t9
+        0x2418_0002, // li $t8, 2
+        0xac80_0000, // sw $zero, 0($a0)
+        0x03e0_0008, // jr $ra
+        0x0000_0000, // nop
+    ];
+    for (jumps, known) in [(&[][..], false), (&[(0x1008, 0x3000)][..], true)] {
+        let regions = [region(0x1000, words(&stubs))];
+        let mut decompiler = Decompiler::open_regions(Arch::Mips, true, &regions).unwrap();
+        decompiler.add_import(0x3000, None, "external").unwrap();
+        decompiler.set_slot_jumps(jumps).unwrap();
+        let code = decompiler.decompile(0x1000, "fixture", false).unwrap();
+        assert_eq!(code.contains("external("), known, "{code}");
+        assert_eq!(code.contains(" = 0;"), !known, "{code}");
+    }
+}
+
 #[test]
 fn a_call_to_a_stub_becomes_one_to_its_function() {
     let caller = vec![0xe8, 0xfb, 0x0f, 0, 0, 0xff, 0xc0, 0xc3]; // call 0x2000; inc eax; ret
@@ -109,6 +133,8 @@ fn targets_out_of_order_or_out_of_the_code_space_are_refused() {
     assert!(decompiler.set_call_targets(&[], &[(0x1000, 1 << 32)]).is_err());
     assert!(decompiler.set_final_calls(&[0x1004, 0x1000]).is_err());
     assert!(decompiler.set_final_calls(&[1 << 32]).is_err());
+    assert!(decompiler.set_slot_jumps(&[(0x1004, 0x3000), (0x1000, 0x3000)]).is_err());
+    assert!(decompiler.set_slot_jumps(&[(0x1000, 1 << 32)]).is_err());
 }
 
 /// A jump to a function after `add sp, sp, #n`, whose constant (shifted or not) the p-code computes in a temporary.

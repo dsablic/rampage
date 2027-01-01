@@ -39,7 +39,7 @@ pub const MAX_BATCH_FUNCTIONS: usize = 256;
 /// leaves any out: their size is not bounded by their number.
 pub const BATCH_FULL: &str = "left out: the batch's output is full";
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 /// The sources this build's worker runs: the version and a hash of the vendored Ghidra sources, the shim, the
 /// bundled specifications and the worker's Rust (see `rampage-build-stamp`). A request names the supervisor's; a
 /// worker built from other sources refuses it, so a stale `rampage-worker` beside a rebuilt `rampage` never
@@ -521,6 +521,10 @@ pub enum WorkerOperation {
     /// protocol 37.
     FinalCalls {
         packed: Vec<u64>,
+    },
+    /// The calls that only jump to what a slot holds (see `Decompiler::set_slot_jumps`); since protocol 38.
+    SlotJumps {
+        sites: Vec<(u64, u64)>,
     },
     /// Where each `__builtin_setjmp` resumes (see `Decompiler::set_resumes`); since protocol 31, as
     /// here since 32.
@@ -1679,6 +1683,7 @@ fn execute_request(request: WorkerRequest) -> Result<WorkerOutput, String> {
             WorkerOperation::FarJumps { packed } => engine.set_far_jumps(&unpack_addresses(&packed)),
             WorkerOperation::SwitchHelper { address, helper } => engine.set_switch_helper(address, helper),
             WorkerOperation::FinalCalls { packed } => engine.set_final_calls(&unpack_addresses(&packed)),
+            WorkerOperation::SlotJumps { sites } => engine.set_slot_jumps(&sites),
             WorkerOperation::CallTargets { stubs, sites } => engine.set_call_targets(&stubs, &sites),
             WorkerOperation::Resumes { sites } => engine.set_resumes(&sites),
             WorkerOperation::SwitchCases { switches } => engine.set_switch_cases(&switches),

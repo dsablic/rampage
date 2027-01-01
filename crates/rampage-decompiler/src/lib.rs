@@ -578,6 +578,7 @@ unsafe extern "C" {
     fn rampage_decomp_separate_functions(handle: *mut Opaque, entries: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_switch_helper(handle: *mut Opaque, addr: u64, kind: u32) -> *const c_char;
     fn rampage_decomp_final_calls(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
+    fn rampage_decomp_slot_jumps(handle: *mut Opaque, sites: *const u64, count: usize) -> *const c_char;
     fn rampage_decomp_call_targets(
         handle: *mut Opaque,
         stubs: *const u64,
@@ -1072,6 +1073,16 @@ impl Decompiler {
         let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: as in `set_called_functions`.
         ffi_result(unsafe { rampage_decomp_final_calls(self.handle, sites.as_ptr(), sites.len()) })
+    }
+
+    /// Says which calls through a register only jump to what a slot holds, as pairs of the call and the slot in
+    /// ascending order of the first: a MIPS lazy-binding stub calls the dynamic linker, which enters the import and
+    /// never comes back to the stub. Replaces the pairs given before.
+    pub fn set_slot_jumps(&mut self, sites: &[(u64, u64)]) -> Result<(), Error> {
+        let pairs: Vec<u64> = sites.iter().flat_map(|&(site, slot)| [site, slot]).collect();
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: the handle is live, and `pairs` holds two addresses for each of `sites`; the shim copies them.
+        ffi_result(unsafe { rampage_decomp_slot_jumps(self.handle, pairs.as_ptr(), sites.len()) })
     }
 
     /// Says where calls and jumps go, as pairs of addresses in ascending order of the first: `stubs` with the function

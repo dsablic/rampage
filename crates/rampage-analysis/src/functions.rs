@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rampage_arch::Arch;
 use rampage_arch::{Flow, UnsupportedArch};
-use rampage_loaders::{Binary, Format, SectionKind, SymbolKind};
+use rampage_loaders::{Binary, Format, ImportSlot, SectionKind, SymbolKind};
 use serde::Serialize;
 
 use crate::code_integrity;
@@ -506,6 +506,34 @@ fn ppc64_stub_names(binary: &Binary) -> Vec<(u64, String)> {
 /// stub, so each stub takes the name of the import whose entry points at it. Without section headers (a stripped
 /// router binary) an entry's target counts as a stub when its code has a stub's shape ([`is_mips_lazy_stub`]).
 fn mips_stub_names(binary: &Binary) -> Vec<(u64, String)> {
+    let mut names: Vec<(u64, String)> =
+        mips_stubs(binary).into_iter().map(|(stub, slot)| (stub, format!("{}@plt", slot.name))).collect();
+    names.sort();
+    names.dedup_by_key(|(stub, _)| *stub);
+    names
+}
+
+/// The `jalr $t9` of each of a MIPS program's lazy-binding stubs, with its import's slot, in address order. The dynamic
+/// linker that it calls enters the import, which returns to the stub's caller.
+pub fn mips_stub_jumps(binary: &Binary) -> Vec<(u64, u64)> {
+    let word = |address: u64| {
+        let bytes = *binary.read(address, 4)?.first_chunk::<4>()?;
+        Some(if binary.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+    };
+    let mut jumps: Vec<(u64, u64)> = mips_stubs(binary)
+        .into_iter()
+        .filter_map(|(stub, slot)| {
+            let call = (1..4).map(|index| stub + 4 * index).find(|&at| word(at) == Some(0x0320_f809))?;
+            Some((call, slot.address))
+        })
+        .collect();
+    jumps.sort_unstable();
+    jumps.dedup_by_key(|(call, _)| *call);
+    jumps
+}
+
+/// The lazy-binding stubs that [`mips_stub_names`] names, each with its import's slot.
+fn mips_stubs(binary: &Binary) -> Vec<(u64, &ImportSlot)> {
     if !matches!(binary.arch, Arch::Mips | Arch::Mips64) {
         return Vec::new();
     }
@@ -515,7 +543,7 @@ fn mips_stub_names(binary: &Binary) -> Vec<(u64, String)> {
     }
     let Some(got) = binary.target().got else { return Vec::new() };
     let width = binary.arch.default_pointer_size().unwrap_or(4);
-    let mut names: Vec<(u64, String)> = binary
+    binary
         .import_slots
         .iter()
         .filter_map(|slot| {
@@ -523,12 +551,9 @@ fn mips_stub_names(binary: &Binary) -> Vec<(u64, String)> {
                 Some(stubs) => stub.wrapping_sub(stubs.address) < stubs.size,
                 None => is_mips_lazy_stub(binary, stub),
             })?;
-            Some((stub, format!("{}@plt", slot.name)))
+            Some((stub, slot))
         })
-        .collect();
-    names.sort();
-    names.dedup_by_key(|(stub, _)| *stub);
-    names
+        .collect()
 }
 
 /// Whether the code at `address` is a GNU ld MIPS lazy-binding stub: `lw`/`ld $t9, off($gp)` (the GOT's resolver

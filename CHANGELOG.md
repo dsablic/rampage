@@ -1280,6 +1280,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - MIPS, PowerPC, RISC-V, SPARC and m68k: an address that code keeps in a callee-saved register is still known after a
   call, and so are the data and functions referred to through it. On m68k, whose compilers keep a function's address in
   a register to call it again (`jsr (a2)`), 289 calls more have a target in the largest functions of Debian's `xz`.
+- MIPS: the C of a lazy-binding stub (`calloc@plt`) is a call of its import, with parameters and result, as elsewhere.
+  It ran on through all stubs behind it, which made 42% of the C of Debian's `xz` for `mips64el`.
 - More switches are followed on MIPS, PowerPC and RISC-V: those that two paths reach which each compare the index, and on
   MIPS and RISC-V those whose index is a signed `char`. The C of `nstrftime` in Debian's `patch` for `mips64el` has 1,190
   lines in place of 195. On MIPS a register is also still known after a branch or a trap has compared it.

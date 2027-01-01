@@ -1385,6 +1385,9 @@ pub(super) fn apply(operations: Vec<WorkerOperation>, engine: &mut Decompiler) -
                 let sites = rampage_decompiler::worker::unpack_addresses(&packed);
                 engine.set_final_calls(&sites).map_err(|error| failure(0, "set calls that never return", error))?
             }
+            WorkerOperation::SlotJumps { sites } => {
+                engine.set_slot_jumps(&sites).map_err(|error| failure(0, "set jumps through slots", error))?
+            }
             WorkerOperation::SwitchHelper { address, helper } => engine
                 .set_switch_helper(address, helper)
                 .map_err(|error| failure(address, "mark a switch helper", error))?,

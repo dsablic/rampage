@@ -409,6 +409,15 @@ class JumpSleigh : public Sleigh {
                     if (input == size) input = {sleigh.getConstantSpace(), probe.value, size.size};
                 vars = known.data();
             }
+            if (opc == CPUI_CALLIND && isize == 1) {
+                const auto slot = sleigh.slotJumps.find(addr.getOffset());
+                if (slot != sleigh.slotJumps.end()) {
+                    AddrSpace *const space = sleigh.getDefaultDataSpace();
+                    target = {space, slot->second, sleigh.getDefaultCodeSpace()->getAddrSize()};
+                    next.dump(addr, CPUI_BRANCHIND, nullptr, &target, 1);
+                    return;
+                }
+            }
             if ((opc == CPUI_CALLIND || opc == CPUI_BRANCHIND) && isize == 1) {
                 const auto known = sleigh.knownTargets.find(addr.getOffset());
                 if (known != sleigh.knownTargets.end()) {
@@ -591,6 +600,8 @@ public:
     std::map<uintb, uintb> stubTargets, knownTargets;
     // Calls through a register that never return, in ascending order (rampage_decomp_final_calls).
     std::vector<uintb> finalCalls;
+    // Calls that only jump to what a slot holds, with the slot (rampage_decomp_slot_jumps).
+    std::map<uintb, uintb> slotJumps;
     // A `__builtin_setjmp`: the instruction that puts the stack pointer aside, the call or branch behind it, and where
     // it resumes (rampage_decomp_resumes).
     struct Resume {
@@ -829,7 +840,7 @@ private:
         const StackProbe probe =
             address.getSpace() == getDefaultCodeSpace() ? stackProbe(address.getOffset()) : StackProbe();
         const bool none = !probe.found && !pcThunks && farJumps.empty() && switchHelpers.empty() && stubTargets.empty()
-            && knownTargets.empty() && systemCalls.empty();
+            && knownTargets.empty() && slotJumps.empty() && systemCalls.empty();
         if (none || address.getSpace() != getDefaultCodeSpace())
             return Sleigh::oneInstruction(emit, address);
         JumpEmit jumps(*this, emit, probe);
@@ -5033,6 +5044,24 @@ const char *rampage_decomp_final_calls(void *h, const uint64_t *sites, size_t co
         checkEntries(handle, sites, count);
         nativeMutation = true;
         handle->arch->jumpSleigh().finalCalls.assign(sites, sites + count);
+    });
+}
+
+// Says which calls through a register only jump to what a slot holds: `count` pairs of the call and the slot, in
+// ascending order of the first. Replaces those given before.
+const char *rampage_decomp_slot_jumps(void *h, const uint64_t *sites, size_t count) noexcept {
+    Handle *handle = static_cast<Handle *>(h);
+    return mutate(handle, [&](bool &nativeMutation) {
+        const uintb highest = handle->arch->getDefaultCodeSpace()->getHighest();
+        std::map<uintb, uintb> slots;
+        for (size_t i = 0; i < count; ++i) {
+            const uintb site = sites[2 * i], slot = sites[2 * i + 1];
+            if (site > highest || slot > highest) throw LowlevelError("Slot jump exceeds the code space");
+            if (!slots.empty() && slots.rbegin()->first >= site) throw LowlevelError("Slot jumps are not in order");
+            slots.emplace_hint(slots.end(), site, slot);
+        }
+        nativeMutation = true;
+        handle->arch->jumpSleigh().slotJumps = std::move(slots);
     });
 }
 
