@@ -147,11 +147,67 @@ jobs:
         if: always()
         run: sccache --show-stats
 
+  clippy-arm64:
+    name: Linux ARM64 warnings-denied Clippy
+    needs: hygiene
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.linux_arm64) || startsWith(github.ref, 'refs/tags/') ||
+      (github.event_name != 'workflow_dispatch' && github.event.repository.private == false)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Require the decompiler's C/C++ toolchain and zlib
+        timeout-minutes: 5
+        run: bash tools/ci/apt-install.sh build-essential zlib1g-dev
+      - name: Warnings-denied workspace Clippy
+        timeout-minutes: 35
+        run: time cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Compiler cache statistics
+        if: always()
+        run: sccache --show-stats
+
+  clippy-macos:
+    name: macOS ARM64 warnings-denied Clippy
+    needs: hygiene
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.macos) || startsWith(github.ref, 'refs/tags/') ||
+      (github.event_name != 'workflow_dispatch' && github.event.repository.private == false)
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Warnings-denied workspace Clippy
+        timeout-minutes: 35
+        run: time cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Compiler cache statistics
+        if: always()
+        run: sccache --show-stats
+
   linux:
-    name: Linux x86-64 workspace tests and gates
+    name: Linux x86-64 workspace tests and gates (${{ matrix.shard }}/2)
     needs: hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    # Each shard builds the tests and runs its share of them. Shard 2, usually the lightest, also runs the gates below.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -180,14 +236,17 @@ jobs:
       - name: Workspace tests (nextest)
         timeout-minutes: 40
         run: |
-          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE"
+          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" \
+            --partition "slice:${{ matrix.shard }}/2"
           # The workspace test build also builds the CLI and worker binaries, with the same features.
           test -x "$PWD/target/debug/rampage"
           test -x "$PWD/target/debug/rampage-worker"
       - name: Owned x86-64 ELF layout constants and field-use oracle
+        if: matrix.shard == 2
         timeout-minutes: 5
         run: time bash tools/ci/layout-oracle.sh
       - name: Owned DWARF and C++ record layout acceptance
+        if: matrix.shard == 2
         timeout-minutes: 5
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -199,6 +258,7 @@ jobs:
           OBJCOPY=objcopy bash tools/ci/debug-cpp-layout-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored all -E '(package(rampage-loaders)) & binary(integration) & test(/(debug_cpp_layouts)::/)'
       - name: Owned import-free components and hostile resource probes
+        if: matrix.shard == 2
         timeout-minutes: 10
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -206,7 +266,7 @@ jobs:
           bash tools/ci/plugin-triage-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored only -E '(package(rampage-plugin)) & binary(integration) & test(/(component|resource_controls|cancellation)::/)'
       - name: Live QEMU debugger acceptance
-        if: inputs.live
+        if: matrix.shard == 2 && inputs.live
         timeout-minutes: 10
         env:
           RAMPAGE_QEMU_LIVE: "1"
@@ -216,13 +276,18 @@ jobs:
         run: sccache --show-stats
 
   linux-arm64:
-    name: Linux ARM64 workspace, Clippy and gates
+    name: Linux ARM64 workspace tests and gates (${{ matrix.shard }}/2)
     needs: hygiene
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.linux_arm64) || startsWith(github.ref, 'refs/tags/') ||
       (github.event_name != 'workflow_dispatch' && github.event.repository.private == false)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    # Each shard builds the tests and runs its share of them. Shard 2, usually the lightest, also runs the gates below.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -230,7 +295,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
-          components: clippy, llvm-tools-preview
+          components: llvm-tools-preview
           targets: wasm32-unknown-unknown
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Require native ARM64, the decompiler's C/C++ toolchain, zlib and fixture tools
@@ -248,13 +313,11 @@ jobs:
       - name: Install checksum-pinned cargo-nextest
         timeout-minutes: 3
         run: bash tools/ci/install-nextest.sh
-      - name: Warnings-denied workspace Clippy
-        timeout-minutes: 35
-        run: time cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Workspace tests (nextest)
         timeout-minutes: 40
         run: |
-          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE"
+          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" \
+            --partition "slice:${{ matrix.shard }}/2"
           # The workspace test build also builds the CLI and worker binaries, with the same features.
           test -x "$PWD/target/debug/rampage"
           test -x "$PWD/target/debug/rampage-worker"
@@ -262,11 +325,13 @@ jobs:
       # they run on an ARM64 host. Ubuntu's ARM64 binutils cannot read x86-64 ELF, so they use the toolchain's
       # rust-objcopy, as the macOS job does.
       - name: Owned x86-64 ELF layout constants and field-use oracle
+        if: matrix.shard == 2
         timeout-minutes: 5
         run: |
           export RAMPAGE_OBJCOPY="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/rust-objcopy"
           time bash tools/ci/layout-oracle.sh
       - name: Owned DWARF and C++ record layout acceptance
+        if: matrix.shard == 2
         timeout-minutes: 5
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -278,6 +343,7 @@ jobs:
           bash tools/ci/debug-cpp-layout-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored all -E '(package(rampage-loaders)) & binary(integration) & test(/(debug_cpp_layouts)::/)'
       - name: Owned import-free components and hostile resource probes
+        if: matrix.shard == 2
         timeout-minutes: 10
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -285,6 +351,7 @@ jobs:
           bash tools/ci/plugin-triage-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored only -E '(package(rampage-plugin)) & binary(integration) & test(/(component|resource_controls|cancellation)::/)'
       - name: Controlled supervised decompiler assertions and recovery gates
+        if: matrix.shard == 2
         timeout-minutes: 3
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -292,7 +359,7 @@ jobs:
           python3 tools/decompiler_corpus.py "$PWD/target/debug/rampage" \
             --manifest tests/data/decompiler-corpus.json --isolated --timeout 30
       - name: Live QEMU debugger acceptance
-        if: inputs.live
+        if: matrix.shard == 2 && inputs.live
         timeout-minutes: 10
         env:
           RAMPAGE_QEMU_LIVE: "1"
@@ -302,13 +369,18 @@ jobs:
         run: sccache --show-stats
 
   macos:
-    name: macOS ARM64 workspace, UI and accuracy
+    name: macOS ARM64 workspace, UI and accuracy (${{ matrix.shard }}/3)
     needs: hygiene
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.macos) || startsWith(github.ref, 'refs/tags/') ||
       (github.event_name != 'workflow_dispatch' && github.event.repository.private == false)
     runs-on: macos-15
     timeout-minutes: 75
+    # Each shard builds the tests and runs its share of them. Shard 2, usually the lightest, also runs the gates below.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -316,7 +388,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
-          components: clippy, llvm-tools-preview
+          components: llvm-tools-preview
           targets: wasm32-unknown-unknown
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Require native ARM64 compiler and macOS SDK
@@ -329,22 +401,22 @@ jobs:
           clang++ --version
           xcrun --sdk macosx --show-sdk-path
       - name: Installer publication regressions with BSD tools
+        if: matrix.shard == 2
         timeout-minutes: 2
         run: bash tools/test_install.sh
       - name: Install checksum-pinned cargo-nextest
         timeout-minutes: 3
         run: bash tools/ci/install-nextest.sh
-      - name: Warnings-denied workspace Clippy
-        timeout-minutes: 30
-        run: time cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Workspace tests including offscreen UI snapshots and the accuracy gate (nextest)
         timeout-minutes: 30
         run: |
-          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE"
+          time cargo nextest run --locked --workspace --profile "$NEXTEST_PROFILE" \
+            --partition "slice:${{ matrix.shard }}/3"
           # The workspace test build also builds the CLI and worker binaries, with the same features.
           test -x "$PWD/target/debug/rampage"
           test -x "$PWD/target/debug/rampage-worker"
       - name: Controlled supervised decompiler assertions and recovery gates
+        if: matrix.shard == 2
         timeout-minutes: 3
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -352,6 +424,7 @@ jobs:
           python3 tools/decompiler_corpus.py "$PWD/target/debug/rampage" \
             --manifest tests/data/decompiler-corpus.json --isolated --timeout 30
       - name: Owned PE declared module references
+        if: matrix.shard == 2
         timeout-minutes: 3
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -361,6 +434,7 @@ jobs:
           bash tools/ci/module-linkage-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored all -E '(package(rampage-api) | package(rampage-ui)) & binary(integration) & test(/(module_references)::/)'
       - name: Owned component workflow and resource boundaries
+        if: matrix.shard == 2
         # It compiles the plugin and test targets; a cold cache (a toolchain bump) takes several minutes.
         timeout-minutes: 15
         env:
@@ -373,6 +447,7 @@ jobs:
             bash tools/ci/module-linkage-oracle.sh --check \
               cargo nextest run --locked --workspace --run-ignored all -E '(package(rampage-api) | package(rampage-cli)) & binary(integration) & test(/(plugin_triage)::/)'
       - name: Owned DWARF reviewed import surfaces and worker acceptance
+        if: matrix.shard == 2
         timeout-minutes: 5
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -383,6 +458,7 @@ jobs:
           bash tools/ci/debug-layout-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored all -E '(package(rampage-loaders) | package(rampage-api) | package(rampage-worker) | package(rampage-cli) | package(rampage-mcp) | package(rampage-ui)) & binary(integration) & test(/(debug_layouts|debug_layout_import|debug_layout_acceptance|debug_layout_review|debug_layout_tools|debug_layout)::/)'
       - name: Owned bounded C++ record and this-method acceptance
+        if: matrix.shard == 2
         timeout-minutes: 5
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -392,6 +468,7 @@ jobs:
           bash tools/ci/debug-cpp-layout-oracle.sh --check \
             cargo nextest run --locked --workspace --run-ignored all -E '(package(rampage-loaders) | package(rampage-api) | package(rampage-worker)) & binary(integration) & test(/(debug_cpp_layouts|debug_cpp_layout_acceptance)::/)'
       - name: Owned opaque-vptr and exact source-slot acceptance
+        if: matrix.shard == 2
         timeout-minutes: 5
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -408,6 +485,7 @@ jobs:
           fi
           bash tools/ci/debug-cpp-virtual-acceptance.sh
       - name: Opt-in native compiled fixture and isolated CLI acceptance
+        if: matrix.shard == 2
         timeout-minutes: 5
         run: |
           time cargo nextest run --locked --workspace --run-ignored only -E '(package(rampage-api)) & binary(integration) & test(/(compiled_arm64)::/)'
@@ -432,8 +510,10 @@ jobs:
 
 # Step/job timeouts bound CI execution, not individual analysis time or memory.
 # The workspace jobs run nextest's default profile (the 23 heaviest tests are filtered out; see
-# .config/nextest.toml); a manual run with `full` runs every test. The Linux job also runs the owned x86-64 ELF,
-# DWARF, C++ layout and component oracles that the former linux-core and linux-components jobs ran.
+# .config/nextest.toml), split evenly over their shards; a manual run with `full` runs every test. A push starts 10
+# jobs at once, 4 of them on macOS: GitHub runs at most 20 and 5 at a time for a free account, and queues the rest.
+# The Linux job also runs the owned x86-64 ELF, DWARF, C++ layout and component oracles that the former linux-core and
+# linux-components jobs ran.
 # The Linux ARM64 job runs the same oracles (they cross-compile x86-64 fixtures) plus the supervised decompiler
 # corpus gate, on a native ubuntu-24.04-arm runner.
 # Ignored million-point context and Chrome performance tests are not CI coverage.

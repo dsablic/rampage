@@ -106,18 +106,23 @@ cargo test --locked --release -p rampage-decompiler --lib
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has five jobs:
+`.github/workflows/ci.yml` has these jobs:
 
 | Job | Runner | What it runs |
 | --- | --- | --- |
 | `hygiene` | Ubuntu 24.04 | `cargo fmt --check`, the Python tool regressions, `tools/test_install.sh`, Gitleaks over HEAD and history |
-| `clippy` | Ubuntu 24.04 | warnings-denied workspace Clippy |
-| `linux` | Ubuntu 24.04 | CLI and worker build, `cargo nextest run --workspace`, then the owned x86-64 ELF layout, DWARF/C++ layout and component oracles |
-| `linux-arm64` | Ubuntu 24.04 (ARM64) | Clippy, `cargo nextest run --workspace`, the same x86-64 ELF layout, DWARF/C++ layout and component oracles as `linux` (they cross-compile their x86-64 fixtures with clang and rust-lld and read them with `rust-objcopy`), and the supervised decompiler corpus |
-| `macos` | macOS 15 (ARM64) | Clippy, the supervised decompiler corpus, `cargo nextest run --workspace` (including the Metal UI snapshots and the rampage-eval accuracy gate), and the macOS-only module-linkage, plugin-triage, DWARF, C++ and compiled-fixture gates |
+| `clippy`, `clippy-arm64`, `clippy-macos` | Ubuntu 24.04, Ubuntu 24.04 (ARM64), macOS 15 (ARM64) | warnings-denied workspace Clippy |
+| `linux` (2 shards) | Ubuntu 24.04 | CLI and worker build, `cargo nextest run --workspace`, then the owned x86-64 ELF layout, DWARF/C++ layout and component oracles |
+| `linux-arm64` (2 shards) | Ubuntu 24.04 (ARM64) | `cargo nextest run --workspace`, the same x86-64 ELF layout, DWARF/C++ layout and component oracles as `linux` (they cross-compile their x86-64 fixtures with clang and rust-lld and read them with `rust-objcopy`), and the supervised decompiler corpus |
+| `macos` (3 shards) | macOS 15 (ARM64) | the supervised decompiler corpus, `cargo nextest run --workspace` (including the Metal UI snapshots and the rampage-eval accuracy gate), and the macOS-only module-linkage, plugin-triage, DWARF, C++ and compiled-fixture gates |
 
-`clippy`, `linux`, `linux-arm64` and `macos` wait for `hygiene`, so a formatting or secret-scan failure costs
-seconds, not a build. All Rust jobs use [sccache](https://github.com/mozilla/sccache) with the GitHub Actions cache. cc-rs adopts the
+Every shard builds the tests and runs its share of them (`cargo nextest run --partition slice:M/N`); shard 2 also runs
+the job's other gates. To run what one shard ran, pass its `--partition` locally, on the same operating system. The
+10 jobs of a push, 4 of them on macOS, fit in the 20 jobs and 5 macOS jobs GitHub runs at once for a free account; jobs
+beyond that wait.
+
+All other jobs wait for `hygiene`, so a formatting or secret-scan failure costs seconds, not a build. All Rust jobs
+use [sccache](https://github.com/mozilla/sccache) with the GitHub Actions cache. cc-rs adopts the
 sccache `RUSTC_WRAPPER` as its C/C++ wrapper, so the embedded Ghidra decompiler's 92 C++ files are cached as well;
 each job prints `sccache --show-stats` at the end.
 
@@ -152,9 +157,10 @@ Manual runs on one ref share a concurrency group, so a new dispatch cancels the 
 including a release dry run started through it.
 
 Measured on GitHub's 2-vCPU private-repository Ubuntu runners (single samples; test execution varied by about 30%
-between runs of the same commit), the current jobs against the same work split into separate uncached jobs:
+between runs of the same commit), the jobs as they were before sharding against the same work split into separate
+uncached jobs:
 
-| Linux | Separate jobs, no cache | Current jobs, cold cache | Current jobs, warm cache |
+| Linux | Separate jobs, no cache | Unsharded jobs, cold cache | Unsharded jobs, warm cache |
 | --- | --- | --- | --- |
 | Workflow wall clock | 48.1 min | 65.8 min | 26.5 min |
 | Clippy | 12.1 min (serial, before the build) | 17.2 min (parallel job) | 7.3 min (parallel job) |
