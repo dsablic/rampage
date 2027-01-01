@@ -107,10 +107,48 @@ fn a_jump_to_an_import_that_returns_nothing_returns_nothing() {
     assert!(!code.contains("WARNING"), "{code}");
 }
 
+/// Whether the C of x86-64 `code` warns of an indirect jump that is no switch.
+fn warns(code: &[u8]) -> bool {
+    let c = decompile(Arch::X86_64, code, &[]);
+    let warns = c.contains("Treating indirect jump as call");
+    assert_eq!(warns, c.contains("UNRECOVERED_JUMPTABLE") || c.contains("WARNING"), "{c}");
+    assert!(c.contains("(*"), "{c}");
+    warns
+}
+
 #[test]
-fn a_jump_to_an_unknown_address_keeps_its_warning() {
-    let code = decompile(Arch::X86_64, &[0xff, 0x27], &[]); // jmp [rdi]
-    assert!(code.contains("Treating indirect jump as call"), "{code}");
+fn a_function_that_ends_with_a_call_through_a_pointer_does_so_without_a_warning() {
+    for code in [
+        &[0xff, 0x27][..],                                                               // jmp [rdi]
+        &[0xff, 0xe6],                                                                   // jmp rsi
+        &[0x48, 0x8b, 0x07, 0xff, 0x60, 0x18], // mov rax, [rdi]; jmp [rax+0x18]
+        &[0xff, 0xa7, 0x10, 0xb0, 0x01, 0],    // jmp [rdi+0x1b010]
+        &[0xff, 0x25, 0xfa, 0x1f, 0, 0],       // jmp [rip+0x1ffa]
+        &[0x53, 0x48, 0x89, 0xfb, 0xff, 0x17, 0x48, 0x89, 0xdf, 0x5b, 0xff, 0x67, 0x08], // the frame is gone
+    ] {
+        assert!(!warns(code), "{code:x?}");
+    }
+}
+
+#[test]
+fn a_jump_that_may_be_a_lost_switch_keeps_its_warning() {
+    for code in [
+        &[0xff, 0x24, 0xf7][..],               // jmp [rdi+rsi*8]
+        &[0xff, 0x24, 0xfd, 0, 0x30, 0, 0],    // jmp [rdi*8+0x3000]
+        &[0xff, 0xa7, 0, 0x30, 0x40, 0],       // jmp [rdi+0x403000]
+        &[0x48, 0x83, 0xec, 0x18, 0xff, 0x27], // sub rsp, 0x18; jmp [rdi]
+        &[0xff, 0xe3],                         // jmp rbx, which no caller passes
+    ] {
+        assert!(warns(code), "{code:x?}");
+    }
+}
+
+#[test]
+fn a_call_through_a_pointer_at_the_end_has_no_warning_on_aarch64() {
+    let code = aarch64(&[0xf940_0001, 0xf940_0421, 0xd61f_0020], &[]); // ldr x1, [x0]; ldr x1, [x1, #8]; br x1
+    assert!(code.contains("(*") && !code.contains("WARNING"), "{code}");
+    let indexed = aarch64(&[0xf861_7801, 0xd61f_0020], &[]); // ldr x1, [x0, x1, lsl #3]; br x1
+    assert!(indexed.contains("Treating indirect jump as call"), "{indexed}");
 }
 
 #[test]

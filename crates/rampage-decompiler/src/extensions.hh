@@ -395,6 +395,116 @@ public:
     }
 };
 
+// Takes an indirect jump Ghidra found no switch for as the call it is, without its warnings, where a function ends with
+// a call through a pointer: the stack is as it was on entry, and the target is a pointer as it was loaded or passed,
+// not one that an index chose, which may be a switch that was lost.
+class NameVariables : public ghidra::ActionNameVars {
+    // The value behind copies, casts and the mask of an instruction set's low bits.
+    static const ghidra::Varnode *copied(const ghidra::Varnode *vn) {
+        using namespace ghidra;
+        for (int4 depth = 0; depth < 32 && vn->isWritten(); ++depth) {
+            const PcodeOp *def = vn->getDef();
+            const bool masked = def->code() == CPUI_INT_AND && def->getIn(1)->isConstant();
+            if (!masked && def->code() != CPUI_COPY && def->code() != CPUI_CAST && def->code() != CPUI_INDIRECT) break;
+            vn = def->getIn(0);
+        }
+        return vn;
+    }
+
+    // The pointer `vn` is a fixed, small distance from; a larger one is the address of a table.
+    static const ghidra::Varnode *pointer(const ghidra::Varnode *vn) {
+        using namespace ghidra;
+        constexpr intb limit = 0x100000;
+        for (int4 depth = 0; depth < 32; ++depth) {
+            vn = copied(vn);
+            if (!vn->isWritten()) break;
+            const PcodeOp *def = vn->getDef();
+            const OpCode code = def->code();
+            if (code != CPUI_INT_ADD && code != CPUI_PTRSUB && code != CPUI_PTRADD) break;
+            const Varnode *step = def->getIn(1);
+            if (!step->isConstant()) break;
+            intb distance = sign_extend(intb(step->getOffset()), step->getSize() * 8 - 1);
+            if (distance <= -limit || distance >= limit) break;
+            if (code == CPUI_PTRADD) distance *= intb(def->getIn(2)->getOffset());
+            if (distance <= -limit || distance >= limit) break;
+            vn = def->getIn(0);
+        }
+        return vn;
+    }
+
+    // Whether `target` is a pointer to a function on every path.
+    static bool isPlainPointer(const ghidra::Funcdata &data, const ghidra::Varnode *target) {
+        using namespace ghidra;
+        std::set<std::pair<const Varnode *, bool>> visited;
+        std::vector<std::pair<const Varnode *, bool>> pending{{target, false}};
+        while (!pending.empty()) {
+            const bool address = pending.back().second;
+            const Varnode *vn = address ? pointer(pending.back().first) : copied(pending.back().first);
+            pending.pop_back();
+            if (!visited.insert({vn, address}).second) continue;
+            if (visited.size() > 256) return false;
+            if (vn->isConstant()) {
+                if (!address) return false;
+                continue;
+            }
+            if (!vn->isWritten()) {
+                // What a register holds that no caller passes anything in comes from a part of a larger function.
+                if (vn->isPersist() || vn->getSpace()->getType() == IPTR_SPACEBASE) continue;
+                const FuncProto &prototype = data.getFuncProto();
+                if (address ? prototype.hasEffect(vn->getAddr(), vn->getSize()) == EffectRecord::unaffected
+                            : !prototype.possibleInputParam(vn->getAddr(), vn->getSize()))
+                    return false;
+                continue;
+            }
+            const PcodeOp *def = vn->getDef();
+            switch (def->code()) {
+            case CPUI_CALL:
+            case CPUI_CALLIND: break;
+            case CPUI_LOAD:
+                // What the address was itself loaded from does not matter.
+                if (!address) pending.push_back({def->getIn(1), true});
+                break;
+            case CPUI_MULTIEQUAL:
+                for (int4 i = 0; i < def->numInput(); ++i) pending.push_back({def->getIn(i), address});
+                break;
+            default: return false;
+            }
+        }
+        return true;
+    }
+
+    static void dropWarnings(const ghidra::Funcdata &data, const ghidra::Address &jump) {
+        ghidra::CommentDatabase &comments = *data.getArch()->commentdb;
+        std::vector<ghidra::Comment *> dropped;
+        for (auto at = comments.beginComment(data.getAddress()); at != comments.endComment(data.getAddress()); ++at) {
+            const std::string &text = (*at)->getText();
+            if ((*at)->getAddr() == jump
+                && (text.find("Could not recover jumptable") != std::string::npos
+                    || text.find("Treating indirect jump as call") != std::string::npos))
+                dropped.push_back(*at);
+        }
+        for (ghidra::Comment *comment : dropped) comments.deleteComment(comment);
+    }
+
+public:
+    explicit NameVariables(const std::string &group) : ActionNameVars(group) {}
+    ghidra::Action *clone(const ghidra::ActionGroupList &groups) const override {
+        return groups.contains(getGroup()) ? new NameVariables(getGroup()) : nullptr;
+    }
+    ghidra::int4 apply(ghidra::Funcdata &data) override {
+        using namespace ghidra;
+        for (int4 i = 0; i < data.numCalls(); ++i) {
+            FuncCallSpecs *call = data.getCallSpecs(i);
+            const PcodeOp *op = call->getOp();
+            if (!call->isBadJumpTable() || op->code() != CPUI_CALLIND || call->getSpacebaseOffset() != 0) continue;
+            if (!isPlainPointer(data, op->getIn(0))) continue;
+            call->setBadJumpTable(false);
+            dropWarnings(data, op->getAddr());
+        }
+        return ActionNameVars::apply(data);
+    }
+};
+
 // Reads constants from read-only memory while the targets of an indirect jump are looked for, whether or not the C
 // shows them so (`readonlypropagate`). A loop may enter its switch with a value it knows, and the jump then goes to one
 // known entry of the table, which Ghidra takes for unknown where the entry is not the target itself but added to an
@@ -2359,6 +2469,7 @@ inline void ExtendedArchitecture::buildAction(ghidra::DocumentStorage &store) {
     if (restarts == nullptr || replaceAction<ActionStart, StartAnalysis>(all) != 1
         || replaceAction<ActionDeindirect, ResolveCalls>(all) != 1
         || replaceAction<ActionVarnodeProps, FoldTableEntries>(all) != 1
+        || replaceAction<ActionNameVars, NameVariables>(all) != 1
         || replaceAction<ActionPrototypeTypes, NameRegisters>(all) != 1
         || replaceAction<ActionFuncLink, LinkCalls>(all) != 1
         || replaceAction<ActionActiveParam, RecoverArguments>(all) != 1

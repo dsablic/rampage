@@ -223,7 +223,7 @@ fn bad_instruction_output_has_engine_diagnostics_and_warnings_do_not_accumulate(
 }
 
 #[test]
-fn unresolved_wrapper_jump_remains_a_recovery_warning() {
+fn unresolved_wrapper_jump_counts_as_an_unresolved_call() {
     let bytes = [0xff, 0x25, 0xfa, 0x1f, 0, 0];
     let regions = [
         MemoryRegion { base: 0x1000, bytes: &bytes, size: 6, readable: true, writable: false, executable: true },
@@ -235,7 +235,7 @@ fn unresolved_wrapper_jump_remains_a_recovery_warning() {
     assert_eq!(result.recovery_status(), RecoveryStatus::Warnings);
     let diagnostics = result.diagnostics.unwrap();
     assert_eq!(diagnostics.unresolved_calls, 1);
-    assert!(diagnostics.warnings.iter().any(|warning| warning.message.contains("Treating indirect jump")));
+    assert!(diagnostics.warnings.is_empty(), "{:?}", diagnostics.warnings);
 }
 
 #[test]

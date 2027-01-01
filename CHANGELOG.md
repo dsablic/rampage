@@ -84,6 +84,10 @@ see the [stability policy](docs/stability.md) for what the version promises.
   `malloc`. The warnings "Could not recover jumptable" and "Treating indirect jump as call" no longer appear where the
   jump is known to go to a function, as in every import stub of a PE or Mach-O file, and in those of
   position-independent 32-bit x86 and of RISC-V code: `log@plt` jumped through `unaff_EBX + 0x24`.
+- A function that ends with a call through a pointer, such as `object->table->destroy(object)`, no longer says "Could
+  not recover jumptable" and "Treating indirect jump as call", nor calls the pointer `UNRECOVERED_JUMPTABLE`. Both
+  stay where an index chooses the target or the function's stack frame is still there, which may be a switch that was
+  lost.
 - RISC-V calls through a pointer no longer show the mask `jalr` applies: `(*pcVar1)()` in place of `(*(code
   *)((uint8)pcVar1 & 0xfffffffffffffffe))()`.
 - Imports called through a `.plt.got` on x86 have their name. All but the first stub there had it on the padding before

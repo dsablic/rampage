@@ -2675,11 +2675,11 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   POWER8 code for big-endian systems, which the default variant still reads, as older processors differ.
 - [x] (2026-12-31) The import stubs LLD writes for MIPS programs that are not position-independent had their name on the header
   before them, so their callers called `sub_...`. Not tried: GNU ld's and 64-bit ones, which have the same shape.
-- [ ] Decide: a function that ends with a call through a pointer (`object->table->destroy(object)`) says "Could not
-  recover jumptable" and "Treating indirect jump as call", as about 13% of the functions of a C++ program do, and hides
-  the switches that are lost in truth. Where the target is a plain load and the frame is gone it is a call; the tests
-  `a_jump_to_an_unknown_address_keeps_its_warning` and `unresolved_wrapper_jump_remains_a_recovery_warning` ask for the
-  warning.
+- [x] (2027-01-01) A function that ends with a call through a pointer (`object->table->destroy(object)`) said "Could not
+  recover jumptable" and "Treating indirect jump as call", which hid the switches that are lost in truth. Where the
+  stack is as on entry and the target is a pointer as loaded or passed, `NameVariables` (`extensions.hh`) takes both
+  away. Left, with the warning: calls through an array of pointers by index, which look like a switch; the first
+  entry of a PLT; import stubs of 32-bit PowerPC that reach their slot through `r30`.
 - [x] (2026-12-31) PowerPC64: ELFv1 function descriptors (`ppc64::descriptors`) and import stubs, on Debian's `ppc64` port.
   Left: relocatable objects, whose `.opd` is not read, and references to a function through its descriptor.
 - [x] (2026-12-31) SPARC and m68k: discovery stopped at the entry code. Effective addresses (`m68k.rs`), the offset
