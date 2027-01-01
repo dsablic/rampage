@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 // Modified for rampage: the architecture may choose the data-type that inference starts a Varnode with (startingType).
-// Derived actions may change how arguments, parameters and results follow from their trials.
+// Derived actions may change how arguments, parameters and results follow from their trials. ActionVarnodeProps leaves
+// the COPYs of Heritage::guardEndlessLoops() alone.
 #include "coreaction.hh"
 #include "condexe.hh"
 #include "double.hh"
@@ -1331,6 +1332,7 @@ int4 ActionVarnodeProps::apply(Funcdata &data)
       // FIXME: uintb should be arbitrary precision
       if (vn->isConstant()) continue; // Don't replace a constant
       if (vn->isWritten()) {
+	if (vn->getDef()->isReturnCopy()) continue;	// rampage: keeps a global for an endless loop, which reads it
 	if (vn->getDef()->code() == CPUI_COPY) {
 	  if (vn->getDef()->getIn(0)->isConstant()) {
 	    // Don't replace a COPY 0, with a zero, let

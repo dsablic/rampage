@@ -56,6 +56,15 @@ fn writes_of_globals_before_and_in_an_endless_loop_stay() {
     }
 }
 
+/// A zero written before an endless loop shows once: what keeps it for the loop is no second write.
+#[test]
+fn a_zero_written_before_an_endless_loop_shows_once() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/firmware/cortex-m3.elf");
+    let project = rampage_api::Project::new(rampage_loaders::Binary::open(path).unwrap());
+    let code = project.decompile(0x5c).unwrap().code;
+    assert_eq!(code.matches("counter = 0;").count(), 1, "{code}");
+}
+
 /// Position-independent code loads the addresses of its own variables from the global offset table. The C names the
 /// variables, not the table's words (tests/fixtures/src/own-variables.c).
 #[test]

@@ -19,7 +19,8 @@ Type evidence: `coreaction.cc` (`buildLocaltypes`) asks the architecture which t
 Calls that never return: `flow.cc` (`setupCallindSpecs`) asks the architecture whether a call through a pointer is one
 (`neverReturns`, likewise), before it follows the code behind.
 Endless loops: `heritage.cc` (`guardEndlessLoops`) keeps the values of globals where a loop that no path leaves starts
-over, as Ghidra does at each return; it dropped writes before such a loop.
+over, as Ghidra does at each return; it dropped writes before such a loop. `coreaction.cc` (`ActionVarnodeProps`) does
+not put a zero in the place of what these copies hold, which would show as a second write.
 Recovery hooks: `coreaction.hh` and `coreaction.cc` let a derived action check a call's arguments (`checkArguments`),
 derive them, parameters and results from their trials (`deriveArguments`, `deriveParameters`, `deriveResult`) and settle
 a result trial itself (`settleResult`). By default each does what Ghidra's line there did.

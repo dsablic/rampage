@@ -2139,7 +2139,8 @@ real workload needs it.
 - [ ] Cheaper per-call validation after patch authority (150 ms remains on 26 MB).
 - [ ] Load effective views with the same symbol recovery as a normal open, so an unpatched view shares entries.
 - [ ] Cache the annotation fingerprint per revision.
-- [ ] Record Linux digests for the decompile golden test (it checks nothing on Linux yet).
+- [x] (2027-01-01) Record Linux digests for the decompile golden test (it checked nothing on Linux). All 41 are the same
+  as on macOS.
 
 ## Planning rules (agreed 2026-11-20)
 
