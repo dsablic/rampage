@@ -2726,9 +2726,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   floats in core registers for soft-float code), and LLD's stub symbols (`00000000.plt_pic32.printf`) read as `printf@plt`.
   Left: a call with eight `%s` whose stack arguments the model does not see, in OpenWrt's `busybox`.
 - [x] (2026-12-31) 32-bit PowerPC: musl's `_start` calls over a data word (`bl 1f; .long ...; 1: mflr`): a jump now.
-- [ ] Rare false starts left on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2, #4; vldr
-  s0, [r2]`), a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`), and round numbers that name code
-  (0x80000).
+- [x] (2027-01-01) Rare false starts on ARM: an address that conditional code changes (`add r2, pc, #N; addeq r2, r2,
+  #4; vldr s0, [r2]`), and a conditional load of an offset (`ldrne`, then `addne r0, pc, r0`; `flow::Perhaps`).
+- [ ] Rare false starts left on ARM: round numbers that name code (0x80000).
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
 - [ ] MSVC follow-ups, most valuable first (x64 `__CxxFrameHandler4` done 2026-12-05, see item 6): PDB types; virtual

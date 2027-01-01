@@ -892,17 +892,51 @@ fn thumb_memory_offsets_scale_by_the_access_size() {
 }
 
 #[test]
-fn arm_register_add_tracks_only_unconditional_unshifted_offsets() {
-    for (hex, expected) in [
-        ("01008fe0", Some(0x110c)), // add r0, pc, r1
-        ("01018fe0", None),         // add r0, pc, r1, lsl #2
-        ("61008fe0", None),         // add r0, pc, r1, rrx
-        ("01008f00", None),         // addeq r0, pc, r1
+fn arm_register_add_tracks_only_unshifted_offsets_and_knows_the_sum_only_without_a_condition() {
+    for (hex, expected, known) in [
+        ("01008fe0", Some(0x110c), true),  // add r0, pc, r1
+        ("01018fe0", None, false),         // add r0, pc, r1, lsl #2
+        ("61008fe0", None, false),         // add r0, pc, r1, rrx
+        ("01008f00", Some(0x110c), false), // addeq r0, pc, r1
     ] {
         let results = run(Target::new(Arch::Arm), &format!("001100e3{hex}00208fe0"), &[4, 4, 4]);
         assert_eq!(results[1].1, expected, "{hex}");
-        assert_eq!(results[2].1.is_some(), expected.is_some(), "{hex}");
+        assert_eq!(results[2].1.is_some(), known, "{hex}");
     }
+}
+
+/// What an instruction under a condition did holds for the next ones under it, while the flags are the same.
+#[test]
+fn arm_instructions_under_one_condition_form_an_address_together() {
+    let last = |hex: &str| {
+        // ldrne r0, [pc, #8]; then `hex`, four instructions at most, and the offset 0x100 at 0x1010.
+        let code = format!("08009f15{hex:0<24}00010000");
+        let lengths = vec![4; 1 + hex.len() / 8];
+        run(Target::new(Arch::Arm), &code, &lengths).pop().unwrap().1
+    };
+    assert_eq!(last("00008f10"), Some(0x110c)); // addne r0, pc, r0
+    assert_eq!(last("00008f00"), None); // addeq r0, pc, r0
+    assert_eq!(last("00008fe0"), None); // add r0, pc, r0
+    assert_eq!(last("000054e100008f10"), None); // cmp r4, r0; addne r0, pc, r0
+    assert_eq!(last("0100a0e300008f10"), Some(0x1011)); // mov r0, #1; addne r0, pc, r0
+}
+
+/// Code may step an address on under a condition: what it then loads from is data all the same.
+#[test]
+fn an_address_changed_under_a_condition_is_still_one_of_data() {
+    let base = |change: &str| {
+        // add r2, pc, #16; cmp r4, r0; `change`; vldr s0, [r2]
+        let mut decoder = decoder(&Target::new(Arch::Arm)).unwrap();
+        let code = bytes(&format!("10208fe2000054e1{change}000a92ed"));
+        for at in (0..code.len()).step_by(4) {
+            decoder.decode(&code[at..], AT + at as u64);
+        }
+        decoder.loaded_base()
+    };
+    assert_eq!(base(""), Some(0x1018));
+    assert_eq!(base("04208202"), Some(0x1018)); // addeq r2, r2, #4
+    assert_eq!(base("0420820204208212"), Some(0x1018)); // addeq r2, r2, #4; addne r2, r2, #4
+    assert_eq!(base("042093e5"), None); // ldr r2, [r3, #4]
 }
 
 #[test]
@@ -961,10 +995,10 @@ fn instruction_addresses_wrap_without_panicking() {
 }
 
 #[test]
-fn conditional_thumb_adds_forget_the_written_address() {
+fn conditional_thumb_adds_form_an_address_and_leave_the_register_unknown() {
     // movw r0, #0x100; it eq; addeq r0, pc; add r0, pc
     let results = run(thumb(), "40f2001008bf78447844", &[4, 2, 2, 2]);
-    assert_eq!((results[2].1, results[3].1), (None, None));
+    assert_eq!((results[2].1, results[3].1), (Some(0x110a), None));
 }
 
 #[test]

@@ -186,6 +186,15 @@ struct Value {
     site: Option<u64>,
 }
 
+/// What a register holds unless the condition of an instruction that changed it says otherwise.
+#[derive(Debug, Clone, Copy)]
+enum Perhaps {
+    /// The address from before the change.
+    Before(u64),
+    /// The value it was given, where the condition holds and the flags are still the same.
+    Under { condition: u8, value: Value },
+}
+
 /// What tracking learned from one instruction.
 #[derive(Default)]
 struct Found {
@@ -238,6 +247,8 @@ pub struct Aarch32Disassembler {
     /// The address last decoded and the IT state it was decoded in, for formatting it afterwards.
     decoded_in: Option<(u64, ItState, bool)>,
     registers: Registers,
+    /// For the registers a conditional instruction left unknown.
+    perhaps: [Option<Perhaps>; 16],
     modes: crate::code_modes::CodeModes,
     switches: BTreeMap<u64, bool>,
     sequential_mode: Option<(u64, bool)>,
@@ -274,6 +285,7 @@ impl Aarch32Disassembler {
             it: None,
             decoded_in: None,
             registers: Registers::default(),
+            perhaps: Default::default(),
             modes: crate::code_modes::CodeModes::default(),
             switches: BTreeMap::new(),
             sequential_mode: None,
@@ -379,6 +391,14 @@ impl Aarch32Disassembler {
         let r = |name: &str| register(decoded, name);
         let rd = destination(decoded);
         let conditional = conditional(decoded);
+        let condition = decoded.it.condition().unwrap_or((decoded.word >> 28) as u8);
+        let before = self.registers.values;
+        let perhaps = self.perhaps;
+        // What the same condition gave a register before.
+        let given = |register: u64| match perhaps[register as usize & 15] {
+            Some(Perhaps::Under { condition: then, value }) if conditional && then == condition => Some(value),
+            _ => None,
+        };
         let literal = |at: u64| -> Option<u64> {
             // A pool may also lie before the code that reads it.
             match at.checked_sub(address).and_then(|offset| usize::try_from(offset).ok()) {
@@ -467,16 +487,18 @@ impl Aarch32Disassembler {
             // `add r0, pc, r0` and Thumb's `add r0, pc`: a PC-relative offset made an address.
             let (rn, rm) = (r("Rn").or(rd).unwrap_or(0), r("Rm").unwrap_or(0));
             let value = match (rn, rm) {
-                (PC, other) | (other, PC) if other != PC && unshifted(decoded) && !conditional => self
+                (PC, other) | (other, PC) if other != PC && unshifted(decoded) => self
                     .registers
                     .get(other)
+                    .or_else(|| given(other))
                     .map(|offset| Value { value: pc.wrapping_add(offset.value), address: true, site: Some(address) }),
                 _ => None,
             };
             if let Some(value) = value {
                 found.data_ref = Some(value.value & 0xffff_ffff);
                 let offset = if rn == PC { rm } else { rn };
-                self.offset_site = self.offset_of(offset);
+                let given = given(offset).filter(|offset| !offset.address).and_then(|offset| offset.site);
+                self.offset_site = self.offset_of(offset).or(given);
             }
             written = rd.map(|rd| (rd, value));
         } else if mnemonic == "MOV" && name.starts_with("MOV_r") && unshifted(decoded) {
@@ -555,6 +577,14 @@ impl Aarch32Disassembler {
             let base = self.registers.get(rn).filter(|base| base.address);
             self.loaded_base = base.map(|base| base.value & 0xffff_ffff);
         }
+        // Data is loaded there, whatever a conditional instruction has added to the address since.
+        if (mnemonic.contains("LD") || mnemonic.contains("ST"))
+            && self.loaded_base.is_none()
+            && let Some(Some(Perhaps::Before(address))) = r("Rn").map(|rn| perhaps[rn as usize & 15])
+        {
+            self.loaded_base = Some(address);
+        }
+        let mut new = None;
         let core_transfer = decoded
             .syntax
             .operands
@@ -586,6 +616,7 @@ impl Aarch32Disassembler {
         }
         // A formed address is reported once complete: not halfway (PC itself, MOVW before MOVT).
         if let Some((register, value)) = written {
+            new = value.map(|value| (register, value));
             let value = value.filter(|_| !conditional);
             if let Some(value) = value
                 && value.address
@@ -623,6 +654,7 @@ impl Aarch32Disassembler {
         }
         if mnemonic == "SVC" {
             self.registers = Registers::default();
+            self.perhaps = Default::default();
         } else if matches!(mnemonic, "BL" | "BLX") {
             // A call preserves r4-r11 (AAPCS); the argument, scratch and link registers are its to change.
             for register in [0, 1, 2, 3, 12, 14] {
@@ -632,8 +664,29 @@ impl Aarch32Disassembler {
         if matches!(mnemonic, "PUSH" | "POP") || decoded.syntax.operands.iter().any(|operand| operand.name == "SP") {
             self.registers.set(SP, None);
         }
+        if sets_flags(mnemonic) {
+            for perhaps in self.perhaps.iter_mut().filter(|known| matches!(known, Some(Perhaps::Under { .. }))) {
+                *perhaps = None;
+            }
+        }
+        for register in (0..13).filter(|register| self.registers.written & 1 << register != 0) {
+            let value = new.filter(|&(written, _)| written == register as u64).map(|(_, value)| value);
+            let address = before[register].filter(|before| before.address).map(|before| Perhaps::Before(before.value));
+            self.perhaps[register] = match (conditional, value, self.perhaps[register]) {
+                (false, ..) => None,
+                (true, Some(value), _) if address.is_none() => Some(Perhaps::Under { condition, value }),
+                (true, _, Some(before @ Perhaps::Before(_))) => Some(before),
+                (true, ..) => address,
+            };
+        }
         found
     }
+}
+
+/// Whether an instruction may change the condition flags, by its mnemonic alone: also of some that never do.
+fn sets_flags(mnemonic: &str) -> bool {
+    matches!(mnemonic, "CMP" | "CMN" | "TST" | "TEQ" | "VMRS" | "MSR" | "BL" | "BLX" | "SVC" | "MRC" | "MRRC")
+        || mnemonic.ends_with('S')
 }
 
 /// For an add or subtract of an immediate to a register (not SP), whether it adds. A32 keeps to ADD and SUB, whose
@@ -717,6 +770,7 @@ impl Disassembler for Aarch32Disassembler {
             self.it = advanced.in_block().then_some((next, advanced));
             self.sequential_mode = Some((next, thumb));
             self.registers = Registers::default();
+            self.perhaps = Default::default();
             self.guard = Default::default();
             return invalid;
         };
@@ -875,12 +929,14 @@ impl Disassembler for Aarch32Disassembler {
 
     fn assume(&mut self, facts: &crate::RegisterFacts) {
         self.registers = facts.aarch32_registers().cloned().unwrap_or_default();
+        self.perhaps = Default::default();
     }
 
     fn reset(&mut self) {
         self.it = None;
         self.decoded_in = None;
         self.registers = Registers::default();
+        self.perhaps = Default::default();
         self.exit_registers = None;
         self.sequential_mode = None;
         self.guard = Default::default();
@@ -889,6 +945,7 @@ impl Disassembler for Aarch32Disassembler {
 
     fn join(&mut self) {
         self.registers = Registers::default();
+        self.perhaps = Default::default();
         self.guard = Default::default();
     }
 
