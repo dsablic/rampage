@@ -50,6 +50,8 @@ struct Gate {
     build: &'static str,
     /// Parameters and arguments the C may invent. Lower it when the decompiler improves.
     invented: usize,
+    /// Parameters and arguments the source has and the C lacks.
+    missing: usize,
     /// Arguments that may be shown as a register nothing sets. Lower it when the decompiler improves. A constant may
     /// never be shown with another value.
     leftover: usize,
@@ -59,11 +61,13 @@ struct Gate {
     right_constants: usize,
 }
 
+// One of the invented arguments is the second one of `as_die("negative mode")`: `as_die` takes variable arguments and
+// reads one whatever the format says.
 const GATES: [Gate; 4] = [
-    Gate { build: "x86_64-O2", invented: 10, leftover: 0, scored: 425, right_constants: 66 },
-    Gate { build: "aarch64-O2", invented: 6, leftover: 0, scored: 425, right_constants: 67 },
-    Gate { build: "arm-hard-O2", invented: 13, leftover: 0, scored: 417, right_constants: 71 },
-    Gate { build: "thumb-hard-O2", invented: 13, leftover: 0, scored: 426, right_constants: 73 },
+    Gate { build: "x86_64-O2", invented: 11, missing: 11, leftover: 0, scored: 425, right_constants: 66 },
+    Gate { build: "aarch64-O2", invented: 7, missing: 7, leftover: 0, scored: 425, right_constants: 67 },
+    Gate { build: "arm-hard-O2", invented: 14, missing: 12, leftover: 0, scored: 417, right_constants: 71 },
+    Gate { build: "thumb-hard-O2", invented: 14, missing: 12, leftover: 0, scored: 426, right_constants: 73 },
 ];
 
 /// Everything in which a build is worse than its gate allows, with the cases; empty when it passes.
@@ -92,6 +96,9 @@ fn worse(gate: &Gate, score: &Score) -> String {
             text += &format!("{build}: {found} {what}, baseline {allowed}\n");
             text.extend(listed(cases));
         }
+    }
+    if counts.missing() > gate.missing {
+        text += &format!("{build}: {} arguments missing, baseline {}\n", counts.missing(), gate.missing);
     }
     for (what, found, wanted) in [
         ("functions, results and calls scored", counts.scored(), gate.scored),

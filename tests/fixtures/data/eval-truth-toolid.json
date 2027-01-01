@@ -529,6 +529,9 @@
     }
   },
   "excluded": {
+    "../bin/endless-loops-arm64.elf": "clang 18, aarch64-linux-gnu, -O1 (build-endless-loops.sh)",
+    "../bin/endless-loops-thumb.elf": "clang 18, armv7-linux-gnueabihf, -mthumb -O1 (build-endless-loops.sh)",
+    "../bin/endless-loops-x64.elf": "clang 18, x86_64-linux-gnu, -O1 (build-endless-loops.sh)",
     "../bin/joined-calls-mips.elf": "clang 18 assembler, mips-linux-gnu, stripped (build-joined-calls.sh)",
     "../bin/joined-calls-mips64el.elf": "clang 18 assembler, mips64el-linux-gnuabi64, stripped (build-joined-calls.sh)",
     "../bin/own-slot-riscv64.elf": "clang 18 assembler, riscv64-linux-gnu, stripped (build-own-slot.sh)",

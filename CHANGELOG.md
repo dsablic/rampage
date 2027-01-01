@@ -1280,6 +1280,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - MIPS, PowerPC, RISC-V, SPARC and m68k: an address that code keeps in a callee-saved register is still known after a
   call, and so are the data and functions referred to through it. On m68k, whose compilers keep a function's address in
   a register to call it again (`jsr (a2)`), 289 calls more have a target in the largest functions of Debian's `xz`.
+- Decompiled C keeps what a function writes to global variables before or in a loop that never ends, as fault handlers
+  do (`fault = 7; for (;;) {}`). It left such writes out, and the function's parameters with them, so that callers did
+  not show the message they pass either.
 - RISC-V: a call through a slot of the offset table that holds one of the program's own functions names it in C, in
   place of `(*pcRam000000000003df30)(...)`, also through the short `c.jalr`; the slot's address comes from its relocation. So
   do the references to data through such slots, 67 more in the largest functions of Debian's `patch`.

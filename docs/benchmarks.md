@@ -424,7 +424,7 @@ rebuilds it and the truth files. GCC's code is not covered, and the shapes are p
 rates say how two versions compare, not how often ordinary programs go wrong.
 
 The test suite runs four of the builds and fails when a function gives no C, a constant argument has a wrong value, more
-parameters or arguments are invented or more leftovers passed than in the baseline, or fewer are scored or shown right
+parameters or arguments are invented or missing or more leftovers passed than in the baseline, or fewer are scored or shown right
 (`GATES` in `crates/rampage-eval/tests/arguments.rs`: move a number when the decompiler improves). The other numbers are
 printed, not gated. A second test alters the C and checks that this gate fails. The [2026-12-23
 baseline](benchmarks/arguments-2026-12-23.md) has the numbers and the main causes.

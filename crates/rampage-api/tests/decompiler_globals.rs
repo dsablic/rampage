@@ -32,3 +32,26 @@ fn name_edits_cannot_invalidate_registered_global_objects() {
     project.redo().unwrap();
     assert!(project.decompile(0x1000).unwrap().code.contains("safe_name("));
 }
+
+/// No path leads from an endless loop to a return, and what the function wrote before or in it stays in the C
+/// (tests/fixtures/src/endless-loops.c).
+#[test]
+fn writes_of_globals_before_and_in_an_endless_loop_stay() {
+    for name in ["x64", "arm64", "thumb"] {
+        let path = format!("{}/../../tests/fixtures/bin/endless-loops-{name}.elf", env!("CARGO_MANIFEST_DIR"));
+        let project = rampage_api::Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let code = |function: &str| {
+            let symbol = project.binary.symbols.iter().find(|symbol| symbol.name == function).unwrap();
+            project.decompile(symbol.address & !1).unwrap().code
+        };
+        let order = |code: &str, write: &str, start: &str| {
+            let (write, start) = (code.find(write), code.find(start));
+            assert!(write.is_some() && write < start, "{name}: {code}");
+        };
+        order(&code("fixed"), "fault = 7;", "do {");
+        order(&code("checked"), "fault = param_1;", "do {");
+        let beating = code("beating");
+        order(&beating, "fault = 9;", "do {");
+        order(&beating, "do {", "beats = 1;");
+    }
+}

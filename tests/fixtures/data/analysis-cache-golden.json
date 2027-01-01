@@ -1,5 +1,5 @@
 {
-  "version": 75,
+  "version": 76,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -32,6 +32,9 @@
     "bin/double-args-arm.elf": "9775aacfe1787e6b1058990fe36241cbc885a045683ced59ca13e0c309ebe027",
     "bin/double-args-m4.elf": "6bd89939ddc912eb4988e91535763c326bc0e50f5e4acc1b8e503a4e2f5e3169",
     "bin/double-args-thumb.elf": "cafc2c8b4cd02b38d15cc314d6ba36f84ebc1eb3b6d6283b58c7514963c38b09",
+    "bin/endless-loops-arm64.elf": "3aabf182924336cd82ce163f3e0d64b2a1d8c3f3177788efa0fadc01db26e1c1",
+    "bin/endless-loops-thumb.elf": "6ad0009ba71a1adb943afcc927028960280dd06a9d48f5e6b87a3ff0d11121e9",
+    "bin/endless-loops-x64.elf": "827979bbc06516c18196740e58f256b59f5d5d1c540f1817a82a6b4363cfef5a",
     "bin/eval-program-corpus-aarch64.o": "6e6e549ea87e29118bc9df7ac70ad49f31e739daf13d81591c42a2a5a4cf91a3",
     "bin/eval-program-corpus-x86_64.o": "3113729211abd5e6fc284e82e525f7b6e1a8232775f221db5993733e13083ae0",
     "bin/eval-program-target-aarch64.o": "bfbee06864a512ba777135c25497f2fd6fc6c9b38a1844f10a7b6420267c5810",

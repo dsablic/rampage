@@ -16,7 +16,8 @@
 // Modified for rampage: clear() drops the COPYs of load guards that an unfinished pass left, refinement() joins no 1
 // and 3 byte pieces between which a known input starts or ends, placeMultiequals() removes the markers of earlier
 // passes from a range before its refinement, and renameRecurse() and guardInput() take the value at the function's
-// start from all inputs that overlap a range (entryValue()).
+// start from all inputs that overlap a range (entryValue()). guardEndlessLoops() keeps the values of globals in loops
+// that never end.
 #include "heritage.hh"
 #include "funcdata.hh"
 #include "prefersplit.hh"
@@ -1693,6 +1694,77 @@ void Heritage::guardReturns(uint4 fl,const Address &addr,int4 size,vector<Varnod
     fd->opSetInput(copyop,invn,0);
     fd->opInsertBefore(copyop,op);
   }
+  guardEndlessLoops(addr,size,write);	// rampage
+}
+
+/// \brief Keep what a global range holds where a loop that never ends starts over (added for rampage)
+///
+/// No path leads from such a loop to a RETURN, so writes before and in it would be dead. A COPY like the one
+/// guardReturns() makes, at the end of each block that jumps to the loop's start, keeps them.
+/// \param addr is the first address of the given range
+/// \param size is the number of bytes in the range
+/// \param write is the list of written Varnodes in the range, to which the outputs of the COPYs are added
+void Heritage::guardEndlessLoops(const Address &addr,int4 size,vector<Varnode *> &write)
+
+{
+  for(int4 i=0;i<endlessloops.size();++i) {
+    BlockBasic *bl = endlessloops[i];
+    PcodeOp *last = bl->lastOp();
+    PcodeOp *copyop = fd->newOp(1,last != (PcodeOp *)0 ? last->getAddr() : bl->getStop());
+    Varnode *vn = fd->newVarnodeOut(size,addr,copyop);
+    vn->setAddrForce();
+    vn->setActiveHeritage();
+    fd->opSetOpcode(copyop,CPUI_COPY);
+    fd->markReturnCopy(copyop);
+    Varnode *invn = fd->newVarnode(size,addr);
+    invn->setActiveHeritage();
+    fd->opSetInput(copyop,invn,0);
+    if (last != (PcodeOp *)0 && last->isFlowBreak())
+      fd->opInsertBefore(copyop,last);
+    else
+      fd->opInsertEnd(copyop,bl);
+    write.push_back(vn);
+  }
+}
+
+/// \brief Find the blocks that lead to the start of a loop from which no path leaves the function (added for rampage)
+void Heritage::findEndlessLoops(void)
+
+{
+  endlessloops.clear();
+  const BlockGraph &graph(fd->getBasicBlocks());
+  vector<FlowBlock *> work;
+  for(int4 i=0;i<graph.getSize();++i) {
+    FlowBlock *bl = graph.getBlock(i);
+    if (bl->sizeOut() == 0) {
+      bl->setMark();
+      work.push_back(bl);
+    }
+  }
+  for(int4 i=0;i<work.size();++i) {
+    FlowBlock *bl = work[i];
+    for(int4 j=0;j<bl->sizeIn();++j) {
+      FlowBlock *from = bl->getIn(j);
+      if (from->isMark()) continue;
+      from->setMark();
+      work.push_back(from);
+    }
+  }
+  for(int4 i=0;i<graph.getSize();++i) {
+    FlowBlock *bl = graph.getBlock(i);
+    for(int4 j=0;j<bl->sizeOut();++j) {
+      FlowBlock *start = bl->getOut(j);
+      if (start->isMark()) continue;
+      bool isloop = false;
+      for(int4 k=0;k<start->sizeIn() && !isloop;++k)
+	isloop = start->isBackEdgeIn(k);
+      if (!isloop) continue;
+      endlessloops.push_back((BlockBasic *)bl);
+      break;
+    }
+  }
+  for(int4 i=0;i<work.size();++i)
+    work[i]->clearMark();
 }
 
 /// \brief Build a refinement array given an address range and a list of Varnodes
@@ -2638,6 +2710,7 @@ void Heritage::placeMultiequals(void)
   vector<Varnode *> inputvars;
   vector<Varnode *> removevars;
 
+  findEndlessLoops();	// rampage
   for(iter=disjoint.begin();iter!=disjoint.end();++iter) { 
     int4 max = collect(*iter,readvars,writevars,inputvars,removevars); // Collect reads/writes
     if ((*iter).size > 4 && max < (*iter).size) {

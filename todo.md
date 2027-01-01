@@ -2732,6 +2732,10 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2027-01-01) m68k: switches whose table's address lies in a data register, loaded from the offset table blocks
   before (`m68k::loaded_data_register`; `step_m68k` takes a base of an earlier block where it leads to a filled entry).
 - [x] (2027-01-01) MIPS lazy-binding stubs ran on through the stubs behind them in C (`WorkerOperation::SlotJumps`).
+- [x] (2027-01-01) Writes of globals before or in an endless loop were missing from the C
+  (`Heritage::guardEndlessLoops`).
+- [ ] A function that ends in a call of one that only loops fails to decompile where no code follows it ("Unavailable
+  instruction", 28 of the fixtures): nothing says that the callee never returns.
 - [x] (2027-01-01) RISC-V: calls through a slot that holds a function of the program itself (`Binary::read_got` takes
   the values of relocations; `through_register` knows `c.jr` and `c.jalr`).
 - [ ] RISC-V: variables reached through the offset table still show the slot in C (`*pcRam0000000000014f80` in `xz`).

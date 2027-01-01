@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified for rampage: Heritage::entryValue().
+// Modified for rampage: Heritage::entryValue(), guardEndlessLoops() and findEndlessLoops().
 /// \file heritage.hh
 /// \brief Utilities for building Static Single Assignment (SSA) form 
 
@@ -248,6 +248,7 @@ class Heritage {
 
   PriorityQueue pq;		///< Priority queue for phi-node placement
   vector<FlowBlock *> merge;	///< Calculate merge points (blocks containing phi-nodes)
+  vector<BlockBasic *> endlessloops;	///< Blocks that lead to the start of an endless loop (added for rampage)
   vector<HeritageInfo> infolist; ///< Heritage status for individual address spaces
   list<LoadGuard> loadGuard;	///< List of LOAD operations that need to be guarded
   list<LoadGuard> storeGuard;	///< List of STORE operations taking an indexed pointer to the stack
@@ -300,6 +301,8 @@ class Heritage {
   void guardLoads(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
   void guardReturnsOverlapping(const Address &addr,int4 size);
   void guardReturns(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
+  void guardEndlessLoops(const Address &addr,int4 size,vector<Varnode *> &write);	// Added for rampage
+  void findEndlessLoops(void);	// Added for rampage
   static void buildRefinement(vector<int4> &refine,const Address &addr,const vector<Varnode *> &vnlist);
   void splitByRefinement(Varnode *vn,const Address &addr,const vector<int4> &refine,vector<Varnode *> &split);
   void refineRead(Varnode *vn,const Address &addr,const vector<int4> &refine,vector<Varnode *> &newvn);
