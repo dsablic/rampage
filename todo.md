@@ -2702,8 +2702,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   those with a hidden bound), and masks bound an index (`Op::LowBits`). Left: tables GCC writes no comparison for, as it
   knows the range from what is assigned (three in `lrzip` for RISC-V, from `li t4, 7`).
 - [x] (2026-12-31) Switches on 64-bit MIPS in discovery, with table addresses and indexes in the stack frame
-  (`switches::stack_slot`), and bytes with a case for each value (`Known::Byte`), there and on PowerPC. Left: two
-  dispatches in `patch` whose facts get lost at a join.
+  (`switches::stack_slot`), and bytes with a case for each value (`Known::Byte`), there and on PowerPC.
+- [x] (2027-01-01) The dispatches left in `patch` for MIPS: a signed byte as the index (`Known::SignedByte`), a compared
+  register that counted as written (`written_registers`), and two comparisons of one index (`switches::meet`).
 - [x] (2026-12-31) MIPS: a call through `$t9` in a block where paths join, each of which loaded the same import (`exit`
   in `xz`'s `tuklib_exit`), stayed an indirect call in discovery, so the function was not known to never return and its
   callers' C ran on into the function behind them (`joined_switches::Proven::Target`). The decompiler, too, learned

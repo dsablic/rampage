@@ -503,6 +503,16 @@ fn a_mips64_switch_finds_its_table_and_index_in_the_stack_frame() {
     assert_eq!(layout(&[set, spill, load, compare, reload, dispatch]), Some((0x1010, 0x2_2c60, 11, 8, None)));
     assert_eq!(layout(&[set, spill, load, reload, dispatch]), Some((0x1014, 0x2_2c60, 256, 8, None)));
     assert_eq!(layout(&[set, spill, reload, dispatch]), None);
+    // lb $a0, 0($a2) extends the sign: the byte compared (andi $v0, $a0, 255; sltiu $v0, $v0, count) is the whole
+    // register below 128. One that is not compared has no case for each value, nor one compared but not loaded.
+    let signed = "0000c480";
+    let below = |count: &str| format!("ff008230{count}00422c0f00401000000000");
+    for (count, expected) in [("05", Some(5)), ("80", Some(128)), ("81", None)] {
+        let found = expected.map(|entries| (0x1014, 0x2_2c60, entries, 8, None));
+        assert_eq!(layout(&[set, spill, signed, &below(count), reload, dispatch]), found, "{count}");
+    }
+    assert_eq!(layout(&[set, spill, signed, reload, dispatch]), None);
+    assert_eq!(layout(&[set, spill, &below("05"), reload, dispatch]), None);
 }
 
 #[test]
@@ -603,6 +613,13 @@ fn addresses_in_callee_saved_registers_outlive_a_call() {
     let mips = || big_endian(Arch::Mips);
     assert_eq!(last(mips(), "3c100012261034560c000400000000008e040004", &[4; 5]), Some(0x12_345a));
     assert_eq!(last(mips(), "3c080012250834560c000400000000008d040004", &[4; 5]), None);
+    // lui $a1, 0x12; then an instruction that only reads $a1, a nop and lw $a0, 4($a1): beq $a1, $v0; bnez $a1;
+    // blez $a1; teq $a1, $zero; mtlo $a1. addiu $a1, $v0, 1 changes it.
+    for reads in ["10a20004", "14a00004", "18a00004", "00a00034", "00a00013"] {
+        let code = format!("3c050012{reads}000000008ca40004");
+        assert_eq!(last(mips(), &code, &[4; 4]), Some(0x12_0004), "{reads}");
+    }
+    assert_eq!(last(mips(), "3c05001224450001000000008ca40004", &[4; 4]), None);
     // lis r29, 0x1000; addi r29, r29, 1056; bl; lwz r4, 32(r29), and r9 in place of r29.
     let powerpc = || big_endian(Arch::PowerPc);
     assert_eq!(last(powerpc(), "3fa010003bbd042048000101809d0020", &[4; 4]), Some(0x1000_0440));

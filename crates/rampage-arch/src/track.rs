@@ -914,6 +914,16 @@ pub(crate) fn written_registers(arch: Arch, mnemonic: &str, detail: &InsnDetail,
             let branches = bare.starts_with(['b', 'j']) && !bare.starts_with("brct") && !bare.starts_with("bct");
             compares || branches || bare.starts_with("st") || bare.starts_with("mv")
         }
+        // Nor do MIPS's branches, traps and moves to other registers.
+        Arch::Mips | Arch::Mips64 => {
+            let compared = bare.strip_prefix('b').map(|kind| kind.strip_suffix('l').unwrap_or(kind));
+            let compared = compared.map(|kind| kind.strip_suffix("a").unwrap_or(kind));
+            let branches = ["eq", "ne", "eqz", "nez", "lez", "gtz", "ltz", "gez"];
+            let traps = ["teq", "tne", "tge", "tgeu", "tlt", "tltu"];
+            compared.is_some_and(|kind| branches.contains(&kind))
+                || traps.contains(&bare)
+                || matches!(bare, "jr" | "mthi" | "mtlo" | "mtc1" | "dmtc1")
+        }
         _ => false,
     };
     // A MIPS store reads its first register (a store-conditional also writes it, with the outcome): a value saved

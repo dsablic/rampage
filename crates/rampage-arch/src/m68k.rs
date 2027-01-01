@@ -232,7 +232,7 @@ impl Reader<'_> {
     }
 }
 
-/// Whether the instruction `opcode` certainly leaves memory alone. Others may write it, or nothing says that they do not.
+/// Whether the instruction `opcode` certainly leaves memory alone. Others may write it.
 fn leaves_memory(opcode: u16) -> bool {
     let (mode, kind) = (opcode >> 3 & 7, opcode >> 6 & 7);
     match opcode >> 12 {

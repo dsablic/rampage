@@ -84,6 +84,10 @@ pub(crate) enum Op {
     LoadByte {
         to: u16,
     },
+    /// Loads a byte and extends its sign over the rest of the register.
+    LoadSignedByte {
+        to: u16,
+    },
     /// Loads entry `index << shift` bytes behind `base`.
     LoadIndexed {
         to: u16,
@@ -162,6 +166,8 @@ pub(crate) enum Known {
     LowByteOf(u16),
     /// A byte that was loaded, below 256: what a `switch` with a case for every value goes by.
     Byte,
+    /// A byte that was loaded with its sign: the whole register where that byte is below 128.
+    SignedByte,
     /// Its low byte is below `entries`.
     LowByteBelow {
         entries: u64,
@@ -229,7 +235,10 @@ impl Known {
 
     /// Whether this says nothing of the register's value by itself.
     fn relates(&self) -> bool {
-        matches!(self, Known::SameAs(_) | Known::LowByteOf(_) | Known::LowByteBelow { .. } | Known::Byte)
+        matches!(
+            self,
+            Known::SameAs(_) | Known::LowByteOf(_) | Known::LowByteBelow { .. } | Known::Byte | Known::SignedByte
+        )
     }
 }
 
@@ -237,9 +246,31 @@ impl Known {
 /// across joins.
 pub(crate) type Registers = Vec<(u16, Known)>;
 
-/// What holds on both of two paths that join.
+/// What holds on both of two paths that join. Each may have compared an index by itself: the wider bound holds then, or
+/// the one that the lower address proves.
 pub(crate) fn meet(a: &Registers, b: &Registers) -> Registers {
-    a.iter().filter(|entry| b.contains(entry)).copied().collect()
+    let wider = |(entries, guard): (u64, u64), (others, other): (u64, u64)| match entries.cmp(&others) {
+        std::cmp::Ordering::Equal => (entries, guard.min(other)),
+        std::cmp::Ordering::Greater => (entries, guard),
+        std::cmp::Ordering::Less => (others, other),
+    };
+    let both = |&(register, mine): &(u16, Known)| {
+        let &(_, theirs) = b.iter().find(|(other, _)| *other == register)?;
+        let known = match (mine, theirs) {
+            _ if mine == theirs => mine,
+            (Known::Bounded { entries, guard }, Known::Bounded { entries: others, guard: other }) => {
+                let (entries, guard) = wider((entries, guard), (others, other));
+                Known::Bounded { entries, guard }
+            }
+            (Known::LowByteBelow { entries, guard }, Known::LowByteBelow { entries: others, guard: other }) => {
+                let (entries, guard) = wider((entries, guard), (others, other));
+                Known::LowByteBelow { entries, guard }
+            }
+            _ => return None,
+        };
+        Some((register, known))
+    };
+    a.iter().filter_map(both).collect()
 }
 
 /// The run's switch facts, and the table the jump just decoded dispatches through.
@@ -462,7 +493,7 @@ fn bound_low_byte(known: &mut Registers, zero: u16, index: u16, entries: u64, gu
     for register in bytes.collect::<Vec<_>>() {
         set(known, zero, register, Known::Bounded { entries, guard });
     }
-    let whole = is_byte(known, zero, index);
+    let whole = is_byte(known, zero, index) || entries <= 128 && is_signed_byte(known, zero, index);
     set(
         known,
         zero,
@@ -484,9 +515,19 @@ fn forget_bytes(known: &mut Registers, zero: u16, registers: impl Iterator<Item 
 
 /// Whether `register` holds a byte that was loaded, or a copy of one.
 fn is_byte(known: &Registers, zero: u16, register: u16) -> bool {
+    origin(known, zero, register) == Some(Known::Byte)
+}
+
+/// Whether `register` holds a byte that was loaded with its sign, or a copy of one.
+fn is_signed_byte(known: &Registers, zero: u16, register: u16) -> bool {
+    origin(known, zero, register) == Some(Known::SignedByte)
+}
+
+/// What is known of `register`, or of the one that it is a copy of.
+fn origin(known: &Registers, zero: u16, register: u16) -> Option<Known> {
     match get(known, zero, register) {
-        Some(Known::SameAs(origin)) => get(known, zero, origin) == Some(Known::Byte),
-        known => known == Some(Known::Byte),
+        Some(Known::SameAs(origin)) => get(known, zero, origin),
+        known => known,
     }
 }
 
@@ -629,13 +670,14 @@ fn apply(
         Op::Add { to, left, right } => add(left, right).or_else(|| add(right, left)).map(|known| (to, known)),
         Op::Move { to, from } => match get(known, zero, from) {
             Some(Known::SameAs(origin)) if origin == to => None,
-            Some(Known::Byte) if to != from => Some((to, Known::SameAs(from))),
+            Some(Known::Byte | Known::SignedByte) if to != from => Some((to, Known::SameAs(from))),
             Some(Known::Constant(value)) if is_stack_slot(from) => Some((to, Known::Reloaded(value))),
             Some(known) => Some((to, known)),
             None if to != from => Some((to, Known::SameAs(from))),
             None => None,
         },
         Op::LoadByte { to } => Some((to, Known::Byte)),
+        Op::LoadSignedByte { to } => Some((to, Known::SignedByte)),
         Op::Load { to, base, disp, size, signed } => match read(base) {
             Some(Known::Slot { table, entries, guard, shift }) if size >= 2 && size == 1 << shift => {
                 let table = table.wrapping_add(disp as u64) & mask;
@@ -788,6 +830,23 @@ mod tests {
                 (Op::Jump { register: V0 }, &[]),
             ]);
             assert_eq!(run(&mut switches, &all, false), None);
+        }
+    }
+
+    #[test]
+    fn paths_that_each_bound_an_index_keep_the_wider_bound() {
+        let bounded = |entries, guard| vec![(4, Known::Bounded { entries, guard })];
+        let low = |entries, guard| vec![(4, Known::LowByteBelow { entries, guard })];
+        for (a, b, both) in [
+            (bounded(5, 0x20), bounded(5, 0x10), bounded(5, 0x10)),
+            (bounded(5, 0x10), bounded(7, 0x20), bounded(7, 0x20)),
+            (low(5, 0x20), low(5, 0x10), low(5, 0x10)),
+            (bounded(5, 0x10), low(5, 0x10), Vec::new()),
+            (bounded(5, 0x10), vec![(5, Known::Bounded { entries: 5, guard: 0x10 })], Vec::new()),
+            (vec![(4, Known::Constant(1))], vec![(4, Known::Constant(2))], Vec::new()),
+        ] {
+            assert_eq!(meet(&a, &b), both);
+            assert_eq!(meet(&b, &a), both);
         }
     }
 }

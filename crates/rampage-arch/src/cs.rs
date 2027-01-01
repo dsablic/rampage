@@ -236,6 +236,7 @@ fn mips_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero:
         }
         ("move", &[R(to), R(from)]) => Op::Move { to, from },
         ("lbu", &[R(to), ..]) => Op::LoadByte { to },
+        ("lb", &[R(to), ..]) => Op::LoadSignedByte { to },
         ("ld", _) => load(8, false),
         ("lw", _) => load(4, true),
         ("lwu", _) => load(4, false),
@@ -440,6 +441,7 @@ fn riscv_switch_op(mnemonic: &str, operands: &[track::Operand], flow: Flow, zero
         ("add", &[R(to), R(left), R(right)]) => Op::Add { to, left, right },
         ("add", &[R(to), R(right)]) => Op::Add { to, left: to, right },
         ("lbu", &[R(to), ..]) => Op::LoadByte { to },
+        ("lb", &[R(to), ..]) => Op::LoadSignedByte { to },
         ("lw", _) => load(4, true),
         ("lwu", _) => load(4, false),
         ("ld", _) => load(8, false),

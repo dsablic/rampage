@@ -1280,6 +1280,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - MIPS, PowerPC, RISC-V, SPARC and m68k: an address that code keeps in a callee-saved register is still known after a
   call, and so are the data and functions referred to through it. On m68k, whose compilers keep a function's address in
   a register to call it again (`jsr (a2)`), 289 calls more have a target in the largest functions of Debian's `xz`.
+- More switches are followed on MIPS, PowerPC and RISC-V: those that two paths reach which each compare the index, and on
+  MIPS and RISC-V those whose index is a signed `char`. The C of `nstrftime` in Debian's `patch` for `mips64el` has 1,190
+  lines in place of 195. On MIPS a register is also still known after a branch or a trap has compared it.
 - m68k: a `switch` is followed where the address of its table comes from the offset table, in a data register too, and
   across calls: the one of the escapes in strings of Debian's `bc`, with 25 cases. So is one whose index is compared in
   memory (`cmpi.b #32, (a2)`) and then loaded from there.
