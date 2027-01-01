@@ -248,24 +248,24 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   `initial_value_note`) come from recorded references into the window; a store through a pointer
   computed at run time (an index, a pointer passed in) is not listed, and a stored value is given only when the
   instructions before the store in its block fix it (a value set in an earlier block or passed in is not).
-- MIPS: the global pointer is the image's `_gp` (or the GOT plus 0x7ff0), one per image; multi-GOT objects
-  (very large shared libraries with several GOTs) resolve only through their primary GOT. `$t9` is known only in
-  runs that start at a function's entry, so `disassemble` from an arbitrary address shows no GOT references a
-  function's prologue sets up. MIPS16e code is decoded only in a 32-bit ELF whose header marks it
-  (`EF_MIPS_ARCH_ASE_M16`, as every OpenWrt MIPS16e program's does): a Raw MIPS image, or a file whose header does
-  not say so, is read as MIPS32 only, and 64-bit MIPS16e instructions are not decoded. microMIPS is not decoded at
-  all, and MIPS64 has no Raw profile. An ELF whose header marks microMIPS, or MIPS16e on MIPS64, gets a
-  `binary_info` warning and a `list_functions` note saying so; there `jalx` calls into the other instruction set are
-  kept as calls whose target is not followed, and symbols, exports or entries at addresses that are not 4-byte
-  aligned (the ISA bit) seed no function. In MIPS16e code, `addiu rx, $pc, imm` and `lw rx, imm($pc)` are shown with
-  their encoded offsets. MIPS16e functions reached only through data are found from tables of at least four distinct odd
-  code pointers (busybox's applet table) and from odd pointers the code forms or loads; a lone pointer stored in
-  data is not followed, and a pointer to the end of a string (an empty string merged into another) can still seed a
-  short false function in read-only data (3 of about 1,450 starts in OpenWrt's `busybox`). A function that only spins
-  (`j .`) is not inferred to never return, so a decompiled caller can run on into the data after its last call
-  (`halt_baddata`). Constant search on MIPS matches typed immediates and `lui` pairs completed in one block
-  (`loaded_constant`); other sequences are not matched. `integrity_checks` takes a 16-bit CRC polynomial immediate as
-  evidence only in a function that also shifts by one bit and XORs, so a table-driven CRC-16 without a table in the
+- MIPS: the global pointer is the image's `_gp` (or the GOT plus 0x7ff0), one per image; multi-GOT objects (very large
+  shared libraries with several GOTs) resolve only through their primary GOT. `$t9` is known only in runs that start at
+  a function's entry, so `disassemble` from an arbitrary address shows no GOT references a function's prologue sets up.
+  MIPS16e code is decoded only in a 32-bit ELF whose header marks it (`EF_MIPS_ARCH_ASE_M16`, as every OpenWrt MIPS16e
+  program's does): a Raw MIPS image, or a file whose header does not say so, is read as MIPS32 only, and 64-bit MIPS16e
+  instructions are not decoded. microMIPS is not decoded at all, and MIPS64 has no Raw profile. An ELF whose header
+  marks microMIPS, or MIPS16e on MIPS64, gets a `binary_info` warning and a `list_functions` note saying so; there
+  `jalx` calls into the other instruction set are kept as calls whose target is not followed, and symbols, exports or
+  entries at addresses that are not 4-byte aligned (the ISA bit) seed no function. In MIPS16e code, `addiu rx, $pc, imm`
+  and `lw rx, imm($pc)` are shown with their encoded offsets. MIPS16e functions reached only through data are found from
+  tables of at least four distinct odd code pointers (busybox's applet table) and from odd pointers the code forms or
+  loads; a lone pointer stored in data is not followed, and a pointer to the end of a string (an empty string merged
+  into another) can still seed a short false function in read-only data (3 of about 1,450 starts in OpenWrt's
+  `busybox`). A function that only spins (`j .`) is inferred to never return only where a caller's code ends at its call
+  (data it loads, another function or nothing lies behind); elsewhere a decompiled caller can run on into the data after
+  its last call (`halt_baddata`). Constant search on MIPS matches typed immediates and `lui` pairs completed in one
+  block (`loaded_constant`); other sequences are not matched. `integrity_checks` takes a 16-bit CRC polynomial immediate
+  as evidence only in a function that also shifts by one bit and XORs, so a table-driven CRC-16 without a table in the
   image is not found. Switch tables are followed when an unsigned range check (`sltiu`/`sltu` with `beqz`/`bnez`, or
   `beq`/`bne` against `$zero`; MIPS16e `sltiu` with `bteqz`/`btnez`) bounds the index and the scaled index, table
   address and entry load reach the `jr` through registers: absolute word tables, `.gpword` tables added to `$gp`, and
@@ -273,12 +273,12 @@ Prebuilt archives cover macOS on Apple silicon, Linux x64 and Linux ARM64 only; 
   blocks and calls, but not through memory other than the stack frame (in MIPS16e code not through that either), and
   other range checks (a signed compare, a bound loaded from memory, a branch-likely `beqzl`/`bnezl`, MIPS16e
   `beqz`/`bnez` on a flag copied out of `$t8`) leave the switch unresolved. A helper that cases reach only by a tail
-  jump (`j f`) is taken for part of the switch's function. MIPS16e code copies the
-  global pointer into a callee-saved register (`move $s0, $gp`); that copy stays known in the function's later blocks
-  past `restore` and past a load through it into itself (`lw $s0, %call16(f)($s0)`) when the next read of the register
-  is the call through it, so GOT calls in blocks discovery decodes after an epilogue are references to their imports.
-  When such a load is followed by any other read (the register now holds data), later blocks no longer take it for the
-  global pointer, even where another path still holds it there.
+  jump (`j f`) is taken for part of the switch's function. MIPS16e code copies the global pointer into a callee-saved
+  register (`move $s0, $gp`); that copy stays known in the function's later blocks past `restore` and past a load
+  through it into itself (`lw $s0, %call16(f)($s0)`) when the next read of the register is the call through it, so GOT
+  calls in blocks discovery decodes after an epilogue are references to their imports. When such a load is followed by
+  any other read (the register now holds data), later blocks no longer take it for the global pointer, even where
+  another path still holds it there.
 - On SPARC, m68k, PowerPC, z/Architecture and RISC-V a `switch` is followed where an unsigned comparison with a constant
   (`cmp` and `bgu`; `cmp.l` and `bcs`, or `cmpi.l` and `bhi`; `cmplwi` and `bgt`; `clfi` and `jh`; `bltu`) bounds the
   index, or on SPARC, m68k, PowerPC, z/Architecture and RISC-V its low byte alone where that is what the code goes on

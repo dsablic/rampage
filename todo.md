@@ -2734,8 +2734,10 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2027-01-01) MIPS lazy-binding stubs ran on through the stubs behind them in C (`WorkerOperation::SlotJumps`).
 - [x] (2027-01-01) Writes of globals before or in an endless loop were missing from the C
   (`Heritage::guardEndlessLoops`).
-- [ ] A function that ends in a call of one that only loops fails to decompile where no code follows it ("Unavailable
-  instruction", 28 of the fixtures): nothing says that the callee never returns.
+- [x] (2027-01-01) Functions that end in a call of one that only loops failed to decompile ("Unavailable instruction"):
+  a call with no code behind it is evidence that its callee never returns (`Exits::pool_callees`).
+- [ ] The same where the callee ends in the system call `exit` with nothing behind it (`quit` in the `system-calls-*`
+  fixtures): discovery does not read the call's number. 15 of 39 functions of the fixtures still fail.
 - [x] (2027-01-01) RISC-V: calls through a slot that holds a function of the program itself (`Binary::read_got` takes
   the values of relocations; `through_register` knows `c.jr` and `c.jalr`).
 - [x] (2027-01-01) ARM, AArch64 and RISC-V: variables reached through the offset table show in C, not the table's word

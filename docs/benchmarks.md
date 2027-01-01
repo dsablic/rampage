@@ -305,7 +305,7 @@ These come from inspecting the per-function reports (`--out`) and the disassembl
   call `listed` or `inferred`. Functions that only tail-call each other are inferred together, by a greatest
   fixpoint over the tail-call graph, when some path among them ends in such a call or trap; a tail-call cycle with
   no such path is an infinite loop, which Ghidra calls non-returning but rampage leaves unknown for lack of
-  evidence.
+  evidence, unless the code of a caller ends at its call.
 - **Get-PC idioms (resolved).** A call whose target is the instruction after it (after the delay slot on MIPS and
   SPARC) reads the PC only when the code there takes the return address: `bal 1f; nop; 1: ... addu $gp, $gp, $ra`
   (hello-mips/mipsel `__start`), `bl 1f; 1: mflr r30`, `bl 1f; 1: mov r0, lr` (ARM, Thumb, AArch64),

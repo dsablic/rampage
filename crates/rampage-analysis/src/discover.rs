@@ -1262,6 +1262,8 @@ fn explore(
             if is_other_function(address) || address != block_start && instructions.contains(&address) {
                 if is_other_function(address) {
                     exits.leave_to(address, noreturn);
+                    // No compiler lets a call come back into another function: evidence of a callee that never returns.
+                    exits.pool_callees.extend(returned_to(called, address));
                 }
                 if let Some(thumb) = decoder.code_mode_at(address) {
                     mode_hints.push((block_start, address, thumb));
@@ -1271,7 +1273,11 @@ fn explore(
                 break;
             }
             let Some(bytes) = memory.code_from(address) else {
-                exits.returns = true;
+                // Nor one where the code ends.
+                match returned_to(called, address) {
+                    Some(callee) => drop(exits.pool_callees.insert(callee)),
+                    None => exits.returns = true,
+                }
                 break;
             };
             // Facts proven earlier in the run (a switch's table base, an index's zeroed upper half) do not hold on
@@ -1642,6 +1648,11 @@ fn explore(
         unresolved_calls,
         switch_tables,
     }
+}
+
+/// The callee of the call decoded last (where that returns to, and its callee), if it returns to `address`.
+fn returned_to(called: Option<(u64, Option<u64>)>, address: u64) -> Option<u64> {
+    called.filter(|&(returns_to, _)| returns_to == address).and_then(|(_, callee)| callee)
 }
 
 /// Bytes of the endless loop around the system call that ends a program or a thread.

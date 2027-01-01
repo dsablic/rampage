@@ -77,3 +77,20 @@ fn variables_reached_through_the_offset_table_are_shown_themselves() {
         assert!(label.contains(&format!("return x{pointer};")), "{name}: {label}");
     }
 }
+
+/// The start code's last call is of a function that only loops, and its code ends there: that function never returns.
+/// The start code failed to decompile, as it seemed to go on behind the call.
+#[test]
+fn start_code_that_ends_in_a_call_of_an_endless_loop_decompiles() {
+    let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures");
+    let mut files = vec![format!("{bin}/firmware/elf-cortex-m-crc16.elf")];
+    for name in ["aarch64", "mips64", "ppc", "riscv32", "riscv64", "x86_64"] {
+        files.push(format!("{bin}/bin/lone-tail-calls-{name}-stripped.elf"));
+    }
+    for file in files {
+        let project = rampage_api::Project::new(rampage_loaders::Binary::open(&file).unwrap());
+        let code =
+            project.decompile(project.binary.entry.unwrap() & !1).unwrap_or_else(|error| panic!("{file}: {error}"));
+        assert!(code.code.contains("Subroutine does not return"), "{file}: {}", code.code);
+    }
+}

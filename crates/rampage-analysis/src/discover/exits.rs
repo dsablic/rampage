@@ -12,8 +12,8 @@ pub(super) struct Exits {
     pub stops: bool,
     /// Functions some path tail-calls or runs into that were not known never to return.
     pub tail_calls: BTreeSet<u64>,
-    /// Callees of calls whose fall-through is a literal-pool word this function loads: the code after the call is
-    /// data, so the callee is not expected to return.
+    /// Callees of calls behind which this function has no code: a literal-pool word it loads, padding, another function
+    /// or the end of the code lies there, so the callee is not expected to return.
     pub pool_callees: BTreeSet<u64>,
 }
 
@@ -38,8 +38,8 @@ impl Exits {
 /// path through the function or the functions it tail-calls must end in a noreturn call or a trap. A cycle of tail
 /// calls with no such path is an infinite loop; it never returns either, and Ghidra calls it non-returning, but
 /// nothing proves it does not leave through something discovery cannot see, so it is not inferred, and its callers
-/// count it as returning. A caller's literal pool right after its call to a function counts as evidence too: the
-/// caller's code does not go on after the call.
+/// count it as returning. A caller whose code does not go on after its call to a function counts as evidence too: its
+/// literal pool, another function or the end of the code lies there.
 pub(super) fn never_returning(
     exits: &BTreeMap<u64, &Exits>,
     noreturn: &BTreeSet<u64>,

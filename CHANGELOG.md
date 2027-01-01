@@ -1283,6 +1283,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Decompiled C keeps what a function writes to global variables before or in a loop that never ends, as fault handlers
   do (`fault = 7; for (;;) {}`). It left such writes out, and the function's parameters with them, so that callers did
   not show the message they pass either.
+- A function that only loops is known never to return when the code of a caller ends at its call, or another function
+  starts there. Start code that ends in such a call decompiles now ("Unavailable instruction" before), and code no
+  longer seems to go on behind calls of firmware's assertion handlers.
 - ARM, AArch64 and RISC-V: the C names the variables that position-independent code reaches through the global offset
   table, `uRam00000000000291c8` in place of `*puRam0000000000025fb8`, which is the table's word. In Debian's `gzip` for
   AArch64 520 such words were shown, now none; constants of read-only data read as their values there too.
