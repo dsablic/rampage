@@ -550,6 +550,29 @@ fn sparc_offset_table_register() {
     assert_eq!(found[5].1, None);
 }
 
+/// A call leaves the callee-saved registers alone, and what the code knows of them.
+#[test]
+fn addresses_in_callee_saved_registers_outlive_a_call() {
+    let last = |target: Target, hex: &str, lengths: &[usize]| run(target, hex, lengths).pop().unwrap().1;
+    // lui $s0, 0x12; addiu $s0, $s0, 0x3456; jal; nop; lw $a0, 4($s0). $t0 may change.
+    let mips = || big_endian(Arch::Mips);
+    assert_eq!(last(mips(), "3c100012261034560c000400000000008e040004", &[4; 5]), Some(0x12_345a));
+    assert_eq!(last(mips(), "3c080012250834560c000400000000008d040004", &[4; 5]), None);
+    // lis r29, 0x1000; addi r29, r29, 1056; bl; lwz r4, 32(r29), and r9 in place of r29.
+    let powerpc = || big_endian(Arch::PowerPc);
+    assert_eq!(last(powerpc(), "3fa010003bbd042048000101809d0020", &[4; 4]), Some(0x1000_0440));
+    assert_eq!(last(powerpc(), "3d201000392904204800010180890020", &[4; 4]), None);
+
+    // lea 0x1100.l, a2; jsr (a2); jsr (a2)
+    let m68k = |hex: &str, lengths: &[usize]| run(big_endian(Arch::M68k), hex, lengths).pop().unwrap().0;
+    assert_eq!(m68k("45f9000011004e924e92", &[6, 2, 2]), Flow::Call(0x1100));
+    // lea 0x1100.l, a0; jsr (a0); jsr (a0)
+    assert_eq!(m68k("41f9000011004e904e90", &[6, 2, 2]), Flow::IndirectCall);
+    // Between them move.l (a2)+, d0, or movem.l (sp)+, a2.
+    assert_eq!(m68k("45f9000011004e92201a4e92", &[6, 2, 2, 2]), Flow::IndirectCall);
+    assert_eq!(m68k("45f9000011004e924cdf04004e92", &[6, 2, 4, 2]), Flow::IndirectCall);
+}
+
 /// Decodes `hex` as consecutive instructions from 0x1000 with one decoder, like a straight-line run, and returns
 /// each instruction's (flow, data reference, immediate).
 fn run(target: Target, hex: &str, lengths: &[usize]) -> Vec<(Flow, Option<u64>, Option<u64>)> {

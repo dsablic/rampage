@@ -178,6 +178,11 @@ pub(crate) fn reference(code: &[u8], address: u64, value: impl Fn(u8) -> Option<
 const DATA: u16 = 0;
 const ADDRESS: u16 = 8;
 
+/// The number of address register `number` for [`switch_op`].
+pub(crate) fn address_register(number: u8) -> u16 {
+    ADDRESS + u16::from(number & 7)
+}
+
 impl Reader<'_> {
     /// An indexed place, `(disp, base, index * scale)`: its base, index and scale (as a shift).
     fn scaled(&mut self, bits: u16) -> Option<(Base, u16, u8)> {
@@ -379,6 +384,16 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
         _ => return (Op::Other, None),
     };
     (op, Some(changed))
+}
+
+/// The address registers an instruction changes, as far as it is known here: also those it moves on over memory, and
+/// any that `movem` loads.
+pub(crate) fn changed_address_registers(code: &[u8], address: u64) -> impl Iterator<Item = u8> {
+    let loads_list = code.first_chunk::<2>().is_some_and(|&code| u16::from_be_bytes(code) & 0xff80 == 0x4c80);
+    let (_, changed) = switch_op(code, address, |_| false);
+    let changed = changed.unwrap_or_default();
+    let set = written_address_register(code);
+    (0..8).filter(move |&number| loads_list || set == Some(number) || changed.contains(&address_register(number)))
 }
 
 /// The address register an instruction sets, but for the lists of `movem`.

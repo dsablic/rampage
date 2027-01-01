@@ -322,13 +322,12 @@ impl Tracker {
         self.returned = Some(true);
     }
 
-    /// A call: caller-saved registers change, so only the callee-saved function-wide values stay.
+    /// A call: caller-saved registers change, so only the callee-saved registers' values stay.
     fn forget_call(&mut self) {
         let callee_saved = &self.callee_saved;
         self.sticky.retain(|(register, _)| callee_saved.contains(register));
-        self.known.clear();
+        self.known.retain(|(register, _)| callee_saved.contains(register));
         self.slots.clear();
-        self.known.extend(self.sticky.iter().copied());
     }
 
     /// Whether `value` is the global pointer, which a register keeps for the rest of the function.
@@ -506,9 +505,14 @@ impl Tracker {
         // A call changes registers; with a delay slot, only after the slot's instruction.
         match self.forget_after.take() {
             Some(0) => {
-                let table = self.called_at.take().and_then(|at| self.table_register(at));
+                let called_at = self.called_at.take();
+                let table = called_at.and_then(|at| self.table_register(at));
                 self.returned = Some(table.is_none());
                 self.forget_call();
+                if called_at.is_some() && table.is_none() {
+                    // What `retl; add %o7, %l7, %l7` added to is the register the delay slot has just set.
+                    self.known.retain(|(register, _)| !writes.contains(register));
+                }
                 if let (Some(register), Some((_, table))) = (table, self.global_pointer) {
                     self.assign(register, table, true);
                     found.immediate = None;

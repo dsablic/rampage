@@ -74,14 +74,14 @@ fn own_stubs(binary: &Binary, functions: &BTreeMap<u64, String>) -> Vec<(u64, u6
 }
 
 /// Calls and jumps through a register with the function discovery found each to go to, in address order: MIPS's through
-/// the one that holds the callee's address in position-independent code, and RISC-V's `auipc` and `jalr`. Those of
-/// imports are left out; the second list has the ones among them that never return.
+/// the one that holds the callee's address in position-independent code, and RISC-V's `auipc` and `jalr`,
+/// and m68k's `jsr (a2)`. Those of imports are left out; the second list has the ones among them that never return.
 fn register_calls(
     binary: &Binary,
     program: &Program,
     functions: &BTreeMap<u64, String>,
 ) -> (Vec<(u64, u64)>, Vec<u64>) {
-    if !matches!(binary.arch, Arch::Mips | Arch::Mips64 | Arch::Riscv32 | Arch::Riscv64) {
+    if !matches!(binary.arch, Arch::Mips | Arch::Mips64 | Arch::Riscv32 | Arch::Riscv64 | Arch::M68k) {
         return (Vec::new(), Vec::new());
     }
     let mut targets: BTreeMap<u64, Option<u64>> = BTreeMap::new();
@@ -126,8 +126,8 @@ fn replaced_entries(binary: &Binary) -> BTreeSet<u64> {
         .collect()
 }
 
-/// Whether the instruction at `site` is MIPS's `jalr $t9` or `jr $t9`, or one of MIPS16e's or RISC-V's through a register
-/// that passes no argument: one that does would look like an argument of the call.
+/// Whether the instruction at `site` is MIPS's `jalr $t9` or `jr $t9`, or one of MIPS16e's, RISC-V's or m68k's through
+/// a register that passes no argument: one that does would look like an argument of the call.
 fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
     let bytes = |count| binary.read(site, count);
     if mips16 {
@@ -137,6 +137,10 @@ fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
         });
         // RR format: 11101 rx nd l ra 00000; `ra` set names $ra in place of rx.
         return half.is_some_and(|half| half & 0xf83f == 0xe800 && half >> 8 & 7 < 4);
+    }
+    if binary.arch == Arch::M68k {
+        // `jsr (a0)` and `jmp (a0)`, to those with a7; arguments are on the stack.
+        return bytes(2).is_some_and(|code| code[0] == 0x4e && matches!(code[1], 0x90..=0x97 | 0xd0..=0xd7));
     }
     let word = bytes(4).and_then(|bytes| bytes.first_chunk::<4>()).map(|&bytes| match binary.big_endian {
         true => u32::from_be_bytes(bytes),

@@ -2708,8 +2708,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   in `xz`'s `tuklib_exit`), stayed an indirect call in discovery, so the function was not known to never return and its
   callers' C ran on into the function behind them (`joined_switches::Proven::Target`). The decompiler, too, learned
   that a call goes to an import that never returns only after it had followed the code behind (`FinalCalls`). On other
-  architectures hardly any call is of that kind, but m68k's (`jsr (a2)`, 134 in `gzip`) are not tried: no constants
-  cross its blocks.
+  architectures hardly any call is of that kind but on m68k (2027-01-01: `jsr (a2)`, 134 in `gzip`; the constants of
+  its address registers cross blocks and calls, as those of every callee-saved register do now).
 - [x] (2026-12-31) Switches on s390x in discovery (`s390x_switch_op`): 27% more of Debian's `bc`. There is no
   specification to decompile it with.
 - [ ] PowerPC64 leftovers: images with several tables of contents,

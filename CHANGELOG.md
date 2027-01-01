@@ -1277,6 +1277,9 @@ see the [stability policy](docs/stability.md) for what the version promises.
   switches are followed, and functions that only relocated data names are found. Debian's `xz` for SPARC has 250
   functions in place of 12, and for m68k 261 in place of 10. In decompiled SPARC code a call's result reaches what uses
   it, strings and globals have their addresses, and each call no longer brings a warning about a removed block.
+- MIPS, PowerPC, RISC-V, SPARC and m68k: an address that code keeps in a callee-saved register is still known after a
+  call, and so are the data and functions referred to through it. On m68k, whose compilers keep a function's address in
+  a register to call it again (`jsr (a2)`), 289 calls more have a target in the largest functions of Debian's `xz`.
 - AArch64: the bound of a `switch` is found where the code masks the index twice, once for the comparison and once for
   the table (`and w10, w9, #0xff`; `cmp w10, #4`; `and x9, x9, #0xff`).
 - MIPS: a call through a register that each path to it loaded with the same function is a call of that function, not one

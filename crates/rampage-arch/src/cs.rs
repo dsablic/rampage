@@ -801,7 +801,8 @@ fn step_m68k(
     let value = |number| register(number).and_then(|id| tracker.value(id)).map(|(value, sure)| (value as u32, sure));
     let reference = crate::m68k::reference(bytes, address, value);
     let written = crate::m68k::written_address_register(bytes).and_then(register);
-    let mut found = tracker.step_epilogue(mnemonic, &[], written.as_slice(), address, is_call);
+    let changed: Vec<u16> = crate::m68k::changed_address_registers(bytes, address).filter_map(register).collect();
+    let mut found = tracker.step_epilogue(mnemonic, &[], &changed, address, is_call);
     let moves = bytes.first().is_some_and(|opcode| opcode >> 4 == 2);
     match reference {
         Some(Reference::Target(target)) => found.branch_target = Some(target),
@@ -1003,6 +1004,19 @@ impl Disassembler for CapstoneDisassembler {
             }
             learn_constants(switches, &self.tracker, &writes);
         }
+        if let Some(switches) = self.switches.as_mut().filter(|_| arch == Arch::M68k) {
+            // The switch tracker has numbers of its own for the registers there.
+            let written = crate::m68k::written_address_register(bytes);
+            let (kept, returned) = self.tracker.after_call();
+            for (number, register) in (0u8..).zip(self.address_registers) {
+                let Some(register) = register else { continue };
+                if written != Some(number) && !(returned.is_some() && kept.contains(&register)) {
+                    continue;
+                }
+                let value = self.tracker.value(register).map(|(value, _)| value);
+                switches.learn(&[crate::m68k::address_register(number)], &|_| value);
+            }
+        }
         let first = |target| self.target.first_entry(target);
         let flow = match flow {
             Flow::Call(target) => Flow::Call(first(target)),
@@ -1101,12 +1115,19 @@ impl Disassembler for CapstoneDisassembler {
             // Addresses are formed from the constants of earlier blocks too.
             if carries_constants(self.target.arch) {
                 switches.constants().for_each(|(register, value)| self.tracker.assign(register, value, false));
+            } else if self.target.arch == Arch::M68k {
+                for (number, register) in (0u8..).zip(self.address_registers) {
+                    let known = switches.constants().find(|&(at, _)| at == crate::m68k::address_register(number));
+                    if let Some((register, (_, value))) = register.zip(known) {
+                        self.tracker.assign(register, value, false);
+                    }
+                }
             }
         }
     }
 
     fn calls_through_registers(&self) -> bool {
-        matches!(self.target.arch, Arch::Mips | Arch::Mips64)
+        matches!(self.target.arch, Arch::Mips | Arch::Mips64 | Arch::M68k)
     }
 
     fn delay_slots(&self) -> u8 {
