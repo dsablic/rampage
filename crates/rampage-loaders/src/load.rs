@@ -1667,8 +1667,19 @@ impl Binary {
             (None, None) => return None,
         };
         let bytes = self.read(address, length)?;
-        let entries = bytes.chunks_exact(size).filter_map(|entry| read_uint(entry, 0, size, self.big_endian)).collect();
-        Some(rampage_arch::Got { address, entries, local_entries })
+        let mut entries: Vec<u64> =
+            bytes.chunks_exact(size).filter_map(|entry| read_uint(entry, 0, size, self.big_endian)).collect();
+        // Where a relocation holds the address itself (RELA), the file mostly has zero in the entry it fills.
+        if self.format == Format::Elf && self.relocated.is_none() && local_entries == 0 && entries.contains(&0) {
+            for (at, value) in self.loaded_pointers().words {
+                let Some(offset) = at.checked_sub(address).filter(|offset| offset % size as u64 == 0) else { continue };
+                let index = usize::try_from(offset / size as u64).unwrap_or(usize::MAX);
+                if let Some(entry) = entries.get_mut(index).filter(|entry| **entry == 0) {
+                    *entry = value;
+                }
+            }
+        }
+        Some(rampage_arch::Got { address, entries: entries.into(), local_entries })
     }
 
     /// The words that relocations fill in a position-independent 32-bit PowerPC program, with zero for all between them

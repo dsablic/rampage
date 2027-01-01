@@ -62,3 +62,16 @@ fn a_mips_jump_through_the_offset_table_is_a_call_that_returns_its_result() {
     assert!(jump.contains("return ") && !jump.contains("void jump_to_hidden"), "{jump}");
     assert!(!jump.contains("WARNING"), "{jump}");
 }
+
+/// A relocation alone holds the address of the program's own function that a slot of the offset table names
+/// (tests/fixtures/src/own-slot-riscv64.S). The slot of an import holds that of the code that binds it: its stub stays
+/// the import's.
+#[test]
+fn a_call_through_a_slot_goes_to_the_function_a_relocation_names() {
+    let project = open("own-slot-riscv64.elf");
+    let entry = code(&project, project.binary.entry.unwrap());
+    assert_eq!(entry.matches("sub_129e(").count(), 2, "{entry}");
+    assert!(!entry.contains("Ram") && !entry.contains("WARNING"), "{entry}");
+    let stub = code(&project, 0x12d0);
+    assert!(stub.contains("  outside();"), "{stub}");
+}

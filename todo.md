@@ -2732,8 +2732,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2027-01-01) m68k: switches whose table's address lies in a data register, loaded from the offset table blocks
   before (`m68k::loaded_data_register`; `step_m68k` takes a base of an earlier block where it leads to a filled entry).
 - [x] (2027-01-01) MIPS lazy-binding stubs ran on through the stubs behind them in C (`WorkerOperation::SlotJumps`).
-- [ ] RISC-V: a call through a slot that holds a function of the program itself (`auipc t1; ld t1, n(t1); jalr t1`, 50
-  in `lrzip`) shows the slot, `(*pcRam000000000003df30)(...)`, not the function.
+- [x] (2027-01-01) RISC-V: calls through a slot that holds a function of the program itself (`Binary::read_got` takes
+  the values of relocations; `through_register` knows `c.jr` and `c.jalr`).
+- [ ] RISC-V: variables reached through the offset table still show the slot in C (`*pcRam0000000000014f80` in `xz`).
 - [ ] Rare false starts left on ARM: round numbers that name code (0x80000).
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.

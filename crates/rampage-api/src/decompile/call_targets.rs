@@ -115,10 +115,16 @@ fn register_calls(
 
 /// What the global entries of a MIPS global offset table hold in the file, where their symbol is not that function. The
 /// dynamic linker fills these entries from their symbols, but discovery reads what the file stores, so where it found a
-/// call to go to one of these addresses, the call may go elsewhere.
+/// call to go to one of these addresses, the call may go elsewhere. On other architectures those are the
+/// slots of imports.
 fn replaced_entries(binary: &Binary) -> BTreeSet<u64> {
     let Some(got) = binary.target().got.filter(|_| binary.relocated().is_none()) else { return BTreeSet::new() };
-    let width = u64::from(binary.arch.default_pointer_size().unwrap_or(4));
+    let pointer = binary.arch.default_pointer_size().unwrap_or(4);
+    if !matches!(binary.arch, Arch::Mips | Arch::Mips64) {
+        // Until it is bound, an import's slot holds the address of the code that binds it.
+        return binary.import_slots.iter().filter_map(|slot| got.value(slot.address, pointer)).collect();
+    }
+    let width = u64::from(pointer);
     let own: BTreeSet<(u64, u64)> = binary.got_functions.iter().map(|entry| (entry.slot, entry.address)).collect();
     let slots = (got.address..).step_by(width as usize);
     slots
@@ -145,13 +151,22 @@ fn through_register(binary: &Binary, site: u64, mips16: bool) -> bool {
         // `jsr (a0)` and `jmp (a0)`, to those with a7; arguments are on the stack.
         return bytes(2).is_some_and(|code| code[0] == 0x4e && matches!(code[1], 0x90..=0x97 | 0xd0..=0xd7));
     }
+    let passes_argument = |register: u32| (10..=17).contains(&register);
+    if matches!(binary.arch, Arch::Riscv32 | Arch::Riscv64)
+        && let Some(half) = bytes(2).and_then(|bytes| bytes.first_chunk::<2>()).map(|&bytes| u16::from_le_bytes(bytes))
+        && half & 3 != 3
+    {
+        // `c.jr rs1` and `c.jalr rs1`: 100 x rs1 00000 10.
+        let register = u32::from(half >> 7 & 31);
+        return half & 0xe07f == 0x8002 && register != 0 && !passes_argument(register);
+    }
     let word = bytes(4).and_then(|bytes| bytes.first_chunk::<4>()).map(|&bytes| match binary.big_endian {
         true => u32::from_be_bytes(bytes),
         false => u32::from_le_bytes(bytes),
     });
     if !matches!(binary.arch, Arch::Mips | Arch::Mips64) {
         // `jalr rd, imm(rs1)`, with an argument in x10 to x17.
-        return word.is_some_and(|word| word & 0x707f == 0x67 && !(10..=17).contains(&(word >> 15 & 31)));
+        return word.is_some_and(|word| word & 0x707f == 0x67 && !passes_argument(word >> 15 & 31));
     }
     matches!(word, Some(0x0320_f809 | 0x0320_0008))
 }
