@@ -2746,8 +2746,10 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2027-01-01) The address of a named global shows as `&name` (`Printer::pushConstant`), not as a number.
 - [ ] The address of a field or element of a named global, `&pair.b`, still shows as a number, as do those of globals
   without a name (60 to 180 in each stripped `gzip`).
-- [ ] AArch64: `counter = 4; f(3, &counter)` with one register for both addresses loses the second argument where `f` is
-  an import.
+- [ ] An argument of an import that the caller also stores through is left out on AArch64 and ARM, sometimes on RISC-V:
+  `counter = 4; f(3, &counter)` shows `f(3)`, and `*p = 4; f(3, p)` too. Ghidra takes a register that a store goes
+  through for a temporary one (`onlyOpUse`; `storeKeepsArgument` has the exceptions). Clang keeps temporaries out of the
+  argument registers, GCC does not: measure on code of both before changing it.
 - [ ] Ghidra's "Heritage AFTER dead removal" shows in 4 more of about 3,900 functions since then. It starts the analysis
   over once for such a variable; the C of those four lost nothing. Starting over twice may remove the note.
 - [ ] Rare false starts left on ARM: round numbers that name code (0x80000).
