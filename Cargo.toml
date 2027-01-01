@@ -73,6 +73,11 @@ codegen-units = 1
 [profile.dev.package.rampage-decompiler]
 opt-level = 2
 
+# Discovery decodes every instruction several times over; unoptimized decoders take most of the tests' time, and
+# brought the work-bound tests of hostile images close to their time limits on slow CI runners.
+[profile.dev.package.rampage-arch]
+opt-level = 2
+
 # Deep, hostile Swift manglings recurse hundreds of frames; optimized frames are small and fast.
 [profile.dev.package.rampage-swift-demangle]
 opt-level = 2
