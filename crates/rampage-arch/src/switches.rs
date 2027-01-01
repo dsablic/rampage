@@ -246,6 +246,21 @@ impl Known {
 /// across joins.
 pub(crate) type Registers = Vec<(u16, Known)>;
 
+/// The guard of an index that no instruction bounds: each path gives it a constant.
+pub(crate) const NO_GUARD: u64 = u64::MAX;
+
+/// Largest constant that says how many values an index has where paths give it different ones.
+const MAX_CHOSEN: u64 = 255;
+
+/// How many values from 0 on `known` allows, and the instruction that says so.
+fn few_values(known: Known) -> Option<(u64, u64)> {
+    match known {
+        Known::Constant(value) if value <= MAX_CHOSEN => Some((value + 1, NO_GUARD)),
+        Known::Bounded { entries, guard } => Some((entries, guard)),
+        _ => None,
+    }
+}
+
 /// What holds on both of two paths that join. Each may have compared an index by itself: the wider bound holds then, or
 /// the one that the lower address proves.
 pub(crate) fn meet(a: &Registers, b: &Registers) -> Registers {
@@ -266,7 +281,11 @@ pub(crate) fn meet(a: &Registers, b: &Registers) -> Registers {
                 let (entries, guard) = wider((entries, guard), (others, other));
                 Known::LowByteBelow { entries, guard }
             }
-            _ => return None,
+            _ => {
+                let ((entries, guard), (others, other)) = (few_values(mine)?, few_values(theirs)?);
+                let (entries, guard) = wider((entries, guard), (others, other));
+                Known::Bounded { entries, guard }
+            }
         };
         Some((register, known))
     };
@@ -722,7 +741,8 @@ fn apply(
                 _ => None,
             };
             table = dispatch.map(|(table, entries, guard, entry_size, signed, base)| JumpTable {
-                guard,
+                // No instruction bounds it: the jump itself stands for the guard.
+                guard: if guard == NO_GUARD { address } else { guard },
                 table,
                 entry_size,
                 entries,
@@ -843,10 +863,30 @@ mod tests {
             (low(5, 0x20), low(5, 0x10), low(5, 0x10)),
             (bounded(5, 0x10), low(5, 0x10), Vec::new()),
             (bounded(5, 0x10), vec![(5, Known::Bounded { entries: 5, guard: 0x10 })], Vec::new()),
-            (vec![(4, Known::Constant(1))], vec![(4, Known::Constant(2))], Vec::new()),
+            (vec![(4, Known::Constant(1))], vec![(4, Known::Constant(2))], bounded(3, NO_GUARD)),
+            (vec![(4, Known::Constant(7))], bounded(8, 0x10), bounded(8, 0x10)),
+            (vec![(4, Known::Constant(7))], bounded(4, 0x10), bounded(8, NO_GUARD)),
+            (vec![(4, Known::Constant(1))], vec![(4, Known::Constant(0x4000))], Vec::new()),
         ] {
             assert_eq!(meet(&a, &b), both);
             assert_eq!(meet(&b, &a), both);
         }
+    }
+
+    #[test]
+    fn an_index_that_is_a_constant_on_each_path_selects_from_a_table() {
+        let paths = [7, 4].map(|value| vec![(A0, Known::Constant(value))]);
+        let mut switches = Switches { known: meet(&paths[0], &paths[1]), ..Switches::new(ZERO) };
+        let ops: &[(Op, &[u16])] = &[
+            (Op::ShiftLeft { to: V0, from: A0, amount: 2 }, &[V0]),
+            (Op::Constant { to: V1, value: 0x4000 }, &[V1]),
+            (Op::Add { to: V0, left: V1, right: V0 }, &[V0]),
+            (Op::Load { to: V0, base: V0, disp: 0, size: 4, signed: true }, &[V0]),
+            (Op::Add { to: V0, left: V0, right: V1 }, &[V0]),
+            (Op::Jump { register: V0 }, &[]),
+        ];
+        let table = run(&mut switches, ops, false).unwrap();
+        // The jump is the sixth instruction.
+        assert_eq!((table.guard, table.table, table.entries), (0x1014, 0x4000, 8));
     }
 }

@@ -1283,6 +1283,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - Decompiled C keeps what a function writes to global variables before or in a loop that never ends, as fault handlers
   do (`fault = 7; for (;;) {}`). It left such writes out, and the function's parameters with them, so that callers did
   not show the message they pass either.
+- RISC-V, MIPS, PowerPC, SPARC, s390x and m68k: a switch is followed whose index no instruction compares, as each path
+  gives it a constant (`li t4, 7`) or a masked value. That finds the cases of three more in `lrzip` for RISC-V.
 - A function that only loops is known never to return when the code of a caller ends at its call, or another function
   starts there. Start code that ends in such a call decompiles now ("Unavailable instruction" before), and code no
   longer seems to go on behind calls of firmware's assertion handlers.

@@ -2699,8 +2699,9 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   `bc`, `gzip` and `xz` some 2% of the code is left over, tables among it. A byte compared in memory
   (`cmpi.b #32, (a2)`) is followed since 2027-01-01 (`m68k::BYTE_AT`).
 - [x] (2026-12-31) The decompiler gets every switch discovery followed (`WorkerOperation::SwitchCases`, before only
-  those with a hidden bound), and masks bound an index (`Op::LowBits`). Left: tables GCC writes no comparison for, as it
-  knows the range from what is assigned (three in `lrzip` for RISC-V, from `li t4, 7`).
+  those with a hidden bound), and masks bound an index (`Op::LowBits`). Tables GCC writes no comparison
+  for, as it knows the range from what is assigned (`li t4, 7`, three in `lrzip` for RISC-V), since 2027-01-01
+  (`switches::few_values`).
 - [x] (2026-12-31) Switches on 64-bit MIPS in discovery, with table addresses and indexes in the stack frame
   (`switches::stack_slot`), and bytes with a case for each value (`Known::Byte`), there and on PowerPC.
 - [x] (2027-01-01) The dispatches left in `patch` for MIPS: a signed byte as the index (`Known::SignedByte`), a compared
