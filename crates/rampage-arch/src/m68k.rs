@@ -178,6 +178,17 @@ pub(crate) fn reference(code: &[u8], address: u64, value: impl Fn(u8) -> Option<
 const DATA: u16 = 0;
 const ADDRESS: u16 = 8;
 
+/// Whether a call leaves the register of this number for [`switch_op`] alone: d2 to d7 and a2 to a6.
+pub(crate) fn outlives_calls(register: u16) -> bool {
+    matches!(register, 2..=7 | 10..=14)
+}
+
+/// The number for [`switch_op`] of the data register that a `move.l` from memory loads.
+pub(crate) fn loaded_data_register(code: &[u8]) -> Option<u16> {
+    let opcode = u16::from_be_bytes(*code.first_chunk::<2>()?);
+    (opcode & 0xf1c0 == 0x2000 && opcode >> 3 & 7 >= 2).then_some(DATA + (opcode >> 9 & 7))
+}
+
 /// The number of address register `number` for [`switch_op`].
 pub(crate) fn address_register(number: u8) -> u16 {
     ADDRESS + u16::from(number & 7)
@@ -255,6 +266,11 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
                 Some(from) if size == 4 => Op::Move { to, from },
                 None if size >= 2 && matches!((mode, register), (6, _) | (7, 3)) => {
                     match reader.scaled(opcode & 0x3f) {
+                        // The address of the table may lie in the index register, and the index in the base.
+                        Some((Base::Register { register, disp }, table, 0)) if constant(table) => {
+                            let base = Base::Register { register: table, disp };
+                            Op::LoadIndexed { to, base, index: register, shift: 0, size, signed: true }
+                        }
                         Some((base, index, shift)) => Op::LoadIndexed { to, base, index, shift, size, signed: true },
                         None => Op::Other,
                     }
@@ -292,7 +308,7 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
             Op::Other
         }
         4 => match opcode {
-            0x4e80..=0x4ebf => return (Op::Call, Some(changed)),
+            0x4e80..=0x4ebf => return (Op::Other, Some(changed)),
             0x4ec0..=0x4eff => match (mode, reader.scaled(opcode & 0x3f)) {
                 (2, _) => Op::Jump { register: ADDRESS + register },
                 (_, Some((base, register, 0))) => Op::JumpFrom { base, register },
@@ -319,7 +335,6 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
         6 => {
             let branch = |flag, taken_if_zero| Op::Branch { flag, taken_if_zero };
             let op = match opcode >> 8 & 0xf {
-                1 => Op::Call,
                 2 => branch(NOT_HIGHER, true),
                 3 => branch(NOT_HIGHER, false),
                 4 => branch(NOT_LOWER, false),

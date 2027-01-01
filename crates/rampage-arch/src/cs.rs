@@ -799,11 +799,17 @@ fn step_m68k(
     use crate::m68k::Reference;
     let register = |number: u8| registers[usize::from(number & 7)];
     let value = |number| register(number).and_then(|id| tracker.value(id)).map(|(value, sure)| (value as u32, sure));
-    let reference = crate::m68k::reference(bytes, address, value);
+    let moves = bytes.first().is_some_and(|opcode| opcode >> 4 == 2);
+    // A base from an earlier block is no certain address, but one that leads to a filled entry of the table is.
+    let through_table = || {
+        let sure = |number| value(number).map(|(value, _)| (value, true));
+        crate::m68k::reference(bytes, address, sure)
+            .filter(|found| moves && matches!(found, Reference::Access(at) if tracker.table_entry(*at).is_some()))
+    };
+    let reference = crate::m68k::reference(bytes, address, value).or_else(through_table);
     let written = crate::m68k::written_address_register(bytes).and_then(register);
     let changed: Vec<u16> = crate::m68k::changed_address_registers(bytes, address).filter_map(register).collect();
     let mut found = tracker.step_epilogue(mnemonic, &[], &changed, address, is_call);
-    let moves = bytes.first().is_some_and(|opcode| opcode >> 4 == 2);
     match reference {
         Some(Reference::Target(target)) => found.branch_target = Some(target),
         Some(Reference::Access(at)) => {
@@ -1008,6 +1014,9 @@ impl Disassembler for CapstoneDisassembler {
             // The switch tracker has numbers of its own for the registers there.
             let written = crate::m68k::written_address_register(bytes);
             let (kept, returned) = self.tracker.after_call();
+            if returned == Some(true) {
+                switches.retain(crate::m68k::outlives_calls);
+            }
             for (number, register) in (0u8..).zip(self.address_registers) {
                 let Some(register) = register else { continue };
                 if written != Some(number) && !(returned.is_some() && kept.contains(&register)) {
@@ -1015,6 +1024,12 @@ impl Disassembler for CapstoneDisassembler {
                 }
                 let value = self.tracker.value(register).map(|(value, _)| value);
                 switches.learn(&[crate::m68k::address_register(number)], &|_| value);
+            }
+            // An entry of the offset table is no access: a data register may hold the address it gives.
+            if let Some(register) = crate::m68k::loaded_data_register(bytes)
+                && let Some(entry) = found.data_ref.filter(|_| !found.accesses)
+            {
+                switches.learn(&[register], &|_| Some(entry));
             }
         }
         let first = |target| self.target.first_entry(target);

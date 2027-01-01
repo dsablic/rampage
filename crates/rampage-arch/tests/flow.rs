@@ -384,6 +384,40 @@ fn an_m68k_switch_reads_its_table_behind_the_jump() {
     assert_eq!(layout("7205b2805280 6500004c303b0a064efb0002".replace(' ', "").as_str()), None);
 }
 
+/// GCC loads the address of a table far away from the offset table, often blocks before the dispatch, into any register
+/// that is free: here a data one, which then indexes the table's entries.
+#[test]
+fn an_m68k_switch_finds_its_table_through_the_offset_table() {
+    // cmpi.b #24, d0; bhi.w; andi.l #255, d0; add.l d0, d0; then the load and jmp (2, pc, d0.w)
+    let dispatch = |load: &str| format!("0c000018620000720280000000ffd080{load}4efb0002");
+    let by_data = dispatch("204030302800"); // movea.l d0, a0; move.w (0, a0, d2.l), d0
+    let by_address = dispatch("30300800"); // move.w (0, a0, d0.l), d0
+    let layout = |before: &str, entry: u64, hex: &str| {
+        let got = rampage_arch::Got { address: 0x2000, entries: [0, entry].into(), local_entries: 0 };
+        let target = || Target { got: Some(got.clone()), ..big_endian(Arch::M68k) };
+        let mut earlier = decoder(&target()).unwrap();
+        earlier.decode(&bytes(before), AT - 0x100);
+        let mut decoder = decoder(&target()).unwrap();
+        decoder.assume(&earlier.facts().unwrap());
+        let code = bytes(hex);
+        let mut offset = 0;
+        while offset < code.len() {
+            offset += usize::from(decoder.decode(&code[offset..], AT + offset as u64).len);
+        }
+        decoder.jump_table().map(|table| (table.table, table.entries))
+    };
+    let (offset_table, elsewhere) = ("4bf900002000", "4bf900003000"); // lea 0x2000.l, a5
+    // move.l 4(a5), d2
+    assert_eq!(layout(offset_table, 0x1020, &format!("242d0004{by_data}")), Some((0x1020, 25)));
+    // The dynamic linker fills the entry, or there is none.
+    assert_eq!(layout(offset_table, 0, &format!("242d0004{by_data}")), None);
+    assert_eq!(layout(elsewhere, 0x1020, &format!("242d0004{by_data}")), None);
+    // A call (bsr.l) leaves d2 alone, but not a0: movea.l 4(a5), a0.
+    assert_eq!(layout(offset_table, 0x1020, &format!("242d000461ff00000100{by_data}")), Some((0x1020, 25)));
+    assert_eq!(layout(offset_table, 0x1020, &format!("206d0004{by_address}")), Some((0x1020, 25)));
+    assert_eq!(layout(offset_table, 0x1020, &format!("206d000461ff00000100{by_address}")), None);
+}
+
 #[test]
 fn a_sparc_switch_adds_an_entry_to_its_tables_address() {
     let layout = |hex: &str| {
