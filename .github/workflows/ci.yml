@@ -282,15 +282,6 @@ jobs:
           # The workspace test build also builds the CLI and worker binaries, with the same features.
           test -x "$PWD/target/debug/rampage"
           test -x "$PWD/target/debug/rampage-worker"
-      - name: Finish writing the compiler cache
-        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
-        run: sccache --show-stats && sccache --stop-server
-      - name: Save the compiler cache
-        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Workspace tests (nextest)
         timeout-minutes: 40
         run: |
@@ -326,6 +317,15 @@ jobs:
         env:
           RAMPAGE_QEMU_LIVE: "1"
         run: cargo nextest run --locked -p rampage-api --run-ignored only -E 'test(/^debug_qemu::/)'
+      - name: Finish writing the compiler cache
+        if: matrix.shard == 2 && steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: matrix.shard == 2 && steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats
@@ -379,15 +379,6 @@ jobs:
           # The workspace test build also builds the CLI and worker binaries, with the same features.
           test -x "$PWD/target/debug/rampage"
           test -x "$PWD/target/debug/rampage-worker"
-      - name: Finish writing the compiler cache
-        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
-        run: sccache --show-stats && sccache --stop-server
-      - name: Save the compiler cache
-        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Workspace tests (nextest)
         timeout-minutes: 40
         run: |
@@ -436,6 +427,15 @@ jobs:
         env:
           RAMPAGE_QEMU_LIVE: "1"
         run: cargo nextest run --locked -p rampage-api --run-ignored only -E 'test(/^debug_qemu::/)'
+      - name: Finish writing the compiler cache
+        if: matrix.shard == 2 && steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: matrix.shard == 2 && steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats
@@ -490,15 +490,6 @@ jobs:
           # The workspace test build also builds the CLI and worker binaries, with the same features.
           test -x "$PWD/target/debug/rampage"
           test -x "$PWD/target/debug/rampage-worker"
-      - name: Finish writing the compiler cache
-        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
-        run: sccache --show-stats && sccache --stop-server
-      - name: Save the compiler cache
-        if: matrix.shard == 1 && steps.compiler-cache.outputs.save == 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Workspace tests including offscreen UI snapshots and the accuracy gate (nextest)
         timeout-minutes: 30
         run: |
@@ -581,6 +572,15 @@ jobs:
           export RAMPAGE_TEST_CLI="$PWD/target/debug/rampage"
           test -x "$RAMPAGE_TEST_CLI"
           time cargo nextest run --locked --workspace --run-ignored only -E '(package(rampage-worker)) & binary(integration) & test(/(cli)::/)'
+      - name: Finish writing the compiler cache
+        if: matrix.shard == 2 && steps.compiler-cache.outputs.save == 'true'
+        run: sccache --show-stats && sccache --stop-server
+      - name: Save the compiler cache
+        if: matrix.shard == 2 && steps.compiler-cache.outputs.save == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats

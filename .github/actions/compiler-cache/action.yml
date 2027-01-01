@@ -20,11 +20,12 @@ runs:
     - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
     # An entry never changes once saved, so the key names all that the dependency crates and the decompiler's C++
     # objects are built from. The workspace's own crates change with every commit and are mostly compiled anew.
+    # The jobs save it after their last compilation: what a later step compiles would miss it in every run.
     - id: key
       shell: bash
       env:
         PREFIX: sccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.kind }}-
-        SOURCES: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/rampage-decompiler/build.rs', 'crates/rampage-decompiler/src/*.cc', 'crates/rampage-decompiler/src/*.hh', 'crates/rampage-decompiler/vendor/**') }}
+        SOURCES: ${{ hashFiles('.github/actions/compiler-cache/action.yml', 'Cargo.lock', 'Cargo.toml', 'crates/rampage-decompiler/build.rs', 'crates/rampage-decompiler/src/*.cc', 'crates/rampage-decompiler/src/*.hh', 'crates/rampage-decompiler/vendor/**') }}
       run: |
         compiler=$(rustc --version --verbose | sed -n 's/^commit-hash: //p')
         echo "key=$PREFIX${compiler:0:12}-${SOURCES:0:24}" >> "$GITHUB_OUTPUT"
