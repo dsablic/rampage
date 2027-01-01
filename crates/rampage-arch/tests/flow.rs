@@ -379,6 +379,17 @@ fn an_m68k_switch_reads_its_table_behind_the_jump() {
     assert_eq!(layout(byte), Some((0x1000, 0x1018, 6, 2, Some(0x1018))));
     // Without `andi.l` the rest of the register may hold anything.
     assert_eq!(layout("0c0000056200004cd080303b08064efb0002"), None);
+    // cmpi.b #5, (a2); bhi.w; then `load`, move.w (6, pc, d0.l * 2), d0; jmp (2, pc, d0.w)
+    let in_memory = |load: &str| layout(&format!("0c1200056200004c{load}303b0a064efb0002"));
+    // clr.l d0, or moveq #0, d0; move.b (a2), d0
+    assert_eq!(in_memory("42801012"), Some((0x1000, 0x1014, 6, 2, Some(0x1014))));
+    assert_eq!(in_memory("70001012"), Some((0x1000, 0x1014, 6, 2, Some(0x1014))));
+    // The rest of the register is not zero, or the byte is another one: move.b (a3), d0.
+    assert_eq!((in_memory("1012"), in_memory("70011012"), in_memory("42801013")), (None, None, None));
+    // It may have changed since: move.l d1, (a3); addq.l #1, a2; jsr (a3); clr.b (a4).
+    for between in ["2681", "528a", "4e93", "4214"] {
+        assert_eq!(in_memory(&format!("{between}42801012")), None, "{between}");
+    }
     // With `bcc` for `bcs` the index is not in range behind it, nor where it changes after the comparison.
     assert_eq!(layout("7205b2806400004c303b0a064efb0002"), None);
     assert_eq!(layout("7205b2805280 6500004c303b0a064efb0002".replace(' ', "").as_str()), None);

@@ -1281,7 +1281,8 @@ see the [stability policy](docs/stability.md) for what the version promises.
   call, and so are the data and functions referred to through it. On m68k, whose compilers keep a function's address in
   a register to call it again (`jsr (a2)`), 289 calls more have a target in the largest functions of Debian's `xz`.
 - m68k: a `switch` is followed where the address of its table comes from the offset table, in a data register too, and
-  across calls: the one of the escapes in strings of Debian's `bc`, with 25 cases.
+  across calls: the one of the escapes in strings of Debian's `bc`, with 25 cases. So is one whose index is compared in
+  memory (`cmpi.b #32, (a2)`) and then loaded from there.
 - ARM: an address that code forms under a condition (`ldrne r0, [pc, #84]`; `addne r0, pc, r0`) is referred to there,
   and one that it may have stepped on (`addeq r2, r2, #4`) before loading from it is no function.
 - AArch64: the bound of a `switch` is found where the code masks the index twice, once for the comparison and once for

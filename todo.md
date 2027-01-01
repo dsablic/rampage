@@ -2696,8 +2696,8 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2026-12-31) SPARC and m68k once more: the search of gaps (`tail_starts::applies`), byte comparisons
   (`Op::LowByte`, `Op::SetLowByteBelow`), constants of earlier blocks in the address tracker (`Disassembler::assume`),
   SPARC imports that never return in the decompiler, and no facts past such calls (`Joins::noreturn_calls`). Of
-  `bc`, `gzip` and `xz` some 2% of the code is left over, tables among it. Left: a byte compared in memory
-  (`cmpi.b #32, (a2)`).
+  `bc`, `gzip` and `xz` some 2% of the code is left over, tables among it. A byte compared in memory
+  (`cmpi.b #32, (a2)`) is followed since 2027-01-01 (`m68k::BYTE_AT`).
 - [x] (2026-12-31) The decompiler gets every switch discovery followed (`WorkerOperation::SwitchCases`, before only
   those with a hidden bound), and masks bound an index (`Op::LowBits`). Left: tables GCC writes no comparison for, as it
   knows the range from what is assigned (three in `lrzip` for RISC-V, from `li t4, 7`).

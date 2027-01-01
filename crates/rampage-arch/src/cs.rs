@@ -906,7 +906,7 @@ impl Disassembler for CapstoneDisassembler {
             let value = |register| value(register).filter(|&value| value <= u64::from(u32::MAX));
             switches.step(op, &changed, address, &value, false, 4, arch.delay_slots());
         } else if let Some(switches) = self.switches.as_mut().filter(|_| arch == Arch::M68k) {
-            let (op, changed) = crate::m68k::switch_op(bytes, address, |register| switches.is_constant(register));
+            let (op, changed) = crate::m68k::switch_op(bytes, address, |register| switches.constant(register));
             let registers = self.address_registers;
             let value = |register: u16| {
                 let id = register.checked_sub(8).and_then(|number| *registers.get(usize::from(number))?)?;

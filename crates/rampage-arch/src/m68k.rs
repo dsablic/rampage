@@ -177,6 +177,8 @@ pub(crate) fn reference(code: &[u8], address: u64, value: impl Fn(u8) -> Option<
 /// The number of data register `number` for [`switch_op`]; address registers follow.
 const DATA: u16 = 0;
 const ADDRESS: u16 = 8;
+/// The numbers for the bytes that the address registers point at, each until memory or its register may have changed.
+const BYTE_AT: u16 = 16;
 
 /// Whether a call leaves the register of this number for [`switch_op`] alone: d2 to d7 and a2 to a6.
 pub(crate) fn outlives_calls(register: u16) -> bool {
@@ -230,9 +232,38 @@ impl Reader<'_> {
     }
 }
 
+/// Whether the instruction `opcode` certainly leaves memory alone. Others may write it, or nothing says that they do not.
+fn leaves_memory(opcode: u16) -> bool {
+    let (mode, kind) = (opcode >> 3 & 7, opcode >> 6 & 7);
+    match opcode >> 12 {
+        0 => matches!(opcode & 0xff00, 0x0c00) && kind != 3 || mode == 0 && opcode & 0x100 == 0,
+        1..=3 => kind <= 1,
+        4 => opcode & 0xf1c0 == 0x41c0 || opcode & 0xff00 == 0x4a00 && kind != 3 || opcode & 0xfff8 == 0x4280,
+        5 => mode <= 1 && kind & 3 != 3,
+        6 => opcode >> 8 != 0x61,
+        7 => true,
+        8 | 9 | 0xb..=0xd => kind <= 3 || kind == 7,
+        0xe => opcode & 0xc0 != 0xc0,
+        _ => false,
+    }
+}
+
+/// What an instruction does towards a switch dispatch, and the registers it changes: see [`dispatch_op`]. The bytes
+/// that address registers point at are among them.
+pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> Option<u64>) -> (Op, Option<Vec<u16>>) {
+    let (op, mut changed) = dispatch_op(code, address, constant);
+    if let (Some(changed), Some(opcode)) = (&mut changed, code.first_chunk::<2>()) {
+        let kept = leaves_memory(u16::from_be_bytes(*opcode));
+        let bytes =
+            (0..8).filter(|number| !kept || changed.contains(&(ADDRESS + number))).map(|number| BYTE_AT + number);
+        changed.extend(bytes.collect::<Vec<_>>());
+    }
+    (op, changed)
+}
+
 /// What an instruction does towards a switch dispatch, and the registers it changes (`None`: any). `cmp.l idx, last;
 /// bcs default` or `cmpi.l #last, idx; bhi default`, then `move.w (table, pc, idx.l * 2), e; jmp (2, pc, e.w)`.
-pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> bool) -> (Op, Option<Vec<u16>>) {
+fn dispatch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> Option<u64>) -> (Op, Option<Vec<u16>>) {
     let flags = [NOT_HIGHER, NOT_LOWER];
     let mut reader = Reader { code, at: 0, address: address as u32 };
     let Some(opcode) = reader.word() else { return (Op::Other, None) };
@@ -264,10 +295,14 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
             changed.push(to);
             match direct {
                 Some(from) if size == 4 => Op::Move { to, from },
+                // `move.b (a2), d0` into a register that is zero.
+                None if size == 1 && mode == 2 && constant(to) == Some(0) => {
+                    Op::LowBits { to, from: BYTE_AT + register, bits: 8, shift: 0 }
+                }
                 None if size >= 2 && matches!((mode, register), (6, _) | (7, 3)) => {
                     match reader.scaled(opcode & 0x3f) {
                         // The address of the table may lie in the index register, and the index in the base.
-                        Some((Base::Register { register, disp }, table, 0)) if constant(table) => {
+                        Some((Base::Register { register, disp }, table, 0)) if constant(table).is_some() => {
                             let base = Base::Register { register: table, disp };
                             Op::LoadIndexed { to, base, index: register, shift: 0, size, signed: true }
                         }
@@ -291,12 +326,14 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
             index: DATA + register,
             bound: Bound::Immediate(u64::from(last) + 1),
         }),
-        // `cmpi.b`, and `andi.l #255`.
-        0 if opcode & 0xfff8 == 0x0c00 => reader.word().map_or(Op::Other, |last| Op::SetLowByteBelow {
-            to: NOT_HIGHER,
-            index: DATA + register,
-            entries: u64::from(last & 0xff) + 1,
-        }),
+        // `cmpi.b`, also with a byte in memory, and `andi.l #255`.
+        0 if matches!(opcode & 0xfff8, 0x0c00 | 0x0c10) => {
+            reader.word().map_or(Op::Other, |last| Op::SetLowByteBelow {
+                to: NOT_HIGHER,
+                index: if mode == 0 { DATA } else { BYTE_AT } + register,
+                entries: u64::from(last & 0xff) + 1,
+            })
+        }
         0 if opcode & 0xfff8 == 0x0280 => {
             changed.push(DATA + register);
             reader.long().map_or(Op::Other, |mask| and(DATA + register, DATA + register, mask.into()))
@@ -317,6 +354,11 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
             _ if opcode & 0xf1c0 == 0x41c0 => {
                 // `lea` leaves the condition codes alone.
                 return (Op::Other, Some(vec![ADDRESS + into]));
+            }
+            // `clr.l d0`.
+            _ if opcode & 0xfff8 == 0x4280 => {
+                changed.push(DATA + register);
+                Op::Constant { to: DATA + register, value: 0 }
             }
             // `negx`, `clr`, `neg`, `not`, `tst`, `ext` and `swap`; `pea`.
             _ if matches!(opcode & 0xff00, 0x4000 | 0x4200 | 0x4400 | 0x4600 | 0x4a00)
@@ -345,7 +387,7 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
         }
         0xb => match (opcode >> 6 & 7, direct) {
             // `cmp.l` between registers; either may be the index.
-            (2, Some(index)) if constant(DATA + into) => {
+            (2, Some(index)) if constant(DATA + into).is_some() => {
                 Op::SetBelow { to: NOT_LOWER, index, bound: Bound::Through(DATA + into) }
             }
             (2, Some(last)) => Op::SetBelow { to: NOT_HIGHER, index: DATA + into, bound: Bound::Through(last) },
@@ -405,7 +447,7 @@ pub(crate) fn switch_op(code: &[u8], address: u64, constant: impl Fn(u16) -> boo
 /// any that `movem` loads.
 pub(crate) fn changed_address_registers(code: &[u8], address: u64) -> impl Iterator<Item = u8> {
     let loads_list = code.first_chunk::<2>().is_some_and(|&code| u16::from_be_bytes(code) & 0xff80 == 0x4c80);
-    let (_, changed) = switch_op(code, address, |_| false);
+    let (_, changed) = switch_op(code, address, |_| None);
     let changed = changed.unwrap_or_default();
     let set = written_address_register(code);
     (0..8).filter(move |&number| loads_list || set == Some(number) || changed.contains(&address_register(number)))

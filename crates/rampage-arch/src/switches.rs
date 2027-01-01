@@ -318,9 +318,12 @@ impl Switches {
         forget_bytes(&mut self.known, self.zero, registers);
     }
 
-    /// Whether the run has set `register` to a constant.
-    pub(crate) fn is_constant(&self, register: u16) -> bool {
-        matches!(get(&self.known, self.zero, register), Some(Known::Constant(_)))
+    /// The constant that the run has set `register` to.
+    pub(crate) fn constant(&self, register: u16) -> Option<u64> {
+        match get(&self.known, self.zero, register) {
+            Some(Known::Constant(value)) => Some(value),
+            _ => None,
+        }
     }
 
     /// The registers known to hold a constant.
