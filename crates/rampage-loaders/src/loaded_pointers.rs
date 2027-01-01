@@ -120,6 +120,21 @@ impl Binary {
         self.segment_containing(last).filter(|segment| segment.perms.execute).map(|_| last)
     }
 
+    /// The words of an ELF image's global offset table that the dynamic linker fills with an address the file gives,
+    /// and nothing else then writes, by address. Slots of imports are not among them.
+    pub fn offset_table_words(&self) -> Vec<(u64, u64)> {
+        if self.format != Format::Elf || self.relocated().is_some() {
+            return Vec::new();
+        }
+        let sealed = self.sealed_range().filter(|_| self.sections.is_empty()).unwrap_or_default();
+        let imports: std::collections::BTreeSet<u64> = self.import_slots.iter().map(|slot| slot.address).collect();
+        let mut words = self.loaded_pointers().words;
+        words.retain(|(address, _)| {
+            (self.in_global_offset_table(*address) || sealed.contains(address)) && !imports.contains(address)
+        });
+        words
+    }
+
     /// Whether this is an ELF file with a dynamic section, which names every symbol the image imports.
     pub fn has_dynamic_section(&self) -> bool {
         self.format == Format::Elf && dynsym::Image::parse(self.image_bytes()).is_some()

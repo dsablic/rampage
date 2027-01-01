@@ -55,3 +55,25 @@ fn writes_of_globals_before_and_in_an_endless_loop_stay() {
         order(&beating, "do {", "beats = 1;");
     }
 }
+
+/// Position-independent code loads the addresses of its own variables from the global offset table. The C names the
+/// variables, not the table's words (tests/fixtures/src/own-variables.c).
+#[test]
+fn variables_reached_through_the_offset_table_are_shown_themselves() {
+    for (name, step, label, [counter, limit, pointer]) in [
+        ("arm", 0x101d8, 0x10210, ["Ram000302d0", "Ram000302c8", "Ram000302cc"]),
+        ("arm64", 0x102b0, 0x102e4, ["Ram0000000000030418", "Ram0000000000030408", "Ram0000000000030410"]),
+        ("riscv64", 0x12e6, 0x130a, ["Ram0000000000003438", "Ram0000000000003428", "Ram0000000000003430"]),
+    ] {
+        let path = format!("{}/../../tests/fixtures/bin/own-variables-{name}.elf", env!("CARGO_MANIFEST_DIR"));
+        let project = rampage_api::Project::new(rampage_loaders::Binary::open(path).unwrap());
+        let code = |address| project.decompile(address).unwrap().code;
+        let (step, entry) = (code(step), code(project.binary.entry.unwrap()));
+        for text in [&step, &entry] {
+            assert!(text.contains(&format!("{counter} = ")) && text.contains(limit), "{name}: {text}");
+            assert!(!text.contains("*piRam"), "{name}: {text}");
+        }
+        let label = code(label);
+        assert!(label.contains(&format!("return x{pointer};")), "{name}: {label}");
+    }
+}

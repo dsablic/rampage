@@ -325,6 +325,7 @@ pub(super) fn plan(project: &Project, annotations: &Annotations) -> Result<Vec<W
         });
     }
     operations.extend(arm_elf_operations(&project.binary));
+    operations.extend(offset_table_operations(&project.binary));
     // A relocatable object's read-only data holds its link-time values once relocations are applied (its GOT, literal
     // pools and pointer tables point at the layout's addresses), as a statically linked image's does: it folds. A
     // field whose relocation was left unapplied holds the file's bytes instead, so it never folds.
@@ -676,6 +677,39 @@ pub(super) fn arm_elf_operations(binary: &rampage_loaders::Binary) -> Vec<Worker
     if arm_elf { vec![WorkerOperation::FoldReadOnly { enabled: true }] } else { Vec::new() }
 }
 
+/// An ELF executable or library for ARM, AArch64 or RISC-V, whose code loads the addresses of its own variables from
+/// the global offset table. The table is in writable memory, but only the dynamic linker writes the words that it fills
+/// with an address the file gives ([`rampage_loaders::Binary::relocated_segment`]): loads of them fold, and read-only
+/// data with them, as on MIPS.
+pub(super) fn offset_table_operations(binary: &rampage_loaders::Binary) -> Vec<WorkerOperation> {
+    use rampage_arch::Arch::{Aarch64, Arm, Riscv32, Riscv64};
+    if !matches!(binary.arch, Arm | Aarch64 | Riscv32 | Riscv64) {
+        return Vec::new();
+    }
+    let Some(width) = binary.stored_pointer_size().map(u64::from) else { return Vec::new() };
+    let mut ranges = Vec::new();
+    for (address, _) in binary.offset_table_words() {
+        extend_ranges(&mut ranges, address, width);
+    }
+    if ranges.is_empty() { Vec::new() } else { fold_ranges(ranges) }
+}
+
+/// Adds the word at `address` to inclusive `ranges` in ascending order, to the last one where it follows that.
+fn extend_ranges(ranges: &mut Vec<(u64, u64)>, address: u64, width: u64) {
+    let end = address.saturating_add(width - 1);
+    match ranges.last_mut() {
+        Some((_, last)) if last.checked_add(1) == Some(address) => *last = end,
+        _ => ranges.push((address, end)),
+    }
+}
+
+/// Loads from read-only mappings and from `ranges` fold to the values they hold.
+fn fold_ranges(ranges: Vec<(u64, u64)>) -> Vec<WorkerOperation> {
+    let table = ranges.into_iter().take(MAX_LITERAL_RANGES);
+    let table = table.map(|(first, last)| WorkerOperation::ReadOnlyRange { first, last, read_only: true });
+    std::iter::once(WorkerOperation::FoldReadOnly { enabled: true }).chain(table).collect()
+}
+
 /// A 32-bit PowerPC ELF executable or library: position-independent code finds its table of addresses (`.got2`) by a
 /// word before the function, the distance to it (`bl 1f; 1: mflr r30; lwz r0, -36(r30); add r30, r0, r30`), so loads
 /// from read-only mappings fold, as for ARM. The table's words are in writable memory, but only the dynamic linker
@@ -698,14 +732,9 @@ pub(super) fn ppc32_operations(binary: &rampage_loaders::Binary) -> Vec<WorkerOp
         if !binary.in_global_offset_table(address) && !sealed.contains(&address) {
             continue;
         }
-        match ranges.last_mut() {
-            Some((_, last)) if *last + 1 == address => *last = address + 3,
-            _ => ranges.push((address, address + 3)),
-        }
+        extend_ranges(&mut ranges, address, 4);
     }
-    let table = ranges.into_iter().take(MAX_LITERAL_RANGES);
-    let table = table.map(|(first, last)| WorkerOperation::ReadOnlyRange { first, last, read_only: true });
-    std::iter::once(WorkerOperation::FoldReadOnly { enabled: true }).chain(table).collect()
+    fold_ranges(ranges)
 }
 
 /// A MIPS image's global GOT entries for functions it defines: a shared library calls its exported functions

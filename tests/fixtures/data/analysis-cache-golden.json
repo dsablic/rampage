@@ -1,5 +1,5 @@
 {
-  "version": 76,
+  "version": 77,
   "digests": {
     "bin/Microsoft.Bcl.HashCode.dll": "9ef82675a9d8d621b474a62e1a38fc2a4240a8e9ffdc9d21eba72c3cd72c4d59",
     "bin/arm-switches.elf": "ccf3d691f387f99dfdeb7602442e0cfa9fe0e98c32f938cd34a2d0a52c480afc",
@@ -165,6 +165,9 @@
     "bin/own-calls-mips.so": "8d01bc67c609af19d2c5e8b3b824086a012b70a80447e64e2f125d3e17fe8db2",
     "bin/own-calls-x64.so": "f1fca4c127f4d6a18db68ca7bdfcfe3bd1f42b790a0cc84f76a3e0e145ec7657",
     "bin/own-slot-riscv64.elf": "437d8ce9962fc69759cb692f891fb58323893fa81a66b3091d71151b3d562663",
+    "bin/own-variables-arm.elf": "6d719b3e0f7e712059181fb34bab432c746858f453dd3107cab76f22a7febd0a",
+    "bin/own-variables-arm64.elf": "1506faded1a78a35cccb246050958a2cbbfb94ab832e3e5f5a5643f63cb2abba",
+    "bin/own-variables-riscv64.elf": "43800ab10d81ea48f7517ac562d7f8b593bffd9878c5a9f1acc0b55217d896a5",
     "bin/passed-args-arm.elf": "e74694596ebf60686497b7385c2b275c310a691f989422099ab2962c30eed8b7",
     "bin/pe-metadata-x64.exe": "63572f3d99406c2667236f0e0addbfb28962ec297473a41fbfb5a48a0ac1d6d1",
     "bin/pe-metadata-x86.exe": "8fa9df74bd67739068385e9da8d5f4ab3ce171228da073febf698e1f4770a730",

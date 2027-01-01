@@ -2738,7 +2738,11 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
   instruction", 28 of the fixtures): nothing says that the callee never returns.
 - [x] (2027-01-01) RISC-V: calls through a slot that holds a function of the program itself (`Binary::read_got` takes
   the values of relocations; `through_register` knows `c.jr` and `c.jalr`).
-- [ ] RISC-V: variables reached through the offset table still show the slot in C (`*pcRam0000000000014f80` in `xz`).
+- [x] (2027-01-01) ARM, AArch64 and RISC-V: variables reached through the offset table show in C, not the table's word
+  (`offset_table_operations`).
+- [ ] The address of a global among variable arguments shows as a number, `sscanf(text, "%d", 0x30910)`, not `&sink`.
+- [ ] Ghidra's "Heritage AFTER dead removal" shows in 4 more of about 3,900 functions since then. It starts the analysis
+  over once for such a variable; the C of those four lost nothing. Starting over twice may remove the note.
 - [ ] Rare false starts left on ARM: round numbers that name code (0x80000).
 - [x] Verify the MSVC RTTI path against a real PE. Done 2026-11-12 on owned clang-cl x86/x64 fixtures with PDB truth
   (`tests/fixtures/msvc-cpp`): RTTI already correct; vftables, `__CxxFrameHandler3` EH tables and PDB names added.
