@@ -14,6 +14,14 @@ see the [stability policy](docs/stability.md) for what the version promises.
 - `decompile` with a list of addresses is faster: a worker decompiles up to four functions, then the callees whose
   parameters say what a constant structure holds, and the program's language is asked of a worker once. 39 functions
   of the same Mach-O in three calls take 3.4 s in place of 13.4 s.
+- Calls in object files and static libraries (`.o`, `.obj`, `.a`) to functions of other files keep their arguments. What
+  stands for such a function was read as one without parameters, so nearly all showed as `f()`, and their callers lost
+  the parameters they passed on: of 2,855 such calls in Lua, Mbed TLS and zlib built by GCC for ARM64, 2,605 have as
+  many arguments as declared, in place of a handful.
+- A register that ARM code pushes only to keep the stack aligned (`push {r3, r4, r5, lr}`, all over GCC's Thumb code) is
+  no longer taken for a fifth argument, nor for a fourth where it is popped back before a tail call. Ghidra also filled
+  in the arguments before it, and gave the caller four parameters. In the same programs as Thumb, 19 of 6,635 calls
+  have an argument too many, in place of 143.
 - Decompiling a function that steps back from an indexed pointer into a stack buffer (`run[i - 1]` in an insertion
   sort) ends. Ghidra moved the buffer's start lower in each round of its analysis, without end.
 - Decompiling a function that ends with a jump to a very large one no longer decompiles that one, of more than 16,384

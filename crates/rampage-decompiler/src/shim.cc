@@ -1066,6 +1066,11 @@ public:
         return !consumedWanted || !passesOnStack || passesOnStack(call, trial);
     }
 
+    std::function<bool(const ghidra::FuncCallSpecs &, const ghidra::ParamTrial &)> calleeReadsStack;
+    bool readsStackArgument(const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) const override {
+        return consumedWanted && calleeReadsStack && calleeReadsStack(call, trial);
+    }
+
     std::function<void(const ghidra::FuncCallSpecs &, std::vector<std::string> &, std::vector<std::string> &)>
         commentArguments;
     void argumentComments(const ghidra::FuncCallSpecs &call, std::vector<std::string> &before,
@@ -2565,6 +2570,19 @@ bool jumpCall(const Funcdata &function, const PcodeOp *call) {
     return false;
 }
 
+// Whether `entry` stands for code that is not there: the slot of a function an object file leaves undefined, which holds
+// only a jump to itself marked as a call (rampage_decomp_tail_call). Followed, it is a loop that reads and writes
+// nothing, which says nothing about the function.
+bool missingCode(const Handle *handle, const Funcdata &function) {
+    const Address &entry = function.getAddress();
+    if (handle->tailCalls.count(entry.getOffset()) == 0) return false;
+    for (auto iter = function.beginOp(entry); iter != function.endOp(entry); ++iter) {
+        const OpCode code = iter->second->code();
+        if (code == CPUI_BRANCH || code == CPUI_CALL) return callTarget(function, iter->second) == entry;
+    }
+    return false;
+}
+
 // The most operations of a function followed for its facts. One of the largest functions, with its switches, can take
 // more memory than a worker may have, and then a small function that calls it does not decompile.
 constexpr size_t flowOperations = 65536;
@@ -2591,7 +2609,7 @@ const FlowFacts &flowFacts(Handle *handle, uintb entry) {
     try {
         Funcdata scratch("rampage_callee_writes", "rampage_callee_writes", global, start, nullptr);
         rampage::followFlow(scratch, Address(code, 0), Address(code, code->getHighest()), flowOperations);
-        facts.unknown = scratch.hasUnimplemented() || scratch.hasBadData();
+        facts.unknown = scratch.hasUnimplemented() || scratch.hasBadData() || missingCode(handle, scratch);
         facts.operations = size_t(std::distance(scratch.beginOpAll(), scratch.endOpAll()));
         facts.undecoded = facts.unknown;
         if (!facts.undecoded) argumentFlow(handle, scratch, facts);
@@ -2910,7 +2928,7 @@ std::vector<uintb> directCallees(Funcdata *function) {
 // call outside the code space, and no branch into another function (a thunk or tail call, whose parameters are
 // the target's).
 bool derivableFlow(Handle *handle, Funcdata *function) {
-    if (function->hasUnimplemented() || function->hasBadData()) return false;
+    if (function->hasUnimplemented() || function->hasBadData() || missingCode(handle, *function)) return false;
     Architecture *arch = handle->arch;
     AddrSpace *code = arch->getDefaultCodeSpace();
     Scope *global = arch->symboltab->getGlobalScope();
@@ -3840,16 +3858,14 @@ bool madeForStack(const Varnode *value) {
     return value->isConstant() || (value->isInput() && value->getSpace()->getType() == IPTR_SPACEBASE);
 }
 
-// Whether a call in the second decompilation passes what Ghidra found at `trial` on the stack. Once a call fills every
-// argument register Ghidra takes whatever lies at the bottom of the caller's frame for more: a register pushed to keep
-// the stack aligned, a local. So one the first decompilation did not have needs a callee that reads every word of it as
-// a parameter: whichever way it runs, or on some path a value made for the call (a variadic function may read there
-// what only some calls pass).
-bool passesOnStack(const Handle *handle, const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
+// Whether the function that `call` calls, in the second decompilation, reads every word of what Ghidra found at `trial`
+// on the stack as a parameter: whichever way it runs, or on some path a value made for the call (a variadic function
+// may read there what only some calls pass).
+bool calleeReadsStack(const Handle *handle, const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
     const Address &address = trial.getAddress();
     const VarnodeData storage{address.getSpace(), address.getOffset(), uint4(trial.getSize())};
     auto first = handle->firstCalls.find(call.getOp()->getAddr().getOffset());
-    if (first == handle->firstCalls.end() || givenOnStack(first->second, storage)) return true;
+    if (first == handle->firstCalls.end()) return false;
     auto read = handle->consumedStack.find(first->second.target);
     if (read == handle->consumedStack.end() || handle->consumedAsked.count(first->second.target) == 0) return false;
     const bool made = madeForStack(call.getOp()->getIn(trial.getSlot()));
@@ -3862,6 +3878,17 @@ bool passesOnStack(const Handle *handle, const ghidra::FuncCallSpecs &call, cons
             return false;
     }
     return true;
+}
+
+// Whether a call in the second decompilation passes what Ghidra found at `trial` on the stack. Once a call fills every
+// argument register Ghidra takes whatever lies at the bottom of the caller's frame for more, such as a local. So one
+// the first decompilation did not have needs a callee that reads it (calleeReadsStack).
+bool passesOnStack(const Handle *handle, const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
+    const Address &address = trial.getAddress();
+    const VarnodeData storage{address.getSpace(), address.getOffset(), uint4(trial.getSize())};
+    auto first = handle->firstCalls.find(call.getOp()->getAddr().getOffset());
+    return first == handle->firstCalls.end() || givenOnStack(first->second, storage)
+        || calleeReadsStack(handle, call, trial);
 }
 
 // The argument registers the function was entered with that the values `pending` are made from.
@@ -4814,6 +4841,9 @@ void *rampage_decomp_open(const char *sleighhome, const char *langid, size_t nse
         };
         arch->passesOnStack = [owner](const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
             return passesOnStack(owner, call, trial);
+        };
+        arch->calleeReadsStack = [owner](const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) {
+            return calleeReadsStack(owner, call, trial);
         };
         arch->derivedPrototype = [owner](uintb entry) { return owner->derivedPieces.count(entry) != 0; };
         registerJoins(arch.get());

@@ -39,6 +39,9 @@ object riscv64-linux-musl objects-riscv64-pic.o -fPIC
 "$zig" cc -target x86_64-linux-musl -g0 -ffile-prefix-map="$PWD"=. -c -o "$out/objects-sibcall-x86_64.o" src/objects-sibcall-x86_64.s
 "$zig" cc -target arm-linux-musleabihf -g0 -ffile-prefix-map="$PWD"=. -c -o "$out/objects-sibcall-arm.o" src/objects-sibcall-arm.s
 "$zig" cc -target aarch64-linux-musl -g0 -ffile-prefix-map="$PWD"=. -c -o "$out/objects-call-cbz-aarch64.o" src/objects-call-cbz-aarch64.s
+# Argument registers pushed along with others. Thumb code marks its functions.
+"$zig" cc -target arm-linux-musleabihf -g0 -ffile-prefix-map="$PWD"=. -c -o "$out/objects-saved-arm.o" src/objects-saved-arm.s
+"$zig" cc -target thumb-freestanding-eabi -mcpu=cortex_m3 -g0 -ffile-prefix-map="$PWD"=. -c -o "$out/objects-saved-thumb.o" src/objects-saved-arm.s
 
 # Archives: objects.o and helper.o, then a second, different objects.o (the PIC build) under the same name.
 work=$(mktemp -d)

@@ -558,9 +558,9 @@ and hand-tallied. A new question (how the firmware talks to an external chip) to
   filled (`push {r3, lr}`, locals), and the `fcntl` bound reaching a program's own function of that name: now a stack
   argument the first pass did not show needs a callee that reads it (on every path if it may be a saved register;
   fixture stack-args.c), and the bound needs an import or an identified library function.
-  Open: where the caller itself sets all argument registers, the first pass already takes the bottom of its frame for
-  an argument: after `push {r3, lr}` Thumb code shows `four(1,2,3,4,in_r3)`. Nothing is missing, so no second pass
-  checks it; a value the frame only saves (`in_r3`) should need the same evidence.
+  Done 2027-01-02: where the caller itself set all argument registers, the first pass took the bottom of its frame for
+  an argument (`push {r3, lr}`: `four(1,2,3,4,in_r3)`). What one instruction pushes along with other registers is
+  saved, and needs a callee that reads it (`RecoverArguments::dropSavedRegisters`; `objects-saved-arm.s`).
   Open: a Win64 callee that writes only the low byte of an argument register before a call (`mov dl, 1`) seems to read
   the rest of it, so its callers show that register as an argument, marked.
   Fixture passed-args.cpp; float-args.cpp's `setup_mix` now passes all nine. Left: stack arguments the callee only
@@ -2747,10 +2747,16 @@ Done items and notes are archived in [todo-archive.md](docs/plans/todo-archive.m
 - [x] (2027-01-01) The address of a named global shows as `&name` (`Printer::pushConstant`), not as a number.
 - [ ] The address of a field or element of a named global, `&pair.b`, still shows as a number, as do those of globals
   without a name (60 to 180 in each stripped `gzip`).
-- [ ] An argument of an import that the caller also stores through is left out on AArch64 and ARM, sometimes on RISC-V:
-  `counter = 4; f(3, &counter)` shows `f(3)`, and `*p = 4; f(3, p)` too. Ghidra takes a register that a store goes
-  through for a temporary one (`onlyOpUse`; `storeKeepsArgument` has the exceptions). Clang keeps temporaries out of the
-  argument registers, GCC does not: measure on code of both before changing it.
+- [x] (2027-01-02) Calls of functions an object file leaves undefined had no arguments: the jump to itself in the slot of
+  each was taken for its code (`missingCode`).
+- [x] (2027-01-02) Measured and left as it is: an argument that the caller also stores through is left out where no later
+  argument follows (`counter = 4; f(3, &counter)` shows `f(3)`). Keeping every such address made none of 47,727 calls
+  right and 36 wrong, with Lua, Mbed TLS and zlib built by GCC 14 and clang 19 for ARM64, ARM, Thumb and RISC-V, one
+  object per file, calls between files compared with the declared number of parameters. GCC leaves addresses it stored
+  through in the argument registers (`f(x, pxVar4)`).
+- [ ] What mostly leaves arguments out in those calls (4,542 of them): the caller passes its own parameters on in the
+  registers they came in (`luaL_len(L, i)` calls `lua_len()`), and nothing at the call tells. About 4 in 10 are the
+  first call of their function. Other calls of the same function may tell how many it takes.
 - [ ] Ghidra's "Heritage AFTER dead removal" shows in 4 more of about 3,900 functions since then. It starts the analysis
   over once for such a variable; the C of those four lost nothing. Starting over twice may remove the note.
 - [ ] Rare false starts left on ARM: round numbers that name code (0x80000).

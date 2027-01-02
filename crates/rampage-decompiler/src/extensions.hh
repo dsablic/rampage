@@ -127,6 +127,8 @@ public:
     // Whether a direct call may pass the argument recovered at `trial` on the stack (its address is an offset from the
     // stack pointer at the callee's entry).
     virtual bool allowsStackArgument(const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) const = 0;
+    // Whether the function called is known to read that argument, whichever way it runs or for a value made for it.
+    virtual bool readsStackArgument(const ghidra::FuncCallSpecs &call, const ghidra::ParamTrial &trial) const = 0;
     // The name of the global at a constant's value, if the program's code makes that address; null for none.
     virtual const std::string *addressedName(ghidra::uintb value) const = 0;
     // Comments to print before and after each argument of a direct call (empty for none), by argument.
@@ -198,6 +200,9 @@ public:
 
     // The argument registers that indirect calls go through, by function and call (RecoverArguments).
     std::map<ghidra::Address, std::map<ghidra::Address, ghidra::Address>> callRegisters;
+    // Instructions that push argument registers along with others, and those that pop only the last one so
+    // (noteRegisterSaves).
+    std::set<ghidra::Address> registerSaves, registerRestores;
 
     // Where the indirect jumps of a function being decompiled go, by its entry and theirs (ResolveCalls).
     std::map<ghidra::Address, std::map<ghidra::Address, ghidra::Address>> resolvedJumps;
@@ -350,6 +355,46 @@ inline void followFlow(ghidra::Funcdata &data, const ghidra::Address &low, const
     walkFlow(data, [&]() { data.followFlow(low, high); }, limit);
 }
 
+// Records the instructions of a function just followed that push argument registers along with others
+// (`push {r3, r4, r5, lr}`, where r3 only keeps the stack aligned): what they store is saved, not passed. An instruction
+// that stores without moving the stack pointer may pass what it stores (`stm sp, {r3, r4}`), as does a push of one.
+// Popped before a jump to another function, the last one alone is the same filler; any other (`pop {r0, lr}`), and
+// several, may be the arguments, kept across a call.
+inline void noteRegisterSaves(const ghidra::Funcdata &data) {
+    using namespace ghidra;
+    ExtendedArchitecture *arch = static_cast<ExtendedArchitecture *>(data.getArch());
+    const AddrSpace *stack = arch->getStackSpace();
+    if (arch->defaultfp == nullptr || stack == nullptr || stack->numSpacebase() == 0) return;
+    const VarnodeData &pointer = stack->getSpacebase(0);
+    struct Transfer {
+        int4 arguments = 0, others = 0;
+        bool last = false;
+        void count(const ProtoModel *model, const Varnode *value) {
+            if (value->getSpace()->getType() != IPTR_PROCESSOR) return;
+            const bool argument = model->possibleInputParam(value->getAddr(), value->getSize());
+            (argument ? arguments : others) += 1;
+            last = last || (argument
+                && !model->possibleInputParam(value->getAddr() + value->getSize(), value->getSize()));
+        }
+    };
+    std::set<Address> moves;
+    std::map<Address, Transfer> stores, loads;
+    for (auto iter = data.beginOpAll(); iter != data.endOpAll(); ++iter) {
+        const PcodeOp *op = iter->second;
+        const Varnode *out = op->getOut();
+        if (out != nullptr && out->getSpace() == pointer.space && out->getOffset() == pointer.offset)
+            moves.insert(op->getAddr());
+        if (op->code() == CPUI_STORE) stores[op->getAddr()].count(arch->defaultfp, op->getIn(2));
+        if (op->code() == CPUI_LOAD) loads[op->getAddr()].count(arch->defaultfp, out);
+    }
+    for (const auto &[address, stored] : stores)
+        if (stored.arguments != 0 && stored.others != 0 && moves.count(address) != 0)
+            arch->registerSaves.insert(address);
+    for (const auto &[address, loaded] : loads)
+        if (loaded.arguments == 1 && loaded.last && loaded.others != 0 && moves.count(address) != 0)
+            arch->registerRestores.insert(address);
+}
+
 // Follows the function's flow, where that is not done yet, with a FlowWalk.
 class StartAnalysis : public ghidra::ActionStart {
 public:
@@ -360,6 +405,7 @@ public:
     ghidra::int4 apply(ghidra::Funcdata &data) override {
         ghidra::int4 result = 0;
         walkFlow(data, [&]() { result = ActionStart::apply(data); });
+        noteRegisterSaves(data);
         return result;
     }
 };
@@ -1050,6 +1096,13 @@ class RecoverArguments : public ghidra::ActionActiveParam {
         }
     }
 
+    // Whether the function called is known to read the register at `address` as a parameter.
+    static bool readsRegister(const std::vector<ConsumedArgument> *consumed, const ghidra::Address &address) {
+        return consumed != nullptr && std::any_of(consumed->begin(), consumed->end(), [&](const ConsumedArgument &known) {
+            return known.reads && known.storage.getAddr() == address;
+        });
+    }
+
     // Leaves out what an argument register holds only for a call to be made: the address of the function called, and
     // the global pointer. MIPS16e code loads both into any register (`lw $a1, 48($sp); jalr $a1`), and keeps the
     // pointer where an argument on the stack would be. A register that the function called is known to read keeps its
@@ -1069,11 +1122,55 @@ class RecoverArguments : public ghidra::ActionActiveParam {
             if (!trial.isActive() || (call->isInputLocked() && isFixed(call, trial))) continue;
             if (!(target != nullptr && trial.getAddress() == *target)
                 && !(hasPointer && mayBeGlobalPointer(op->getIn(trial.getSlot()), arch.globalPointer))) continue;
-            const bool reads = consumed != nullptr
-                && std::any_of(consumed->begin(), consumed->end(), [&](const ConsumedArgument &known) {
-                       return known.reads && known.storage.getAddr() == trial.getAddress();
-                   });
-            if (!reads) trial.markInactive();
+            if (!readsRegister(consumed, trial.getAddress())) trial.markInactive();
+        }
+    }
+
+    // Whether `value`, on the stack, is on every path what an instruction of registerSaves stored there.
+    static bool onlySaved(const ExtendedArchitecture &arch, const ghidra::Varnode *value) {
+        using namespace ghidra;
+        std::set<const Varnode *> visited{value};
+        std::vector<const Varnode *> pending{value};
+        while (!pending.empty()) {
+            const Varnode *current = pending.back();
+            pending.pop_back();
+            if (!current->isWritten()) return false;
+            const PcodeOp *def = current->getDef();
+            if (def->code() == CPUI_COPY && arch.registerSaves.count(def->getAddr()) != 0) continue;
+            int4 count = 0;
+            if (def->code() == CPUI_MULTIEQUAL) count = def->numInput();
+            else if (def->code() == CPUI_INDIRECT && !def->isIndirectCreation()) count = 1;
+            if (count == 0) return false;
+            for (int4 i = 0; i < count; ++i)
+                if (visited.insert(def->getIn(i)).second) pending.push_back(def->getIn(i));
+        }
+        return true;
+    }
+
+    // Whether `value`, in a register, is what an instruction of registerRestores took back from where one of
+    // registerSaves left it.
+    static bool onlyRestored(const ExtendedArchitecture &arch, const ghidra::Varnode *value) {
+        const ghidra::PcodeOp *def = value->getDef();
+        return def != nullptr && def->code() == ghidra::CPUI_COPY && arch.registerRestores.count(def->getAddr()) != 0
+            && onlySaved(arch, def->getIn(0));
+    }
+
+    // Leaves out registers the caller only saved. They lie at the bottom of its frame, where a call with more arguments
+    // than registers has the next one, or are back in place where it ends with a jump. With one of them, Ghidra also
+    // fills every argument register before it that the call leaves unset.
+    static void dropSavedRegisters(const ExtendedArchitecture &arch, const ghidra::FuncCallSpecs *call,
+                                   ghidra::ParamActive *active) {
+        using namespace ghidra;
+        if (arch.registerSaves.empty() || (call->isInputLocked() && !call->isDotdotdot())) return;
+        const std::vector<ConsumedArgument> *consumed = arch.consumedArguments(call->getOp()->getAddr());
+        for (int4 i = 0; i < active->getNumTrials(); ++i) {
+            ParamTrial &trial = active->getTrial(i);
+            if (!trial.isActive()) continue;
+            const Varnode *value = call->getOp()->getIn(trial.getSlot());
+            if (trial.getAddress().getSpace()->getType() != IPTR_SPACEBASE
+                    ? onlyRestored(arch, value) && !readsRegister(consumed, trial.getAddress())
+                    : onlySaved(arch, value) && !arch.readsStackArgument(*call, trial))
+                trial.markInactive();
         }
     }
 
@@ -1316,6 +1413,7 @@ protected:
     void deriveArguments(ghidra::Funcdata &data, ghidra::FuncCallSpecs *call) override {
         ghidra::ParamActive *active = call->getActiveInput();
         dropCallRegister(data, call, active);
+        dropSavedRegisters(extended(data.getArch()), call, active);
         if (deriveSlotInputs(data, call, active)) return;
         joinHalves(data, call);
         const std::vector<ghidra::Address> doubles = splitDoubles(call, active);

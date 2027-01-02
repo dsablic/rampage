@@ -102,6 +102,41 @@ fn decompiled_c_names_externs_and_follows_tail_calls_into_them() {
     }
 }
 
+/// An extern's code is not in the object, so nothing but the call tells what it takes. The jump to itself that stands for
+/// it was once read as a function without parameters, and no call of any extern had arguments.
+#[test]
+fn calls_of_externs_keep_their_arguments() {
+    let others = ["objects-macho-arm64.o", "objects-macho-x86_64.o"];
+    let coff = ["aarch64", "bigobj", "thumb", "x86_64", "x86"].map(|name| format!("objects-coff-{name}.obj"));
+    for name in OBJECTS.iter().chain(&others).copied().chain(coff.iter().map(String::as_str)) {
+        let project = project(name);
+        let main = project.decompile(either(&project, "main")).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(main.code.contains("hal_init(5,1)"), "{name}:\n{}", main.code);
+    }
+}
+
+/// GCC pushes r3 with the registers it saves to keep the stack aligned. It then lies where a fifth argument would, or is
+/// popped back into place before a tail call, and passes for one; a register stored or kept for a call is one.
+#[test]
+fn registers_saved_to_align_the_stack_are_no_arguments() {
+    for name in ["objects-saved-arm.o", "objects-saved-thumb.o"] {
+        let project = project(name);
+        for (function, signature, call) in [
+            ("aligned_four", "(int4 param_1)", "ext_call(param_1,1,2,3);"),
+            ("aligned_three", "(int4 param_1)", "ext_call(param_1,1,2);"),
+            ("aligned_jump", "(int4 param_1)", "ext_call(param_1 + 4);"),
+            ("stored_fifth", "param_4)", "ext_call(param_1,1,2,3,param_4);"),
+            ("stored_two", "param_4)", "ext_call(param_1,1,2,3,param_4,param_1 + 1);"),
+            ("kept_three", "param_3)", "ext_call(param_1,param_2,param_3);"),
+            ("kept_one", "param_1)", "ext_call(param_1);"),
+            ("kept_second", "param_2)", ",param_2);"),
+        ] {
+            let code = project.decompile(address(&project, function)).unwrap().code;
+            assert!(code.contains(signature) && code.contains(call), "{name}: {code}");
+        }
+    }
+}
+
 /// A conditional jump to an extern (a conditional sibling call: x86 `jne`, ARM `bne`) decompiles as a call to it.
 #[test]
 fn conditional_sibling_calls_to_externs_decompile_as_calls() {
